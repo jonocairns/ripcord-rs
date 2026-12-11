@@ -18,16 +18,19 @@
 //! - Every per-frame CVPixelBuffer call runs in an autorelease pool.
 //! - Only the watched video is subscribed, so nothing else decodes.
 //!
-//! Capture and rendering are macOS-only for now (ScreenCaptureKit and GPUI's
-//! `surface`); see the spike doc for what Windows and Linux need.
+//! Capture is macOS-only for now (ScreenCaptureKit and AVFoundation). On
+//! macOS a watched video is drawn with GPUI's `surface`; elsewhere each frame
+//! is converted to BGRA and drawn as an image. See
+//! docs/c4-desktop-packaging.md for what Windows and Linux still lack.
 
 pub mod audio;
 pub mod capture;
 pub mod ptt;
 
+#[cfg(target_os = "macos")]
+use std::ptr::NonNull;
 use std::{
     collections::{HashMap, HashSet},
-    ptr::NonNull,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -42,12 +45,16 @@ use livekit::{
     prelude::*,
     webrtc::{
         stats::RtcStats,
+        video_frame::VideoBuffer,
         video_source::{RtcVideoSource, VideoResolution, native::NativeVideoSource},
         video_stream::native::NativeVideoStream,
     },
 };
+#[cfg(target_os = "macos")]
 use objc2::rc::autoreleasepool;
+#[cfg(target_os = "macos")]
 use objc2_core_foundation::CFRetained;
+#[cfg(target_os = "macos")]
 use objc2_core_video::CVPixelBuffer;
 use tokio::{
     sync::{mpsc, watch},
@@ -241,11 +248,58 @@ impl Allowed {
 }
 
 /// A decoded remote frame for GPUI's `surface` element.
+#[cfg(target_os = "macos")]
 #[derive(Clone)]
 pub struct Frame(pub CFRetained<CVPixelBuffer>);
 // SAFETY: a CVPixelBuffer is a reference-counted CoreFoundation object that
 // is safe to pass between threads; decoded ones are never written again.
+#[cfg(target_os = "macos")]
 unsafe impl Send for Frame {}
+
+/// A decoded remote frame as a BGRA image. Each one takes a slot in the
+/// window's sprite atlas until [`crate::voice::Stage`] drops it.
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone)]
+pub struct Frame(pub Arc<gpui::RenderImage>);
+
+impl Frame {
+    /// Takes over a decoded buffer: no copy on macOS, where libwebrtc decodes
+    /// with VideoToolbox into a CVPixelBuffer.
+    #[cfg(target_os = "macos")]
+    fn new(buffer: &dyn VideoBuffer) -> Option<Frame> {
+        // get_cv_pixel_buffer goes through libwebrtc's Objective-C bridge,
+        // which autoreleases; without a pool on this thread every decoded
+        // frame leaks as an IOSurface charged to VTDecoderXPCService.
+        autoreleasepool(|_| {
+            buffer
+                .as_native()
+                .map(|b| b.get_cv_pixel_buffer())
+                .and_then(|p| NonNull::new(p as *mut CVPixelBuffer))
+                // SAFETY: a valid CVPixelBuffer owned by the frame; retain
+                // takes our own reference.
+                .map(|ptr| Frame(unsafe { CFRetained::retain(ptr) }))
+        })
+    }
+
+    /// Converts a decoded buffer to BGRA, the byte order GPUI's images use.
+    #[cfg(not(target_os = "macos"))]
+    fn new(buffer: &dyn VideoBuffer) -> Option<Frame> {
+        use livekit::webrtc::video_frame::VideoFormatType;
+        let (width, height) = (buffer.width(), buffer.height());
+        let mut bgra = vec![0; width as usize * height as usize * 4];
+        buffer.to_argb(
+            VideoFormatType::BGRA,
+            &mut bgra,
+            width * 4,
+            width as i32,
+            height as i32,
+        );
+        let image = image::RgbaImage::from_raw(width, height, bgra)?;
+        Some(Frame(Arc::new(gpui::RenderImage::new([
+            image::Frame::new(image),
+        ]))))
+    }
+}
 
 /// A remote screen share or camera that is published and unmuted.
 #[derive(Debug, Clone, PartialEq)]
@@ -461,6 +515,7 @@ struct Worker {
 
 /// Process memory in MB: (RSS, footprint). Footprint is what macOS charges
 /// the app, and what the budgets in plan.md measure.
+#[cfg(target_os = "macos")]
 pub fn memory_mb() -> (f64, f64) {
     let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
     // SAFETY: proc_pid_rusage writes a rusage_info_v2 into the buffer.
@@ -1050,14 +1105,17 @@ impl Worker {
                 );
             }
         }
-        let (rss, footprint) = memory_mb();
-        tracing::debug!(
-            target: "ripcord_desktop::stats",
-            rss_mb = rss,
-            footprint_mb = footprint,
-            participants = self.room.remote_participants().len() + 1,
-            "memory"
-        );
+        #[cfg(target_os = "macos")]
+        {
+            let (rss, footprint) = memory_mb();
+            tracing::debug!(
+                target: "ripcord_desktop::stats",
+                rss_mb = rss,
+                footprint_mb = footprint,
+                participants = self.room.remote_participants().len() + 1,
+                "memory"
+            );
+        }
     }
 }
 
@@ -1071,21 +1129,8 @@ fn render(track: RemoteVideoTrack, shared: Arc<Shared>) -> tokio::task::AbortHan
             if shared.snapshot.lock().unwrap().watching.as_ref() != Some(&sid) {
                 break;
             }
-            // get_cv_pixel_buffer goes through libwebrtc's Objective-C bridge,
-            // which autoreleases; without a pool on this thread every decoded
-            // frame leaks as an IOSurface charged to VTDecoderXPCService.
-            let retained = autoreleasepool(|_| {
-                frame
-                    .buffer
-                    .as_native()
-                    .map(|b| b.get_cv_pixel_buffer())
-                    .and_then(|p| NonNull::new(p as *mut CVPixelBuffer))
-                    // SAFETY: a valid CVPixelBuffer owned by the frame;
-                    // retain takes our own reference.
-                    .map(|ptr| unsafe { CFRetained::retain(ptr) })
-            });
-            if let Some(buffer) = retained {
-                shared.snapshot.lock().unwrap().frame = Some(Frame(buffer));
+            if let Some(frame) = Frame::new(&*frame.buffer) {
+                shared.snapshot.lock().unwrap().frame = Some(frame);
                 shared.frames.send_replace(());
             }
         }

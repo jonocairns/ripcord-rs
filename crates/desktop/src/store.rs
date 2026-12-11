@@ -18,6 +18,10 @@ pub fn default_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("RIPCORD_DESKTOP_DIR") {
         return dir.into();
     }
+    if cfg!(windows) {
+        // Windows sets no HOME; %APPDATA% is the roaming profile.
+        return PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Ripcord");
+    }
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     if cfg!(target_os = "macos") {
         home.join("Library/Application Support/Ripcord")

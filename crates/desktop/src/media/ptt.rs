@@ -2,7 +2,8 @@
 //! 8 ms, so the key works while another app has focus. Ported from the
 //! sidecar's `apps/desktop/sidecar/src/platform/macos.rs`. Keybinds use
 //! v2.8's format, `KeyboardEvent.code` names joined with `+`, such as
-//! `Control+Space` or `F13`.
+//! `Control+Space` or `F13`. Other platforms have no global key yet, so a
+//! keybind fails to parse there.
 
 use std::{
     sync::{
@@ -12,14 +13,20 @@ use std::{
     time::Duration,
 };
 
+/// Whether this platform has a global push-to-talk key.
+pub const SUPPORTED: bool = cfg!(target_os = "macos");
+
+#[cfg(target_os = "macos")]
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGEventSourceKeyState(state_id: i32, keycode: u16) -> bool;
 }
 
+#[cfg(target_os = "macos")]
 const HID_SYSTEM_STATE: i32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct Keybind {
     key: u16,
     ctrl: bool,
@@ -79,6 +86,9 @@ fn key_code(name: &str) -> Option<u16> {
 
 impl Keybind {
     pub fn parse(keybind: &str) -> Result<Keybind, String> {
+        if !SUPPORTED {
+            return Err("Global push-to-talk works only on macOS for now.".into());
+        }
         let mut bind = Keybind {
             key: 0,
             ctrl: false,
@@ -102,6 +112,12 @@ impl Keybind {
         Ok(bind)
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn held(&self) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "macos")]
     fn held(&self) -> bool {
         // SAFETY: a read-only query of the keyboard state.
         let down = |code| unsafe { CGEventSourceKeyState(HID_SYSTEM_STATE, code) };
@@ -151,7 +167,7 @@ impl Drop for PushToTalk {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

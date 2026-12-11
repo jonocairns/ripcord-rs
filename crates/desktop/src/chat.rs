@@ -40,6 +40,7 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::{
     composer::{Composer, Submit, Typed},
     connect::{Connected, describe},
+    media::capture,
     messages::{MessageList, Thumbnails},
     net, parse_color,
     settings::SettingsView,
@@ -1299,7 +1300,7 @@ impl ChatView {
                                 if sharing { "Stop share" } else { "Share" },
                                 sharing,
                             )
-                            .disabled(!connected || !allowed.screen)
+                            .disabled(!connected || !allowed.screen || !capture::SUPPORTED)
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
                                     this.voice.update(cx, |voice, cx| {
@@ -1318,7 +1319,7 @@ impl ChatView {
                                 if camera { "Camera off" } else { "Camera" },
                                 camera,
                             )
-                            .disabled(!connected || !allowed.camera)
+                            .disabled(!connected || !allowed.camera || !capture::SUPPORTED)
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.voice

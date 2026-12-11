@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Ripcord
+Comment=Chat and voice for your own Ripcord server
+Exec=ripcord-desktop
+Icon=com.ripcord.desktop
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+StartupWMClass=com.ripcord.desktop

@@ -1,3 +1,6 @@
+// A release build on Windows is a GUI app, with no console window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use gpui::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
 use ripcord_desktop::{app::RipcordApp, store};
@@ -16,6 +19,8 @@ fn main() {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    // Matches the .desktop file, so Wayland shows the icon.
+                    app_id: Some("com.ripcord.desktop".into()),
                     ..Default::default()
                 },
                 |window, cx| {
