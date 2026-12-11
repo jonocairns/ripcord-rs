@@ -188,8 +188,13 @@ impl MessageList {
             Event::MessageCreated(m) if Some(m.channel_id) == self.channel_id => {
                 if position(self, m.id).is_none() {
                     self.messages.push(m.clone());
+                    let mine = m.user_id == self.state.me.id;
                     self.scroller.update(cx, |s, cx| {
                         s.append(1, cx);
+                        // Sending shows your message even when scrolled up.
+                        if mine {
+                            s.scroll_to_end(cx);
+                        }
                     });
                 }
             }
@@ -563,13 +568,9 @@ impl MessageList {
                         )
                     })
                     .children(attachments)
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .mt_0p5()
-                            .children(reaction_chips),
-                    ),
+                    .when(!message.reactions.is_empty(), |el| {
+                        el.child(h_flex().flex_wrap().gap_1().mt_1().children(reaction_chips))
+                    }),
             )
             .child(toolbar)
             .into_any_element()
@@ -619,6 +620,9 @@ impl gpui::Render for MessageList {
                             view.update(cx, |this, cx| this.render_message(ix, cx))
                         },
                     )
+                    // Rows carry their own spacing; the scroller's would put
+                    // 32px under every message.
+                    .with_row_style(gpui::StyleRefinement::default().p(px(0.)))
                     .flex_1(),
                 )
             })
