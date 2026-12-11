@@ -12,8 +12,10 @@
 //! - `RIPCORD_RTC_IP`, else `SHARKORD_WEBRTC_ANNOUNCED_ADDRESS`: the address
 //!   clients reach media on. Defaults to this host's LAN address; behind NAT,
 //!   set the public one.
-//! - `RIPCORD_LIVEKIT_DEBUG_PORT`: LiveKit's pprof handler, for diagnosing
-//!   its memory. Off by default.
+//! - `RIPCORD_LIVEKIT_DEBUG_PORT`: LiveKit's pprof handler on loopback, for
+//!   diagnosing its memory; 0 picks a free port, logged at start. Off by
+//!   default, so production listens only on our HTTP port and the media
+//!   port. The e2e suite turns it on for its memory check.
 //!
 //! LiveKit's own HTTP (signalling and the admin API) listens on a loopback
 //! port picked at start. Clients reach signalling through `/rtc` on our port.
@@ -42,7 +44,7 @@ use livekit_api::{
     services::room::{RemoveParticipantOptions, RoomClient, UpdateParticipantOptions},
     webhooks::WebhookReceiver,
 };
-use livekit_protocol::{ParticipantPermission, TrackSource};
+use livekit_protocol::{ParticipantInfo, ParticipantPermission, TrackSource};
 use ripcord_protocol::VoiceSource;
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -159,6 +161,12 @@ fn free_rtc_port() -> Result<u16> {
     bail!("no port free for both TCP and UDP")
 }
 
+fn loopback_port() -> Result<u16> {
+    Ok(std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port())
+}
+
 impl LiveKit {
     pub fn new(data_dir: &Path) -> Result<LiveKit> {
         let rtc_port = match env_var(&["RIPCORD_RTC_PORT", "SHARKORD_WEBRTC_PORT"]) {
@@ -174,16 +182,17 @@ impl LiveKit {
             Some(ip) => ip.parse().context("RIPCORD_RTC_IP")?,
             None => lan_ip()?,
         };
-        let debug_port = env_var(&["RIPCORD_LIVEKIT_DEBUG_PORT"])
-            .map(|p| p.parse())
-            .transpose()
-            .context("RIPCORD_LIVEKIT_DEBUG_PORT")?;
+        let debug_port = match env_var(&["RIPCORD_LIVEKIT_DEBUG_PORT"]) {
+            Some(port) => match port.parse().context("RIPCORD_LIVEKIT_DEBUG_PORT")? {
+                0 => Some(loopback_port()?),
+                port => Some(port),
+            },
+            None => None,
+        };
         let binary = env_var(&["RIPCORD_LIVEKIT_BIN"])
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join(format!("livekit-server-{VERSION}")));
-        let http_port = std::net::TcpListener::bind("127.0.0.1:0")?
-            .local_addr()?
-            .port();
+        let http_port = loopback_port()?;
         let api_key = format!("API{}", random(12));
         let api_secret = random(40);
         let rooms = RoomClient::with_api_key(
@@ -241,7 +250,7 @@ logging:
             secret = self.api_secret,
         );
         if let Some(port) = self.debug_port {
-            config += &format!("debug_handler_port: {port}\n");
+            config += &format!("debug_handler:\n  port: {port}\n");
         }
         config
     }
@@ -265,7 +274,8 @@ logging:
     }
 
     /// Replaces a live participant's publish sources. LiveKit unpublishes
-    /// any track of a removed source in the same call.
+    /// any track of a removed source in the same call, muted or not, so a
+    /// muted share cannot be unmuted after its source is revoked.
     pub async fn set_sources(&self, room: &str, identity: &str, sources: &[VoiceSource]) {
         let permission = ParticipantPermission {
             can_subscribe: true,
@@ -298,6 +308,16 @@ logging:
         {
             tracing::warn!(%error, room, identity, "removing a participant");
         }
+    }
+
+    /// A room's participants with their tracks, or `None` if LiveKit could
+    /// not say, such as while it restarts or before anyone connected.
+    pub async fn participants(&self, room: &str) -> Option<Vec<ParticipantInfo>> {
+        self.rooms
+            .list_participants(room)
+            .await
+            .inspect_err(|error| tracing::debug!(%error, room, "listing participants"))
+            .ok()
     }
 
     /// Asks the supervisor to restart the child now.
@@ -467,6 +487,7 @@ pub async fn supervise(state: SharedState, listen: SocketAddr, mut stop: watch::
         rtc_port = lk.rtc_port,
         node_ip = %lk.node_ip,
         http_port = lk.http_port,
+        debug_port = lk.debug_port,
         "starting livekit-server {VERSION}"
     );
     while !*stop.borrow() {
@@ -501,34 +522,55 @@ pub async fn supervise(state: SharedState, listen: SocketAddr, mut stop: watch::
         .into_iter()
         .flatten()
         {
+            // Read to EOF whatever the bytes are: if this stops early, the
+            // child's next log write dies of SIGPIPE.
             tokio::spawn(async move {
-                let mut lines = BufReader::new(pipe).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    tracing::info!(target: "livekit", "{line}");
+                let mut pipe = BufReader::new(pipe);
+                let mut line = Vec::new();
+                while pipe.read_until(b'\n', &mut line).await.is_ok_and(|n| n > 0) {
+                    let text = String::from_utf8_lossy(&line);
+                    tracing::info!(target: "livekit", "{}", text.trim_end());
+                    line.clear();
                 }
             });
         }
         std::fs::write(&lk.pid_file, pid.to_string()).ok();
-        wait_ready(lk.http_port).await;
-        lk.child_pid.store(pid, Ordering::SeqCst);
-        tracing::info!(
-            pid,
-            ms = started.elapsed().as_millis() as u64,
-            "livekit-server ready"
-        );
-        let exit = tokio::select! {
-            exit = child.wait() => format!("{exit:?}"),
-            _ = lk.restart.notified() => {
-                child.kill().await.ok();
-                "restart requested".to_string()
+        // A bad config makes the child exit at once; never report it ready.
+        let ready = tokio::select! {
+            ready = wait_ready(lk.http_port) => ready,
+            exit = child.wait() => {
+                tracing::error!(pid, ?exit, "livekit-server exited during start");
+                false
             }
-            _ = stop.changed() => {
-                child.kill().await.ok();
-                lk.child_pid.store(0, Ordering::SeqCst);
-                std::fs::remove_file(&lk.pid_file).ok();
-                return;
+            _ = stop.changed() => false,
+        };
+        let exit = if !ready {
+            child.kill().await.ok();
+            "not ready".to_string()
+        } else {
+            lk.child_pid.store(pid, Ordering::SeqCst);
+            tracing::info!(
+                pid,
+                ms = started.elapsed().as_millis() as u64,
+                "livekit-server ready"
+            );
+            tokio::select! {
+                exit = child.wait() => format!("{exit:?}"),
+                _ = lk.restart.notified() => {
+                    child.kill().await.ok();
+                    "restart requested".to_string()
+                }
+                _ = stop.changed() => {
+                    child.kill().await.ok();
+                    "stopping".to_string()
+                }
             }
         };
+        if *stop.borrow() {
+            lk.child_pid.store(0, Ordering::SeqCst);
+            std::fs::remove_file(&lk.pid_file).ok();
+            return;
+        }
         lk.child_pid.store(0, Ordering::SeqCst);
         tracing::warn!(pid, exit, "livekit-server stopped; restarting");
         // A restarted SFU starts empty; participants reconnect and
@@ -540,7 +582,7 @@ pub async fn supervise(state: SharedState, listen: SocketAddr, mut stop: watch::
     }
 }
 
-/// Restarts the child once nobody has been in voice for a minute and it holds
+/// Restarts the child once nobody has been in voice for two minutes and it holds
 /// more than [`IDLE_RESTART_RSS_KB`]. Screen-share churn leaves livekit-server
 /// holding memory that only a restart returns, and a restart costs nothing
 /// while no one is in a call.
@@ -573,16 +615,18 @@ pub async fn idle_restarts(state: SharedState, mut stop: watch::Receiver<bool>) 
     }
 }
 
-async fn wait_ready(port: u16) {
+/// Waits up to 10 s for LiveKit's HTTP port to accept connections.
+async fn wait_ready(port: u16) -> bool {
     for _ in 0..400 {
         if tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .is_ok()
         {
-            return;
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    false
 }
 
 /// Forwards signalling (`/rtc`, `/rtc/v1`, `/rtc/validate`) to LiveKit,
