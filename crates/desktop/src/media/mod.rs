@@ -366,6 +366,7 @@ impl Session {
             watched: None,
             last_frames: HashMap::new(),
             lost: Arc::default(),
+            audio_failed: false,
             tasks: HashMap::new(),
             ended_tx,
             shared: shared.clone(),
@@ -449,6 +450,8 @@ struct Worker {
     last_frames: HashMap<TrackSid, (u64, u64, u64)>,
     /// Signalled by the audio streams when a device fails or goes away.
     lost: Arc<tokio::sync::Notify>,
+    /// The last reopen failed, and its problem has been shown.
+    audio_failed: bool,
     /// The play or render task of each subscribed track, stopped when the
     /// track is unsubscribed.
     tasks: HashMap<TrackSid, tokio::task::AbortHandle>,
@@ -599,8 +602,15 @@ impl Worker {
         .await
         .expect("reopening the audio devices");
         self.audio = Some(audio);
-        if let Err(error) = reopened {
-            self.problem(format!("Could not open the audio device: {error:#}"));
+        // The 2 s tick retries a failed default device, so the problem shows
+        // once until a reopen works.
+        match reopened {
+            Ok(()) => self.audio_failed = false,
+            Err(error) if !self.audio_failed => {
+                self.audio_failed = true;
+                self.problem(format!("Could not open the audio device: {error:#}"));
+            }
+            Err(_) => {}
         }
     }
 
