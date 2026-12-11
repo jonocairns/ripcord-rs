@@ -1,0 +1,1056 @@
+//! Voice and video: one LiveKit session for the voice channel the user is in.
+//!
+//! [`Session::connect`] joins the room with a token from `voice.join` and
+//! runs a worker on the tokio runtime that owns the room, the audio devices,
+//! and the published tracks. The UI sends [`Cmd`]s and reads a [`Snapshot`],
+//! waking on [`Session::subscribe`].
+//!
+//! The rules come from rust/docs/spike-desktop-media.md:
+//! - Dual peer connections: the SDK's single one can exceed livekit-server's
+//!   256 ICE candidate limit.
+//! - Each video track (screen and camera) is published once per session
+//!   without simulcast. Stopping mutes it and stops capture; switching the
+//!   window or camera feeds the same source. It is unpublished only when the
+//!   server revokes its source or the preset changes, since the SDK cannot
+//!   change encodings in place and leaks a transceiver per unpublish.
+//! - Fixed presets hold frame rate and resolution
+//!   (`MaintainFramerateAndResolution`), and ceilings follow v2.8's tables.
+//! - Every per-frame CVPixelBuffer call runs in an autorelease pool.
+//! - Only the watched video is subscribed, so nothing else decodes.
+//!
+//! Capture and rendering are macOS-only for now (ScreenCaptureKit and GPUI's
+//! `surface`); see the spike doc for what Windows and Linux need.
+
+pub mod audio;
+pub mod capture;
+pub mod ptt;
+
+use std::{
+    collections::{HashMap, HashSet},
+    ptr::NonNull,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::{Context as _, Result};
+use futures_util::StreamExt;
+use livekit::{
+    options::{DegradationPreference, TrackPublishOptions, VideoCodec, VideoEncoding},
+    prelude::*,
+    webrtc::{
+        stats::RtcStats,
+        video_source::{RtcVideoSource, VideoResolution, native::NativeVideoSource},
+        video_stream::native::NativeVideoStream,
+    },
+};
+use objc2::rc::autoreleasepool;
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
+
+use audio::{Audio, Devices, PcmSender};
+use capture::{Capture, Sink};
+
+/// A fixed capture size and rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Preset {
+    pub name: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+pub const P1080_60: Preset = Preset {
+    name: "1080p60",
+    width: 1920,
+    height: 1080,
+    fps: 60,
+};
+pub const P1440_30: Preset = Preset {
+    name: "1440p30",
+    width: 2560,
+    height: 1440,
+    fps: 30,
+};
+/// The screen-share presets the picker offers.
+pub const SCREEN_PRESETS: [Preset; 2] = [P1080_60, P1440_30];
+/// v2.8's default camera size and rate.
+pub const CAMERA: Preset = Preset {
+    name: "720p30",
+    width: 1280,
+    height: 720,
+    fps: 30,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    Camera,
+    Screen,
+}
+
+/// v2.8's start cap for screen shares, in kbps.
+const SCREEN_START_KBPS_CAP: u32 = 4_000;
+
+/// Rows of (max pixels, [(max fps, start kbps, max kbps)]), copied from v2.8's
+/// apps/client/src/components/voice-provider/video/video-bitrate-policy.ts.
+type Table = [(u32, [(u32, u32, u32); 4])];
+
+const CAMERA_TABLE: &Table = &[
+    (
+        640 * 360,
+        [
+            (15, 600, 900),
+            (30, 900, 1400),
+            (60, 1400, 2200),
+            (120, 2200, 3500),
+        ],
+    ),
+    (
+        1280 * 720,
+        [
+            (15, 900, 1600),
+            (30, 1400, 2500),
+            (60, 2200, 4000),
+            (120, 3500, 6500),
+        ],
+    ),
+    (
+        1920 * 1080,
+        [
+            (15, 1400, 2600),
+            (30, 2200, 4500),
+            (60, 3500, 7000),
+            (120, 5200, 10000),
+        ],
+    ),
+    (
+        2560 * 1440,
+        [
+            (15, 2200, 4500),
+            (30, 3200, 7000),
+            (60, 5000, 10000),
+            (120, 7500, 15000),
+        ],
+    ),
+];
+
+const SCREEN_TABLE: &Table = &[
+    (
+        1280 * 720,
+        [
+            (15, 800, 2500),
+            (30, 1500, 4000),
+            (60, 2500, 7000),
+            (120, 4000, 11000),
+        ],
+    ),
+    (
+        1920 * 1080,
+        [
+            (15, 1200, 4000),
+            (30, 2800, 8500),
+            (60, 4500, 14000),
+            (120, 7000, 22000),
+        ],
+    ),
+    (
+        2560 * 1440,
+        [
+            (15, 2000, 6500),
+            (30, 4500, 14000),
+            (60, 7000, 24000),
+            (120, 11000, 34000),
+        ],
+    ),
+    (
+        3440 * 1440,
+        [
+            (15, 2800, 8500),
+            (30, 5500, 17000),
+            (60, 8500, 26000),
+            (120, 13000, 40000),
+        ],
+    ),
+    (
+        3840 * 2160,
+        [
+            (15, 3500, 11000),
+            (30, 7000, 28000),
+            (60, 9000, 35000),
+            (120, 16000, 52000),
+        ],
+    ),
+];
+
+/// v2.8's (start, max) bitrate in kbps for H.264.
+///
+/// livekit 0.13 does not let the app set the start: it seeds a screen share
+/// at 90% of the max (`compute_start_bitrate_kbps` in its peer_transport.rs),
+/// so the 4 Mbps start cap is logged but not applied. See the spike doc.
+pub fn bitrate_kbps(profile: Profile, preset: Preset) -> (u32, u32) {
+    let (table, start_cap) = match profile {
+        Profile::Camera => (CAMERA_TABLE, u32::MAX),
+        Profile::Screen => (SCREEN_TABLE, SCREEN_START_KBPS_CAP),
+    };
+    let pixels = preset.width.clamp(160, 7680) * preset.height.clamp(120, 4320);
+    let fps = preset.fps.clamp(5, 120);
+    let (_, tiers) = table
+        .iter()
+        .find(|(max_pixels, _)| pixels <= *max_pixels)
+        .unwrap_or(&table[table.len() - 1]);
+    let (_, start, max) = tiers
+        .iter()
+        .find(|(max_fps, _, _)| fps <= *max_fps)
+        .unwrap_or(&tiers[3]);
+    (*start.min(&start_cap), *max)
+}
+
+/// What a screen share captures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareSource {
+    /// A display by CoreGraphics id, with the system's audio except Ripcord's.
+    Display(u32),
+    /// A window by window-server id, with its app's audio.
+    Window(u32),
+    /// A generated test pattern, for tests and machines without capture.
+    Synthetic,
+}
+
+/// The sources the server lets this session publish.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Allowed {
+    pub mic: bool,
+    pub screen: bool,
+    pub screen_audio: bool,
+    pub camera: bool,
+}
+
+impl Allowed {
+    pub const ALL: Allowed = Allowed {
+        mic: true,
+        screen: true,
+        screen_audio: true,
+        camera: true,
+    };
+}
+
+/// A decoded remote frame for GPUI's `surface` element.
+#[derive(Clone)]
+pub struct Frame(pub CFRetained<CVPixelBuffer>);
+// SAFETY: a CVPixelBuffer is a reference-counted CoreFoundation object that
+// is safe to pass between threads; decoded ones are never written again.
+unsafe impl Send for Frame {}
+
+/// A remote screen share or camera that is published and unmuted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteVideo {
+    pub sid: TrackSid,
+    pub identity: String,
+    pub source: TrackSource,
+}
+
+/// What the UI shows, kept current by the worker.
+#[derive(Default)]
+pub struct Snapshot {
+    /// Identities speaking now, from LiveKit's active speakers.
+    pub speaking: HashSet<String>,
+    pub videos: Vec<RemoteVideo>,
+    pub watching: Option<TrackSid>,
+    /// The watched video's latest frame.
+    pub frame: Option<Frame>,
+    /// Frames decoded per second of the watched video, over the last 2 s.
+    pub watched_fps: f64,
+    pub sharing: Option<(ShareSource, Preset)>,
+    /// The camera's device id while on (empty for the default camera).
+    pub camera: Option<String>,
+    pub allowed: Allowed,
+    /// The last thing that went wrong, for a notification.
+    pub problem: Option<String>,
+    /// Set once LiveKit ends the session for good.
+    pub ended: Option<String>,
+}
+
+pub enum Cmd {
+    /// Sends the mic, as mute, deafen and push-to-talk decide.
+    Transmit(bool),
+    Deafen(bool),
+    /// Starts or switches a screen share, or stops it with `None`.
+    Share(Option<(ShareSource, Preset)>),
+    /// Turns the camera on with a device id (empty for the default), or off.
+    Camera(Option<String>),
+    Watch(Option<TrackSid>),
+    Devices(Devices),
+}
+
+struct Shared {
+    snapshot: Mutex<Snapshot>,
+    changed: watch::Sender<()>,
+}
+
+impl Shared {
+    fn update<T>(&self, f: impl FnOnce(&mut Snapshot) -> T) -> T {
+        let out = f(&mut self.snapshot.lock().unwrap());
+        self.changed.send_replace(());
+        out
+    }
+}
+
+/// The session's settings at join.
+pub struct Join {
+    pub allowed: Allowed,
+    pub transmitting: bool,
+    pub deafened: bool,
+    pub devices: Devices,
+}
+
+/// A connected voice session. Dropping it leaves the room.
+pub struct Session {
+    cmds: mpsc::UnboundedSender<Cmd>,
+    shared: Arc<Shared>,
+    task: JoinHandle<()>,
+    pub identity: String,
+}
+
+/// Room options for every connection; see the module docs.
+fn room_options() -> RoomOptions {
+    let mut options = RoomOptions::default();
+    options.single_peer_connection = false;
+    options.auto_subscribe = false;
+    options
+}
+
+/// The LiveKit URL for a Ripcord server's origin, which proxies signalling.
+pub fn livekit_url(origin: &str) -> String {
+    origin
+        .replacen("https://", "wss://", 1)
+        .replacen("http://", "ws://", 1)
+}
+
+impl Session {
+    /// Joins the room and opens the audio devices. Call inside the tokio
+    /// runtime.
+    pub async fn connect(url: &str, token: &str, join: Join) -> Result<Session> {
+        let (room, events) = Room::connect(url, token, room_options())
+            .await
+            .context("connecting to the voice server")?;
+        let room = Arc::new(room);
+        let identity = room.local_participant().identity().to_string();
+        let shared = Arc::new(Shared {
+            snapshot: Mutex::new(Snapshot {
+                allowed: join.allowed,
+                ..Default::default()
+            }),
+            changed: watch::Sender::new(()),
+        });
+        let (ended_tx, ended_rx) = mpsc::unbounded_channel();
+        let mut worker = Worker {
+            room,
+            audio: None,
+            mic: None,
+            screen: None,
+            camera: None,
+            allowed: join.allowed,
+            transmit: join.transmitting,
+            deafened: join.deafened,
+            devices: join.devices,
+            watched: None,
+            last_frames: HashMap::new(),
+            ended_tx,
+            shared: shared.clone(),
+        };
+        if let Err(error) = worker.open_audio().await {
+            worker.room.close().await.ok();
+            return Err(error);
+        }
+        worker.sync_remote();
+        let (cmds, cmd_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(worker.run(events, cmd_rx, ended_rx));
+        Ok(Session {
+            cmds,
+            shared,
+            task,
+            identity,
+        })
+    }
+
+    pub fn send(&self, cmd: Cmd) {
+        let _ = self.cmds.send(cmd);
+    }
+
+    pub fn read<T>(&self, f: impl FnOnce(&Snapshot) -> T) -> T {
+        f(&self.shared.snapshot.lock().unwrap())
+    }
+
+    /// Clears the problem the UI has shown.
+    pub fn take_problem(&self) -> Option<String> {
+        self.shared.snapshot.lock().unwrap().problem.take()
+    }
+
+    /// Wakes on every change to the snapshot.
+    pub fn subscribe(&self) -> watch::Receiver<()> {
+        self.shared.changed.subscribe()
+    }
+
+    /// Stops capture and leaves the room, waiting until both are done.
+    pub async fn leave(self) {
+        drop(self.cmds);
+        let _ = self.task.await;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Screen,
+    Camera,
+}
+
+/// A published video track and, for a screen, its audio track.
+struct Video {
+    preset: Preset,
+    source: NativeVideoSource,
+    track: LocalVideoTrack,
+    publication: LocalTrackPublication,
+    audio: Option<(LocalTrackPublication, PcmSender)>,
+    capture: Option<Capture>,
+}
+
+struct Worker {
+    room: Arc<Room>,
+    audio: Option<Audio>,
+    mic: Option<LocalTrackPublication>,
+    screen: Option<Video>,
+    camera: Option<Video>,
+    allowed: Allowed,
+    /// What the UI wants: sending the mic, and deafened.
+    transmit: bool,
+    deafened: bool,
+    devices: Devices,
+    watched: Option<RemoteVideoTrack>,
+    /// Counter readings per track sid at the last stats tick.
+    last_frames: HashMap<TrackSid, (u64, u64, u64)>,
+    ended_tx: mpsc::UnboundedSender<Kind>,
+    shared: Arc<Shared>,
+}
+
+/// Process memory in MB: (RSS, footprint). Footprint is what macOS charges
+/// the app, and what the budgets in plan.md measure.
+pub fn memory_mb() -> (f64, f64) {
+    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    // SAFETY: proc_pid_rusage writes a rusage_info_v2 into the buffer.
+    unsafe {
+        libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V2,
+            &mut info as *mut _ as *mut libc::rusage_info_t,
+        )
+    };
+    let mb = |b: u64| b as f64 / 1_048_576.0;
+    (mb(info.ri_resident_size), mb(info.ri_phys_footprint))
+}
+
+impl Worker {
+    async fn run(
+        mut self,
+        mut events: mpsc::UnboundedReceiver<RoomEvent>,
+        mut cmds: mpsc::UnboundedReceiver<Cmd>,
+        mut ended: mpsc::UnboundedReceiver<Kind>,
+    ) {
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            tokio::select! {
+                cmd = cmds.recv() => match cmd {
+                    Some(cmd) => self.command(cmd).await,
+                    None => break,
+                },
+                Some(event) = events.recv() => self.event(event).await,
+                Some(kind) = ended.recv() => {
+                    self.stop_video(kind).await;
+                    let what = match kind {
+                        Kind::Screen => "The screen share stopped: the window closed or capture ended.",
+                        Kind::Camera => "The camera stopped.",
+                    };
+                    self.problem(what.into());
+                }
+                _ = tick.tick() => self.stats().await,
+            }
+        }
+        for kind in [Kind::Screen, Kind::Camera] {
+            if let Some(capture) = self.slot(kind).as_mut().and_then(|v| v.capture.take()) {
+                capture.stop().await;
+            }
+        }
+        self.audio = None;
+        let _ = self.room.close().await;
+    }
+
+    fn slot(&mut self, kind: Kind) -> &mut Option<Video> {
+        match kind {
+            Kind::Screen => &mut self.screen,
+            Kind::Camera => &mut self.camera,
+        }
+    }
+
+    fn problem(&self, message: String) {
+        tracing::warn!(%message, "voice");
+        self.shared.update(|s| s.problem = Some(message));
+    }
+
+    /// Opens the devices, and publishes the mic when allowed and not yet
+    /// published.
+    async fn open_audio(&mut self) -> Result<()> {
+        self.audio = None;
+        let mic = if self.allowed.mic {
+            let (track, tx) = audio::pcm_track("microphone");
+            if let Some(old) = self.mic.take() {
+                let _ = self
+                    .room
+                    .local_participant()
+                    .unpublish_track(&old.sid())
+                    .await;
+            }
+            let publication = self
+                .room
+                .local_participant()
+                .publish_track(
+                    LocalTrack::Audio(track),
+                    TrackPublishOptions {
+                        source: TrackSource::Microphone,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            self.mic = Some(publication);
+            Some(tx)
+        } else {
+            None
+        };
+        let devices = self.devices.clone();
+        let opened = tokio::task::spawn_blocking(move || Audio::start(mic, &devices)).await??;
+        self.audio = Some(opened);
+        self.apply_audio();
+        // Tracks subscribed before a reopen play through the new mixer.
+        for participant in self.room.remote_participants().values() {
+            for publication in participant.track_publications().values() {
+                if let (Some(RemoteTrack::Audio(track)), Some(audio)) =
+                    (publication.track(), &self.audio)
+                {
+                    audio.play(track);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies mute and deafen to the devices and the mic publication.
+    fn apply_audio(&self) {
+        let transmitting = self.transmit && !self.deafened && self.allowed.mic;
+        if let Some(audio) = &self.audio {
+            audio.set_transmitting(transmitting);
+            audio.set_deafened(self.deafened);
+        }
+        if let Some(mic) = &self.mic {
+            match (transmitting, mic.is_muted()) {
+                (true, true) => mic.unmute(),
+                (false, false) => mic.mute(),
+                _ => {}
+            }
+        }
+    }
+
+    async fn command(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Transmit(on) => {
+                self.transmit = on;
+                self.apply_audio();
+            }
+            Cmd::Deafen(on) => {
+                self.deafened = on;
+                self.apply_audio();
+                self.sync_remote();
+            }
+            Cmd::Share(Some((source, preset))) => {
+                if let Err(error) = self.start_share(source, preset).await {
+                    self.problem(format!("Could not share: {error:#}"));
+                }
+            }
+            Cmd::Share(None) => self.stop_video(Kind::Screen).await,
+            Cmd::Camera(Some(id)) => {
+                if let Err(error) = self.start_camera(id).await {
+                    self.problem(format!("Could not start the camera: {error:#}"));
+                }
+            }
+            Cmd::Camera(None) => self.stop_video(Kind::Camera).await,
+            Cmd::Watch(sid) => {
+                self.shared.update(|s| {
+                    s.watching = sid;
+                    s.frame = None;
+                    s.watched_fps = 0.0;
+                });
+                self.sync_remote();
+            }
+            Cmd::Devices(devices) => {
+                self.devices = devices;
+                if let Err(error) = self.open_audio().await {
+                    self.problem(format!("Could not open the audio device: {error:#}"));
+                }
+            }
+        }
+    }
+
+    /// Publishes the video track for `kind` at `preset` unless it already
+    /// is. A different preset republishes, since encodings are fixed.
+    async fn ensure_video(&mut self, kind: Kind, preset: Preset) -> Result<()> {
+        if self.slot(kind).as_ref().is_some_and(|v| v.preset != preset) {
+            self.unpublish(kind).await;
+        }
+        if self.slot(kind).is_some() {
+            return Ok(());
+        }
+        let (profile, source_kind, name) = match kind {
+            Kind::Screen => (Profile::Screen, TrackSource::Screenshare, "screen"),
+            Kind::Camera => (Profile::Camera, TrackSource::Camera, "camera"),
+        };
+        let resolution = VideoResolution {
+            width: preset.width,
+            height: preset.height,
+        };
+        let source = NativeVideoSource::new(resolution, kind == Kind::Screen);
+        let track =
+            LocalVideoTrack::create_video_track(name, RtcVideoSource::Native(source.clone()));
+        let (start_kbps, max_kbps) = bitrate_kbps(profile, preset);
+        tracing::info!(
+            name,
+            preset = preset.name,
+            start_kbps,
+            max_kbps,
+            "publishing video"
+        );
+        let participant = self.room.local_participant();
+        let publication = participant
+            .publish_track(
+                LocalTrack::Video(track.clone()),
+                TrackPublishOptions {
+                    source: source_kind,
+                    video_codec: VideoCodec::H264,
+                    simulcast: false,
+                    video_encoding: Some(VideoEncoding {
+                        max_bitrate: max_kbps as u64 * 1000,
+                        max_framerate: preset.fps as f64,
+                    }),
+                    // The SDK's screen-share default, MaintainResolution, lets
+                    // libwebrtc's CPU overuse detector halve the frame rate.
+                    degradation_preference: Some(
+                        DegradationPreference::MaintainFramerateAndResolution,
+                    ),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        // Published muted until capture starts, so viewers never see the
+        // source's black keepalive frame as a share.
+        publication.mute();
+        let audio = if kind == Kind::Screen && self.allowed.screen_audio {
+            let (audio_track, tx) = audio::pcm_track("screen-audio");
+            let audio_publication = participant
+                .publish_track(
+                    LocalTrack::Audio(audio_track),
+                    TrackPublishOptions {
+                        source: TrackSource::ScreenshareAudio,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            audio_publication.mute();
+            Some((audio_publication, tx))
+        } else {
+            None
+        };
+        *self.slot(kind) = Some(Video {
+            preset,
+            source,
+            track,
+            publication,
+            audio,
+            capture: None,
+        });
+        Ok(())
+    }
+
+    fn sink(&self, kind: Kind, video: &Video) -> Sink {
+        let ended_tx = self.ended_tx.clone();
+        let fired = AtomicBool::new(false);
+        Sink::new(
+            video.source.clone(),
+            video.audio.as_ref().map(|(_, tx)| tx.clone()),
+            move || {
+                if !fired.swap(true, Ordering::Relaxed) {
+                    let _ = ended_tx.send(kind);
+                }
+            },
+        )
+    }
+
+    async fn start_share(&mut self, source: ShareSource, preset: Preset) -> Result<()> {
+        anyhow::ensure!(self.allowed.screen, "you may not share your screen here");
+        self.ensure_video(Kind::Screen, preset).await?;
+        let video = self.screen.as_mut().expect("published above");
+        // Switching sources: the old capture stops before the new one feeds
+        // the same track.
+        if let Some(old) = video.capture.take() {
+            old.stop().await;
+        }
+        let video = self.screen.as_ref().expect("published above");
+        let sink = self.sink(Kind::Screen, video);
+        let capture = Capture::screen(source, preset, video.audio.is_some(), sink).await?;
+        let video = self.screen.as_mut().expect("published above");
+        video.capture = Some(capture);
+        video.publication.unmute();
+        if let Some((audio, _)) = &video.audio {
+            audio.unmute();
+        }
+        self.shared.update(|s| s.sharing = Some((source, preset)));
+        Ok(())
+    }
+
+    async fn start_camera(&mut self, id: String) -> Result<()> {
+        anyhow::ensure!(self.allowed.camera, "you may not use your camera here");
+        self.ensure_video(Kind::Camera, CAMERA).await?;
+        let video = self.camera.as_mut().expect("published above");
+        if let Some(old) = video.capture.take() {
+            old.stop().await;
+        }
+        let video = self.camera.as_ref().expect("published above");
+        let sink = self.sink(Kind::Camera, video);
+        let capture = Capture::camera(id.clone(), CAMERA, sink).await?;
+        let video = self.camera.as_mut().expect("published above");
+        video.capture = Some(capture);
+        video.publication.unmute();
+        self.shared.update(|s| s.camera = Some(id));
+        Ok(())
+    }
+
+    /// Stops capture, then mutes the track, which stays published.
+    async fn stop_video(&mut self, kind: Kind) {
+        if let Some(video) = self.slot(kind) {
+            if let Some(capture) = video.capture.take() {
+                capture.stop().await;
+            }
+            video.publication.mute();
+            if let Some((audio, _)) = &video.audio {
+                audio.mute();
+            }
+        }
+        self.shared.update(|s| match kind {
+            Kind::Screen => s.sharing = None,
+            Kind::Camera => s.camera = None,
+        });
+    }
+
+    /// Stops capture and unpublishes, for a revoke or a preset change.
+    async fn unpublish(&mut self, kind: Kind) {
+        let Some(mut video) = self.slot(kind).take() else {
+            return;
+        };
+        if let Some(capture) = video.capture.take() {
+            capture.stop().await;
+        }
+        let participant = self.room.local_participant();
+        let _ = participant.unpublish_track(&video.publication.sid()).await;
+        if let Some((audio, _)) = &video.audio {
+            let _ = participant.unpublish_track(&audio.sid()).await;
+        }
+        self.last_frames.remove(&video.track.sid());
+        self.shared.update(|s| match kind {
+            Kind::Screen => s.sharing = None,
+            Kind::Camera => s.camera = None,
+        });
+    }
+
+    async fn event(&mut self, event: RoomEvent) {
+        match event {
+            RoomEvent::TrackSubscribed {
+                track: RemoteTrack::Audio(track),
+                ..
+            } => {
+                if let Some(audio) = &self.audio {
+                    audio.play(track);
+                }
+            }
+            RoomEvent::TrackSubscribed {
+                track: RemoteTrack::Video(track),
+                ..
+            } => {
+                tracing::debug!(sid = track.sid().as_str(), "video subscribed");
+                let watching = self.shared.snapshot.lock().unwrap().watching.clone();
+                if watching.as_ref() == Some(&track.sid()) {
+                    self.watched = Some(track.clone());
+                    render(track, self.shared.clone());
+                }
+            }
+            RoomEvent::ActiveSpeakersChanged { speakers } => {
+                let speaking = speakers.iter().map(|p| p.identity().to_string()).collect();
+                self.shared.update(|s| s.speaking = speaking);
+            }
+            RoomEvent::ParticipantPermissionChanged {
+                participant: Participant::Local(_),
+                permission: Some(permission),
+            } => {
+                // An empty list allows every source when publishing is allowed.
+                let can = |source: i32| {
+                    permission.can_publish
+                        && (permission.can_publish_sources.is_empty()
+                            || permission.can_publish_sources.contains(&source))
+                };
+                let allowed = Allowed {
+                    camera: can(1),
+                    mic: can(2),
+                    screen: can(3),
+                    screen_audio: can(4),
+                };
+                self.permissions_changed(allowed).await;
+            }
+            RoomEvent::Disconnected { reason } => {
+                let reason = format!("{reason:?}");
+                self.shared.update(|s| s.ended = Some(reason));
+            }
+            _ => {}
+        }
+        self.sync_remote();
+    }
+
+    /// Unpublishes revoked sources: LiveKit stops forwarding them, but the
+    /// SDK would republish them on its next full reconnect. A regranted mic
+    /// publishes again; regranted video publishes on its next use.
+    async fn permissions_changed(&mut self, allowed: Allowed) {
+        let before = std::mem::replace(&mut self.allowed, allowed);
+        tracing::info!(?before, ?allowed, "publish permissions changed");
+        if !allowed.screen
+            || (!allowed.screen_audio && self.screen.as_ref().is_some_and(|v| v.audio.is_some()))
+        {
+            self.unpublish(Kind::Screen).await;
+        }
+        if !allowed.camera {
+            self.unpublish(Kind::Camera).await;
+        }
+        if !allowed.mic {
+            if let Some(mic) = self.mic.take() {
+                let _ = self
+                    .room
+                    .local_participant()
+                    .unpublish_track(&mic.sid())
+                    .await;
+            }
+            self.apply_audio();
+        } else if !before.mic
+            && let Err(error) = self.open_audio().await
+        {
+            self.problem(format!("Could not open the microphone: {error:#}"));
+        }
+        self.shared.update(|s| s.allowed = allowed);
+    }
+
+    /// Lists the remote videos and subscribes to exactly what is wanted:
+    /// microphones unless deafened, and the watched video with its audio.
+    fn sync_remote(&mut self) {
+        let watching = self.shared.snapshot.lock().unwrap().watching.clone();
+        let mut videos = Vec::new();
+        let mut watched_identity = None;
+        let participants = self.room.remote_participants();
+        for participant in participants.values() {
+            for publication in participant.track_publications().values() {
+                if publication.kind() == TrackKind::Video {
+                    if watching.as_ref() == Some(&publication.sid()) {
+                        watched_identity = Some(participant.identity());
+                    }
+                    if !publication.is_muted() {
+                        videos.push(RemoteVideo {
+                            sid: publication.sid(),
+                            identity: participant.identity().to_string(),
+                            source: publication.source(),
+                        });
+                    }
+                }
+            }
+        }
+        for participant in participants.values() {
+            let watched_screen = watched_identity.as_ref() == Some(&participant.identity());
+            for publication in participant.track_publications().values() {
+                let wanted = match publication.source() {
+                    TrackSource::Microphone => !self.deafened,
+                    TrackSource::ScreenshareAudio => watched_screen && !self.deafened,
+                    _ => watching.as_ref() == Some(&publication.sid()),
+                };
+                if publication.is_desired() != wanted {
+                    tracing::debug!(sid = publication.sid().as_str(), source = ?publication.source(), wanted, "subscription");
+                    publication.set_subscribed(wanted);
+                }
+            }
+        }
+        videos.sort_by(|a, b| (&a.identity, a.sid.as_str()).cmp(&(&b.identity, b.sid.as_str())));
+        let watched_live = watching
+            .as_ref()
+            .is_some_and(|sid| videos.iter().any(|v| &v.sid == sid));
+        if !watched_live {
+            self.watched = None;
+        }
+        self.shared.update(|s| {
+            s.videos = videos;
+            // A watched share that stopped shows nothing until it restarts.
+            if !watched_live {
+                s.frame = None;
+                s.watched_fps = 0.0;
+            }
+        });
+    }
+
+    /// Every 2 s: logs receiver fps for the watched video, source against
+    /// encoded frames for our own, and memory.
+    async fn stats(&mut self) {
+        if let Some(track) = &self.watched {
+            let sid = track.sid();
+            for stat in track.get_stats().await.unwrap_or_default() {
+                let RtcStats::InboundRtp(s) = stat else {
+                    continue;
+                };
+                if s.stream.kind != "video" {
+                    continue;
+                }
+                let decoded = s.inbound.frames_decoded as u64;
+                let before = self.last_frames.insert(sid.clone(), (decoded, 0, 0));
+                let fps = before.map_or(0.0, |(f, _, _)| decoded.saturating_sub(f) as f64 / 2.0);
+                tracing::info!(
+                    target: "ripcord_desktop::stats",
+                    sid = sid.as_str(),
+                    fps,
+                    width = s.inbound.frame_width,
+                    height = s.inbound.frame_height,
+                    decoder = %s.inbound.decoder_implementation,
+                    freezes = s.inbound.freeze_count,
+                    lost = s.received.packets_lost,
+                    "receiving"
+                );
+                self.shared.update(|s| s.watched_fps = fps);
+            }
+        }
+        for video in [&self.screen, &self.camera].into_iter().flatten() {
+            let Some(capture) = &video.capture else {
+                continue;
+            };
+            let sid = video.track.sid();
+            let source = capture.sink.frames.load(Ordering::Relaxed);
+            let dropped = capture.sink.dropped.swap(0, Ordering::Relaxed);
+            for stat in video.track.get_stats().await.unwrap_or_default() {
+                let RtcStats::OutboundRtp(s) = stat else {
+                    continue;
+                };
+                let now = (
+                    source,
+                    s.outbound.frames_encoded as u64,
+                    s.outbound.frames_sent as u64,
+                );
+                let before = self.last_frames.insert(sid.clone(), now).unwrap_or(now);
+                // The encoder's frame dropper shows as encoded < source with
+                // limit=None.
+                tracing::info!(
+                    target: "ripcord_desktop::stats",
+                    sid = sid.as_str(),
+                    preset = video.preset.name,
+                    source = now.0.saturating_sub(before.0) as f64 / 2.0,
+                    encoded = now.1.saturating_sub(before.1) as f64 / 2.0,
+                    sent = now.2.saturating_sub(before.2) as f64 / 2.0,
+                    adapter_drops = dropped,
+                    encoder = %s.outbound.encoder_implementation,
+                    limit = ?s.outbound.quality_limitation_reason,
+                    target_kbps = s.outbound.target_bitrate / 1000.0,
+                    "sending fps"
+                );
+            }
+        }
+        let (rss, footprint) = memory_mb();
+        tracing::info!(
+            target: "ripcord_desktop::stats",
+            rss_mb = rss,
+            footprint_mb = footprint,
+            participants = self.room.remote_participants().len() + 1,
+            "memory"
+        );
+    }
+}
+
+/// Decodes a watched video into the snapshot until it ends or someone else
+/// is watched.
+fn render(track: RemoteVideoTrack, shared: Arc<Shared>) {
+    tokio::spawn(async move {
+        let sid = track.sid();
+        let mut stream = NativeVideoStream::new(track.rtc_track());
+        while let Some(frame) = stream.next().await {
+            if shared.snapshot.lock().unwrap().watching.as_ref() != Some(&sid) {
+                break;
+            }
+            // get_cv_pixel_buffer goes through libwebrtc's Objective-C bridge,
+            // which autoreleases; without a pool on this thread every decoded
+            // frame leaks as an IOSurface charged to VTDecoderXPCService.
+            let retained = autoreleasepool(|_| {
+                frame
+                    .buffer
+                    .as_native()
+                    .map(|b| b.get_cv_pixel_buffer())
+                    .and_then(|p| NonNull::new(p as *mut CVPixelBuffer))
+                    // SAFETY: a valid CVPixelBuffer owned by the frame;
+                    // retain takes our own reference.
+                    .map(|ptr| unsafe { CFRetained::retain(ptr) })
+            });
+            if let Some(buffer) = retained {
+                shared.update(|s| s.frame = Some(Frame(buffer)));
+            }
+        }
+        shared.update(|s| {
+            if s.watching.as_ref() == Some(&sid) {
+                s.frame = None;
+            }
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitrates_follow_v2_8s_tables() {
+        // The presets the app offers, from the tables by hand.
+        assert_eq!(bitrate_kbps(Profile::Screen, P1080_60), (4000, 14000));
+        assert_eq!(bitrate_kbps(Profile::Screen, P1440_30), (4000, 14000));
+        assert_eq!(bitrate_kbps(Profile::Camera, CAMERA), (1400, 2500));
+        // Start caps apply to screens only; tiers round up on both axes, and
+        // anything bigger than the table uses its last row.
+        let preset = |width, height, fps| Preset {
+            name: "",
+            width,
+            height,
+            fps,
+        };
+        assert_eq!(
+            bitrate_kbps(Profile::Screen, preset(1280, 720, 15)),
+            (800, 2500)
+        );
+        assert_eq!(
+            bitrate_kbps(Profile::Screen, preset(1281, 720, 16)),
+            (2800, 8500)
+        );
+        assert_eq!(
+            bitrate_kbps(Profile::Camera, preset(2560, 1440, 120)),
+            (7500, 15000)
+        );
+        assert_eq!(
+            bitrate_kbps(Profile::Screen, preset(7680, 4320, 240)),
+            (4000, 52000)
+        );
+    }
+}
