@@ -715,11 +715,21 @@ fn attach_edit_react_delete_page_back_and_read() {
         })
     });
     assert!(h.cx.update(|_, cx| chat.read(cx).pending.is_empty()));
+    let file_url = h.cx.update(|_, cx| {
+        let l = list.read(cx);
+        let file = &l
+            .messages
+            .iter()
+            .find(|m| m.content == "look")
+            .unwrap()
+            .files[0];
+        format!("{}{}", url(), file.path())
+    });
     let t = thumbnails.clone();
     h.wait_until("the thumbnail", |cx| {
         cx.update(|window, cx| {
             window.refresh();
-            t.read(cx).len() == 1
+            t.read(cx).urls().any(|u| u == file_url)
         })
     });
     let id = h.cx.update(|_, cx| {
@@ -783,7 +793,12 @@ fn attach_edit_react_delete_page_back_and_read() {
         draw(&mut h);
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert_eq!(h.cx.update(|_, cx| thumbnails.read(cx).len()), 1);
+    let public = format!("{}/public/", url());
+    h.cx.update(|_, cx| {
+        let t = thumbnails.read(cx);
+        let outside: Vec<_> = t.urls().filter(|u| !u.starts_with(&public)).collect();
+        assert!(outside.is_empty(), "fetched outside /public/: {outside:?}");
+    });
 
     // 60 messages from bob, more than a page: reopening the channel shows
     // the newest page, and paging back adds the rest once each.
@@ -791,10 +806,11 @@ fn attach_edit_react_delete_page_back_and_read() {
     let bob = rt
         .block_on(Client::connect(auth.clone(), &mut bob_tokens))
         .unwrap();
+    let page = unique("page");
     for i in 0..60 {
         rt.block_on(bob.request::<SendMessage>(SendMessageParams {
             channel_id,
-            content: format!("page {i}"),
+            content: format!("{page} {i}"),
             files: vec![],
         }))
         .unwrap();
@@ -815,7 +831,7 @@ fn attach_edit_react_delete_page_back_and_read() {
         list.read(cx)
             .messages
             .iter()
-            .filter(|m| m.content.starts_with("page "))
+            .filter(|m| m.content.starts_with(&page))
             .count()
     });
     assert_eq!(pages, 60);
@@ -824,7 +840,17 @@ fn attach_edit_react_delete_page_back_and_read() {
     unique_ids.dedup();
     assert_eq!(unique_ids.len(), ids.len(), "no message twice");
 
-    // A message in the other channel shows one unread; opening it reads it.
+    // A message in the other channel adds one unread; opening it reads it.
+    let unread = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            c.read(cx)
+                .state
+                .read_states
+                .get(&other_id)
+                .map_or(0, |r| r.unread_count)
+        })
+    };
+    let before = unread(h.cx);
     let mut carol_tokens = register(&auth, &rt, &unique("carol"));
     let carol = rt
         .block_on(Client::connect(auth, &mut carol_tokens))
@@ -835,16 +861,7 @@ fn attach_edit_react_delete_page_back_and_read() {
         files: vec![],
     }))
     .unwrap();
-    let unread = |cx: &mut VisualTestContext| {
-        cx.update(|_, cx| {
-            c.read(cx)
-                .state
-                .read_states
-                .get(&other_id)
-                .map_or(0, |r| r.unread_count)
-        })
-    };
-    h.wait_until("one unread", |cx| unread(cx) == 1);
+    h.wait_until("one more unread", |cx| unread(cx) == before + 1);
     // The app marks a channel read only while its window is active.
     h.cx.update(|window, _| window.activate_window());
     h.cx.update(|window, cx| chat.update(cx, |c, cx| c.select(Some(other_id), window, cx)));

@@ -956,13 +956,9 @@ impl Thumbnails {
         }
     }
 
-    /// The decoded images it holds, for tests.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    /// The URLs it has loaded or is loading, for tests.
+    pub fn urls(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
     }
 
     /// Drops failed loads, so they are fetched again, as after a reconnect.
