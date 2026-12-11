@@ -47,14 +47,7 @@ COPY --from=server /ripcord-server /usr/local/bin/ripcord-server
 COPY --from=server /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 # The v2.8 image ran as root with its data in root's home; keeping both lets
 # an existing volume work unchanged.
-#
-# Each password hash or check allocates argon2's 19 MiB on a blocking thread.
-# glibc raises its mmap threshold after the first such free, so later ones
-# come from that thread's arena and stay resident: eight logins at once held
-# 138 MB. A fixed threshold returns every block over 128 KiB on free.
-# livekit-server is a static Go binary and ignores it.
 ENV RIPCORD_DATA_DIR=/root/.config/sharkord \
-    RIPCORD_LIVEKIT_BIN=/usr/local/bin/livekit-server \
-    GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072
+    RIPCORD_LIVEKIT_BIN=/usr/local/bin/livekit-server
 EXPOSE 4991/tcp 40000/tcp 40000/udp
 ENTRYPOINT ["/usr/local/bin/ripcord-server"]
