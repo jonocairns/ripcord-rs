@@ -1,6 +1,6 @@
 # Spike 1: native media path on macOS
 
-On macOS, the GPUI client on the `livekit` 0.13 Rust SDK passes every spike 1 check except one. **A real 1080p60 screen share reaches the receiver at 51 to 54 fps, under the 54 fps bar.** The loss happens between ScreenCaptureKit and the encoder on this Mac's 6K 95 Hz display; the encoder, network, and decoder hold 60 fps for 10 minutes when fed directly. Real 1440p30 passes at 29.85 fps. Echo cancellation passes, with residual peaks noted below. Footprint in a five-person call is 231 MB including the system decoder, which is under 250 MB but not clearly under half of Electron's.
+On macOS, the GPUI client on the `livekit` 0.13 Rust SDK holds both frame-rate bars with real screen capture: a 10-minute window share averaged 59.84 fps at 1080p60 and 29.99 fps at 1440p30. **Memory depends on window size.** In a five-person call watching a 1080p share, the app uses 100 MB of RSS but a 350 MB footprint when maximized on a 6K display, 383 MB with its decoder service, over the 250 MB bar. At a 1280×820-point window the same call is 231 MB. Echo cancellation works after it converges, with residual bursts still to be checked by ear. Being under half of Electron's memory is not proven.
 
 The spike lives in `rust/spikes/desktop-media`, a standalone crate with its own `[workspace]`. It was measured on an Apple M4 Pro (12 cores, 48 GB) on macOS 26.6.2, lid closed, driving an LG ULTRAGEAR+ at 6720×3780 pixels (3360×1890 points) and 95 Hz. The server was `livekit-server --dev` 1.14.0 on loopback, and the crates were livekit 0.13.0, libwebrtc 0.5.0, gpui-pre 0.3.16, and cpal 0.16.0. Memory is phys_footprint (`ri_phys_footprint`), with RSS alongside.
 
@@ -8,23 +8,24 @@ The spike lives in `rust/spikes/desktop-media`, a standalone crate with its own 
 |---|---|---|---|
 | 1440p30 receiver fps | Synthetic, 10 min | mean 30.02, min 29.0, 0 of 308 windows under 27 | Pass |
 | 1080p60 receiver fps | Synthetic, 10 min | mean 59.98, min 46.6, 1 of 307 windows under 54 | Pass |
-| 1440p30 receiver fps | ScreenCaptureKit, final code, 2 min | mean 29.85, min 28.0, 0 of 55 windows under 27 | Pass |
-| 1080p60 receiver fps | ScreenCaptureKit, best of three configurations, 3.5 min | mean 53.41, min 51.4, 70 of 100 windows under 54 | **Fail** |
+| 1440p30 receiver fps | ScreenCaptureKit, one noisy window, 8 Mbps, 10 min | mean 29.99, min 26.5, 1 of 297 windows under 27 | Pass |
+| 1080p60 receiver fps | ScreenCaptureKit, one noisy window, 16 Mbps, 10 min | mean 59.84, min 50.9, 2 of 297 windows under 54 | Pass |
 | Screen-share audio | ScreenCaptureKit system audio | Received at −21 dBFS RMS throughout | Works |
-| Speaker-and-mic echo | Real mic and speakers | APM removes a median 49 dB (62 dB without AGC) of 47–49 dB echo | Pass, with residual peaks |
-| Footprint, five-person call watching 1080p | ScreenCaptureKit share | 190 MB mean, 197 MB peak, plus 34 MB in `VTDecoderXPCService` = 231 MB | Pass (< 250 MB), narrowly |
-| Footprint, idle in a room | Mic on | 68.6 MB steady (84 MB RSS) | Under the 150 MB idle budget |
+| Speaker-and-mic echo | Real mic and speakers | APM removes a median 49 dB (62 dB without AGC) of 47–49 dB echo | Cancels after convergence; residual −38 to −44 dBFS bursts about 1 s in 10; listening and double-talk test pending |
+| Five-person call watching 1080p, maximized (3360×1850 pt) | ScreenCaptureKit window share | RSS 99.8 MB mean, 100.0 peak. Footprint 349.6 mean, 349.8 peak, plus 33 MB in `VTDecoderXPCService` = 383 MB | **Fail** on footprint; RSS passes |
+| Five-person call watching 1080p, 1280×820 pt window | ScreenCaptureKit display share | RSS 101.8 MB peak. Footprint 190 mean, 197 peak, plus 34 MB decoder = 231 MB | Pass, narrowly |
+| Footprint, idle in a room, 1280×820 pt window | Mic on | 68.6 MB steady (84 MB RSS) | Under the 150 MB idle budget |
 | Under half of Electron's memory | Electron 2.8.0 | Electron footprint 249 MB idle in text, 397 MB alone in voice | Not proven (see below) |
-| 20 publish/unpublish cycles | ScreenCaptureKit share | Footprint 161.3 → 171.3 MB (+10.0, peak +10.0) | Pass (< 30 MB); slow growth noted |
+| 20 publish/unpublish cycles | ScreenCaptureKit display share | Footprint 161.3 → 171.3 MB (+10.0); RSS +20 MB | Pass (< 30 MB); SDK keeps one transceiver per cycle |
 
 Synthetic means a timer drawing into pooled full-range NV12 `CVPixelBuffer`s, which feed the same VideoToolbox encoder as ScreenCaptureKit frames. The memory figures here come from runs with the Mac unlocked and the window drawing. Runs taken while the console was locked are listed separately under Memory, because a locked Mac never presents the window, and they read about 120 MB lower.
 
-Screenshots are in `/Users/jono/ripcord-rust/.amp/in/artifacts/`. The real ones were taken with `screencapture -l <window>`. **The real-capture screenshots show the owner's desktop, including part of a Slack window.**
+Screenshots are in `/Users/jono/ripcord-rust/.amp/in/artifacts/`. The real ones were taken of the app's window alone, with `screencapture -l <window>`, and the shares in them are of the test window only.
 
 - `spike-media-real-idle.png`: the GUI app idle in a room.
 - `spike-media-real-sharing.png`: publishing a real 1080p60 share (`encoder=VideoToolbox`, `limit=None`).
-- `spike-media-real-watching-1080p60.png` and `spike-media-real-watching-1440p30.png`: rendering a remote ScreenCaptureKit share of the desktop.
-- `spike-media-real-five-person.png`: the five-person call, `participants=5`.
+- `spike-media-real-watching-1080p60.png` and `spike-media-real-watching-1440p30.png`: rendering a remote ScreenCaptureKit share of the noisy test window, at 60.0 and 30.0 fps.
+- `spike-media-real-five-person.png`: the maximized viewer in the five-person call, `participants=5`, `footprint_mb=349.5`.
 - `spike-media-sharing.png`, `spike-media-watching-1080p60.png`, `spike-media-watching-1440p30.png`: the same with the synthetic source, rendered offscreen with GPUI's `render_to_image`.
 - `spike-media-electron-text.png` and `spike-media-electron-voice.png`: the Electron 2.8.0 client used for the comparison.
 
@@ -42,15 +43,24 @@ Fps is frames decoded per 2-second window, from the receiver's `inbound-rtp` sta
 
 **Synthetic source, 10 minutes each.** At 1080p60: mean 59.98 fps, minimum 46.6 fps, with one window below 54, plus 7 freezes, 0 dropped frames, and 0 lost packets. At 1440p30: mean 30.02 fps, minimum 29.0 fps, with no window below 27, plus 0 freezes and 0 drops. The sender reported `quality_limitation_reason=none` for all 319 samples in both runs. The source draws a static gradient, a 240-pixel moving box, and a strip of changing stripes. The machine was shared with other lanes' builds, with a one-minute load average median of 4.75 and a peak of 33.
 
-**ScreenCaptureKit.** The display showed a GUI window as moving content, either rendering a 60 fps share or redrawing a moving box on every refresh (`--animate`), and `afplay` looped speech for system audio. The sender's encoder never reported a quality limit. Three capture configurations were run:
+**ScreenCaptureKit, one test window, 10 minutes each.** The shared content was a second instance of the app, floating on top, showing the synthetic source with 2% of its rows refilled with random noise every frame (`--animate --noise 2`). The sharer captured only that window (`--capture-window PID`, `SCContentFilter(desktopIndependentWindow:)`), so nothing else on the desktop reached the share. The sharer logged per 2-second window the frames ScreenCaptureKit forwarded after pacing (`src_d`), the frames libwebrtc's adapter refused, and `framesEncoded` and `framesSent` from its `outbound-rtp` stats.
 
-| Capture configuration | 1080p60 receiver | 1440p30 receiver | ScreenCaptureKit delivery |
+| Preset, cap | Receiver fps | Source → encoded | Encoder limit |
 |---|---|---|---|
-| `minimumFrameInterval = 1/fps` (3.5 min each) | mean 53.41, min 51.4 | mean 28.74, min 28.0 | not logged |
-| 1/120 s, paced to the target with a quarter interval of slack (2.5 min) | mean 50.69, min 47.0 | mean 29.72, min 27.5 | 53.2 / 42.0 fps |
-| 1/120 s, paced with half an interval of slack, **final code** (2 min) | mean 51.31, min 46.5 | mean 29.85, min 28.0 | 60.0 / 48.2 fps |
+| 1080p60, 16 Mbps | mean 59.84, min 50.9; 2 of 297 windows under 54; 2 freezes, 0 lost | 59.9 → 59.9 fps; 51 adapter drops in 10 min | None |
+| 1440p30, 8 Mbps | mean 29.99, min 26.5; 1 of 297 windows under 27; 3 freezes, 0 lost | 30.0 → 30.0 fps; 11 adapter drops in 10 min | None |
 
-At 30p, taking frames faster and pacing them recovers the refreshes that land just short of 33.3 ms. At 60p nothing reached 54 fps. `captureResolution = .nominal`, a quarter of the pixels, made no difference (54.1 against 54.5 fps raw). In the final configuration, ScreenCaptureKit handed over 60 frames a second but the encoder sent about 51. On a 95 Hz display those frames arrive 10.5 or 21 ms apart. **The working hypothesis, untested,** is that libwebrtc's frame-rate limit (`max_framerate = 60`) drops frames that come less than 16.7 ms after the last. Two things to try in c3: stamp frames on an even timeline, or raise `max_framerate` and pace in the capture callback alone. Also rerun on the built-in display and on a 60 Hz display; the cap may be specific to 95 Hz.
+**Each preset needs its own bitrate cap.** An earlier display share at 8 Mbps reached only 51 to 54 fps at 1080p60. ScreenCaptureKit forwarded 60 frames a second, the adapter dropped none, and the encoder reported no quality limit, yet about 51 frames a second were encoded. VideoToolbox's frame dropper discards frames when busy content would overshoot the bitrate, and `MaintainFramerateAndResolution` does not stop it. The review reproduced this with simple content: 60 frames encoded and 59.4 to 60.5 fps received, with ScreenCaptureKit delivering 95 frames a second. A synthetic sweep of 1080p60 with 2% noise, 150 seconds per cap, shows the threshold:
+
+| Cap | Encoded fps | Receiver mean / min | Windows under 54 |
+|---|---|---|---|
+| 8 Mbps | 55.6 | 55.74 / 48.5 | 12 of 70 |
+| 12 Mbps | 60.0 | 59.82 / 53.9 | 1 of 70 |
+| 16 Mbps | 60.0 | 60.03 / 51.5 | 1 of 70 |
+
+Every dip below the bar in the window runs followed a matching dip in source frames, so the test window drew fewer frames rather than the encoder dropping them. The one-minute load average had a median of 5.3 and 7.3 and peaks of 8.8 and 24.7, with other lanes building. The 1080p60 preset now caps at 16 Mbps. The sender's target bitrate in the window runs averaged 6.2 Mbps at 1080p60 and 5.7 Mbps at 1440p30, below either cap.
+
+Capture asks ScreenCaptureKit for frames up to 120 Hz and paces them to the preset with half an interval of slack. At 30p this recovers the refreshes that land just short of 33.3 ms: with `minimumFrameInterval = 1/30`, a 95 Hz display gave 28.7 fps.
 
 ## Echo
 
@@ -63,20 +73,21 @@ Speaker-and-mic loopback: the Mac's built-in speakers, with a Logitech StreamCam
 | Noise bursts, APM default, 70% | −67.4 → −33.3 dBFS (+34.2 dB) | −69.7 / −41.5 / −18.4 | 36.8 / 7.4 dB |
 | Speech, APM default, 31% | −66.9 → −37.8 dBFS (+29.1 dB) | −73.9 / −42.0 / −35.1 | 34.8 / 3.5 dB |
 
-The processed median during playback sits below the processed silence (−72 against −62 dBFS). Most seconds therefore carry no echo above the room. About one second in ten keeps a residual 100 ms peak of −38 to −44 dBFS, against −20 dBFS raw. These peaks come early, while the canceller converges, and in the noise-burst run. AGC lifts the noise floor by about 12 dB and makes the residual louder. Without AGC, the worst second was −44 dBFS. Runs before the stream delay came from cpal's timestamps cancelled noticeably less. A listening test with a person on the far end, and a double-talk case, are still needed before the client ships.
+**The APM cancels the echo once it converges, but not every second.** The processed median during playback sits below the processed silence (−72 against −62 dBFS), so most seconds carry no echo above the room. About one second in ten keeps a residual 100 ms burst of −38 to −44 dBFS, against −20 dBFS raw. The bursts come early, while the canceller converges, and in the noise-burst run. AGC lifts the noise floor by about 12 dB and makes the residual louder. Without AGC, the worst second was −44 dBFS. Runs before the stream delay came from cpal's timestamps cancelled noticeably less. Whether those bursts are audible is unknown: a listening test with a person on the far end, and a double-talk case, are still pending.
 
 ## Memory
 
 RSS is `ri_resident_size` and footprint is `ri_phys_footprint`, both from `proc_pid_rusage` every 2 seconds. Hardware decode runs in Apple's `VTDecoderXPCService`, a separate process, so its footprint is listed too.
 
-**A drawing window costs about 100 MB of GPU memory.** Footprint jumped from 48 to 184 MB in a running receiver at the moment the Mac was unlocked. In a 185 MB receiver, `footprint` counted 99 MB as graphics-owned memory and 33 MB as IOSurfaces: Metal drawables for a 1280×820-point window at 2× scale, plus the decoded frames bound to it. An idle window drops back to 68 MB, but a window showing video keeps it.
+**Window size drives footprint.** GPUI's Metal layer keeps up to three drawables (`setMaximumDrawableCount(3)` in gpui-pre-apple), each the window's pixel size at 4 bytes a pixel. A 1280×820-point window at 2× scale is 16.8 MB per drawable; a window maximized on this 6K display, 3360×1850 points, is 99 MB. Footprint jumped from 48 to 184 MB in a running receiver at the moment the Mac was unlocked and the window started drawing. In that 185 MB receiver, `footprint` counted 99 MB as graphics-owned memory and 33 MB as IOSurfaces. Maximized, the same tool counted 110 MB as graphics and 190 MB as IOSurfaces. An idle window drops back to 68 MB, but a window showing video keeps its drawables.
 
 Unlocked, with the window drawing (the gate figures):
 
 - **Idle in a room**: the GUI app with the mic through the APM and speakers open, alone, for 70 seconds. Footprint 68.6 MB steady, RSS 84 MB. It spiked to about 165 MB twice, at the first frame and while `screencapture` grabbed the window.
-- **Five-person call watching one 1080p share**: the GUI app with mic and speakers, watching a ScreenCaptureKit 1080p60 share from a headless sharer, plus three `lk perf load-test` audio publishers, for 190 seconds. Footprint 190.1 MB mean, 197.1 MB peak; RSS 92.8 MB mean, 101.8 MB peak. Its decoder service held 23 to 34 MB, for **231 MB at peak in total**. The share's audio arrived as well.
+- **Five-person call watching one 1080p share, maximized**: the GUI app with mic and speakers, maximized at 3360×1850 points, watching a 1080p60 ScreenCaptureKit share of the noisy test window from a second GUI instance, plus three `lk perf load-test` audio publishers, for 200 seconds. Footprint 349.6 MB mean, 349.8 MB peak; RSS 99.8 MB mean, 100.0 MB peak. Its decoder service held 33 MB, for **383 MB in total**. The share arrived at 48.8 fps here, because the test window on the same Mac drew only 49 frames a second while the maximized viewer rendered.
+- **Five-person call watching one 1080p share, 1280×820-point window**: the same call with a ScreenCaptureKit display share from a headless sharer, for 190 seconds. Footprint 190.1 MB mean, 197.1 MB peak; RSS 92.8 MB mean, 101.8 MB peak. Its decoder service held 23 to 34 MB, for **231 MB at peak in total**. The share's audio arrived as well.
 - **Watching a share, two-person**: 1080p60 at 183 MB mean footprint, 1440p30 at 182 MB.
-- **20 publish/unpublish cycles**: the GUI app published a ScreenCaptureKit 1080p60 share with its screen-share-audio track for 5 seconds, stopped capture, unpublished both, and waited 2 seconds, 20 times. A headless viewer watched. Footprint went from 161.3 MB to 171.3 MB (+10.0 MB), with readings alternating between about 66 and 170 MB as the GPU released and reallocated drawables. **Both series rise about 0.5 MB per cycle, and RSS rises 1.0 MB per cycle (+20 MB)**, so something is kept per share. That passes 20 cycles but would cross 30 MB of footprint at about 60. c3 should find it.
+- **20 publish/unpublish cycles**: the GUI app published a ScreenCaptureKit 1080p60 share with its screen-share-audio track for 5 seconds, stopped capture, unpublished both, and waited 2 seconds, 20 times. A headless viewer watched. Footprint went from 161.3 MB to 171.3 MB (+10.0 MB), with readings alternating between about 66 and 170 MB as the GPU released and reallocated drawables. **Both series rise about 0.5 MB per cycle, and RSS rises 1.0 MB per cycle (+20 MB).** The review found the cause: a viewer that never publishes stays flat after its first cycle, while the publisher grows, because livekit 0.13's `unpublish_track` removes the track from the peer connection without stopping its transceiver. The growth lasts for the session. It passes 20 cycles but would cross 30 MB of footprint at about 60 in one session; it needs an upstream SDK fix.
 
 Locked console, window not drawing (from earlier in the spike, synthetic shares):
 
@@ -93,11 +104,12 @@ The check asks for the Electron client in the same call. That can't be done dire
 | Electron 2.8.0, idle in #General Text | 249 MB | 685 MB |
 | Electron 2.8.0, alone in General Voice | 397 MB (GPU helper 218 MB) | 712 MB |
 | Rust spike, idle in a room with mic | 69 MB | 84 MB |
-| Rust spike, five-person call watching 1080p | 197 MB peak (231 MB with decoder service) | 102 MB peak |
+| Rust spike, five-person call watching 1080p, 1280×820 pt | 197 MB peak (231 MB with decoder service) | 102 MB peak |
+| Rust spike, five-person call watching 1080p, maximized on 6K | 350 MB peak (383 MB with decoder service) | 100 MB peak |
 
 Locked, Electron measured 244 MB idle and 283 MB in voice.
 
-**The "under half" check isn't proven.** Half of Electron alone in voice is 198 MB. The Rust app in a full call peaks at 197 MB on its own, but 231 MB with its decoder service. Electron in a five-person call watching a share would sit above 397 MB, because its GPU process would decode and draw the share, so the real ratio is lower than these numbers show. Measuring Electron in that call needs four more mediasoup clients and a sharer on the old server. By idle footprint, Rust uses 28% of Electron's. Trimming GPUI's drawable memory (the ~100 MB above) would settle the call case.
+**The "under half" check isn't proven.** Half of Electron alone in voice is 198 MB. The Rust app in a full call peaks at 197 MB on its own at a 1280×820-point window, 231 MB with its decoder service, and 383 MB maximized on the 6K display. Electron was measured at its default window size, and its GPU process also allocates window-sized buffers, so a fair comparison needs both at the same size. Electron in a five-person call watching a share would sit above 397 MB, because its GPU process would decode and draw the share. Measuring Electron in that call needs four more mediasoup clients and a sharer on the old server. By idle footprint, Rust uses 28% of Electron's.
 
 ## ScreenCaptureKit and the locked console
 
@@ -106,13 +118,15 @@ Capture needs Screen Recording for the responsible app (here `/Applications/Amp.
 ## What c3 should know
 
 - **Use dual peer connections** (`RoomOptions::single_peer_connection = false`). The server lane found that the SDK's default single peer connection can send offers with 259 to 1,043 ICE candidates on a host with several interfaces. livekit-server 1.14.0 rejects more than 256 ("remote description exceeds transport limits"), and no subscription connects (rust/spikes/livekit/RESULTS.md). The synthetic, echo, memory, and cycle runs, and the first ScreenCaptureKit fps runs, used the default and connected and subscribed every time. This spike's clients made few renegotiations, which may be why. The final code sets it to false, and the paced fps runs connected with it.
-- **Unpublish revoked sources** on `RoomEvent::ParticipantPermissionChanged` for the local participant. LiveKit stops forwarding a revoked source, but the SDK keeps the publication and republishes it on the next full reconnect; one sharer in the server spike ended with seven screen tracks. `src/media.rs` has the handler. It was not exercised here, because the dev tokens never change permissions.
+- **Unpublish revoked sources** on `RoomEvent::ParticipantPermissionChanged` for the local participant. LiveKit stops forwarding a revoked source, but the SDK keeps the publication and republishes it on the next full reconnect; one sharer in the server spike ended with seven screen tracks. `src/media.rs` has the handler. A source counts as allowed when `can_publish` is set and `can_publish_sources` is empty or contains it. A revoked screen share or its audio stops through the same path as the Stop button, so capture ends too. **The handler is written but not exercised**, because the dev tokens never change permissions.
 - **Wrap `get_cv_pixel_buffer` in an autorelease pool.** It goes through libwebrtc's Objective-C bridge, which autoreleases, and tokio threads have none. Without the pool, every decoded frame leaked as an IOSurface charged to `VTDecoderXPCService`, which reached 43 GB in four minutes while our RSS looked flat. Always measure the decoder service alongside the app.
 - **Set `DegradationPreference::MaintainFramerateAndResolution` for fixed presets.** livekit 0.13 defaults screen shares to `MaintainResolution`, and under system load libwebrtc's CPU overuse detector cut a 1080p60 share to 26 fps for minutes, even with VideoToolbox encoding.
-- **Budget for GPU memory.** A drawing window showing video costs about 100 MB of graphics memory. Stopping redraws of hidden video tiles, and keeping the surface no bigger than its view, are the levers.
-- **1080p60 real capture lands at 51 to 54 fps on this Mac** (see Receiver fps for the hypothesis and what to try). Test other displays before promising 1080p60.
-- **About 1 MB is kept per share cycle.**
-- **ScreenCaptureKit system audio works in-process** and reaches subscribers. Per-app capture (`SCContentFilter(including: [app])`) is the sidecar's other mode and was not exercised.
+- **Budget for GPU memory by window size.** GPUI keeps up to three window-sized drawables, so a maximized window on a 6K display costs about 300 MB of graphics memory and fails the 250 MB budget on its own. The levers are in GPUI: a drawable count of two, releasing drawables while no frame is changing, and not redrawing video tiles that are hidden. c3 should measure memory at the largest window it supports, not a default size.
+- **Give each preset its own bitrate cap.** At 8 Mbps, VideoToolbox's frame dropper cut busy 1080p60 content to about 55 encoded frames a second while `quality_limitation_reason` stayed None; `MaintainFramerateAndResolution` does not prevent it. 1080p60 needs 12 to 16 Mbps. Log encoded frames against source frames to catch this, because the quality limit won't show it.
+- **Window capture needs a window-server connection.** `SCContentFilter(desktopIndependentWindow:)` in a process without AppKit initialised aborts in `CGS_REQUIRE_INIT`. The GUI client has one; a headless helper would not.
+- **Each unpublish leaves a transceiver behind for the session.** In livekit 0.13, `unpublish_track` calls `RTCPeerConnection::remove_track` and never stops the transceiver, so the publisher peer connection gains one inactive transceiver per published track. That is the per-cycle growth under Memory. It lasts until the room disconnects. It is an SDK bug to file upstream, and c3 should not try to work around it in the app.
+- **Pick the display.** `src/capture.swift` shares the main display (`SCShareableContent.displays.first`) or, with `--capture-window`, one window. The real client needs a picker, as the Electron app has, and should prefer window capture for meetings.
+- **ScreenCaptureKit system audio works in-process** and reaches subscribers. With a window filter, audio comes only from that window's app. Per-app capture from the display (`SCContentFilter(display:including:)`, the sidecar's other mode) was not exercised.
 
 ## Unproven on Windows and Linux
 
@@ -140,8 +154,15 @@ B=/Users/jono/.cache/rc-target/desktop/release/desktop-media-spike
 $B --room fps --identity sharer --share 1080p60 --synthetic --no-mic --headless --duration 640 &
 $B --room fps --identity viewer --no-mic --duration 625
 
-# Screen content for real capture: a window redrawn every refresh, top left.
-$B --room anim --identity content --no-mic --animate --at 0,40
+# Busy screen content: the synthetic source with 2% noise rows, in a floating window.
+$B --room content --identity content --no-mic --animate --noise 2 --float --size 1000,640 --at 2340,1220 &
+# Share only that window. Window capture needs the GUI app, not --headless.
+$B --room real --identity sharer --share 1080p60 --capture-window <content pid> --no-mic --size 420,160 &
+$B --room real --identity viewer --no-mic --size 1600,1000 --at 0,25
+
+# Bitrate sweep at 1080p60 with 2% noise.
+$B --room br --identity sharer --share 1080p60 --synthetic --noise 2 --bitrate 8000000 --no-mic --headless --duration 150 &
+$B --room br --identity viewer --no-mic --headless --duration 155
 
 # Echo: the app publishes mic and mic-raw; the bot measures both.
 $B --room echo --identity app --publish-raw --headless --duration 66 &
