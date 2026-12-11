@@ -1,0 +1,30 @@
+use gpui::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui_component::Root;
+use ripcord_desktop::{app::RipcordApp, store};
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    gpui_platform::application()
+        .with_assets(gpui_kit_assets::Assets)
+        .run(|cx| {
+            ripcord_desktop::init(cx);
+            let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    window.set_window_title("Ripcord");
+                    let view = cx.new(|cx| RipcordApp::new(store::default_dir(), window, cx));
+                    cx.new(|cx| Root::new(view, window, cx))
+                },
+            )
+            .detach();
+            cx.activate(true);
+        });
+}
