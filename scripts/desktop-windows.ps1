@@ -1,0 +1,33 @@
+# Builds the Windows desktop app and packs it as
+# Ripcord-<version>-windows-<arch>.zip next to the binary. Run it on Windows
+# from anywhere, with rustup (rust-toolchain.toml picks Rust 1.100.1) and the
+# Visual Studio Build Tools (the C++ workload and a Windows SDK), which
+# webrtc-sys and the icon resource need. rust/.cargo/config.toml links the
+# static C runtime, as the prebuilt libwebrtc does, so the zip needs no
+# Visual C++ redistributable. Unproven: nothing here has run on Windows yet.
+# See rust/docs/c4-desktop-packaging.md.
+$ErrorActionPreference = "Stop"
+
+$rust = Split-Path -Parent $PSScriptRoot
+Push-Location $rust
+try {
+    cargo build --release --locked -p ripcord-desktop --bin ripcord-desktop
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+
+    $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $rust "target" }
+    $out = Join-Path $target "release"
+    $version = (Select-String -Path "crates/desktop/Cargo.toml" -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" }
+    $stage = Join-Path $out "Ripcord"
+    $zip = Join-Path $out "Ripcord-$version-windows-$arch.zip"
+
+    Remove-Item -Recurse -Force $stage, $zip -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory $stage | Out-Null
+    Copy-Item (Join-Path $out "ripcord-desktop.exe") (Join-Path $stage "Ripcord.exe")
+    Compress-Archive -Path $stage -DestinationPath $zip
+    Remove-Item -Recurse -Force $stage
+    Write-Output $zip
+}
+finally {
+    Pop-Location
+}

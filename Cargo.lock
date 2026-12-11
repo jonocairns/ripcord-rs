@@ -7503,6 +7503,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cpal",
+ "embed-resource",
  "futures-util",
  "gpui-component",
  "gpui-kit-assets",
