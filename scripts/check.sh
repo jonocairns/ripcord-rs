@@ -9,7 +9,9 @@ if [ -z "${IN_NIX_SHELL:-}" ] && command -v nix >/dev/null; then
 fi
 
 cd "$rust_dir"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/server}"
+# One target dir per checkout: worktrees of this workspace share artifact
+# names, so a shared dir makes one worktree build against another's sources.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$(dirname "$rust_dir")")}"
 
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings

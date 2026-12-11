@@ -13,8 +13,8 @@ use crate::{
 
 const ACCESS_TOKEN_TTL_SECS: i64 = 24 * 60 * 60;
 pub const REFRESH_TOKEN_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
-/// Replaying a token revoked this recently is a benign race (a retry, two
-/// tabs), so it is rejected without revoking the token's family.
+/// Replaying a token revoked this recently is a benign race (a retry after a
+/// lost response, two tabs), so it never revokes the token's family.
 const REFRESH_REUSE_GRACE_MS: i64 = 10_000;
 
 /// The v2.8 access token payload, so tokens survive a switch in either
@@ -106,6 +106,13 @@ pub fn session_invalid() -> ApiError {
 
 /// Rotates a refresh token. Replaying a token that was rotated more than the
 /// grace window ago revokes every descendant in its chain.
+///
+/// Inside the grace window, a replay whose replacement was never used is a
+/// retry after a lost response: the unused replacement is superseded and a
+/// fresh pair is chained from it, so the chain keeps exactly one live token.
+/// A superseded token gets `expires_at = now`, so presenting it is refused
+/// rather than treated as another retry. A replay whose replacement was
+/// already used is refused without revoking anything.
 pub async fn refresh(state: &AppState, refresh_token: &str) -> ApiResult<Tokens> {
     let hash = sha256_hex(refresh_token);
     let new_token = new_refresh_token();
@@ -113,7 +120,7 @@ pub async fn refresh(state: &AppState, refresh_token: &str) -> ApiResult<Tokens>
     let now = now_ms();
 
     let mut tx = state.db.write.begin().await?;
-    let live: Option<(i64, i64)> = sqlx::query_as(
+    let mut live: Option<(i64, i64)> = sqlx::query_as(
         "UPDATE refresh_tokens SET revoked_at = ?, updated_at = ?
          WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?
          RETURNING id, user_id",
@@ -125,37 +132,60 @@ pub async fn refresh(state: &AppState, refresh_token: &str) -> ApiResult<Tokens>
     .fetch_optional(&mut *tx)
     .await?;
 
-    let Some((session_id, user_id)) = live else {
-        let revoked: Option<(Option<i64>, Option<String>)> = sqlx::query_as(
-            "SELECT revoked_at, replaced_by_token_hash FROM refresh_tokens WHERE token_hash = ?",
+    if live.is_none() {
+        let revoked: Option<(Option<i64>, i64, Option<String>)> = sqlx::query_as(
+            "SELECT revoked_at, expires_at, replaced_by_token_hash FROM refresh_tokens WHERE token_hash = ?",
         )
         .bind(&hash)
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some((Some(revoked_at), mut next)) = revoked
-            && now - revoked_at > REFRESH_REUSE_GRACE_MS
-        {
-            tracing::warn!("refresh token reuse detected; revoking its family");
-            let mut seen = std::collections::HashSet::from([hash.clone()]);
-            while let Some(node) = next.filter(|n| seen.insert(n.clone())) {
-                next = sqlx::query_scalar(
-                    "SELECT replaced_by_token_hash FROM refresh_tokens WHERE token_hash = ?",
+        match revoked {
+            Some((Some(revoked_at), _, mut next)) if now - revoked_at > REFRESH_REUSE_GRACE_MS => {
+                tracing::warn!("refresh token reuse detected; revoking its family");
+                let mut seen = std::collections::HashSet::from([hash.clone()]);
+                while let Some(node) = next.filter(|n| seen.insert(n.clone())) {
+                    next = sqlx::query_scalar(
+                        "SELECT replaced_by_token_hash FROM refresh_tokens WHERE token_hash = ?",
+                    )
+                    .bind(&node)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .flatten();
+                    sqlx::query(
+                        "UPDATE refresh_tokens SET revoked_at = ?, updated_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
+                    )
+                    .bind(now)
+                    .bind(now)
+                    .bind(&node)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                tx.commit().await?;
+                return Err(ApiError(ErrorBody::new(
+                    ErrorCode::Unauthorized,
+                    "Invalid refresh token",
+                )));
+            }
+            // A retry after a lost response: supersede the unused replacement.
+            Some((Some(_), expires_at, Some(replacement))) if expires_at > now => {
+                live = sqlx::query_as(
+                    "UPDATE refresh_tokens SET revoked_at = ?, expires_at = ?, updated_at = ?
+                     WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?
+                     RETURNING id, user_id",
                 )
-                .bind(&node)
+                .bind(now)
+                .bind(now)
+                .bind(now)
+                .bind(&replacement)
+                .bind(now)
                 .fetch_optional(&mut *tx)
-                .await?
-                .flatten();
-                sqlx::query(
-                    "UPDATE refresh_tokens SET revoked_at = ?, updated_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
-                )
-                .bind(now)
-                .bind(now)
-                .bind(&node)
-                .execute(&mut *tx)
                 .await?;
             }
-            tx.commit().await?;
+            _ => {}
         }
+    }
+
+    let Some((session_id, user_id)) = live else {
         return Err(ApiError(ErrorBody::new(
             ErrorCode::Unauthorized,
             "Invalid refresh token",

@@ -1,9 +1,34 @@
 //! The Ripcord client core.
 //!
-//! [`Auth`] covers the HTTP endpoints (login, 2FA, refresh, logout) and opens
-//! connections. [`Auth::connect`] returns a [`Connection`] for typed requests,
-//! the `ready` snapshot, and [`Events`], the connection's ordered event
-//! stream.
+//! [`Auth`] covers the HTTP endpoints (login, 2FA, refresh, logout). Apps sign
+//! in with it, then hand the tokens to [`Client::connect`], which stays
+//! connected and keeps a [`State`] current for the UI to read:
+//!
+//! ```no_run
+//! # async fn demo(auth: ripcord_client::Auth, mut tokens: ripcord_client::protocol::Tokens) -> Result<(), ripcord_client::Error> {
+//! use ripcord_client::{Client, Status, protocol::Permission};
+//!
+//! let client = Client::connect(auth, &mut tokens).await?;
+//! let mut changes = client.subscribe();
+//! while changes.changed().await.is_ok() {
+//!     let state = client.state();
+//!     let writable = state
+//!         .visible_channels()
+//!         .into_iter()
+//!         .filter(|c| state.has_channel_permission(c.id, Permission::SendMessages))
+//!         .count();
+//!     println!("{} on {}, {writable} writable channels", state.me.identity, state.server.name);
+//!     if let Status::Stopped(close) = client.status() {
+//!         println!("signed out: {}", close.reason);
+//!         break;
+//!     }
+//! }
+//! # Ok(()) }
+//! ```
+//!
+//! Underneath, [`Auth::connect`] opens one connection: a [`Connection`] for
+//! typed requests, the `ready` snapshot, and [`Events`], the connection's
+//! ordered event stream.
 //!
 //! ```no_run
 //! # async fn demo() -> Result<(), ripcord_client::Error> {
@@ -25,12 +50,16 @@
 //! ```
 
 mod auth;
+mod client;
 mod connection;
+mod state;
 
 pub use auth::Auth;
+pub use client::{Client, Status};
 pub use connection::{CloseInfo, Connection, Events};
 pub use ripcord_protocol as protocol;
 use ripcord_protocol::{ErrorBody, ErrorCode};
+pub use state::State;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
