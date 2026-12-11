@@ -1,4 +1,5 @@
 import XCTest
+import os
 
 /// Drives the app against the live server and fixture that
 /// rust/scripts/e2e-ios.sh starts, which pass their details in the
@@ -18,10 +19,11 @@ class RipcordUITestCase: XCTestCase {
     }
 
     /// Launches the app against the test server, or `serverURL`, with no
-    /// saved session.
+    /// saved session, and with `environment` for DEBUG test hooks.
     @MainActor
-    func launchFresh(serverURL: String? = nil) throws {
+    func launchFresh(serverURL: String? = nil, environment: [String: String] = [:]) throws {
         app = XCUIApplication()
+        app.launchEnvironment.merge(environment) { _, new in new }
         app.launchEnvironment["RIPCORD_SERVER_URL"] = try serverURL ?? fixture("RIPCORD_SERVER_URL")
         app.launchEnvironment["RIPCORD_RESET_SESSION"] = "1"
         // The simulator's audio I/O can time out on start; voice uses a tone
@@ -109,10 +111,12 @@ class RipcordUITestCase: XCTestCase {
 }
 
 /// The fixture's second member, signed in from the test process through the
-/// app's Rust core, to post while a test watches the app. It connects to the
-/// server directly, past the fixture's proxy.
+/// app's Rust core, to post and type while a test watches the app, and to
+/// hear who types. It connects to the server directly, past the fixture's
+/// proxy.
 struct Peer {
     let client: Client
+    fileprivate let typing: TypingRecorder
 
     static func connect() async throws -> Peer {
         let environment = ProcessInfo.processInfo.environment
@@ -126,9 +130,10 @@ struct Peer {
         guard case .ok(let tokens) = response else {
             throw PeerError(message: "the peer has 2FA")
         }
-        switch await auth.connect(tokens: tokens, listener: Ignoring()) {
+        let typing = TypingRecorder()
+        switch await auth.connect(tokens: tokens, listener: typing) {
         case .connected(let client):
-            return Peer(client: client)
+            return Peer(client: client, typing: typing)
         case .failed(let error, _):
             throw error
         }
@@ -136,8 +141,25 @@ struct Peer {
 
     /// Posts `content` in the text channel called `channel`.
     func send(_ content: String, in channel: String) async throws {
-        let id = try XCTUnwrap(client.state().channels.first { $0.name == channel }?.id, channel)
-        _ = try await client.sendMessage(channelId: id, content: content)
+        _ = try await client.sendMessage(
+            channelId: channelId(channel), content: content, files: [])
+    }
+
+    /// Tells the text channel called `channel` that the peer is typing.
+    func signalTyping(in channel: String) async throws {
+        try await client.signalTyping(channelId: channelId(channel))
+    }
+
+    /// Whether anyone else signalled typing in `channel` since the peer
+    /// connected.
+    func heardOthersTyping(in channel: String) throws -> Bool {
+        let id = try channelId(channel)
+        let me = client.state().me.id
+        return typing.signals.withLock { $0.contains { $0.channelId == id && $0.userId != me } }
+    }
+
+    private func channelId(_ name: String) throws -> Int64 {
+        try XCTUnwrap(client.state().channels.first { $0.name == name }?.id, name)
     }
 
     /// A member's user id by display name.
@@ -150,7 +172,14 @@ private struct PeerError: Error {
     let message: String
 }
 
-private final class Ignoring: ChangeListener {
+/// Keeps the typing signals the peer hears.
+private final class TypingRecorder: ChangeListener {
+    let signals = OSAllocatedUnfairLock<[(channelId: Int64, userId: Int64)]>(initialState: [])
+
     func changed() {}
-    func message(event: MessageEvent) {}
+    func message(event: MessageEvent) {
+        if case .typing(let channelId, let userId) = event {
+            signals.withLock { $0.append((channelId, userId)) }
+        }
+    }
 }

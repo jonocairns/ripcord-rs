@@ -22,6 +22,9 @@ enum RipcordTheme {
         light: 0x6332BD, dark: 0xA684FF, highLight: 0x4F209C, highDark: 0xC5ABFF)
     static let online = adaptive(
         light: 0x146B47, dark: 0x49C290, highLight: 0x075333, highDark: 0x75E5B1)
+    /// Presence of away and idle members.
+    static let away = adaptive(
+        light: 0x8A4B00, dark: 0xE0A030, highLight: 0x6B3A00, highDark: 0xF5C04A)
     static let danger = adaptive(
         light: 0xB32638, dark: 0xFF6467, highLight: 0x8C1329, highDark: 0xFF969A)
     static let dangerSurface = adaptive(
