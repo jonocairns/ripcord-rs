@@ -1,6 +1,6 @@
 # Self-hosting Ripcord
 
-Ripcord runs as one Docker container that holds the chat server and its voice and video server (LiveKit). Give it a data volume, open one web port and one media port, tell it the address clients reach it on, and put it behind a reverse proxy for HTTPS. An existing v2.8 install upgrades by swapping the image on the same volume, and rolls back the same way.
+Ripcord runs as one Docker container that holds the chat server and its voice and video server (LiveKit). Give it a data volume, open one web port and one media port, tell it the address clients reach it on, and put it behind a reverse proxy for HTTPS. An existing v2.8 install upgrades by swapping the image on the same volume and setting its public address, and rolls back the same way.
 
 This guide covers running the image, the ports, the announced media address, a reverse proxy with TLS, backups, claiming ownership, and upgrading from v2.8. The last section is for maintainers who update the bundled LiveKit.
 
@@ -57,7 +57,7 @@ To use another media port, set `RIPCORD_RTC_PORT` and publish the same number on
 
 ## Set the announced address, or voice will not connect
 
-`RIPCORD_RTC_IP` is the address clients send media to. Inside a container, the default is the container's own address, which no other machine can reach, so always set it:
+`RIPCORD_RTC_IP` is the address clients send media to. v2.8 looked up its public IP by itself at start; Ripcord does not. Without the setting it announces the container's own address, which no other machine can reach, and logs a warning that `RIPCORD_RTC_IP is not set`. So always set it:
 
 - On a public server, use its public IP.
 - At home behind a router, use your public IP and forward port 40000 (UDP and TCP) to the host.
@@ -111,8 +111,16 @@ Behind a proxy, every request reaches Ripcord from the proxy's address. Ripcord 
 
 Set `RIPCORD_TRUSTED_PROXIES` to the proxy's address as Ripcord sees it: a comma-separated list of addresses or ranges.
 
-- A proxy on the host that reaches a port published on 127.0.0.1 arrives from the Docker bridge gateway, usually `172.17.0.1`. Check with `docker network inspect bridge`.
-- A proxy container on the same Compose network arrives from that network. Trust the network's range, such as `172.18.0.0/16`, from `docker network inspect <project>_default`.
+- A proxy on the host arrives from the gateway of the container's network. Under Compose that network is `<project>_default`, where the project is the directory name unless you set one:
+
+  ```sh
+  docker network inspect <project>_default -f '{{range .IPAM.Config}}{{.Gateway}}{{end}}'
+  ```
+
+  With plain `docker run` it is the default bridge's gateway, usually `172.17.0.1` (`docker network inspect bridge` with the same `-f`).
+- A proxy container on the same Compose network arrives from its own address on that network. Trust the network's subnet, from the same command with `{{.Subnet}}` in place of `{{.Gateway}}`.
+
+Compose can give the network a new subnet when it recreates it after `docker compose down`, so check the address again then, or fix the subnet under `networks:` in the Compose file.
 
 Ripcord then takes the client address from `X-Forwarded-For`, reading it from the right and skipping trusted hops, so a client cannot claim another address by adding its own entries. Requests from any other address are counted against that address, and their `X-Forwarded-For` is ignored. Do not trust a range that clients can connect from directly: on Docker Desktop (macOS and Windows) every published-port connection arrives from the same gateway, so publish 4991 on 127.0.0.1 there.
 
@@ -120,16 +128,24 @@ Ripcord then takes the client address from `X-Forwarded-For`, reading it from th
 
 Everything Ripcord keeps is in the volume at `/root/.config/sharkord`: the database (`db.sqlite` with its `-wal` and `-shm` files), uploaded files (`uploads/` and `public/`), and unfinished uploads (`tmp/`). A volume from v2.8 also holds `mediasoup/`, `interface/`, `drizzle/`, `logs/` and `plugins/`; Ripcord ignores them, and v2.8 needs them if you roll back.
 
-Back up with the container stopped, so the database files are consistent:
+Back up with the container stopped, so the database files are consistent. These commands reach the data through the `ripcord` container, so they work whether it is a named volume (Compose calls it `<project>_ripcord_data`) or a directory such as v2.8's `./data`:
 
 ```sh
 docker compose stop ripcord
-docker run --rm -v ripcord_data:/data -v "$PWD":/backup debian:trixie-slim \
-  tar czf /backup/ripcord-$(date +%F).tar.gz -C /data .
+docker run --rm --volumes-from ripcord -v "$PWD":/backup debian:trixie-slim \
+  tar czf /backup/ripcord-$(date +%F).tar.gz -C /root/.config/sharkord .
 docker compose start ripcord
 ```
 
-To restore, stop the container, empty the volume, and unpack the archive into it the same way with `tar xzf`.
+Check that the archive is not empty with `tar tzf ripcord-<date>.tar.gz | head`. To restore one, empty the data and unpack it the same way:
+
+```sh
+docker compose stop ripcord
+docker run --rm --volumes-from ripcord -v "$PWD":/backup debian:trixie-slim sh -c \
+  'find /root/.config/sharkord -mindepth 1 -delete &&
+   tar xzf /backup/ripcord-2026-12-11.tar.gz -C /root/.config/sharkord'
+docker compose start ripcord
+```
 
 ## Claim ownership with the secret token
 
@@ -145,10 +161,11 @@ Save it somewhere private: anyone with it can become an Owner. In the Ripcord de
 
 Ripcord opens the v2.8 database as it is, keeps its schema, and accepts every existing password. Users need the new Ripcord desktop app: the v2.8 apps and the browser client cannot connect to this server.
 
-1. Back up the volume as above, with v2.8 stopped.
-2. Check your settings. Ripcord reads `SHARKORD_PORT`, `SHARKORD_WEBRTC_PORT`, `SHARKORD_WEBRTC_IPV4_ANNOUNCED_ADDRESS` (and the older `SHARKORD_WEBRTC_ANNOUNCED_ADDRESS`), and `port` under `[server]` in `config.ini`. It does not read the `[webRtc]` section of `config.ini`, so move a media port or address set there into the environment. v2.8 trusted any private-range proxy by default when `SHARKORD_TRUST_PROXY` was on; Ripcord trusts only what `RIPCORD_TRUSTED_PROXIES` lists. `RIPCORD_CLIENT_IP_HEADER` is not supported.
-3. Change `image:` to `ripcord-server` and run `docker compose up -d`. The ports and the volume stay the same.
-4. If the built-in account (user 1) still had the old default password, the first start replaces it and prints the new one once, as v2.8 did. Find it with `docker logs ripcord 2>/dev/null | grep "New password"`.
+1. Back up the data as above, with v2.8 stopped. v2.8's Compose file also named its container `ripcord`, so the same commands work.
+2. **Set `RIPCORD_RTC_IP` before you swap the image, or voice breaks.** v2.8 found its public IP by itself, and its Compose file set no address; Ripcord does not look it up, and without the setting announces the container's private address. See [Set the announced address](#set-the-announced-address-or-voice-will-not-connect).
+3. Check your other settings. Ripcord reads `SHARKORD_PORT`, `SHARKORD_WEBRTC_PORT`, `SHARKORD_WEBRTC_IPV4_ANNOUNCED_ADDRESS` (and the older `SHARKORD_WEBRTC_ANNOUNCED_ADDRESS`), and `port` under `[server]` in `config.ini`. It does not read the `[webRtc]` section of `config.ini`, so move a media port or address set there into the environment. v2.8 trusted any private-range proxy by default when `SHARKORD_TRUST_PROXY` was on; Ripcord trusts only what `RIPCORD_TRUSTED_PROXIES` lists. `RIPCORD_CLIENT_IP_HEADER` is not supported.
+4. Change `image:` to `ripcord-server`, add `RIPCORD_RTC_IP` (and `RIPCORD_TRUSTED_PROXIES` behind a proxy) under `environment:`, and run `docker compose up -d`. Keep the `ports:` and `volumes:` lines as they are. Check that `docker logs ripcord` shows no `RIPCORD_RTC_IP is not set` warning.
+5. If the built-in account (user 1) still had the old default password, the first start replaces it and prints the new one once, as v2.8 did. Find it with `docker logs ripcord 2>/dev/null | grep "New password"`.
 
 ### Roll back by starting v2.8 on the same volume
 

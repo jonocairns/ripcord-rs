@@ -11,7 +11,7 @@ Linux had never been measured. It needed one setting: without it, the container'
 | Mute and unmute a published share, per cycle (30 cycles) | (report) | +0.08 MB RSS, +0.03 MB heap | +0.21 MB RSS |
 | Revoke, regrant and republish, per cycle (3 cycles) | (report) | +0.89 MB RSS, +0.56 MB heap | +0.69 MB RSS |
 
-Every figure is resident memory (RSS) sampled once a second; the budgets count the server and its `livekit-server` child, not the clients. "Heap" is `livekit-server`'s Go heap in use after a forced garbage collection, read from its pprof handler, which only the native run turns on. Both runs were on this Mac (M-series arm64, macOS 26.6, 12 cores, 48 GB). The native run used a release build of `ripcord-server` and the Homebrew build of `livekit-server` 1.14.0. The container run used `ripcord-server:dev` from `rust/Dockerfile` for linux/arm64, in Docker Desktop 27.5 with 8 CPUs, and its media went through Docker Desktop's port mapping on 127.0.0.1.
+Every figure is resident memory (RSS) sampled once a second; the budgets count the server and its `livekit-server` child, not the clients. "Heap" is `livekit-server`'s Go heap in use after a forced garbage collection, read from its pprof handler, which only the native run turns on. Both runs were on this Mac (M-series arm64, macOS 26.6, 12 cores, 48 GB). The native run used a release build of `ripcord-server` and the Homebrew build of `livekit-server` 1.14.0. The container run used the image from `rust/Dockerfile`, built for linux/arm64, in Docker Desktop 27.5 with 8 CPUs, and its media went through Docker Desktop's port mapping on 127.0.0.1.
 
 ## The scenario
 
@@ -62,10 +62,10 @@ VOICE_PEER=$T/debug/ripcord-voice-peer BIN=$T/release/ripcord-server \
   OUT=.amp/in/mem-native PORT=24991 RTC_PORT=0 $T/debug/examples/memory
 ```
 
-In the container, after building the image as in [self-hosting.md](self-hosting.md). The media port must be free for both TCP and UDP on the host:
+In the container, after building the image `ripcord-server` as in [self-hosting.md](self-hosting.md). The media port must be free for both TCP and UDP on the host:
 
 ```sh
-VOICE_PEER=$T/debug/ripcord-voice-peer IMAGE=ripcord-server:dev \
+VOICE_PEER=$T/debug/ripcord-voice-peer IMAGE=ripcord-server \
   OUT=.amp/in/mem-docker PORT=24991 RTC_PORT=41000 $T/debug/examples/memory
 ```
 
