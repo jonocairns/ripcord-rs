@@ -3,6 +3,7 @@
 //! [`app::RipcordApp`] is the window's root view. It shows [`connect`] until
 //! a session is signed in, then [`chat`]. The binary in `main.rs` opens it;
 //! the headless tests in `tests/flows.rs` drive it against a real server.
+//! [`voice`] runs voice channels over the LiveKit session in [`media`].
 
 pub mod app;
 pub mod chat;
@@ -13,6 +14,7 @@ pub mod messages;
 pub mod net;
 pub mod settings;
 pub mod store;
+pub mod voice;
 
 use gpui::App;
 use gpui_component::{Theme, ThemeMode};

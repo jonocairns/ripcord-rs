@@ -1,0 +1,716 @@
+//! Voice in the chat window. [`Voice`] takes a seat with `voice.join`,
+//! connects the media [`Session`] with the token it returns, and keeps mute,
+//! deafen and push-to-talk in step with the server. It starts and stops the
+//! screen share and camera, picks what to watch, takes the seat back with
+//! `voice.restoreOrJoin` after a reconnect, and leaves when the server
+//! removes the seat. [`Stage`] draws the watched video and redraws only on
+//! new frames.
+
+use std::{path::PathBuf, sync::Arc};
+
+use gpui::{
+    AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Task,
+    Window, div, prelude::FluentBuilder as _, px, surface,
+};
+use gpui_component::{
+    ActiveTheme as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    notification::Notification,
+    v_flex,
+};
+use livekit::prelude::{TrackSid, TrackSource};
+use ripcord_client::{
+    Client, Error,
+    protocol::{
+        Empty, ErrorCode,
+        voice::{
+            VoiceJoin, VoiceJoinOutput, VoiceJoinParams, VoiceLeave, VoiceRestoreOrJoin,
+            VoiceSource, VoiceUpdateState, VoiceUpdateStateParams,
+        },
+    },
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    connect::describe,
+    media::{
+        self, Allowed, Cmd, Frame, Join, Preset, Session, ShareSource,
+        audio::Devices,
+        capture::{self, Source},
+        ptt::{Keybind, PushToTalk},
+    },
+    net,
+};
+
+/// Voice settings, kept per computer in `voice.json` next to the session.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Prefs {
+    pub input: Option<String>,
+    pub output: Option<String>,
+    pub camera: Option<String>,
+    /// v2.8's keybind format, such as `Control+Space`.
+    pub push_to_talk: Option<String>,
+}
+
+impl Prefs {
+    pub fn load(dir: &std::path::Path) -> Prefs {
+        std::fs::read(dir.join("voice.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, dir: &std::path::Path) {
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(dir.join("voice.json"), serde_json::to_vec_pretty(self)?)
+        };
+        if let Err(error) = write() {
+            tracing::error!(%error, "saving voice settings");
+        }
+    }
+
+    fn devices(&self) -> Devices {
+        Devices {
+            input: self.input.clone(),
+            output: self.output.clone(),
+        }
+    }
+}
+
+/// The LiveKit identity of a user, as the server mints it.
+pub fn identity(user_id: i64) -> String {
+    format!("user-{user_id}")
+}
+
+pub fn user_id_of(identity: &str) -> Option<i64> {
+    identity.strip_prefix("user-")?.parse().ok()
+}
+
+fn allowed(sources: &[VoiceSource]) -> Allowed {
+    Allowed {
+        mic: sources.contains(&VoiceSource::Microphone),
+        screen: sources.contains(&VoiceSource::ScreenShare),
+        screen_audio: sources.contains(&VoiceSource::ScreenShareAudio),
+        camera: sources.contains(&VoiceSource::Camera),
+    }
+}
+
+/// Something went wrong that the user should hear about.
+pub struct Problem(pub String);
+
+pub struct Voice {
+    client: Arc<Client>,
+    origin: String,
+    dir: PathBuf,
+    pub prefs: Prefs,
+    /// The channel the user is in or joining.
+    pub channel_id: Option<i64>,
+    pub session: Option<Session>,
+    pub joining: bool,
+    pub mic_muted: bool,
+    pub deafened: bool,
+    ptt_held: bool,
+    /// The server has listed the seat in `channel_id` since the last join or
+    /// reconnect, so its disappearance means the user was removed.
+    seated: bool,
+    /// The mute and deafen the server last heard, so it hears each change
+    /// once.
+    sent: Option<(bool, bool)>,
+    /// What the session last allowed, to notice a revoke.
+    allowed: Allowed,
+    pub share_preset: Preset,
+    pub stage: Entity<Stage>,
+    ptt: Option<PushToTalk>,
+    _ptt_events: Option<Task<()>>,
+    _session_events: Option<Task<()>>,
+}
+
+impl EventEmitter<Problem> for Voice {}
+
+impl Voice {
+    pub fn new(client: Arc<Client>, origin: String, dir: PathBuf, cx: &mut Context<Self>) -> Self {
+        Self {
+            prefs: Prefs::load(&dir),
+            client,
+            origin,
+            dir,
+            channel_id: None,
+            session: None,
+            joining: false,
+            mic_muted: false,
+            deafened: false,
+            ptt_held: false,
+            seated: false,
+            sent: None,
+            allowed: Allowed::default(),
+            share_preset: media::P1080_60,
+            stage: cx.new(|_| Stage::default()),
+            ptt: None,
+            _ptt_events: None,
+            _session_events: None,
+        }
+    }
+
+    fn problem(&self, message: impl Into<String>, cx: &mut Context<Self>) {
+        cx.emit(Problem(message.into()));
+    }
+
+    /// Whether the mic is going out, as v2.8 resolves it: deafen silences it,
+    /// and holding push-to-talk opens it while muted.
+    pub fn transmitting(&self) -> bool {
+        let allowed = self.read(|s| s.allowed.mic).unwrap_or(false);
+        allowed && !self.deafened && (self.ptt_held || !self.mic_muted)
+    }
+
+    /// Reads the media session's snapshot, while connected.
+    pub fn read<T>(&self, f: impl FnOnce(&media::Snapshot) -> T) -> Option<T> {
+        self.session.as_ref().map(|s| s.read(f))
+    }
+
+    pub fn speaking(&self, user_id: i64) -> bool {
+        self.read(|s| s.speaking.contains(&identity(user_id)))
+            .unwrap_or(false)
+    }
+
+    /// The remote video of `source` that `user_id` is sending now.
+    pub fn video_of(&self, user_id: i64, source: TrackSource) -> Option<TrackSid> {
+        self.read(|s| {
+            s.videos
+                .iter()
+                .find(|v| v.identity == identity(user_id) && v.source == source)
+                .map(|v| v.sid.clone())
+        })
+        .flatten()
+    }
+
+    pub fn join(&mut self, channel_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.joining || (self.channel_id == Some(channel_id) && self.session.is_some()) {
+            return;
+        }
+        // The server moves the seat; only the old media needs to go.
+        self.drop_session(cx);
+        self.channel_id = Some(channel_id);
+        self.joining = true;
+        self.seated = false;
+        let params = VoiceJoinParams {
+            channel_id,
+            mic_muted: self.mic_muted,
+            sound_muted: self.deafened,
+        };
+        let client = self.client.clone();
+        let joined = net::spawn(cx, async move {
+            client
+                .request::<VoiceJoin>(params)
+                .await
+                .map_err(|e| describe(&e))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = joined.await;
+            this.update_in(cx, |this, window, cx| match joined {
+                Ok(output) => this.connect_media(output, window, cx),
+                Err(message) => {
+                    this.joining = false;
+                    this.channel_id = None;
+                    this.problem(format!("Could not join voice: {message}"), cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Connects LiveKit with a `voice.join` or `voice.restoreOrJoin` result.
+    fn connect_media(
+        &mut self,
+        output: VoiceJoinOutput,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let channel_id = output.channel_id;
+        let join = Join {
+            allowed: allowed(&output.sources),
+            transmitting: false,
+            deafened: self.deafened,
+            devices: self.prefs.devices(),
+        };
+        let url = media::livekit_url(&self.origin);
+        let client = self.client.clone();
+        let connected = net::spawn(cx, async move {
+            match Session::connect(&url, &output.token, join).await {
+                Ok(session) => Ok(session),
+                Err(error) => {
+                    // Without media the seat would sit there for nothing.
+                    client.request::<VoiceLeave>(Empty {}).await.ok();
+                    Err(format!("{error:#}"))
+                }
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let connected = connected.await;
+            this.update_in(cx, |this, window, cx| {
+                this.joining = false;
+                match connected {
+                    // Left or moved on while connecting.
+                    Ok(session) if this.channel_id != Some(channel_id) => {
+                        drop(net::spawn(cx, session.leave()));
+                    }
+                    Ok(session) => this.attach(session, window, cx),
+                    Err(message) => {
+                        this.channel_id = None;
+                        this.problem(format!("Could not connect to voice: {message}"), cx);
+                    }
+                }
+                let state = this.client.state();
+                this.state_changed(&state, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn attach(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
+        let mut changes = session.subscribe();
+        let mut frames = session.subscribe_frames();
+        self.allowed = session.read(|s| s.allowed);
+        self.session = Some(session);
+        self.apply_audio(cx);
+        self.start_ptt(window, cx);
+        let stage = self.stage.clone();
+        self._session_events = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let frame = tokio::select! {
+                    changed = changes.changed() => {
+                        if changed.is_err() { break; }
+                        false
+                    }
+                    changed = frames.changed() => {
+                        if changed.is_err() { break; }
+                        true
+                    }
+                };
+                let alive = this.update_in(cx, |this, window, cx| {
+                    if frame {
+                        this.show_frame(&stage, cx);
+                    } else {
+                        this.session_changed(window, cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn show_frame(&self, stage: &Entity<Stage>, cx: &mut Context<Self>) {
+        let frame = self.read(|s| s.frame.clone()).flatten();
+        stage.update(cx, |stage, cx| {
+            stage.frame = frame;
+            cx.notify();
+        });
+    }
+
+    fn session_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        if let Some(problem) = session.take_problem() {
+            self.problem(problem, cx);
+        }
+        if let Some(reason) = session.read(|s| s.ended.clone()) {
+            self.problem(format!("Voice disconnected ({reason})."), cx);
+            self.leave(window, cx);
+            return;
+        }
+        let (watching, fps) = session.read(|s| (s.watching.clone(), s.watched_fps));
+        let frame_cleared = session.read(|s| s.frame.is_none());
+        self.stage.update(cx, |stage, cx| {
+            stage.fps = fps;
+            if watching.is_none() || frame_cleared {
+                stage.frame = None;
+            }
+            cx.notify();
+        });
+        // A revoke changes what the mic may do.
+        let allowed = session.read(|s| s.allowed);
+        if std::mem::replace(&mut self.allowed, allowed) != allowed {
+            self.apply_audio(cx);
+        }
+        cx.notify();
+    }
+
+    /// Sends mute and deafen to the media session and the server.
+    fn apply_audio(&mut self, cx: &mut Context<Self>) {
+        let transmitting = self.transmitting();
+        let Some(session) = &self.session else {
+            return;
+        };
+        session.send(Cmd::Transmit(transmitting));
+        session.send(Cmd::Deafen(self.deafened));
+        let state = (!transmitting, self.deafened);
+        if self.sent.replace(state) == Some(state) {
+            return;
+        }
+        let params = VoiceUpdateStateParams {
+            mic_muted: Some(state.0),
+            sound_muted: Some(state.1),
+        };
+        let client = self.client.clone();
+        drop(net::spawn(cx, async move {
+            if let Err(error) = client.request::<VoiceUpdateState>(params).await {
+                tracing::debug!(%error, "updating the voice state");
+            }
+        }));
+    }
+
+    pub fn set_muted(&mut self, muted: bool, cx: &mut Context<Self>) {
+        self.mic_muted = muted;
+        // Unmuting while deafened undeafens too, as in v2.8.
+        if !muted {
+            self.deafened = false;
+        }
+        self.apply_audio(cx);
+        cx.notify();
+    }
+
+    pub fn set_deafened(&mut self, deafened: bool, cx: &mut Context<Self>) {
+        self.deafened = deafened;
+        self.apply_audio(cx);
+        cx.notify();
+    }
+
+    /// Watches the push-to-talk key while in voice.
+    fn start_ptt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ptt = None;
+        self._ptt_events = None;
+        self.ptt_held = false;
+        let Some(keybind) = self.prefs.push_to_talk.as_deref() else {
+            return;
+        };
+        let keybind = match Keybind::parse(keybind) {
+            Ok(keybind) => keybind,
+            Err(message) => return self.problem(format!("Push-to-talk: {message}"), cx),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        self.ptt = Some(PushToTalk::start(keybind, move |held| {
+            let _ = tx.send(held);
+        }));
+        self._ptt_events = Some(cx.spawn_in(window, async move |this, cx| {
+            while let Some(held) = rx.recv().await {
+                let alive = this.update(cx, |this, cx| {
+                    this.ptt_held = held;
+                    this.apply_audio(cx);
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Leaves voice on the server and locally.
+    pub fn leave(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.channel_id.is_none() {
+            return;
+        }
+        self.drop_session(cx);
+        self.channel_id = None;
+        self.joining = false;
+        let client = self.client.clone();
+        drop(net::spawn(cx, async move {
+            client.request::<VoiceLeave>(Empty {}).await.ok();
+        }));
+        cx.notify();
+    }
+
+    /// Stops the media session without telling the server.
+    fn drop_session(&mut self, cx: &mut Context<Self>) {
+        self.ptt = None;
+        self._ptt_events = None;
+        self.ptt_held = false;
+        self._session_events = None;
+        self.seated = false;
+        self.sent = None;
+        self.stage.update(cx, |stage, cx| {
+            *stage = Stage::default();
+            cx.notify();
+        });
+        if let Some(session) = self.session.take() {
+            drop(net::spawn(cx, session.leave()));
+        }
+    }
+
+    /// Follows the server's view of the seat: removal by a kick, a lost
+    /// permission, or another device ends the session here.
+    pub fn state_changed(&mut self, state: &ripcord_client::State, cx: &mut Context<Self>) {
+        let Some(channel_id) = self.channel_id else {
+            return;
+        };
+        if self.joining {
+            return;
+        }
+        if state.my_voice().map(|v| v.channel_id) == Some(channel_id) {
+            self.seated = true;
+        } else if self.seated {
+            self.drop_session(cx);
+            self.channel_id = None;
+            self.problem("You were removed from the voice channel.", cx);
+            cx.notify();
+        }
+    }
+
+    /// After the client reconnects: takes the seat back, keeping the media
+    /// session when the server restored it, or reconnecting media when it
+    /// gave a new seat.
+    pub fn reconnected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(channel_id), false) = (self.channel_id, self.joining) else {
+            return;
+        };
+        self.joining = true;
+        self.seated = false;
+        let params = VoiceJoinParams {
+            channel_id,
+            mic_muted: !self.transmitting(),
+            sound_muted: self.deafened,
+        };
+        let client = self.client.clone();
+        let restored = net::spawn(cx, async move {
+            client.request::<VoiceRestoreOrJoin>(params).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let restored = restored.await;
+            this.update_in(cx, |this, window, cx| {
+                match restored {
+                    Ok(output) if this.channel_id != Some(channel_id) => {
+                        let _ = output;
+                        this.joining = false;
+                    }
+                    Ok(output) if output.restored && this.session.is_some() => {
+                        this.joining = false;
+                        this.sent = None;
+                        this.apply_audio(cx);
+                        let state = this.client.state();
+                        this.state_changed(&state, cx);
+                    }
+                    Ok(output) => {
+                        this.drop_session(cx);
+                        this.connect_media(output, window, cx);
+                    }
+                    Err(Error::Api(body)) if body.code == ErrorCode::Conflict => {
+                        this.joining = false;
+                        this.drop_session(cx);
+                        this.channel_id = None;
+                        this.problem("Voice moved to another device.", cx);
+                    }
+                    Err(error) => {
+                        this.joining = false;
+                        this.drop_session(cx);
+                        this.channel_id = None;
+                        this.problem(format!("Could not rejoin voice: {}", describe(&error)), cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn share(&mut self, source: ShareSource, cx: &mut Context<Self>) {
+        if let Some(session) = &self.session {
+            session.send(Cmd::Share(Some((source, self.share_preset))));
+        }
+        cx.notify();
+    }
+
+    pub fn stop_sharing(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = &self.session {
+            session.send(Cmd::Share(None));
+        }
+        cx.notify();
+    }
+
+    pub fn set_camera(&mut self, on: bool, cx: &mut Context<Self>) {
+        if let Some(session) = &self.session {
+            let camera = on.then(|| self.prefs.camera.clone().unwrap_or_default());
+            session.send(Cmd::Camera(camera));
+        }
+        cx.notify();
+    }
+
+    pub fn watch(&mut self, sid: Option<TrackSid>, cx: &mut Context<Self>) {
+        if let Some(session) = &self.session {
+            session.send(Cmd::Watch(sid.clone()));
+        }
+        self.stage.update(cx, |stage, cx| {
+            stage.frame = None;
+            stage.fps = 0.0;
+            stage.watching = sid.is_some();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub fn watching(&self) -> Option<TrackSid> {
+        self.read(|s| s.watching.clone()).flatten()
+    }
+
+    pub fn set_prefs(&mut self, prefs: Prefs, window: &mut Window, cx: &mut Context<Self>) {
+        let devices_changed = prefs.devices() != self.prefs.devices();
+        let ptt_changed = prefs.push_to_talk != self.prefs.push_to_talk;
+        self.prefs = prefs;
+        self.prefs.save(&self.dir);
+        if let Some(session) = &self.session {
+            if devices_changed {
+                session.send(Cmd::Devices(self.prefs.devices()));
+            }
+            if ptt_changed {
+                self.start_ptt(window, cx);
+                self.apply_audio(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Lists what can be shared and opens the picker.
+    pub fn open_share_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sources = net::spawn(cx, async {
+            tokio::task::spawn_blocking(capture::list_sources)
+                .await
+                .ok()
+                .flatten()
+        });
+        let voice = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let sources = sources.await;
+            cx.update(|window, cx| match sources {
+                None => window.push_notification(
+                    Notification::error(
+                        "Ripcord needs Screen Recording permission: System Settings, Privacy & Security, Screen & System Audio Recording.",
+                    ),
+                    cx,
+                ),
+                Some(sources) => open_picker(voice, sources, window, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+fn open_picker(
+    voice: gpui::WeakEntity<Voice>,
+    sources: Vec<Source>,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let preset = voice
+            .upgrade()
+            .map_or(media::P1080_60, |v| v.read(cx).share_preset);
+        let presets = h_flex()
+            .gap_2()
+            .children(media::SCREEN_PRESETS.iter().map(|p| {
+                let voice = voice.clone();
+                let p = *p;
+                Button::new(p.name)
+                    .label(p.name)
+                    .when(p == preset, |b| b.primary())
+                    .when(p != preset, |b| b.outline())
+                    .on_click(move |_, _, cx| {
+                        voice
+                            .update(cx, |voice, cx| {
+                                voice.share_preset = p;
+                                cx.notify();
+                            })
+                            .ok();
+                    })
+            }));
+        let rows = sources.iter().enumerate().map(|(ix, source)| {
+            let voice = voice.clone();
+            let picked = source.source;
+            h_flex()
+                .id(("share-source", ix))
+                .px_2()
+                .py_1()
+                .gap_2()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|el| el.bg(cx.theme().accent))
+                .child(
+                    div()
+                        .w(px(64.))
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(match picked {
+                            ShareSource::Display(_) => "Screen",
+                            _ => "Window",
+                        }),
+                )
+                .child(div().flex_1().truncate().child(source.name.clone()))
+                .on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    voice.update(cx, |voice, cx| voice.share(picked, cx)).ok();
+                })
+        });
+        dialog.title("Share your screen").w(px(520.)).child(
+            v_flex().gap_3().child(presets).child(
+                v_flex()
+                    .id("share-sources")
+                    .max_h(px(360.))
+                    .overflow_y_scroll()
+                    .children(rows),
+            ),
+        )
+    });
+}
+
+/// The watched video, drawn at its own aspect ratio.
+#[derive(Default)]
+pub struct Stage {
+    pub frame: Option<Frame>,
+    pub fps: f64,
+    pub watching: bool,
+}
+
+impl Render for Stage {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = match &self.frame {
+            Some(frame) => surface(frame.0.clone()).size_full().into_any_element(),
+            None => div()
+                .m_auto()
+                .text_color(cx.theme().muted_foreground)
+                .child(if self.watching {
+                    "Waiting for video…"
+                } else {
+                    "Nothing to watch"
+                })
+                .into_any_element(),
+        };
+        div()
+            .size_full()
+            .flex()
+            .bg(gpui::black())
+            .child(content)
+            .child(
+                div()
+                    .absolute()
+                    .bottom_2()
+                    .right_2()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(gpui::white().opacity(0.7))
+                    .child(format!("{:.0} fps", self.fps)),
+            )
+            .relative()
+    }
+}

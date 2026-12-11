@@ -291,6 +291,9 @@ pub enum Cmd {
 struct Shared {
     snapshot: Mutex<Snapshot>,
     changed: watch::Sender<()>,
+    /// Wakes on each new frame of the watched video, apart from `changed`,
+    /// so the UI redraws only the video.
+    frames: watch::Sender<()>,
 }
 
 impl Shared {
@@ -347,6 +350,7 @@ impl Session {
                 ..Default::default()
             }),
             changed: watch::Sender::new(()),
+            frames: watch::Sender::new(()),
         });
         let (ended_tx, ended_rx) = mpsc::unbounded_channel();
         let mut worker = Worker {
@@ -395,6 +399,11 @@ impl Session {
     /// Wakes on every change to the snapshot.
     pub fn subscribe(&self) -> watch::Receiver<()> {
         self.shared.changed.subscribe()
+    }
+
+    /// Wakes on every new frame of the watched video.
+    pub fn subscribe_frames(&self) -> watch::Receiver<()> {
+        self.shared.frames.subscribe()
     }
 
     /// Stops capture and leaves the room, waiting until both are done.
@@ -899,14 +908,21 @@ impl Worker {
         if !watched_live {
             self.watched = None;
         }
-        self.shared.update(|s| {
-            s.videos = videos;
-            // A watched share that stopped shows nothing until it restarts.
-            if !watched_live {
-                s.frame = None;
-                s.watched_fps = 0.0;
-            }
-        });
+        // Wakes the UI only on a real change, since this runs after every
+        // room event.
+        let mut snapshot = self.shared.snapshot.lock().unwrap();
+        // A watched share that stopped shows nothing until it restarts.
+        let clear = !watched_live && (snapshot.frame.is_some() || snapshot.watched_fps != 0.0);
+        let changed = clear || snapshot.videos != videos;
+        snapshot.videos = videos;
+        if clear {
+            snapshot.frame = None;
+            snapshot.watched_fps = 0.0;
+        }
+        drop(snapshot);
+        if changed {
+            self.shared.changed.send_replace(());
+        }
     }
 
     /// Every 2 s: logs receiver fps for the watched video, source against
@@ -1007,7 +1023,8 @@ fn render(track: RemoteVideoTrack, shared: Arc<Shared>) {
                     .map(|ptr| unsafe { CFRetained::retain(ptr) })
             });
             if let Some(buffer) = retained {
-                shared.update(|s| s.frame = Some(Frame(buffer)));
+                shared.snapshot.lock().unwrap().frame = Some(Frame(buffer));
+                shared.frames.send_replace(());
             }
         }
         shared.update(|s| {
