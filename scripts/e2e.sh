@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# The end-to-end suite. Builds the server and the suite, starts the real
+# server twice on free ports (on a fresh data dir, and on a copy of the v2.8
+# fixture database), runs crates/e2e against both, and cleans up. Exits 0 only
+# when every scenario passes. Run from anywhere; it enters the repo's Nix shell
+# if needed.
+set -euo pipefail
+
+rust_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ -z "${IN_NIX_SHELL:-}" ] && command -v nix >/dev/null; then
+  exec nix develop "$rust_dir/.." -c "$0" "$@"
+fi
+
+cd "$rust_dir"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/server}"
+cargo build --locked --bin ripcord-server --bin ripcord-e2e
+
+bin="$CARGO_TARGET_DIR/debug"
+fixture="$rust_dir/crates/e2e/fixtures/v2.8"
+work="$(mktemp -d)"
+pids=()
+
+cleanup() {
+  local status=$?
+  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+  if [ "$status" -ne 0 ]; then
+    for log in "$work"/*.log; do
+      [ -f "$log" ] && { echo "--- last lines of $(basename "$log")"; tail -n 20 "$log"; }
+    done
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+# Starts the server on data dir $2, logging to $work/$1.*, and sets $url.
+start_server() {
+  local name=$1 data_dir=$2 port=
+  RIPCORD_DATA_DIR="$data_dir" RIPCORD_HOST=127.0.0.1 RIPCORD_PORT=0 \
+    RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE=1000 RUST_LOG=info \
+    "$bin/ripcord-server" >"$work/$name.out" 2>"$work/$name.log" &
+  pids+=($!)
+  for _ in $(seq 200); do
+    port=$(sed -n 's/.*"addr":"127\.0\.0\.1:\([0-9]*\)".*/\1/p' "$work/$name.log" | head -n 1)
+    if [ -n "$port" ]; then
+      url="http://127.0.0.1:$port"
+      return
+    fi
+    kill -0 "${pids[-1]}" 2>/dev/null || { echo "the $name server exited during start" >&2; return 1; }
+    sleep 0.1
+  done
+  echo "the $name server did not start listening" >&2
+  return 1
+}
+
+mkdir -p "$work/fresh" "$work/fixture"
+start_server fresh "$work/fresh"
+fresh_url=$url
+secret_token=$(sed -n 's/^Secret token: //p' "$work/fresh.out")
+
+cp "$fixture/db.sqlite" "$work/fixture/db.sqlite"
+start_server fixture "$work/fixture"
+fixture_url=$url
+fixture_owner_password=$(sed -n 's/^New password: //p' "$work/fixture.out")
+
+[ -n "$secret_token" ] || { echo "the fresh server printed no secret token" >&2; exit 1; }
+[ -n "$fixture_owner_password" ] || { echo "the fixture server did not rotate the seed owner" >&2; exit 1; }
+
+RIPCORD_E2E_URL="$fresh_url" \
+  RIPCORD_E2E_SECRET_TOKEN="$secret_token" \
+  RIPCORD_E2E_FIXTURE_URL="$fixture_url" \
+  RIPCORD_E2E_FIXTURE_OWNER_PASSWORD="$fixture_owner_password" \
+  RIPCORD_E2E_FIXTURE="$fixture/fixture.json" \
+  "$bin/ripcord-e2e"

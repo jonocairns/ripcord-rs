@@ -1840,6 +1840,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ripcord-e2e"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ripcord-client",
+ "ripcord-protocol",
+ "serde",
+ "serde_json",
+ "tokio",
+ "totp-rs",
+]
+
+[[package]]
 name = "ripcord-protocol"
 version = "0.1.0"
 dependencies = [

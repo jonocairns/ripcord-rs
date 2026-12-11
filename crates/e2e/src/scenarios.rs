@@ -1,0 +1,597 @@
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+use ripcord_client::{
+    Auth, Error,
+    protocol::{
+        Empty, ErrorCode, Event, Method, PresenceStatus, close,
+        http::{LoginResponse, Verify2faRequest},
+        methods::*,
+    },
+};
+
+use crate::{
+    Env,
+    support::{
+        connect, ensure, expect_err, login, login_request, totp_code, wait_closed, wait_for,
+    },
+};
+
+const OWNER: &str = "olive";
+const OWNER_PASSWORD: &str = "olive-password";
+
+/// A method no server has, to check unknown methods fail cleanly.
+struct NoSuchMethod;
+impl Method for NoSuchMethod {
+    const NAME: &'static str = "e2e.noSuchMethod";
+    type Params = Empty;
+    type Output = Empty;
+}
+
+pub async fn register_and_login(env: &Env) -> Result<()> {
+    let auth = Auth::new(&env.url);
+    let info = auth.info().await?;
+    ensure(
+        info.allow_new_users && !info.has_password,
+        format!("unexpected fresh server info: {info:?}"),
+    )?;
+
+    login(&auth, "ann", "ann-password").await?;
+    login(&auth, "ann", "ann-password").await?;
+    let wrong = expect_err(
+        auth.login(&login_request("ann", "not-her-password")).await,
+        ErrorCode::Unauthorized,
+    )?;
+    ensure(
+        wrong.field.as_deref() == Some("password"),
+        "wrong password names the password field",
+    )?;
+    expect_err(
+        auth.login(&login_request("ann", "abc")).await,
+        ErrorCode::BadRequest,
+    )?;
+    Ok(())
+}
+
+pub async fn websocket_ready(env: &Env) -> Result<()> {
+    let auth = Auth::new(&env.url);
+    let (_, bea, ready, mut bea_events) = connect(&auth, "bea", "bea-password").await?;
+    ensure(
+        ready.me.identity == "bea" && !ready.me.must_change_password,
+        "ready.me is bea",
+    )?;
+    let channels: Vec<&str> = ready.channels.iter().map(|c| c.name.as_str()).collect();
+    ensure(
+        channels
+            == [
+                "General Text",
+                "General Voice",
+                "General Text 2",
+                "General Voice 2",
+            ],
+        format!("seeded channels in ready: {channels:?}"),
+    )?;
+    ensure(ready.categories.len() == 2, "two seeded categories")?;
+    let roles: Vec<&str> = ready.roles.iter().map(|r| r.name.as_str()).collect();
+    ensure(
+        roles == ["Owner", "Member"],
+        format!("seeded roles: {roles:?}"),
+    )?;
+    let me = ready.members.iter().find(|m| m.id == ready.me.id);
+    ensure(
+        me.is_some_and(|m| m.status == PresenceStatus::Online && m.role_ids == [2]),
+        format!("bea is an online Member in ready: {me:?}"),
+    )?;
+
+    // Events after ready are numbered from 2 without gaps.
+    let cid_tokens = login(&auth, "cid", "cid-password").await?;
+    let mut expected_seq = 2;
+    let cid_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let Some(frame) = bea_events.next().await else {
+                bail!("bea's connection closed")
+            };
+            ensure(
+                frame.seq == expected_seq,
+                format!("seq {} after {}", frame.seq, expected_seq - 1),
+            )?;
+            expected_seq += 1;
+            if let Event::UserCreated(member) = frame.event {
+                return Ok(member.id);
+            }
+        }
+    })
+    .await??;
+
+    let (cid, _, cid_events) = auth.connect(&cid_tokens.token).await?;
+    wait_for(&mut bea_events, |e| match e {
+        Event::UserPresence(p) if p.user_id == cid_id && p.status == PresenceStatus::Online => {
+            Some(())
+        }
+        _ => None,
+    })
+    .await?;
+    drop((cid, cid_events));
+    wait_for(&mut bea_events, |e| match e {
+        Event::UserPresence(p) if p.user_id == cid_id && p.status == PresenceStatus::Offline => {
+            Some(())
+        }
+        _ => None,
+    })
+    .await?;
+
+    expect_err(
+        bea.request::<NoSuchMethod>(Empty {}).await,
+        ErrorCode::UnknownMethod,
+    )?;
+    match auth.connect("not-a-token").await {
+        Err(Error::Closed(Some(info))) if info.code == close::UNAUTHORIZED => Ok(()),
+        other => bail!(
+            "a bad token should close with UNAUTHORIZED, got {:?}",
+            other.map(|_| ())
+        ),
+    }
+}
+
+pub async fn owner_claim(env: &Env) -> Result<()> {
+    let auth = Auth::new(&env.url);
+    let (_, observer, _, mut observer_events) = connect(&auth, "obi", "obi-password").await?;
+    let (tokens, olive, ready, _olive_events) = connect(&auth, OWNER, OWNER_PASSWORD).await?;
+    let olive_id = ready.me.id;
+
+    let claim = |token: &str| ClaimOwnershipParams {
+        token: token.into(),
+    };
+    expect_err(
+        olive.request::<ClaimOwnership>(claim("wrong-token")).await,
+        ErrorCode::Forbidden,
+    )?;
+    olive
+        .request::<ClaimOwnership>(claim(&env.secret_token))
+        .await?;
+    wait_for(&mut observer_events, |e| match e {
+        Event::UserUpdated(m) if m.id == olive_id && m.role_ids.contains(&1) => Some(()),
+        _ => None,
+    })
+    .await?;
+    expect_err(
+        olive
+            .request::<ClaimOwnership>(claim(&env.secret_token))
+            .await,
+        ErrorCode::Conflict,
+    )?;
+
+    let (_, ready, _) = auth.connect(&tokens.token).await?;
+    let me = ready.members.iter().find(|m| m.id == olive_id);
+    ensure(
+        me.is_some_and(|m| m.role_ids.contains(&1)),
+        "olive is an Owner after reconnecting",
+    )?;
+    expect_err(
+        observer.request::<ClaimOwnership>(claim("guess")).await,
+        ErrorCode::Forbidden,
+    )?;
+    expect_err(
+        observer
+            .request::<UpdateServerSettings>(UpdateServerSettingsParams::default())
+            .await,
+        ErrorCode::Forbidden,
+    )?;
+    Ok(())
+}
+
+pub async fn join_password_and_invites(env: &Env) -> Result<()> {
+    let auth = Auth::new(&env.url);
+    let (_, olive, _, mut olive_events) = connect(&auth, OWNER, OWNER_PASSWORD).await?;
+
+    let info = olive
+        .request::<UpdateServerSettings>(UpdateServerSettingsParams {
+            password: Some("let-me-in".into()),
+            ..Default::default()
+        })
+        .await?;
+    ensure(info.has_password, "the server reports its join password")?;
+    wait_for(&mut olive_events, |e| {
+        matches!(e, Event::ServerUpdated(s) if s.has_password).then_some(())
+    })
+    .await?;
+
+    let with_password = |identity: &str, server_password: Option<&str>| {
+        let mut request = login_request(identity, &format!("{identity}-password"));
+        request.server_password = server_password.map(Into::into);
+        request
+    };
+    let missing = expect_err(
+        auth.login(&with_password("jo", None)).await,
+        ErrorCode::Forbidden,
+    )?;
+    ensure(
+        missing.field.as_deref() == Some("serverPassword"),
+        "a missing join password names its field",
+    )?;
+    expect_err(
+        auth.login(&with_password("jo", Some("wrong"))).await,
+        ErrorCode::Forbidden,
+    )?;
+    let LoginResponse::Ok(jo) = auth.login(&with_password("jo", Some("let-me-in"))).await? else {
+        bail!("jo has no 2FA");
+    };
+
+    olive
+        .request::<UpdateServerSettings>(UpdateServerSettingsParams {
+            password: Some(String::new()),
+            allow_new_users: Some(false),
+            ..Default::default()
+        })
+        .await?;
+    let info = auth.info().await?;
+    ensure(
+        !info.has_password && !info.allow_new_users,
+        format!("settings applied: {info:?}"),
+    )?;
+
+    let with_invite = |identity: &str, invite: &str| {
+        let mut request = login_request(identity, &format!("{identity}-password"));
+        request.invite = Some(invite.into());
+        request
+    };
+    let closed = expect_err(
+        auth.login(&login_request("ivy", "ivy-password")).await,
+        ErrorCode::Forbidden,
+    )?;
+    ensure(
+        closed.field.as_deref() == Some("invite"),
+        "closed registration names the invite field",
+    )?;
+    let invite = olive
+        .request::<CreateInvite>(CreateInviteParams {
+            code: Some("e2e-once".into()),
+            max_uses: Some(1),
+            ..Default::default()
+        })
+        .await?;
+    ensure(
+        invite.code == "e2e-once" && invite.max_uses == Some(1),
+        format!("invite: {invite:?}"),
+    )?;
+    auth.login(&with_invite("ivy", "e2e-once")).await?;
+    let used_up = expect_err(
+        auth.login(&with_invite("ike", "e2e-once")).await,
+        ErrorCode::Forbidden,
+    )?;
+    ensure(used_up.message.contains("maximum uses"), used_up.message)?;
+    let past = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as i64
+        - 1000;
+    olive
+        .request::<CreateInvite>(CreateInviteParams {
+            code: Some("e2e-expired".into()),
+            expires_at: Some(past),
+            ..Default::default()
+        })
+        .await?;
+    let expired = expect_err(
+        auth.login(&with_invite("ike", "e2e-expired")).await,
+        ErrorCode::Forbidden,
+    )?;
+    ensure(expired.message.contains("expired"), expired.message)?;
+    let unknown = expect_err(
+        auth.login(&with_invite("ike", "no-such-invite")).await,
+        ErrorCode::Forbidden,
+    )?;
+    ensure(unknown.message.contains("not found"), unknown.message)?;
+    login(&auth, "jo", "jo-password").await?;
+
+    expect_err(
+        olive
+            .request::<CreateInvite>(CreateInviteParams {
+                code: Some("e2e-once".into()),
+                ..Default::default()
+            })
+            .await,
+        ErrorCode::Conflict,
+    )?;
+    let (jo_conn, _, _) = auth.connect(&jo.token).await?;
+    expect_err(
+        jo_conn
+            .request::<CreateInvite>(CreateInviteParams::default())
+            .await,
+        ErrorCode::Forbidden,
+    )?;
+
+    olive
+        .request::<UpdateServerSettings>(UpdateServerSettingsParams {
+            allow_new_users: Some(true),
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+pub async fn refresh_rotation(env: &Env) -> Result<()> {
+    let auth = Auth::new(&env.url);
+    let first = login(&auth, "rex", "rex-password").await?;
+    let second = auth.refresh(&first.refresh_token).await?;
+    // A replay inside the 10 s grace window is refused but harms nothing.
+    expect_err(
+        auth.refresh(&first.refresh_token).await,
+        ErrorCode::Unauthorized,
+    )?;
+    let third = auth.refresh(&second.refresh_token).await?;
+    auth.connect(&third.token).await?;
+
+    // Replaying a token rotated more than 10 s ago revokes its whole family.
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    expect_err(
+        auth.refresh(&second.refresh_token).await,
+        ErrorCode::Unauthorized,
+    )?;
+    expect_err(
+        auth.refresh(&third.refresh_token).await,
+        ErrorCode::Unauthorized,
+    )?;
+
+    let fresh = login(&auth, "rex", "rex-password").await?;
+    auth.logout(&fresh.refresh_token).await?;
+    expect_err(
+        auth.refresh(&fresh.refresh_token).await,
+        ErrorCode::Unauthorized,
+    )?;
+    Ok(())
+}
+
+pub async fn two_factor(env: &Env) -> Result<()> {
+    let auth = Auth::new(&env.url);
+    let (old_tokens, frank, _, _frank_events) = connect(&auth, "frank", "frank-password").await?;
+    let (_other, _, mut other_events) = auth.connect(&old_tokens.token).await?;
+
+    let wrong = PasswordParams {
+        password: "wrong-password".into(),
+    };
+    expect_err(
+        frank.request::<TotpSetup>(wrong).await,
+        ErrorCode::BadRequest,
+    )?;
+    let setup = frank
+        .request::<TotpSetup>(PasswordParams {
+            password: "frank-password".into(),
+        })
+        .await?;
+    ensure(
+        setup.uri.starts_with("otpauth://totp/") && setup.recovery_codes.len() == 8,
+        "setup output",
+    )?;
+    let confirm = |code: String| TotpConfirmParams {
+        setup_token: setup.setup_token.clone(),
+        code,
+    };
+    expect_err(
+        frank
+            .request::<TotpConfirm>(confirm(totp_code(&setup.secret, 5)?))
+            .await,
+        ErrorCode::BadRequest,
+    )?;
+    let used_code = totp_code(&setup.secret, 0)?;
+    let renewed = frank
+        .request::<TotpConfirm>(confirm(used_code.clone()))
+        .await?;
+
+    let kicked = wait_closed(&mut other_events).await?;
+    ensure(
+        kicked.code == close::KICKED,
+        format!("the other connection closed with {kicked:?}"),
+    )?;
+    let status = frank.request::<TotpStatus>(Empty {}).await?;
+    ensure(status.enabled, "the enrolling connection stays usable")?;
+    expect_err(
+        auth.refresh(&old_tokens.refresh_token).await,
+        ErrorCode::Unauthorized,
+    )?;
+    auth.connect(&renewed.token).await?;
+
+    let challenge = || async {
+        match auth
+            .login(&login_request("frank", "frank-password"))
+            .await?
+        {
+            LoginResponse::TwoFactorRequired { challenge_token } => Ok(challenge_token),
+            other => bail!("expected a 2FA challenge, got {other:?}"),
+        }
+    };
+    let verify = |challenge_token: String, code: String, is_recovery_code: bool| {
+        let auth = auth.clone();
+        async move {
+            auth.verify_2fa(&Verify2faRequest {
+                challenge_token,
+                code,
+                is_recovery_code,
+            })
+            .await
+        }
+    };
+    expect_err(
+        verify(challenge().await?, totp_code(&setup.secret, 5)?, false).await,
+        ErrorCode::Unauthorized,
+    )?;
+    // Each code signs in once, so use a neighbouring step's code.
+    let next_code = [1, -1]
+        .into_iter()
+        .map(|step| totp_code(&setup.secret, step))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .find(|code| *code != used_code)
+        .expect("neighbouring codes differ");
+    verify(challenge().await?, next_code, false).await?;
+
+    let recovery = setup.recovery_codes[0].clone();
+    verify(challenge().await?, recovery.clone(), true).await?;
+    expect_err(
+        verify(challenge().await?, recovery, true).await,
+        ErrorCode::Unauthorized,
+    )?;
+    let tokens = verify(
+        challenge().await?,
+        setup.recovery_codes[1].to_uppercase(),
+        true,
+    )
+    .await?;
+    auth.connect(&tokens.token).await?;
+    Ok(())
+}
+
+pub async fn kick_and_ban(env: &Env) -> Result<()> {
+    let auth = Auth::new(&env.url);
+    let (_, olive, _, mut olive_events) = connect(&auth, OWNER, OWNER_PASSWORD).await?;
+    let (kim_tokens, _kim, kim_ready, mut kim_events) =
+        connect(&auth, "kim", "kim-password").await?;
+    let kim_id = kim_ready.me.id;
+    let target = |reason: Option<&str>| ModerateUserParams {
+        user_id: kim_id,
+        reason: reason.map(Into::into),
+    };
+
+    olive.request::<KickUser>(target(Some("cool off"))).await?;
+    let kicked = wait_closed(&mut kim_events).await?;
+    ensure(
+        kicked.code == close::KICKED && kicked.reason == "cool off",
+        format!("kick closed with {kicked:?}"),
+    )?;
+
+    let (kim, _, mut kim_events) = auth.connect(&kim_tokens.token).await?;
+    let olive_id = auth
+        .connect(&login(&auth, OWNER, OWNER_PASSWORD).await?.token)
+        .await?
+        .1
+        .me
+        .id;
+    expect_err(
+        kim.request::<KickUser>(ModerateUserParams {
+            user_id: olive_id,
+            reason: None,
+        })
+        .await,
+        ErrorCode::Forbidden,
+    )?;
+
+    olive.request::<BanUser>(target(Some("spam"))).await?;
+    let banned = wait_closed(&mut kim_events).await?;
+    ensure(
+        banned.code == close::BANNED && banned.reason == "spam",
+        format!("ban closed with {banned:?}"),
+    )?;
+    wait_for(&mut olive_events, |e| match e {
+        Event::UserUpdated(m) if m.id == kim_id && m.banned => Some(()),
+        _ => None,
+    })
+    .await?;
+
+    let refused = expect_err(
+        auth.login(&login_request("kim", "kim-password")).await,
+        ErrorCode::Forbidden,
+    )?;
+    ensure(refused.message.contains("spam"), refused.message)?;
+    match auth.connect(&kim_tokens.token).await {
+        Err(Error::Closed(Some(info))) if info.code == close::BANNED => {}
+        other => bail!(
+            "a banned token should close with BANNED, got {:?}",
+            other.map(|_| ())
+        ),
+    }
+    expect_err(
+        olive.request::<KickUser>(target(None)).await,
+        ErrorCode::NotFound,
+    )?;
+    expect_err(
+        olive
+            .request::<BanUser>(ModerateUserParams {
+                user_id: olive_id,
+                reason: None,
+            })
+            .await,
+        ErrorCode::BadRequest,
+    )?;
+    Ok(())
+}
+
+pub async fn v28_fixture(env: &Env) -> Result<()> {
+    let auth = Auth::new(&env.fixture_url);
+    let users = &env.fixture["users"];
+    let field =
+        |index: usize, name: &str| users[index][name].as_str().unwrap_or_default().to_string();
+
+    // alice: a plain v2.8 account.
+    let (_, _, ready, _) = connect(&auth, &field(0, "identity"), &field(0, "password")).await?;
+    let channels: Vec<&str> = ready.channels.iter().map(|c| c.name.as_str()).collect();
+    ensure(
+        channels.contains(&"fixture-chat") && !channels.contains(&"fixture-secret"),
+        format!("alice sees the public v2.8 channels only: {channels:?}"),
+    )?;
+    let carol = ready.members.iter().find(|m| m.id == 4);
+    ensure(
+        ready.members.len() == 4 && carol.is_some_and(|c| c.banned),
+        "v2.8 members, carol banned",
+    )?;
+
+    // bob: enrolled in 2FA by v2.8, with its encrypted secret and hashed codes.
+    let bob_login = login_request(&field(1, "identity"), &field(1, "password"));
+    let challenge = || async {
+        match auth.login(&bob_login).await? {
+            LoginResponse::TwoFactorRequired { challenge_token } => Ok(challenge_token),
+            other => bail!("bob should need 2FA, got {other:?}"),
+        }
+    };
+    auth.verify_2fa(&Verify2faRequest {
+        challenge_token: challenge().await?,
+        code: totp_code(&field(1, "totpSecret"), 0)?,
+        is_recovery_code: false,
+    })
+    .await?;
+    let recovery = users[1]["recoveryCodes"][0]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    auth.verify_2fa(&Verify2faRequest {
+        challenge_token: challenge().await?,
+        code: recovery,
+        is_recovery_code: true,
+    })
+    .await?;
+
+    // carol: banned by v2.8.
+    let refused = expect_err(
+        auth.login(&login_request(&field(2, "identity"), &field(2, "password")))
+            .await,
+        ErrorCode::Forbidden,
+    )?;
+    ensure(refused.message.contains("fixture ban"), refused.message)?;
+
+    // The dev-seeded owner kept the default password, so the server rotated
+    // it at start and requires a change.
+    expect_err(
+        auth.login(&login_request("ripcord", "ripcord")).await,
+        ErrorCode::Unauthorized,
+    )?;
+    let (_, owner, ready, _) = connect(&auth, "ripcord", &env.fixture_owner_password).await?;
+    ensure(
+        ready.me.must_change_password && ready.members.is_empty(),
+        "the rotated owner must change their password first",
+    )?;
+    expect_err(
+        owner.request::<TotpStatus>(Empty {}).await,
+        ErrorCode::Forbidden,
+    )?;
+    let tokens = owner
+        .request::<ChangePassword>(ChangePasswordParams {
+            current_password: env.fixture_owner_password.clone(),
+            new_password: "ripcord-rust-password".into(),
+        })
+        .await?;
+    let (_, ready, _) = auth.connect(&tokens.token).await?;
+    let channels: Vec<&str> = ready.channels.iter().map(|c| c.name.as_str()).collect();
+    ensure(
+        !ready.me.must_change_password && channels.contains(&"fixture-secret"),
+        format!("the owner sees the private v2.8 channel: {channels:?}"),
+    )?;
+    Ok(())
+}

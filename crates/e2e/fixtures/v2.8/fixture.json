@@ -1,0 +1,44 @@
+{
+	"madeBy": "make-fixture.ts against apps/server v2.8.0 in development mode",
+	"users": [
+		{
+			"identity": "alice",
+			"password": "alice-v28-password"
+		},
+		{
+			"identity": "bob",
+			"password": "bob-v28-password",
+			"totpSecret": "PWNLMPLEJERGYJLIKGN3PEJUND4KBR2N",
+			"recoveryCodes": [
+				"cwmsqspx",
+				"xej7xpfw",
+				"z3bq0fuu",
+				"tssftohx",
+				"1mb0au2p",
+				"eswpqxks",
+				"lqsdy518",
+				"p7q815y7"
+			]
+		},
+		{
+			"identity": "carol",
+			"password": "carol-v28-password",
+			"bannedReason": "fixture ban"
+		}
+	],
+	"seedOwner": {
+		"identity": "ripcord",
+		"password": "ripcord"
+	},
+	"channels": [
+		"General Text",
+		"General Text 2",
+		"General Voice",
+		"General Voice 2",
+		"fixture-chat"
+	],
+	"privateChannels": [
+		"fixture-secret"
+	],
+	"invite": "fixture-invite"
+}
