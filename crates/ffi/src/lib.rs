@@ -3,8 +3,11 @@
 //! Swift signs in with [`Auth`], then calls [`Auth::connect`] with the tokens
 //! and a [`ChangeListener`]. The [`Client`] it returns stays connected; Swift
 //! reads [`Client::state`] and [`Client::status`] again whenever the listener
-//! fires. Protocol types cross as records and enums with the same fields, and
-//! every failure is a [`RipcordError`].
+//! fires. Message history is not part of the state: Swift loads it with
+//! [`Client::list_messages`] and applies the [`MessageEvent`]s the listener
+//! hears. Each request is its own typed method; there is no generic request.
+//! Protocol types cross as records and enums with the same fields, and every
+//! failure is a [`RipcordError`].
 //!
 //! `rust/ios/build-xcframework.sh` builds this crate as a static library and
 //! generates the Swift bindings.
@@ -13,12 +16,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use ripcord_client::State;
 use ripcord_client::protocol::{
-    Category, Channel, ChannelAccess, ChannelKind, ChannelPermission, ErrorCode, FileRef, Me,
-    Member, Permission, PresenceStatus, Role, ServerInfo, Tokens,
+    Category, Channel, ChannelAccess, ChannelKind, ChannelPermission, Emoji, ErrorCode, Event,
+    FileRef, Me, Member, Message, MessagePage, Method, Permission, PresenceStatus, Reaction,
+    ReadState, Role, ServerInfo, Tokens,
     http::{LoginRequest, LoginResponse, Verify2faRequest},
-    methods::{ChangePassword, ChangePasswordParams},
+    methods::{
+        ChangePassword, ChangePasswordParams, DeleteMessage, EditMessage, EditMessageParams,
+        ListMessages, ListMessagesParams, MarkChannelRead, MarkReadParams, MessageIdParams,
+        SendMessage, SendMessageParams,
+    },
 };
-use tokio::task::JoinHandle;
+use tokio::{sync::broadcast::error::RecvError, task::JoinHandle};
 
 uniffi::setup_scaffolding!("ripcord");
 
@@ -110,7 +118,7 @@ impl Auth {
     /// once, so save the tokens from the outcome whether it connected or not
     /// (`Client::tokens` when connected). `listener` hears once right after
     /// connecting, so it can save tokens this refreshed, then every change
-    /// until the client closes or drops.
+    /// and message event until the client closes or drops.
     pub async fn connect(
         &self,
         tokens: Tokens,
@@ -119,19 +127,40 @@ impl Auth {
         let mut tokens = tokens;
         match ripcord_client::Client::connect(self.0.clone(), &mut tokens).await {
             Ok(client) => {
+                let listener: Arc<dyn ChangeListener> = listener.into();
                 let mut changes = client.subscribe();
                 // The receiver starts out seen, which would hide a refresh
                 // during connect from an app that saves tokens on change.
                 changes.mark_changed();
-                let notify = tokio::spawn(async move {
-                    while changes.changed().await.is_ok() {
-                        listener.changed();
+                let notify = tokio::spawn({
+                    let listener = listener.clone();
+                    async move {
+                        while changes.changed().await.is_ok() {
+                            listener.changed();
+                        }
+                    }
+                });
+                let mut events = client.events();
+                let messages = tokio::spawn(async move {
+                    loop {
+                        let event = match events.recv().await {
+                            Ok(Event::MessageCreated(message)) => MessageEvent::Created { message },
+                            Ok(Event::MessageUpdated(message)) => MessageEvent::Updated { message },
+                            Ok(Event::MessageDeleted(deleted)) => MessageEvent::Deleted {
+                                id: deleted.id,
+                                channel_id: deleted.channel_id,
+                            },
+                            Ok(_) => continue,
+                            Err(RecvError::Lagged(_)) => MessageEvent::Lagged,
+                            Err(RecvError::Closed) => break,
+                        };
+                        listener.message(event);
                     }
                 });
                 ConnectOutcome::Connected {
                     client: Arc::new(Client {
                         session: Mutex::new(Session::Open(Arc::new(client))),
-                        notify,
+                        tasks: [notify, messages],
                     }),
                 }
             }
@@ -143,10 +172,13 @@ impl Auth {
     }
 }
 
-/// Hears that the client's state, status, or tokens changed. Changes that land
-/// before Swift reads again coalesce into one call. Calls come from a
-/// background thread, so hop to the main actor before touching the UI, and
-/// return quickly: the call shares threads with the connection.
+/// Hears that the client's state, status, or tokens changed, and every
+/// message event. Changes that land before Swift reads again coalesce into one
+/// `changed` call; message events arrive one by one, in order. Calls come from
+/// background threads, so hop to the main actor before touching the UI, and
+/// return quickly: the calls share threads with the connection. `changed` and
+/// `message` come from different threads, so they are not ordered against
+/// each other.
 ///
 /// Rust holds the listener until the client closes or drops, so the listener
 /// must not hold the `Client` strongly; that cycle would keep it connected
@@ -154,6 +186,27 @@ impl Auth {
 #[uniffi::export(callback_interface)]
 pub trait ChangeListener: Send + Sync {
     fn changed(&self);
+    fn message(&self, event: MessageEvent);
+}
+
+/// A change to message history, which the client does not keep. The server
+/// does not replay events, so reload the history you hold after `Lagged`,
+/// and when the status goes from `Reconnecting` back to `Connected`.
+#[derive(Debug, uniffi::Enum)]
+pub enum MessageEvent {
+    Created {
+        message: Message,
+    },
+    /// The content was edited, or reactions or attachments changed.
+    Updated {
+        message: Message,
+    },
+    Deleted {
+        id: i64,
+        channel_id: i64,
+    },
+    /// The app read events too slowly and missed some.
+    Lagged,
 }
 
 #[derive(uniffi::Enum)]
@@ -174,7 +227,8 @@ pub enum ConnectOutcome {
 #[derive(uniffi::Object)]
 pub struct Client {
     session: Mutex<Session>,
-    notify: JoinHandle<()>,
+    /// Forward changes and message events to the listener.
+    tasks: [JoinHandle<()>; 2],
 }
 
 /// The core client while open, and what it last held once closed. Requests
@@ -196,11 +250,31 @@ impl Client {
             Session::Closed { state, .. } => state.clone(),
         }
     }
+
+    fn stop_tasks(&self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+
+    /// Sends a request on the open connection.
+    async fn request<M: Method>(&self, params: M::Params) -> Result<M::Output, RipcordError> {
+        let client = match &*self.session() {
+            Session::Open(client) => client.clone(),
+            Session::Closed { .. } => {
+                return Err(RipcordError::Closed {
+                    code: Some(1000),
+                    reason: "closed".into(),
+                });
+            }
+        };
+        Ok(client.request::<M>(params).await?)
+    }
 }
 
 impl Drop for Client {
     fn drop(&mut self) {
-        self.notify.abort();
+        self.stop_tasks();
     }
 }
 
@@ -209,7 +283,7 @@ impl Client {
     /// Closes the connection and stops the listener. The client keeps its
     /// last state and tokens, and its status becomes `Stopped` with code 1000.
     pub fn close(&self) {
-        self.notify.abort();
+        self.stop_tasks();
         let mut session = self.session();
         if let Session::Open(client) = &*session {
             // Replacing the core client drops it, which closes the socket.
@@ -233,6 +307,8 @@ impl Client {
             categories,
             channels: state.visible_channels().into_iter().cloned().collect(),
             channel_permissions: state.channel_permissions.clone(),
+            emojis: state.emojis.values().cloned().collect(),
+            read_states: state.read_states.values().copied().collect(),
         }
     }
 
@@ -291,24 +367,87 @@ impl Client {
     /// after any change. After a forced change the client reconnects, and
     /// the next state is the full one.
     pub async fn change_password(&self, current: String, new: String) -> Result<(), RipcordError> {
-        let client = match &*self.session() {
-            Session::Open(client) => client.clone(),
-            Session::Closed { .. } => {
-                return Err(RipcordError::Closed {
-                    code: Some(1000),
-                    reason: "closed".into(),
-                });
-            }
-        };
-        let tokens = client
+        let tokens = self
             .request::<ChangePassword>(ChangePasswordParams {
                 current_password: current,
                 new_password: new,
             })
             .await?;
-        client.set_tokens(tokens);
+        // The connection that renewed the tokens is the one to give them to;
+        // a closed client keeps the tokens it closed with.
+        if let Session::Open(client) = &*self.session() {
+            client.set_tokens(tokens);
+        }
         Ok(())
     }
+
+    /// A page of a channel's history, newest first. Pass the previous page's
+    /// `next_cursor` as `before` for the next, older page. `limit` is 1 to
+    /// 100, by default 100.
+    pub async fn list_messages(
+        &self,
+        channel_id: i64,
+        before: Option<String>,
+        limit: Option<u32>,
+    ) -> Result<MessagePage, RipcordError> {
+        self.request::<ListMessages>(ListMessagesParams {
+            channel_id,
+            before,
+            limit,
+        })
+        .await
+    }
+
+    /// Sends Markdown `content` to a text channel. Needs `SendMessages` in
+    /// the channel (`has_channel_permission`). The `Created` event follows.
+    pub async fn send_message(
+        &self,
+        channel_id: i64,
+        content: String,
+    ) -> Result<Message, RipcordError> {
+        self.request::<SendMessage>(SendMessageParams {
+            channel_id,
+            content,
+            files: Vec::new(),
+        })
+        .await
+    }
+
+    /// Replaces the content of the caller's own message. The `Updated` event
+    /// follows.
+    pub async fn edit_message(
+        &self,
+        message_id: i64,
+        content: String,
+    ) -> Result<Message, RipcordError> {
+        self.request::<EditMessage>(EditMessageParams {
+            message_id,
+            content,
+        })
+        .await
+    }
+
+    /// Deletes the caller's own message, or anyone's with `ManageMessages`.
+    /// The `Deleted` event follows.
+    pub async fn delete_message(&self, message_id: i64) -> Result<(), RipcordError> {
+        self.request::<DeleteMessage>(MessageIdParams { message_id })
+            .await?;
+        Ok(())
+    }
+
+    /// Marks a channel read up to its newest message. The state's read
+    /// states update when the server confirms it to every connection.
+    pub async fn mark_read(&self, channel_id: i64) -> Result<ReadState, RipcordError> {
+        self.request::<MarkChannelRead>(MarkReadParams { channel_id })
+            .await
+    }
+}
+
+/// The URL path of a stored file, such as an avatar or a custom emoji image,
+/// relative to the server's HTTP origin.
+#[uniffi::export]
+pub fn file_path(file: FileRef) -> String {
+    file.path()
 }
 
 /// What the client knows about the server.
@@ -327,6 +466,11 @@ pub struct ClientState {
     /// The signed-in user's permissions in each private channel in
     /// `channels`. Public channels grant every channel permission.
     pub channel_permissions: Vec<ChannelAccess>,
+    /// The server's custom emoji, by id.
+    pub emojis: Vec<Emoji>,
+    /// The signed-in user's read state in channels with history, by channel
+    /// id. A channel without an entry has nothing unread.
+    pub read_states: Vec<ReadState>,
 }
 
 /// Where the client's connection stands.
@@ -388,6 +532,48 @@ pub struct FileRef {
     pub mime_type: String,
     pub size: i64,
     pub access_token: Option<String>,
+}
+
+#[uniffi::remote(Record)]
+pub struct Message {
+    pub id: i64,
+    pub channel_id: i64,
+    pub user_id: i64,
+    pub content: String,
+    pub editable: bool,
+    pub created_at: i64,
+    pub updated_at: Option<i64>,
+    pub files: Vec<FileRef>,
+    pub reactions: Vec<Reaction>,
+}
+
+#[uniffi::remote(Record)]
+pub struct Reaction {
+    pub user_id: i64,
+    pub emoji: String,
+    pub created_at: i64,
+}
+
+#[uniffi::remote(Record)]
+pub struct MessagePage {
+    pub messages: Vec<Message>,
+    pub next_cursor: Option<String>,
+}
+
+#[uniffi::remote(Record)]
+pub struct Emoji {
+    pub id: i64,
+    pub name: String,
+    pub file: FileRef,
+    pub user_id: i64,
+    pub created_at: i64,
+}
+
+#[uniffi::remote(Record)]
+pub struct ReadState {
+    pub channel_id: i64,
+    pub last_read_message_id: Option<i64>,
+    pub unread_count: i64,
 }
 
 #[uniffi::remote(Enum)]

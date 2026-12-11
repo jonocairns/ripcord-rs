@@ -119,6 +119,8 @@ private final class Changes: ChangeListener {
         continuation.yield()
     }
 
+    func message(event: MessageEvent) {}
+
     /// Waits for a change after which `done` holds.
     func wait(timeout: Duration, until done: @escaping @Sendable () -> Bool) async throws {
         let stream = stream
