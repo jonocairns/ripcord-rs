@@ -1,14 +1,14 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{ChannelPermission, Permission};
+use crate::{ChannelPermission, Emoji, FileRef, Permission, ReadState};
 
 /// The starting snapshot sent as the `ready` event.
 ///
 /// It holds the server, the caller, roles, members with presence, categories,
 /// and the channels the caller can see: every public channel, plus the
 /// private channels a role or user override opens to them (all of them for
-/// Owners). Later chunks add emojis, voice states, and read states as new
-/// `#[serde(default)]` fields.
+/// Owners). Later chunks add voice states as new `#[serde(default)]`
+/// fields.
 ///
 /// While `me.must_change_password` is set, every list is empty and only
 /// `auth.changePassword` is allowed.
@@ -31,6 +31,12 @@ pub struct Ready {
     /// Public channels grant every channel permission, so they are left out.
     #[serde(default)]
     pub channel_permissions: Vec<ChannelAccess>,
+    /// The server's custom emoji.
+    #[serde(default)]
+    pub emojis: Vec<Emoji>,
+    /// The caller's read state in each text or voice channel in `channels`.
+    #[serde(default)]
+    pub read_states: Vec<ReadState>,
 }
 
 /// Public server details, also served by `GET /info`.
@@ -46,6 +52,8 @@ pub struct ServerInfo {
     pub has_password: bool,
     /// Unknown identities register at login without an invite.
     pub allow_new_users: bool,
+    #[serde(default)]
+    pub logo: Option<FileRef>,
 }
 
 /// The caller's private account details.
@@ -71,6 +79,10 @@ pub struct Member {
     pub banned: bool,
     pub status: PresenceStatus,
     pub created_at: i64,
+    #[serde(default)]
+    pub avatar: Option<FileRef>,
+    #[serde(default)]
+    pub banner: Option<FileRef>,
 }
 
 /// `Away` is the user's own choice and survives reconnects. `Idle` means

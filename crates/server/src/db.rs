@@ -34,6 +34,7 @@ impl Db {
             .await
             .with_context(|| format!("opening {}", path.display()))?;
         run_drizzle_migrations(&mut *write.acquire().await?).await?;
+        run_rust_migrations(&mut *write.acquire().await?).await?;
         let read = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(options.read_only(true))
@@ -118,8 +119,8 @@ const DRIZZLE_MIGRATIONS: [(i64, &str); 16] = [
 /// drizzle-orm's SQLite migrator does. A database the v2.8 server created
 /// already has all of them, so this changes nothing there.
 ///
-/// Rust-only migrations (additive tables and columns) run after this, tracked
-/// in their own table, once a later chunk needs one.
+/// Rust-only migrations (additive tables and columns) run after this, in
+/// [`run_rust_migrations`].
 async fn run_drizzle_migrations(conn: &mut SqliteConnection) -> Result<()> {
     sqlx::raw_sql(
         r#"CREATE TABLE IF NOT EXISTS "__drizzle_migrations" (
@@ -177,6 +178,27 @@ async fn run_drizzle_migrations(conn: &mut SqliteConnection) -> Result<()> {
             Err(error)
         }
     }
+}
+
+/// Additive changes the v2.8 server ignores, each applied when missing, so
+/// a database can go back and forth between the servers.
+///
+/// - `messages.content_format`: NULL for v2.8's HTML rows, `markdown` for
+///   rows this server writes. The v2.8 server leaves it NULL on its own
+///   inserts, so its rows stay marked as HTML after a rollback.
+async fn run_rust_migrations(conn: &mut SqliteConnection) -> Result<()> {
+    let has_format: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'content_format')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !has_format {
+        sqlx::raw_sql("ALTER TABLE messages ADD COLUMN content_format text")
+            .execute(&mut *conn)
+            .await
+            .context("adding messages.content_format")?;
+    }
+    Ok(())
 }
 
 pub fn now_ms() -> i64 {

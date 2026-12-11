@@ -18,6 +18,7 @@
 //! Each scenario uses its own accounts. Exits non-zero if any scenario fails.
 
 mod admin;
+mod messaging;
 mod scenarios;
 mod store;
 mod support;
@@ -153,7 +154,56 @@ async fn main() -> Result<()> {
         store::reconnect(&env),
     )
     .await;
+    run(
+        "messages: send, edit and delete seen live by others",
+        f,
+        messaging::live_messages(&env),
+    )
+    .await;
+    run("message history paging", f, messaging::history_paging(&env)).await;
+    run(
+        "reactions with a custom emoji",
+        f,
+        messaging::reactions_with_custom_emoji(&env),
+    )
+    .await;
+    run(
+        "read state and unread counts",
+        f,
+        messaging::read_state(&env),
+    )
+    .await;
+    run(
+        "upload, attach and download with Range",
+        f,
+        messaging::uploads_and_range(&env),
+    )
+    .await;
+    run(
+        "private channel attachments need a valid token, also after rotation",
+        f,
+        messaging::private_attachment_tokens(&env),
+    )
+    .await;
+    run(
+        "members who cannot see a private channel get none of its message events",
+        f,
+        messaging::private_channel_isolation(&env),
+    )
+    .await;
+    run(
+        "avatars, banners and the server logo",
+        f,
+        messaging::stored_images(&env),
+    )
+    .await;
     run("v2.8 database adoption", f, scenarios::v28_fixture(&env)).await;
+    run(
+        "v2.8 HTML messages served as Markdown",
+        f,
+        messaging::v28_messages_as_markdown(&env),
+    )
+    .await;
     run(
         "silent socket closes at the idle timeout while receiving events",
         f,

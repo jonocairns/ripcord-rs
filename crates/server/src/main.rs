@@ -4,11 +4,15 @@
 
 mod access;
 mod auth;
+mod chat;
 mod config;
 mod db;
 mod error;
+mod file_routes;
+mod files;
 mod gateway;
 mod http;
+mod markdown;
 mod rate_limit;
 mod rpc;
 mod seed;
@@ -50,6 +54,7 @@ async fn main() -> Result<()> {
     }
 
     let state = state::AppState::new(&config, db.clone()).await?;
+    tokio::spawn(files::cleanup_loop(state.clone()));
     db::activity(
         &mut *db.write.acquire().await?,
         "SERVER_STARTED",

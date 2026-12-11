@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use ripcord_client::State;
 use ripcord_client::protocol::{
-    Category, Channel, ChannelAccess, ChannelKind, ChannelPermission, ErrorCode, Me, Member,
-    Permission, PresenceStatus, Role, ServerInfo, Tokens,
+    Category, Channel, ChannelAccess, ChannelKind, ChannelPermission, ErrorCode, FileRef, Me,
+    Member, Permission, PresenceStatus, Role, ServerInfo, Tokens,
     http::{LoginRequest, LoginResponse, Verify2faRequest},
 };
 use tokio::task::JoinHandle;
@@ -332,6 +332,7 @@ pub struct ServerInfo {
     pub version: String,
     pub has_password: bool,
     pub allow_new_users: bool,
+    pub logo: Option<FileRef>,
 }
 
 #[uniffi::remote(Record)]
@@ -352,6 +353,18 @@ pub struct Member {
     pub banned: bool,
     pub status: PresenceStatus,
     pub created_at: i64,
+    pub avatar: Option<FileRef>,
+    pub banner: Option<FileRef>,
+}
+
+#[uniffi::remote(Record)]
+pub struct FileRef {
+    pub id: i64,
+    pub name: String,
+    pub original_name: String,
+    pub mime_type: String,
+    pub size: i64,
+    pub access_token: Option<String>,
 }
 
 #[uniffi::remote(Enum)]
