@@ -63,6 +63,16 @@ cp "$bin" "$app/Contents/MacOS/ripcord-desktop"
 cp "$media_dir/libripcordmedia.dylib" "$app/Contents/Frameworks/"
 # /usr/bin tools, not Nix's cctools: these must match Apple's codesign.
 /usr/bin/install_name_tool -delete_rpath "$media_dir" "$app/Contents/MacOS/ripcord-desktop" 2>/dev/null
+# The Nix shell links its own libiconv, which other Macs lack. The system's
+# has the same compatibility version (7.0.0).
+nix_iconv=$(/usr/bin/otool -L "$app/Contents/MacOS/ripcord-desktop" | awk '/\/nix\/store\/.*libiconv/ { print $1 }')
+if [ -n "$nix_iconv" ]; then
+  /usr/bin/install_name_tool -change "$nix_iconv" /usr/lib/libiconv.2.dylib "$app/Contents/MacOS/ripcord-desktop"
+fi
+if /usr/bin/otool -L "$app/Contents/MacOS/ripcord-desktop" "$app/Contents/Frameworks/libripcordmedia.dylib" | grep /nix/store; then
+  echo "the bundle still links the libraries above from /nix/store" >&2
+  exit 1
+fi
 if [ "$profile" = release ]; then
   /usr/bin/strip -x "$app/Contents/MacOS/ripcord-desktop" "$app/Contents/Frameworks/libripcordmedia.dylib"
 fi
