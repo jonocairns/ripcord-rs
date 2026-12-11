@@ -58,13 +58,14 @@ cleanup() {
   wait 2>/dev/null || true
   # Before taking the lock, the simulator may be another run's.
   if $took_lock && $shut_down_simulator; then xcode xcrun simctl shutdown "$simulator" >/dev/null 2>&1 || true; fi
+  # The heavy work is over, so the next run can start.
+  if $took_lock; then rm -rf "$lock"; fi
   if [ "$status" -ne 0 ]; then
     for log in "$work/server.log" "$work/fixture.log"; do
       [ -f "$log" ] && { echo "--- last lines of $(basename "$log")"; tail -n 20 "$log"; }
     done
   fi
   rm -rf "$work"
-  if $took_lock; then rm -rf "$lock"; fi
 }
 trap cleanup EXIT
 # Exiting through a signal runs the EXIT trap too, which releases the lock.
@@ -72,12 +73,20 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 mkdir -p "$(dirname "$lock")"
+# The owner file names the holder and holds a `pid=<pid>` line. A lock whose
+# holder died without releasing it, such as after `kill -9`, is removed.
 until mkdir "$lock" 2>/dev/null; do
+  holder=$(sed -n 's/^pid=\([0-9][0-9]*\)$/\1/p' "$lock/owner" 2>/dev/null | head -n 1)
+  if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
+    echo "removing the heavy-run lock of a run that is gone: $(head -n 1 "$lock/owner" 2>/dev/null)" >&2
+    rm -rf "$lock"
+    continue
+  fi
   echo "waiting for the heavy-run lock, held by: $(cat "$lock/owner" 2>/dev/null || echo unknown)" >&2
   sleep 15
 done
 took_lock=true
-echo "ios e2e-ios.sh $$ $(date)" >"$lock/owner"
+printf 'ios e2e-ios.sh %s %s\npid=%s\n' "$$" "$(date)" "$$" >"$lock/owner"
 
 ios/build-xcframework.sh
 
