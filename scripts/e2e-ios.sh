@@ -121,9 +121,15 @@ grep -q '^RIPCORD_PROXY_URL=' "$work/fixture.out" || { echo "the fixture did not
 fixture_env=()
 while IFS= read -r line; do fixture_env+=("TEST_RUNNER_$line"); done <"$work/fixture.out"
 
+xcode "$xcodegen" generate --quiet --spec "$ios/project.yml"
+
+# A simulator still finishing its boot refuses app launches ("Busy, failed
+# preflight checks"), so start the script's own simulator fresh and wait
+# until it is fully up.
+if $shut_down_simulator; then xcode xcrun simctl shutdown "$simulator" >/dev/null 2>&1 || true; fi
+xcode xcrun simctl bootstatus "$simulator" -b >/dev/null
 # xcodebuild passes TEST_RUNNER_-prefixed variables to the tests without the
 # prefix.
-xcode "$xcodegen" generate --quiet --spec "$ios/project.yml"
 xcode TEST_RUNNER_RIPCORD_SERVER_URL="$url" "${fixture_env[@]}" \
   TEST_RUNNER_RIPCORD_CONTROL_DIR="$work/control" \
   TEST_RUNNER_RIPCORD_SCREENSHOT_DIR="${RIPCORD_IOS_SCREENSHOT_DIR:-}" xcodebuild test \
