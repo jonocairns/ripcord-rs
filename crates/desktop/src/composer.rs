@@ -166,7 +166,7 @@ pub fn completion_query(text: &str, cursor: usize) -> Option<(usize, char, &str)
         .find(|(_, c)| !(c.is_alphanumeric() || *c == '_' || *c == '-' || *c == '.'))
         .map(|(ix, _)| ix)?;
     let trigger = before[word_start..].chars().next()?;
-    let query = &before[word_start + 1..];
+    let query = &before[word_start + trigger.len_utf8()..];
     let starts_word = before[..word_start]
         .chars()
         .next_back()
@@ -302,6 +302,11 @@ mod tests {
         assert_eq!(completion_query("ratio 1:2", 9), None);
         assert_eq!(completion_query("a: b", 2), None);
         assert_eq!(completion_query("日本 @ä", 10), Some((7, '@', "ä")));
+        // A multi-byte character just before the cursor's word.
+        assert_eq!(completion_query("hi 😀", 7), None);
+        assert_eq!(completion_query("it’", 5), None);
+        assert_eq!(completion_query("。", 3), None);
+        assert_eq!(completion_query("。@a", 5), None);
     }
 
     #[test]
