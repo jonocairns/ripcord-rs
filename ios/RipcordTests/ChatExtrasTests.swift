@@ -35,6 +35,17 @@ final class ChatExtrasTests: XCTestCase {
         XCTAssertNil(ReactionChip(emoji: "👍", count: 1, reacted: false).custom)
     }
 
+    func testPendingPhotosExpireBeforeTheServerDeletesThem() {
+        let uploaded = Date(timeIntervalSince1970: 1_000)
+        let file = PendingFile(
+            file: TempFile(id: "t", originalName: "photo.jpg", size: 1, md5: "", extension: ".jpg"),
+            preview: nil, uploadedAt: uploaded)
+        XCTAssertFalse(file.expired(now: uploaded.addingTimeInterval(269)))
+        XCTAssertTrue(file.expired(now: uploaded.addingTimeInterval(270)))
+        // The server's limit is 5 minutes.
+        XCTAssertLessThan(PendingFile.lifetime, 300)
+    }
+
     func testTypingShowsEachMemberForEightSecondsAfterTheirLatestSignal() {
         let names: [Int64: String] = [1: "Sam", 2: "Ava", 3: "Ben"]
         let start = Date(timeIntervalSince1970: 1_000)

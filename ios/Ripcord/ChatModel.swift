@@ -5,9 +5,18 @@ import os
 
 /// A photo uploaded for the next message, with its preview.
 struct PendingFile: Identifiable {
+    /// The server deletes a temporary file unused for 5 minutes; this leaves
+    /// time for the send to reach it.
+    static let lifetime: TimeInterval = 270
+
     let file: TempFile
     let preview: UIImage?
+    let uploadedAt: Date
     var id: String { file.id }
+
+    func expired(now: Date) -> Bool {
+        now.timeIntervalSince(uploadedAt) >= Self.lifetime
+    }
 }
 
 /// One open text channel: its loaded history, kept current by the message
@@ -49,6 +58,13 @@ final class ChatModel {
     @ObservationIgnored private var renderedNames: [Int64: String] = [:]
     @ObservationIgnored private var renderedEmojis: [Int64: String] = [:]
     @ObservationIgnored private let log = Logger(subsystem: "nz.ripcord", category: "chat")
+    /// Decoded attachment thumbnails by file id, which stay valid when the
+    /// file's link is signed again.
+    @ObservationIgnored private let thumbnails: NSCache<NSNumber, UIImage> = {
+        let cache = NSCache<NSNumber, UIImage>()
+        cache.totalCostLimit = 64 << 20
+        return cache
+    }()
 
     init(channelId: Int64, client: Client) {
         self.channelId = channelId
@@ -173,14 +189,33 @@ final class ChatModel {
         }
     }
 
-    /// Uploads a file for the next message.
-    func attach(name: String, data: Data) async {
+    /// An image attachment's thumbnail, downloaded and decoded off the main
+    /// actor once, then cached. Nil when it cannot be loaded.
+    func thumbnail(of file: FileRef, url: URL) async -> UIImage? {
+        let key = NSNumber(value: file.id)
+        if let cached = thumbnails.object(forKey: key) { return cached }
+        let loaded = await Task.detached(priority: .utility) {
+            await Images.thumbnail(from: url)
+        }.value
+        guard let image = loaded else { return nil }
+        let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
+        thumbnails.setObject(image, forKey: key, cost: cost)
+        return image
+    }
+
+    /// The cached thumbnail of an image attachment, if any.
+    func cachedThumbnail(of file: FileRef) -> UIImage? {
+        thumbnails.object(forKey: NSNumber(value: file.id))
+    }
+
+    /// Uploads a file for the next message, shown in the composer as
+    /// `preview`.
+    func attach(name: String, data: Data, preview: UIImage?) async {
         uploading += 1
         defer { uploading -= 1 }
         do {
             let file = try await client.upload(fileName: name, bytes: data)
-            let preview = UIImage(data: data)?.preparingThumbnail(of: CGSize(width: 128, height: 128))
-            pending.append(PendingFile(file: file, preview: preview))
+            pending.append(PendingFile(file: file, preview: preview, uploadedAt: .now))
         } catch {
             errorMessage = SessionModel.message(for: error)
         }
@@ -199,8 +234,15 @@ final class ChatModel {
     }
 
     /// Sends Markdown `content` with the pending uploads; false if it
-    /// failed.
+    /// failed. Uploads the server has deleted for age are dropped, and the
+    /// message waits for the user to attach them again.
     func send(_ content: String) async -> Bool {
+        let now = Date.now
+        if pending.contains(where: { $0.expired(now: now) }) {
+            pending.removeAll { $0.expired(now: now) }
+            errorMessage = Self.expiredPhoto
+            return false
+        }
         let files = pending.map(\.id)
         do {
             let message = try await client.sendMessage(
@@ -208,11 +250,18 @@ final class ChatModel {
             pending.removeAll { files.contains($0.id) }
             list.apply(.created(message: message))
             return true
+        } catch RipcordError.Api(.notFound, _, _, _) where !files.isEmpty {
+            // The server let an upload go before its time was up.
+            pending.removeAll { files.contains($0.id) }
+            errorMessage = Self.expiredPhoto
+            return false
         } catch {
             errorMessage = SessionModel.message(for: error)
             return false
         }
     }
+
+    static let expiredPhoto = "The photo waited too long to be sent. Attach the photo again."
 
     /// Replaces a message's content; false if it failed.
     func edit(_ messageId: Int64, content: String) async -> Bool {

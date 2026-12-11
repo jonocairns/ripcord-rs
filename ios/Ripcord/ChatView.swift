@@ -141,21 +141,20 @@ struct ChatView: View {
         }
     }
 
-    /// Uploads a picked photo as a JPEG, which also leaves out its location
-    /// and other metadata.
+    /// Uploads a picked photo as a JPEG of at most 2048 px, which also
+    /// leaves out its location and other metadata. The original is read and
+    /// scaled off the main actor and let go before the upload starts.
     private func attach(_ item: PhotosPickerItem, to chat: ChatModel) async {
-        guard let data = try? await item.loadTransferable(type: Data.self) else {
+        let photo = await Task.detached(priority: .userInitiated) {
+            () -> (jpeg: Data, preview: UIImage)? in
+            guard let data = try? await item.loadTransferable(type: Data.self) else { return nil }
+            return Images.preparePhoto(data)
+        }.value
+        guard let photo else {
             chat.errorMessage = "Couldn't read the photo."
             return
         }
-        let jpeg = await Task.detached { UIImage(data: data)?.jpegData(compressionQuality: 0.85) }
-            .value
-        if let jpeg {
-            await chat.attach(name: "photo.jpg", data: jpeg)
-        } else {
-            let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
-            await chat.attach(name: "photo.\(ext)", data: data)
-        }
+        await chat.attach(name: "photo.jpg", data: photo.jpeg, preview: photo.preview)
     }
 
     // MARK: History
@@ -392,23 +391,9 @@ struct ChatView: View {
                 Button {
                     viewing = file
                 } label: {
-                    AsyncImage(url: url) { phase in
-                        if let image = phase.image {
-                            image.resizable().scaledToFit()
-                        } else {
-                            RoundedRectangle(cornerRadius: 10).fill(RipcordTheme.raised)
-                                .frame(width: 200, height: 150)
-                                .overlay {
-                                    if phase.error == nil {
-                                        ProgressView()
-                                    } else {
-                                        Image(systemName: "photo").foregroundStyle(RipcordTheme.muted)
-                                    }
-                                }
-                        }
-                    }
-                    .frame(maxWidth: 260, maxHeight: 220, alignment: .leading)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    Thumbnail(file: file, url: url, chat: chat)
+                        .frame(maxWidth: 260, maxHeight: 220, alignment: .leading)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(file.originalName)
@@ -751,5 +736,38 @@ private struct Directory {
 
     func name(_ userId: Int64) -> String {
         names[userId] ?? "Deleted user"
+    }
+}
+
+/// An image attachment's thumbnail, decoded small and cached by the chat, or
+/// a placeholder while it loads or when it cannot.
+private struct Thumbnail: View {
+    let file: FileRef
+    let url: URL
+    let chat: ChatModel?
+    @State private var image: UIImage?
+    @State private var failed = false
+
+    var body: some View {
+        Group {
+            if let image = image ?? chat?.cachedThumbnail(of: file) {
+                Image(uiImage: image).resizable().scaledToFit()
+            } else {
+                RoundedRectangle(cornerRadius: 10).fill(RipcordTheme.raised)
+                    .frame(width: 200, height: 150)
+                    .overlay {
+                        if failed {
+                            Image(systemName: "photo").foregroundStyle(RipcordTheme.muted)
+                        } else {
+                            ProgressView()
+                        }
+                    }
+            }
+        }
+        .task(id: file.id) {
+            guard image == nil, let chat else { return }
+            image = await chat.thumbnail(of: file, url: url)
+            failed = image == nil
+        }
     }
 }
