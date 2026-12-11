@@ -96,17 +96,63 @@ final class VoiceFlowTests: RipcordUITestCase {
     /// Members may join the stage but not speak, so the token has no
     /// microphone and the bar offers none.
     @MainActor
-    func testListenOnlyHasNoMicrophoneControl() throws {
+    func testListenOnlyHasNoMicrophoneControl() async throws {
         try launchFresh()
         signIn()
         app.buttons["channel-stage"].tap()
         let join = app.buttons["joinVoice"]
         XCTAssertTrue(join.waitForExistence(timeout: 10), app.debugDescription)
         join.tap()
-        XCTAssertTrue(element("listenOnly").waitForExistence(timeout: 20), app.debugDescription)
+        let listenOnly = element("listenOnly")
+        XCTAssertTrue(listenOnly.waitForExistence(timeout: 20), app.debugDescription)
         XCTAssertFalse(app.buttons["toggleMicrophone"].exists)
         XCTAssertTrue(app.buttons["toggleDeafen"].exists)
+        // Nothing of ours reaches the room, and the server shows the seat
+        // muted.
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertEqual(listenOnly.value as? String, "Not publishing")
+        app.navigationBars.buttons.firstMatch.tap()
+        let seat = element("voiceSeat-RipcordUser")
+        XCTAssertTrue(seat.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(seat.label.contains("Muted"), seat.label)
         app.buttons["leaveVoice"].tap()
-        XCTAssertTrue(element("listenOnly").waitForNonExistence(timeout: 10))
+        XCTAssertTrue(listenOnly.waitForNonExistence(timeout: 10))
+    }
+
+    /// The fixture's proxy cuts the app's connection to the server, both
+    /// the WebSocket and LiveKit's signalling, while LiveKit media keeps
+    /// flowing. After the reconnect the app takes its seat back and stays
+    /// in the call, hearing the peer.
+    @MainActor
+    func testCallSurvivesAReconnect() async throws {
+        try launchFresh(serverURL: fixture("RIPCORD_PROXY_URL"))
+        signIn()
+        app.buttons["channel-General Voice"].tap()
+        let join = app.buttons["joinVoice"]
+        XCTAssertTrue(join.waitForExistence(timeout: 10), app.debugDescription)
+        join.tap()
+        let tone = element("voiceMember-Tone")
+        XCTAssertTrue(app.buttons["toggleMicrophone"].waitForExistence(timeout: 20), app.debugDescription)
+        await waitForValue(tone, "Speaking", timeout: 20)
+        app.navigationBars.buttons.firstMatch.tap()
+
+        let down = URL(fileURLWithPath: try fixture("RIPCORD_CONTROL_DIR"))
+            .appendingPathComponent("proxy-down")
+        try Data().write(to: down)
+        addTeardownBlock { try? FileManager.default.removeItem(at: down) }
+        let reconnecting = element("reconnecting")
+        XCTAssertTrue(reconnecting.waitForExistence(timeout: 10), app.debugDescription)
+        try FileManager.default.removeItem(at: down)
+        XCTAssertTrue(reconnecting.waitForNonExistence(timeout: 30), app.debugDescription)
+
+        app.buttons["openVoice"].tap()
+        XCTAssertTrue(app.buttons["toggleMicrophone"].waitForExistence(timeout: 10), app.debugDescription)
+        let mine = app.descendants(matching: .any).matching(identifier: "voiceMember-RipcordUser")
+        XCTAssertTrue(mine.firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertEqual(mine.count, 1, app.debugDescription)
+        await waitForValue(tone, "Speaking", timeout: 30)
+        XCTAssertTrue(app.buttons["toggleMicrophone"].exists, "the call ended after the reconnect")
+        app.buttons["leaveVoice"].tap()
+        XCTAssertTrue(app.buttons["toggleMicrophone"].waitForNonExistence(timeout: 10))
     }
 }
