@@ -15,7 +15,7 @@ Every check passes on macOS. Memory while scrolling fails the original 150 MB ch
 
 ## What the spike builds
 
-`rust/spikes/desktop-chat` is a standalone crate, not part of `rust/Cargo.toml`. It opens one window with a channel sidebar and `#general`, which holds 10,000 generated messages; the other channels hold 40 each. Messages use Markdown (bold, italics, strikethrough, inline code, fenced code, lists, quotes and links), CJK text, eight raster custom emoji (64 px PNGs), mentions, and an image attachment on every 97th message (103 in total, using the three screenshots in `docs/`). The list is gpui-component's `MessageScroller`, a virtualised GPUI `list` that follows the tail and has a jump-to-latest button. Message bodies are `TextView::markdown`, with two inline `MarkdownPlugin`s that render the stored tokens `[@name](mention:name)` as a pill and `![:name:](emoji:name)` as a 20 px image. The composer is an `EditorState` with a `CompletionProvider` for `@member` and `:emoji:`. Enter sends, and sending turns typed `@name` and `:name:` into those tokens and appends the message.
+`spikes/desktop-chat` is a standalone crate, not part of `Cargo.toml`. It opens one window with a channel sidebar and `#general`, which holds 10,000 generated messages; the other channels hold 40 each. Messages use Markdown (bold, italics, strikethrough, inline code, fenced code, lists, quotes and links), CJK text, eight raster custom emoji (64 px PNGs), mentions, and an image attachment on every 97th message (103 in total, using the three screenshots in `docs/`). The list is gpui-component's `MessageScroller`, a virtualised GPUI `list` that follows the tail and has a jump-to-latest button. Message bodies are `TextView::markdown`, with two inline `MarkdownPlugin`s that render the stored tokens `[@name](mention:name)` as a pill and `![:name:](emoji:name)` as a 20 px image. The composer is an `EditorState` with a `CompletionProvider` for `@member` and `:emoji:`. Enter sends, and sending turns typed `@name` and `:name:` into those tokens and appends the message.
 
 Versions: gpui-component 0.13.0, which pins `gpui-pre` 0.3.16 (a snapshot of Zed's GPUI at `344bcda`), and `gpui-pre-platform` with `font-kit` and `runtime_shaders`. gpui-pre needs Rust 1.100.1; the installed 1.93.1 cannot build it, so the crate has a `rust-toolchain.toml`. Under `nix develop`, Nix's apple-sdk 14.4 and xcbuild `xcrun` break GPUI's build-time Metal shader compile, and `runtime_shaders` avoids it.
 
@@ -23,7 +23,7 @@ Machine: MacBook Pro Mac16,8 (M4 Pro, 12 cores, 48 GB), macOS 26.6.2, an externa
 
 ## Screenshots
 
-All of them are under `/Users/jono/ripcord-rust/.amp/in/artifacts/`. `spike-chat-window-screencapture.png`, `spike-chat-general.png`, `spike-chat-ime-ja-composing.png`, `spike-chat-ime-ja-converted.png`, `spike-chat-ime-pinyin-composing.png` and `spike-chat-ime-sent.png` are real `screencapture -l` captures of the visible window, and `spike-chat-ime-pinyin-candidates.png` is the input method candidate panel, which is its own window, captured with `-l`. The rest were taken behind the lock screen, in-process with `Window::render_to_image`; the self-test now uses `screencapture -l` whenever it has Screen Recording permission and the screen is unlocked, and falls back otherwise.
+All of them are under `.amp/in/artifacts/` (local, not committed). `spike-chat-window-screencapture.png`, `spike-chat-general.png`, `spike-chat-ime-ja-composing.png`, `spike-chat-ime-ja-converted.png`, `spike-chat-ime-pinyin-composing.png` and `spike-chat-ime-sent.png` are real `screencapture -l` captures of the visible window, and `spike-chat-ime-pinyin-candidates.png` is the input method candidate panel, which is its own window, captured with `-l`. The rest were taken behind the lock screen, in-process with `Window::render_to_image`; the self-test now uses `screencapture -l` whenever it has Screen Recording permission and the screen is unlocked, and falls back otherwise.
 
 - `spike-chat-window-screencapture.png`: the idle window as presented on screen. The empty dark circle over the second-to-last message is `MessageScroller`'s jump-to-latest button, shown even though the list sits at its tail and drawn without its icon. It also appears mid-fade in `spike-chat-attachment.png`. A gpui-component quirk to check in c2, not a blocker.
 
@@ -188,8 +188,8 @@ Nothing ran there. In particular:
 From the worktree root, with `CARGO_TARGET_DIR=/Users/jono/.cache/rc-target/desktop`:
 
 ```sh
-nix develop -c cargo +1.100.1 build --release --features selftest --manifest-path rust/spikes/desktop-chat/Cargo.toml
-swiftc -O rust/spikes/desktop-chat/tools/tis.swift -o /tmp/tis
+nix develop -c cargo +1.100.1 build --release --features selftest --manifest-path spikes/desktop-chat/Cargo.toml
+swiftc -O spikes/desktop-chat/tools/tis.swift -o /tmp/tis
 # The app must be the front app for the input-method part, so launch it from
 # an unlocked session, for example inside a minimal .app bundle via `open`.
 RIPCORD_TIS=/tmp/tis RIPCORD_SELFTEST=<dir> $CARGO_TARGET_DIR/release/desktop-chat-spike
@@ -197,5 +197,5 @@ RIPCORD_SELFTEST_BENCH=1 $CARGO_TARGET_DIR/release/desktop-chat-spike   # forced
 # Display-link scroll bench (needs a visible window); either build has it
 RIPCORD_BENCH_SCROLL=10 $CARGO_TARGET_DIR/release/desktop-chat-spike
 # Cross-process accessibility walk (needs Accessibility permission)
-swiftc -O rust/spikes/desktop-chat/tools/axwalk.swift -o /tmp/axwalk && /tmp/axwalk <pid>
+swiftc -O spikes/desktop-chat/tools/axwalk.swift -o /tmp/axwalk && /tmp/axwalk <pid>
 ```

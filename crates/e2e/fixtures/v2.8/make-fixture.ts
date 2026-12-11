@@ -1,19 +1,23 @@
 // Builds db.sqlite and fixture.json in this directory by running the v2.8 Bun
-// server in apps/server and driving it through its own HTTP login and tRPC
+// server and driving it through its own HTTP login and tRPC
 // WebSocket API, so every row is written by v2.8 code.
 //
-// Run from the repo root: nix develop -c bun rust/crates/e2e/fixtures/v2.8/make-fixture.ts
+// It needs a v2.8 checkout of the original ripcord repo, with its dependencies
+// installed. Run it from this repo's root with Bun from that checkout's Nix shell:
+//   RIPCORD_V28_DIR=/path/to/ripcord nix develop /path/to/ripcord -c bun crates/e2e/fixtures/v2.8/make-fixture.ts
 //
 // The server runs in development mode, so it seeds the owner account
 // `ripcord`/`ripcord` and the secret token `dev`. It writes to
-// apps/server/data, which must not exist beforehand and is removed after.
+// the v2.8 checkout's apps/server/data, which must not exist beforehand and is removed after.
 
 import { createHmac } from 'node:crypto';
 import { copyFileSync, existsSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const fixtureDir = import.meta.dir;
-const serverDir = resolve(fixtureDir, '../../../../../apps/server');
+const v28Dir = process.env.RIPCORD_V28_DIR;
+if (!v28Dir) throw new Error('set RIPCORD_V28_DIR to a v2.8 checkout of the ripcord repo');
+const serverDir = resolve(v28Dir, 'apps/server');
 const dataDir = join(serverDir, 'data');
 const port = 47000 + Math.floor(Math.random() * 1000);
 const base = `http://127.0.0.1:${port}`;

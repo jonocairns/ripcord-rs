@@ -1,6 +1,6 @@
 //! Screen-share churn against livekit-server, for measuring its memory. Not
 //! part of the suite: it takes about eight minutes and is a heavy run (take
-//! the shared heavy-run lock). See `rust/spikes/livekit/RESULTS.md`.
+//! the shared heavy-run lock). See `spikes/livekit/RESULTS.md`.
 //!
 //! Starts its own ripcord-server (and so livekit-server). In one room that
 //! never empties, with one sharer and three listeners: mute/unmute of one

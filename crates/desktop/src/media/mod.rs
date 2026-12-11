@@ -5,7 +5,7 @@
 //! and the published tracks. The UI sends [`Cmd`]s and reads a [`Snapshot`],
 //! waking on [`Session::subscribe`].
 //!
-//! The rules come from rust/docs/spike-desktop-media.md:
+//! The rules come from docs/spike-desktop-media.md:
 //! - Dual peer connections: the SDK's single one can exceed livekit-server's
 //!   256 ICE candidate limit.
 //! - Each video track (screen and camera) is published once per session

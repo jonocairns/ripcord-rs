@@ -1,4 +1,4 @@
-//! The end-to-end suite. `rust/scripts/e2e.sh` starts the real server twice,
+//! The end-to-end suite. `scripts/e2e.sh` starts the real server twice,
 //! on a fresh data dir and on a copy of the v2.8 fixture, and runs this
 //! binary against both with these variables:
 //!
@@ -54,7 +54,7 @@ pub struct Env {
 }
 
 fn var(name: &str) -> Result<String> {
-    std::env::var(name).with_context(|| format!("{name} is not set; run rust/scripts/e2e.sh"))
+    std::env::var(name).with_context(|| format!("{name} is not set; run scripts/e2e.sh"))
 }
 
 async fn run(name: &str, failures: &mut Vec<String>, scenario: impl Future<Output = Result<()>>) {

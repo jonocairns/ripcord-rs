@@ -139,19 +139,19 @@ From the worktree root:
 # LiveKit: builds both binaries, starts the stub (which downloads and supervises
 # livekit-server), records idle ports, then runs the scenario.
 IDLE_SECS=30 STEADY_SECS=180 TRIALS=10 AFTER_RESTART_SECS=150 \
-  rust/spikes/livekit/run.sh .amp/in/runs/livekit
+  spikes/livekit/run.sh .amp/in/runs/livekit
 
 # Share churn: 40 revoke and republish cycles, then a hold. GOMEMLIMIT reaches the
 # child through the stub's environment. KILL=0 with AFTER_LEAVE_SECS holds the
 # process after everyone leaves instead of restarting it.
 IDLE_SECS=5 STEADY_SECS=60 TRIALS=40 AFTER_CHURN_SECS=60 AFTER_RESTART_SECS=10 \
-  rust/spikes/livekit/run.sh .amp/in/runs/churn
+  spikes/livekit/run.sh .amp/in/runs/churn
 KILL=0 IDLE_SECS=5 STEADY_SECS=60 TRIALS=40 AFTER_CHURN_SECS=30 AFTER_LEAVE_SECS=120 \
-  rust/spikes/livekit/run.sh .amp/in/runs/churn-leave
+  spikes/livekit/run.sh .amp/in/runs/churn-leave
 
 # Baseline: installs the iOS fixture's JS dependencies if missing, downloads the
 # v2.8.0 server binary, and runs the same call with Chromium peers.
-IDLE_SECS=60 STEADY_SECS=180 rust/spikes/livekit/baseline/run.sh .amp/in/runs/bun
+IDLE_SECS=60 STEADY_SECS=180 spikes/livekit/baseline/run.sh .amp/in/runs/bun
 ```
 
 Each run writes `summary.json` (every figure above), `rss.csv` (one sample per second, labelled by phase), `ports-in-call.txt`, and the server logs. The stub listens on port 17800 and LiveKit on ports 17880 to 17882; the baseline uses 4994, 5194, and 40004. Stop any other `livekit-server` that holds those ports first. The loadgen's settings are listed at the top of `loadgen/src/main.rs`.

@@ -13,7 +13,7 @@
 //! Protocol types cross as records and enums with the same fields, and every
 //! failure is a [`RipcordError`].
 //!
-//! `rust/ios/build-xcframework.sh` builds this crate as a static library and
+//! `ios/build-xcframework.sh` builds this crate as a static library and
 //! generates the Swift bindings.
 
 use std::sync::{Arc, Mutex, MutexGuard};

@@ -45,7 +45,7 @@ pub const P1440_30: Preset = Preset {
 };
 // Each preset needs its own bitrate cap. At 8 Mbps, VideoToolbox's frame dropper threw
 // away frames of busy 1080p60 content while quality_limitation_reason stayed None, and
-// MaintainFramerateAndResolution does not stop it. See rust/docs/spike-desktop-media.md.
+// MaintainFramerateAndResolution does not stop it. See docs/spike-desktop-media.md.
 pub const P1080_60: Preset = Preset {
     name: "1080p60",
     width: 1920,

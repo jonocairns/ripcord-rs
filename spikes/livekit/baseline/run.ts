@@ -1,7 +1,7 @@
 // Spike 2 baseline: the same eight-person call against today's server (the v2.8.0
 // macOS arm64 release binary, which embeds its mediasoup worker). Peers are headless
 // Chromium pages running mediasoup-client (peer.ts). Samples RSS of the server and
-// its worker. Run from the repo root: nix develop -c bun rust/spikes/livekit/baseline/run.ts
+// its worker. Run from the repo root: nix develop -c bun spikes/livekit/baseline/run.ts
 // Environment: OUT, IDLE_SECS [60], STEADY_SECS [180], PARTICIPANTS [8], SHARERS [2].
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';

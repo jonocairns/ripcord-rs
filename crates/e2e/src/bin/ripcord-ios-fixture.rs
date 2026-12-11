@@ -11,7 +11,7 @@
 //! attached, which others react to with 👍, 🎉, and `cat`. Tone is set away,
 //! so the member list shows each presence. It prints the credentials and the proxy's URL as `NAME=value`
 //! lines for
-//! `rust/scripts/e2e-ios.sh` to pass to the tests. It then forwards
+//! `scripts/e2e-ios.sh` to pass to the tests. It then forwards
 //! connections from the proxy URL to the server until killed. While
 //! `<control-dir>/proxy-down` exists, it drops every proxied connection and
 //! refuses new ones, so a test can cut the app off from the server while the

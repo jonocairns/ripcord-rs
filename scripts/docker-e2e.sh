@@ -19,18 +19,18 @@
 # 3 GB) in the builder. To remove them without touching anyone else's build
 # cache, use a builder of your own and remove it afterwards:
 #   docker buildx create --name rc-e2e --driver docker-container
-#   RIPCORD_DOCKER_BUILDER=rc-e2e rust/scripts/docker-e2e.sh
+#   RIPCORD_DOCKER_BUILDER=rc-e2e scripts/docker-e2e.sh
 #   docker buildx rm rc-e2e && docker image rm moby/buildkit:buildx-stable-1
 # (the last only if nothing else uses that BuildKit image).
 set -euo pipefail
 
 rust_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [ -z "${IN_NIX_SHELL:-}" ] && command -v nix >/dev/null; then
-  exec nix develop "$rust_dir/.." -c "$0" "$@"
+  exec nix develop "$rust_dir" -c "$0" "$@"
 fi
 
 cd "$rust_dir"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$(dirname "$rust_dir")")}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$rust_dir")}"
 cargo build --locked --bin ripcord-server --bin ripcord-e2e --bin ripcord-voice-peer
 bin="$CARGO_TARGET_DIR/debug"
 

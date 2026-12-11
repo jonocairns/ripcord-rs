@@ -1,7 +1,7 @@
 // Screen, window and camera capture for the desktop app, called from Rust
 // over a C ABI (see capture.rs). Built into a dylib by build.rs.
 //
-// Screen share comes from the media spike (rust/spikes/desktop-media), whose
+// Screen share comes from the media spike (spikes/desktop-media), whose
 // audio half is the ScreenCaptureKit code from
 // apps/desktop/sidecar/src/macos_app_audio_capture.swift: the same 48 kHz mono
 // float target and AVAudioConverter path. One SCStream delivers full-range

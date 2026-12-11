@@ -6,7 +6,7 @@
 # generated screen share, builds the XCFramework, generates the Xcode project, and
 # runs the app's unit tests (RipcordTests) and UI tests (RipcordUITests) on
 # an iPhone simulator against the server, then cleans up. Xcode's build
-# output stays in rust/ios/build. The default simulator is the iPhone 17 Pro
+# output stays in ios/build. The default simulator is the iPhone 17 Pro
 # on iOS 26.5, which the script shuts down when it finishes, so it holds no
 # memory afterwards. RIPCORD_IOS_SIMULATOR_ID picks another by UDID and
 # leaves it running. RIPCORD_IOS_SCREENSHOT_DIR, when set, is where the
@@ -18,11 +18,11 @@ set -euo pipefail
 
 rust_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [ -z "${IN_NIX_SHELL:-}" ] && command -v nix >/dev/null; then
-  exec nix develop "$rust_dir/.." -c "$0" "$@"
+  exec nix develop "$rust_dir" -c "$0" "$@"
 fi
 
 cd "$rust_dir"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$(dirname "$rust_dir")")}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$rust_dir")}"
 ios="$rust_dir/ios"
 xcodegen=$(PATH="$PATH:/opt/homebrew/bin" command -v xcodegen) || {
   echo "xcodegen is missing: brew install xcodegen" >&2

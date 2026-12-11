@@ -4,7 +4,7 @@
 //! that media flowed rather than only that a subscription exists.
 //!
 //! It carries the two client fixes the LiveKit spike found against
-//! livekit-server 1.14.0 (`rust/spikes/livekit/RESULTS.md`): dual peer
+//! livekit-server 1.14.0 (`spikes/livekit/RESULTS.md`): dual peer
 //! connections, since a single one fails on hosts with several interfaces,
 //! and unpublishing a source on `ParticipantPermissionChanged` once the
 //! server revokes it, so a later reconnect does not republish it.

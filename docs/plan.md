@@ -36,23 +36,22 @@ Events form one ordered stream per connection. On reconnect, the client takes a 
 ## Layout
 
 ```
-rust/
-  Cargo.toml          workspace
-  crates/protocol     shared wire types and permission enums
-  crates/server       the ripcord-server binary
-  crates/client       ripcord-client: connection, API, state store
-  crates/desktop      GPUI app
-  crates/ffi          UniFFI bindings for iOS (later)
-  crates/e2e          end-to-end suite
-  ios/                SwiftUI app
-  scripts/check.sh    fmt, clippy -D warnings, unit tests
-  scripts/e2e.sh      the self-verifying end-to-end suite
-  docs/
+Cargo.toml            workspace
+crates/protocol       shared wire types and permission enums
+crates/server         the ripcord-server binary
+crates/client         ripcord-client: connection, API, state store
+crates/desktop        GPUI app
+crates/ffi            UniFFI bindings for iOS (later)
+crates/e2e            end-to-end suite
+ios/                  SwiftUI app
+scripts/check.sh      fmt, clippy -D warnings, unit tests
+scripts/e2e.sh        the self-verifying end-to-end suite
+docs/
 ```
 
 ## Lanes and chunks
 
-Each chunk is a branch `rust/<chunk>`, built by one thread and reviewed by a different one. The lane's coordinator merges it into `rust/port` once review fixes land and `check.sh` and `e2e.sh` pass.
+Each chunk is a branch named after it, built by one thread and reviewed by a different one. The lane's coordinator merges it into `main` once review fixes land and `check.sh` and `e2e.sh` pass.
 
 ### Server lane
 
@@ -60,7 +59,7 @@ Each chunk is a branch `rust/<chunk>`, built by one thread and reviewed by a dif
 - `s-spike-livekit`: spike 2, run alongside `s0`. It gates voice.
 - `s1-admin`: the permission engine, roles, categories, channels including private channels and both override kinds, invites, server settings, users (profile, status, presence), and moderation (kick, ban, unban, delete, reset password, reset 2FA).
 - `s2-messaging`: send, edit, delete, paginated history, Markdown content with legacy HTML conversion, reactions with custom emoji, typing, read state, uploads (temporary files, promotion, quotas), the stored images (the server logo, custom emojis, avatars, and banners), Range serving on `/public` with token checks and rotation, and the orphan-file cleanup job.
-- `s3-voice`: a production LiveKit supervisor, voice join and leave that mint source-scoped tokens (SPEAK, SHARE_SCREEN, WEBCAM, listen-only), voice state and membership, mute and deafen, a seat that survives a short disconnect, permission changes that update live grants, and removal on kick or visibility loss. Its e2e uses synthetic LiveKit participants that publish and subscribe. Video (screen share and camera) is published once per voice session without simulcast and muted between uses, because livekit-server 1.14.0 keeps each unpublished simulcast layer's buffer until the publisher leaves (about 1.4 MB per share stop and start); voice state shows video as on only while it is published and unmuted. The supervisor restarts an idle livekit-server as a safety net. See `rust/spikes/livekit/RESULTS.md`.
+- `s3-voice`: a production LiveKit supervisor, voice join and leave that mint source-scoped tokens (SPEAK, SHARE_SCREEN, WEBCAM, listen-only), voice state and membership, mute and deafen, a seat that survives a short disconnect, permission changes that update live grants, and removal on kick or visibility loss. Its e2e uses synthetic LiveKit participants that publish and subscribe. Video (screen share and camera) is published once per voice session without simulcast and muted between uses, because livekit-server 1.14.0 keeps each unpublished simulcast layer's buffer until the publisher leaves (about 1.4 MB per share stop and start); voice state shows video as on only while it is published and unmuted. The supervisor restarts an idle livekit-server as a safety net. See `spikes/livekit/RESULTS.md`.
 - `s4-packaging`: one Docker image with the server and `livekit-server`, a self-hosting guide, and measured memory figures.
 
 ### Client lane
@@ -78,7 +77,7 @@ Each chunk is a branch `rust/<chunk>`, built by one thread and reviewed by a dif
 
 ## Definition of working
 
-- `rust/scripts/e2e.sh` exits 0 on this Mac. It starts a real server with a fresh data dir and a real `livekit-server`, then drives several clients through these scenarios: register and log in, 2FA, the owner claim, channel and role administration, private channel visibility, messaging with edits, reactions, uploads and read state, kick and ban, voice join with real media flowing between participants, and permission revocation that stops a share. It also runs the desktop's headless GPUI tests and, once the iOS lane lands, the iOS UI tests.
+- `scripts/e2e.sh` exits 0 on this Mac. It starts a real server with a fresh data dir and a real `livekit-server`, then drives several clients through these scenarios: register and log in, 2FA, the owner claim, channel and role administration, private channel visibility, messaging with edits, reactions, uploads and read state, kick and ban, voice join with real media flowing between participants, and permission revocation that stops a share. It also runs the desktop's headless GPUI tests and, once the iOS lane lands, the iOS UI tests.
 - The desktop app builds and runs on macOS, and its chat and voice work against a local server. Screenshots in `.amp/in/artifacts` show each main screen.
 - An existing v2.8 database opens, and its users log in with their old passwords.
 

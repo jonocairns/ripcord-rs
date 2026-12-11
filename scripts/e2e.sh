@@ -24,13 +24,13 @@ done
 
 rust_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [ -z "${IN_NIX_SHELL:-}" ] && command -v nix >/dev/null; then
-  exec nix develop "$rust_dir/.." -c "$0" "$@"
+  exec nix develop "$rust_dir" -c "$0" "$@"
 fi
 
 cd "$rust_dir"
 # One target dir per checkout: worktrees of this workspace share artifact
 # names, so a shared dir makes one worktree build against another's sources.
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$(dirname "$rust_dir")")}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$rust_dir")}"
 cargo build --locked --bin ripcord-server --bin ripcord-e2e --bin ripcord-voice-peer
 
 # Every server supervises its own livekit-server. Share one verified copy of

@@ -10,7 +10,7 @@
 set -euo pipefail
 
 rust_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-target_dir="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$(dirname "$rust_dir")")}"
+target_dir="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$rust_dir")}"
 builder=rc-desktop-linux
 docker buildx inspect "$builder" >/dev/null 2>&1 ||
   docker buildx create --name "$builder" --driver docker-container >/dev/null
@@ -18,6 +18,6 @@ platform=()
 [ -n "${RIPCORD_DOCKER_PLATFORM:-}" ] && platform=(--platform "$RIPCORD_DOCKER_PLATFORM")
 docker buildx build --builder "$builder" ${platform[@]+"${platform[@]}"} \
   -f "$rust_dir/crates/desktop/packaging/linux/Dockerfile" \
-  --build-context icons="$rust_dir/../apps/desktop/assets/icons" \
+  --build-context icons="$rust_dir/assets/icons" \
   --target out --output "type=local,dest=$target_dir/linux" "$rust_dir"
 ls "$target_dir"/linux/*.tar.gz

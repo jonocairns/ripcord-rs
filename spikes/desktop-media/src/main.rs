@@ -1,4 +1,4 @@
-//! Spike 1, the native media path on macOS. See rust/docs/spike-desktop-media.md.
+//! Spike 1, the native media path on macOS. See docs/spike-desktop-media.md.
 //!
 //! desktop-media-spike [--identity ID] [--room R] [--url U] [--share 1440p30|1080p60]
 //!   [--synthetic] [--no-mic] [--no-apm] [--no-agc] [--cycles N] [--headless] [--duration S] [--publish-raw] [--echo-bot [--echo-file WAV]]
@@ -122,7 +122,7 @@ fn parse_args() -> Args {
 
 /// Room options for every connection. livekit-server 1.14.0 rejects offers with more
 /// than 256 ICE candidates, and the SDK's default single peer connection can exceed
-/// that on hosts with several interfaces (see rust/spikes/livekit/RESULTS.md).
+/// that on hosts with several interfaces (see spikes/livekit/RESULTS.md).
 pub fn room_options() -> livekit::RoomOptions {
     let mut options = livekit::RoomOptions::default();
     options.single_peer_connection = false;

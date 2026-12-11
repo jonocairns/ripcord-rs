@@ -11,7 +11,7 @@ On Linux, glibc kept each login's 19 MiB argon2 buffer, so the container's serve
 | Mute and unmute a published share, per cycle (30 cycles) | (report) | +0.08 MB RSS, +0.03 MB heap | +0.004 MB RSS |
 | Revoke, regrant and republish, per cycle (3 cycles) | (report) | +0.89 MB RSS, +0.56 MB heap | +0.73 MB RSS |
 
-Every figure is resident memory (RSS) sampled once a second; the budgets count the server and its `livekit-server` child, not the clients. "Heap" is `livekit-server`'s Go heap in use after a forced garbage collection, read from its pprof handler, which only the native run turns on. Both runs were on this Mac (M-series arm64, macOS 26.6, 12 cores, 48 GB). The native run used a release build of `ripcord-server` and the Homebrew build of `livekit-server` 1.14.0. The container run used the image from `rust/Dockerfile`, built for linux/arm64, in Docker Desktop 27.5 with 8 CPUs, and its media went through Docker Desktop's port mapping on 127.0.0.1.
+Every figure is resident memory (RSS) sampled once a second; the budgets count the server and its `livekit-server` child, not the clients. "Heap" is `livekit-server`'s Go heap in use after a forced garbage collection, read from its pprof handler, which only the native run turns on. Both runs were on this Mac (M-series arm64, macOS 26.6, 12 cores, 48 GB). The native run used a release build of `ripcord-server` and the Homebrew build of `livekit-server` 1.14.0. The container run used the image from `Dockerfile`, built for linux/arm64, in Docker Desktop 27.5 with 8 CPUs, and its media went through Docker Desktop's port mapping on 127.0.0.1.
 
 ## The scenario
 
@@ -49,8 +49,8 @@ Take the shared heavy-run lock for either run; each takes about seven minutes. F
 
 ```sh
 export CARGO_TARGET_DIR=$HOME/.cache/rc-target/<worktree>
-nix develop -c cargo build --manifest-path rust/Cargo.toml --release -p ripcord-server
-nix develop -c cargo build --manifest-path rust/Cargo.toml -p ripcord-e2e --bin ripcord-voice-peer --example memory
+nix develop -c cargo build --manifest-path Cargo.toml --release -p ripcord-server
+nix develop -c cargo build --manifest-path Cargo.toml -p ripcord-e2e --bin ripcord-voice-peer --example memory
 T=$CARGO_TARGET_DIR
 ```
 

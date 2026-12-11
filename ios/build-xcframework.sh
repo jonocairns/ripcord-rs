@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds ripcord-ffi as a release static library for the iOS Simulator on
 # arm64 (add --device for iOS devices too), generates its Swift bindings, and
-# assembles them under rust/ios/build:
+# assembles them under ios/build:
 #
 #   build/RipcordFFI.xcframework   the static library, C header, and modulemap
 #   build/generated/ripcord.swift  the Swift API, compiled into the app target
@@ -12,7 +12,7 @@ set -euo pipefail
 ios_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 rust_dir="$(dirname "$ios_dir")"
 if [ -z "${IN_NIX_SHELL:-}" ] && command -v nix >/dev/null; then
-  exec nix develop "$rust_dir/.." -c "$0" "$@"
+  exec nix develop "$rust_dir" -c "$0" "$@"
 fi
 
 targets=(aarch64-apple-ios-sim)
@@ -23,7 +23,7 @@ case "${1:-}" in
 esac
 
 cd "$rust_dir"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$(dirname "$rust_dir")")}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$rust_dir")}"
 build="$ios_dir/build"
 
 # The Nix shell points DEVELOPER_DIR, SDKROOT, and xcrun at a macOS-only SDK,

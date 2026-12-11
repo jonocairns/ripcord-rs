@@ -2,7 +2,7 @@
 
 On macOS, the GPUI client on the `livekit` 0.13 Rust SDK holds both frame-rate bars with real screen capture: a 10-minute window share averaged 59.84 fps at 1080p60 and 29.99 fps at 1440p30. **Memory depends on window size.** In a five-person call watching a 1080p share, the app uses 100 MB of RSS but a 350 MB footprint when maximized on a 6K display, 383 MB with its decoder service, over the 250 MB bar. At a 1280×820-point window the same call is 231 MB. Echo cancellation works after it converges, with residual bursts still to be checked by ear. Being under half of Electron's memory is not proven.
 
-The spike lives in `rust/spikes/desktop-media`, a standalone crate with its own `[workspace]`. It was measured on an Apple M4 Pro (12 cores, 48 GB) on macOS 26.6.2, lid closed, driving an LG ULTRAGEAR+ at 6720×3780 pixels (3360×1890 points) and 95 Hz. The server was `livekit-server --dev` 1.14.0 on loopback, and the crates were livekit 0.13.0, libwebrtc 0.5.0, gpui-pre 0.3.16, and cpal 0.16.0. Memory is phys_footprint (`ri_phys_footprint`), with RSS alongside.
+The spike lives in `spikes/desktop-media`, a standalone crate with its own `[workspace]`. It was measured on an Apple M4 Pro (12 cores, 48 GB) on macOS 26.6.2, lid closed, driving an LG ULTRAGEAR+ at 6720×3780 pixels (3360×1890 points) and 95 Hz. The server was `livekit-server --dev` 1.14.0 on loopback, and the crates were livekit 0.13.0, libwebrtc 0.5.0, gpui-pre 0.3.16, and cpal 0.16.0. Memory is phys_footprint (`ri_phys_footprint`), with RSS alongside.
 
 | Check | Source | Measured | Result |
 |---|---|---|---|
@@ -20,7 +20,7 @@ The spike lives in `rust/spikes/desktop-media`, a standalone crate with its own 
 
 Synthetic means a timer drawing into pooled full-range NV12 `CVPixelBuffer`s, which feed the same VideoToolbox encoder as ScreenCaptureKit frames. The memory figures here come from runs with the Mac unlocked and the window drawing. Runs taken while the console was locked are listed separately under Memory, because a locked Mac never presents the window, and they read about 120 MB lower.
 
-Screenshots are in `/Users/jono/ripcord-rust/.amp/in/artifacts/`. The real ones were taken of the app's window alone, with `screencapture -l <window>`, and the shares in them are of the test window only.
+Screenshots are in `.amp/in/artifacts/` (local, not committed). The real ones were taken of the app's window alone, with `screencapture -l <window>`, and the shares in them are of the test window only.
 
 - `spike-media-real-idle.png`: the GUI app idle in a room.
 - `spike-media-real-sharing.png`: publishing a real 1080p60 share (`encoder=VideoToolbox`, `limit=None`).
@@ -117,7 +117,7 @@ Capture needs Screen Recording for the responsible app (here `/Applications/Amp.
 
 ## What c3 should know
 
-- **Use dual peer connections** (`RoomOptions::single_peer_connection = false`). The server lane found that the SDK's default single peer connection can send offers with 259 to 1,043 ICE candidates on a host with several interfaces. livekit-server 1.14.0 rejects more than 256 ("remote description exceeds transport limits"), and no subscription connects (rust/spikes/livekit/RESULTS.md). The synthetic, echo, memory, and cycle runs, and the first ScreenCaptureKit fps runs, used the default and connected and subscribed every time. This spike's clients made few renegotiations, which may be why. The final code sets it to false, and the paced fps runs connected with it.
+- **Use dual peer connections** (`RoomOptions::single_peer_connection = false`). The server lane found that the SDK's default single peer connection can send offers with 259 to 1,043 ICE candidates on a host with several interfaces. livekit-server 1.14.0 rejects more than 256 ("remote description exceeds transport limits"), and no subscription connects (spikes/livekit/RESULTS.md). The synthetic, echo, memory, and cycle runs, and the first ScreenCaptureKit fps runs, used the default and connected and subscribed every time. This spike's clients made few renegotiations, which may be why. The final code sets it to false, and the paced fps runs connected with it.
 - **Unpublish revoked sources** on `RoomEvent::ParticipantPermissionChanged` for the local participant. LiveKit stops forwarding a revoked source, but the SDK keeps the publication and republishes it on the next full reconnect; one sharer in the server spike ended with seven screen tracks. `src/media.rs` has the handler. A source counts as allowed when `can_publish` is set and `can_publish_sources` is empty or contains it. A revoked screen share or its audio stops through the same path as the Stop button, so capture ends too. **The handler is written but not exercised**, because the dev tokens never change permissions.
 - **Wrap `get_cv_pixel_buffer` in an autorelease pool.** It goes through libwebrtc's Objective-C bridge, which autoreleases, and tokio threads have none. Without the pool, every decoded frame leaked as an IOSurface charged to `VTDecoderXPCService`, which reached 43 GB in four minutes while our RSS looked flat. Always measure the decoder service alongside the app.
 - **Set `DegradationPreference::MaintainFramerateAndResolution` for fixed presets.** livekit 0.13 defaults screen shares to `MaintainResolution`, and under system load libwebrtc's CPU overuse detector cut a 1080p60 share to 26 fps for minutes, even with VideoToolbox encoding.
@@ -148,7 +148,7 @@ Run from the worktree root:
 livekit-server --dev --bind 127.0.0.1
 CARGO_TARGET_DIR=/Users/jono/.cache/rc-target/desktop nix develop -c \
   cargo +1.100.1 build --release --features screenshot \
-  --manifest-path rust/spikes/desktop-media/Cargo.toml
+  --manifest-path spikes/desktop-media/Cargo.toml
 B=/Users/jono/.cache/rc-target/desktop/release/desktop-media-spike
 
 # Receiver fps: sender headless, the GUI app receives. Drop --synthetic for ScreenCaptureKit.

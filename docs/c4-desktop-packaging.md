@@ -1,6 +1,6 @@
 # c4: packaging the desktop app
 
-The macOS release bundle works: `rust/scripts/desktop-app.sh --dmg` builds Ripcord.app and Ripcord-0.1.0.dmg, and a copy taken out of the dmg chats, joins voice, raises the permission prompts and keeps the input methods working, at 57 MB idle. The desktop crate also builds for Linux, where the arm64 build ran under Xvfb, chatted, joined voice and watched a share. For Windows there are build configs, and a debug build cross-compiles and links from Linux, but it has never run. Signing is ad hoc because this Mac has no Developer ID.
+The macOS release bundle works: `scripts/desktop-app.sh --dmg` builds Ripcord.app and Ripcord-0.1.0.dmg, and a copy taken out of the dmg chats, joins voice, raises the permission prompts and keeps the input methods working, at 57 MB idle. The desktop crate also builds for Linux, where the arm64 build ran under Xvfb, chatted, joined voice and watched a share. For Windows there are build configs, and a debug build cross-compiles and links from Linux, but it has never run. Signing is ad hoc because this Mac has no Developer ID.
 
 This doc covers how each platform is built and packaged, what was checked where, what a Developer ID would change, and what is still unproven on Windows and Linux.
 
@@ -8,9 +8,9 @@ This doc covers how each platform is built and packaged, what was checked where,
 
 | Command | Result in `$CARGO_TARGET_DIR/<profile>/` |
 | --- | --- |
-| `rust/scripts/desktop-app.sh` | The dev bundle, `com.ripcord.desktop.dev`, opened with its log in `Ripcord.log` |
-| `rust/scripts/desktop-app.sh --release` | The release bundle, `com.ripcord.desktop`, opened |
-| `rust/scripts/desktop-app.sh --dmg` | The release bundle and `Ripcord-<version>.dmg`, not opened |
+| `scripts/desktop-app.sh` | The dev bundle, `com.ripcord.desktop.dev`, opened with its log in `Ripcord.log` |
+| `scripts/desktop-app.sh --release` | The release bundle, `com.ripcord.desktop`, opened |
+| `scripts/desktop-app.sh --dmg` | The release bundle and `Ripcord-<version>.dmg`, not opened |
 
 The release bundle holds:
 
@@ -41,7 +41,7 @@ The dmg was mounted and the app copied to the worktree's `.amp/in/live/install/`
 
 **Voice waits for the first microphone answer.** While the first-run prompt is open, cpal's device open blocks inside Core Audio, so the voice panel shows "Connecting…" until the user answers. Answering either way lets the join finish.
 
-Screenshots, all window-only, in `/Users/jono/ripcord-rust/.amp/in/artifacts/`: `c4-bundle-chat.png`, `c4-bundle-sent.png`, `c4-bundle-voice.png`, `c4-bundle-watching.png`, `c4-bundle-share-denied.png`, `c4-bundle-ime-composing.png`, `c4-bundle-ime-committed.png`, `c4-bundle-ime-sent.png`, `c4-bundle-idle.png`, and the system prompts `c4-prompt-microphone.png`, `c4-prompt-camera.png` and `c4-prompt-screen-recording.png`.
+Screenshots, all window-only, in `.amp/in/artifacts/` (local, not committed): `c4-bundle-chat.png`, `c4-bundle-sent.png`, `c4-bundle-voice.png`, `c4-bundle-watching.png`, `c4-bundle-share-denied.png`, `c4-bundle-ime-composing.png`, `c4-bundle-ime-committed.png`, `c4-bundle-ime-sent.png`, `c4-bundle-idle.png`, and the system prompts `c4-prompt-microphone.png`, `c4-prompt-camera.png` and `c4-prompt-screen-recording.png`.
 
 ### Without a Developer ID, users meet Gatekeeper and repeated permission prompts
 
@@ -69,7 +69,7 @@ The hardened runtime that notarization requires blocks the microphone and camera
 
 ## Linux: an arm64 tarball, built and run in Docker
 
-`rust/scripts/desktop-linux.sh` builds `crates/desktop/packaging/linux/Dockerfile` with a buildx builder of its own and writes `ripcord-desktop-<version>-linux-<arch>.tar.gz` to `$CARGO_TARGET_DIR/linux/`. The archive holds `bin/ripcord-desktop` (stripped, 73 MB), `share/applications/com.ripcord.desktop.desktop` and the icon at 128, 256 and 512 px, so `tar -xzf … -C ~/.local --strip-components=1` installs it for one user. The window's app id is `com.ripcord.desktop`, matching the `.desktop` file, so Wayland can find the icon.
+`scripts/desktop-linux.sh` builds `crates/desktop/packaging/linux/Dockerfile` with a buildx builder of its own and writes `ripcord-desktop-<version>-linux-<arch>.tar.gz` to `$CARGO_TARGET_DIR/linux/`. The archive holds `bin/ripcord-desktop` (stripped, 73 MB), `share/applications/com.ripcord.desktop.desktop` and the icon at 128, 256 and 512 px, so `tar -xzf … -C ~/.local --strip-components=1` installs it for one user. The window's app id is `com.ripcord.desktop`, matching the `.desktop` file, so Wayland can find the icon.
 
 Building needs clang 21 or later: webrtc-sys refuses Debian trixie's clang 19, because LiveKit's libwebrtc ships Chromium's libc++, so the image takes clang 21 from apt.llvm.org. GPUI needs its `wayland` and `x11` features, which `gpui-pre-platform` leaves off by default; the crate turns them on for Linux. The binary links libc, ALSA, xcb, xkbcommon and freetype, and loads Wayland and Vulkan when it runs. **It needs glibc 2.39 or later**, because it is built on Debian trixie: it runs on Ubuntu 24.04 and Debian 13 but not on Ubuntu 22.04 or Debian 12. Building on an older base would need a clang 21 there too. It panics at start on a system without CA certificates, because the HTTP client loads the system's roots; every desktop distribution ships them.
 
@@ -86,9 +86,9 @@ The tarball ran under Xvfb with Mesa's lavapipe, a software Vulkan, against the 
 ## Windows: build configs and a cross-compiled debug build
 
 - `crates/desktop/build.rs` embeds `apps/desktop/assets/icons/icon.ico` as resource 1, because GPUI loads resource 1 as the window and taskbar icon.
-- `rust/.cargo/config.toml` links the static C runtime on Windows, because LiveKit's prebuilt libwebrtc is built with `/MT`. That also means the zip needs no Visual C++ redistributable.
+- `.cargo/config.toml` links the static C runtime on Windows, because LiveKit's prebuilt libwebrtc is built with `/MT`. That also means the zip needs no Visual C++ redistributable.
 - A release build has no console window (`windows_subsystem = "windows"`).
-- `rust/scripts/desktop-windows.ps1` builds on Windows and zips `Ripcord.exe` as `Ripcord-<version>-windows-x64.zip`. It needs the Visual Studio Build Tools. GPUI compiles its D3D11 shaders with `fxc.exe`, so a release build has to run on Windows.
+- `scripts/desktop-windows.ps1` builds on Windows and zips `Ripcord.exe` as `Ripcord-<version>-windows-x64.zip`. It needs the Visual Studio Build Tools. GPUI compiles its D3D11 shaders with `fxc.exe`, so a release build has to run on Windows.
 
 ### A cross check and a debug link pass from Linux
 

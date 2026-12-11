@@ -2,7 +2,7 @@
 # ripcord-desktop-<version>-linux-<arch>.tar.gz. Run it through
 # scripts/desktop-linux.sh, which passes the icon as the `icons` context:
 #   docker buildx build -f crates/desktop/packaging/linux/Dockerfile \
-#     --build-context icons=../apps/desktop/assets/icons --target out \
+#     --build-context icons=assets/icons --target out \
 #     --output type=local,dest=<dir> rust
 # The archive extracts to bin/ and share/, so `tar -xzf … -C ~/.local
 # --strip-components=1` installs it for one user.

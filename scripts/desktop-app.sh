@@ -3,7 +3,7 @@
 # (Japanese, Pinyin) engage only for an app launched from a bundle, so run it
 # this way in development too.
 #
-#   rust/scripts/desktop-app.sh [--release] [--dmg] [--no-open] [-- VAR=value ...]
+#   scripts/desktop-app.sh [--release] [--dmg] [--no-open] [-- VAR=value ...]
 #
 # A debug build is the dev bundle (com.ripcord.desktop.dev). --release makes
 # the release bundle (com.ripcord.desktop): stripped, with the icon, and
@@ -20,11 +20,11 @@ set -euo pipefail
 
 rust_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [ -z "${IN_NIX_SHELL:-}" ] && command -v nix >/dev/null; then
-  exec nix develop "$rust_dir/.." -c "$0" "$@"
+  exec nix develop "$rust_dir" -c "$0" "$@"
 fi
 
 cd "$rust_dir"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$(dirname "$rust_dir")")}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$rust_dir")}"
 
 profile=debug
 open_app=1
@@ -78,7 +78,7 @@ if [ "$profile" = release ]; then
 fi
 
 # The icon, from the Electron app's 1024 px PNG.
-icon_png="$rust_dir/../apps/desktop/assets/icons/icon.png"
+icon_png="$rust_dir/assets/icons/icon.png"
 iconset="$out/Ripcord.iconset"
 rm -rf "$iconset" && mkdir -p "$iconset"
 for size in 16 32 128 256 512; do

@@ -46,7 +46,7 @@ fn build_media() {
 
 fn embed_icon() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let icon = manifest_dir.join("../../../apps/desktop/assets/icons/icon.ico");
+    let icon = manifest_dir.join("../../assets/icons/icon.ico");
     println!("cargo:rerun-if-changed={}", icon.display());
     // The script names the icon by absolute path: when cross-compiling,
     // embed-resource runs llvm-rc on a preprocessed copy with no include dirs.

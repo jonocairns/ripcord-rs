@@ -2,10 +2,10 @@
 # Ripcord-<version>-windows-<arch>.zip next to the binary. Run it on Windows
 # from anywhere, with rustup (rust-toolchain.toml picks Rust 1.100.1) and the
 # Visual Studio Build Tools (the C++ workload and a Windows SDK), which
-# webrtc-sys and the icon resource need. rust/.cargo/config.toml links the
+# webrtc-sys and the icon resource need. .cargo/config.toml links the
 # static C runtime, as the prebuilt libwebrtc does, so the zip needs no
 # Visual C++ redistributable. Unproven: nothing here has run on Windows yet.
-# See rust/docs/c4-desktop-packaging.md.
+# See docs/c4-desktop-packaging.md.
 $ErrorActionPreference = "Stop"
 
 $rust = Split-Path -Parent $PSScriptRoot
