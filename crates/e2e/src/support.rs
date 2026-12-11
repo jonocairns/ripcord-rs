@@ -1,15 +1,18 @@
-use std::time::Duration;
+use std::{path::Path, process::Stdio, time::Duration};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use ripcord_client::{
-    Auth, CloseInfo, Connection, Error, Events,
+    Auth, Client, CloseInfo, Connection, Error, Events, State, Status,
     protocol::{
         ErrorBody, ErrorCode, Event, Ready, Tokens,
         http::{LoginRequest, LoginResponse},
     },
 };
+use tokio::process::{Child, Command};
 
 const WAIT: Duration = Duration::from_secs(5);
+/// Long enough for a client's reconnect backoff to reach a restarted server.
+const CLIENT_WAIT: Duration = Duration::from_secs(15);
 
 pub fn login_request(identity: &str, password: &str) -> LoginRequest {
     LoginRequest {
@@ -95,6 +98,70 @@ pub async fn wait_closed(events: &mut Events) -> Result<CloseInfo> {
         Some(Error::Closed(Some(info))) => Ok(info),
         other => bail!("expected a close frame, got {other:?}"),
     }
+}
+
+/// Waits until `check` accepts the client's state and status.
+pub async fn wait_until(
+    client: &Client,
+    what: &str,
+    mut check: impl FnMut(&State, &Status) -> bool,
+) -> Result<()> {
+    let mut changes = client.subscribe();
+    tokio::time::timeout(CLIENT_WAIT, async {
+        loop {
+            if check(&client.state(), &client.status()) {
+                return Ok(());
+            }
+            changes.changed().await?;
+        }
+    })
+    .await
+    .map_err(|_| {
+        anyhow!(
+            "{what}: not within {CLIENT_WAIT:?}; status {:?}",
+            client.status()
+        )
+    })?
+}
+
+/// Starts the server binary on `port` with `data_dir`, appending its log to
+/// `log`, and waits until it answers. The server dies with the handle.
+pub async fn start_server(bin: &str, data_dir: &Path, port: u16, log: &Path) -> Result<Child> {
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)?;
+    let child = Command::new(bin)
+        .env("RIPCORD_DATA_DIR", data_dir)
+        .env("RIPCORD_HOST", "127.0.0.1")
+        .env("RIPCORD_PORT", port.to_string())
+        .env("RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE", "1000")
+        .env("RUST_LOG", "info")
+        .stdout(Stdio::null())
+        .stderr(log)
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("starting {bin}"))?;
+    let auth = Auth::new(&format!("http://127.0.0.1:{port}"));
+    for _ in 0..100 {
+        if auth.info().await.is_ok() {
+            return Ok(child);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    bail!("the server on port {port} did not answer")
+}
+
+/// Stops a server with SIGTERM, so it closes its sockets with
+/// `SERVER_SHUTDOWN`, and waits for it to exit.
+pub async fn stop_server(mut child: Child) -> Result<()> {
+    let pid = child.id().context("the server already exited")?;
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()?;
+    ensure(status.success(), "kill -TERM failed")?;
+    tokio::time::timeout(WAIT, child.wait()).await??;
+    Ok(())
 }
 
 fn unix_secs() -> Result<i64> {

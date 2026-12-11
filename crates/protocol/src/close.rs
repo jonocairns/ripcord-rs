@@ -1,8 +1,8 @@
 //! WebSocket close codes the server sends.
 //!
-//! 4000 to 4002 keep their v2.8 meanings. A client should reconnect after any
-//! code except [`BANNED`], refreshing its access token first after
-//! [`UNAUTHORIZED`].
+//! 4000 to 4002 keep their v2.8 meanings. `ripcord-client` reconnects after
+//! any code except [`KICKED`] and [`BANNED`], which it shows the user, and
+//! refreshes its access token first after [`UNAUTHORIZED`].
 
 /// A moderator kicked the user, or the user's credentials changed on another
 /// connection (password change, 2FA enrolment). Reconnecting is allowed.

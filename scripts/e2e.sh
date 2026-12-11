@@ -2,9 +2,10 @@
 # The end-to-end suite. Builds the server and the suite, starts the real
 # server three times on free ports (on a fresh data dir, on a copy of the v2.8
 # fixture database, and on a fresh data dir with a 3 s WebSocket idle timeout
-# for the idle check), runs crates/e2e against them, and cleans up. Exits 0 only
-# when every scenario passes. Run from anywhere; it enters the repo's Nix shell
-# if needed.
+# for the idle check), runs crates/e2e against them, and cleans up. The
+# reconnect scenario starts and restarts a fourth server itself, logging to
+# $work/reconnect.log. Exits 0 only when every scenario passes. Run from
+# anywhere; it enters the repo's Nix shell if needed.
 set -euo pipefail
 
 rust_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -13,7 +14,9 @@ if [ -z "${IN_NIX_SHELL:-}" ] && command -v nix >/dev/null; then
 fi
 
 cd "$rust_dir"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/server}"
+# One target dir per checkout: worktrees of this workspace share artifact
+# names, so a shared dir makes one worktree build against another's sources.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$(dirname "$rust_dir")")}"
 cargo build --locked --bin ripcord-server --bin ripcord-e2e
 
 bin="$CARGO_TARGET_DIR/debug"
@@ -79,4 +82,6 @@ RIPCORD_E2E_URL="$fresh_url" \
   RIPCORD_E2E_FIXTURE="$fixture/fixture.json" \
   RIPCORD_E2E_IDLE_URL="$idle_url" \
   RIPCORD_E2E_IDLE_TIMEOUT_SECS="$idle_timeout_secs" \
+  RIPCORD_E2E_SERVER_BIN="$bin/ripcord-server" \
+  RIPCORD_E2E_WORK="$work" \
   "$bin/ripcord-e2e"
