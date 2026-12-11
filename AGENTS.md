@@ -8,13 +8,12 @@ These rules cover the Rust port under `rust/`. Read `rust/docs/plan.md` for the 
 
 ## Disk and CPU
 
-The disk has about 55 GB free, and there are 12 cores and 48 GB of RAM. Share build output by lane instead of building a target directory per worktree:
+The disk has about 55 GB free, and there are 12 cores and 48 GB of RAM. **Give each worktree of the `rust/` workspace its own target directory**, `CARGO_TARGET_DIR=/Users/jono/.cache/rc-target/<worktree-dir-name>`, which `check.sh` and `e2e.sh` use by default. Worktrees of the same workspace get the same artifact names, and Cargo judges freshness by file times, so a shared directory silently builds one worktree against another's sources. Delete a chunk's target directory when its worktree is removed. Standalone crates with their own names, such as the spikes under `rust/spikes/`, may keep sharing a lane directory:
 
-- Server, protocol, client, e2e: `CARGO_TARGET_DIR=/Users/jono/.cache/rc-target/server`
-- Desktop: `CARGO_TARGET_DIR=/Users/jono/.cache/rc-target/desktop`
-- iOS and FFI: `CARGO_TARGET_DIR=/Users/jono/.cache/rc-target/ios`
+- Desktop spikes: `CARGO_TARGET_DIR=/Users/jono/.cache/rc-target/desktop`
+- iOS builds outside the workspace: `CARGO_TARGET_DIR=/Users/jono/.cache/rc-target/ios`
 
-Cargo locks a shared target directory, so builds in one lane queue behind each other; that is intended. Each coordinator runs at most two builder threads at a time. Check `df -h /Users/jono` before a first heavy build and stop to report when under 15 GB is free.
+Each coordinator runs at most two builder threads at a time. Check `df -h /Users/jono` before a first heavy build and stop to report when under 15 GB is free.
 
 ## Engineering rules
 
