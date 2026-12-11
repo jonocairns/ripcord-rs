@@ -149,7 +149,6 @@ pub async fn require(
 }
 
 /// Fails with `forbidden` unless the user is an Owner. Bans do not matter.
-#[allow(dead_code)] // TEMP-S1: used by the moderation handlers in the next commit.
 pub async fn require_owner(pool: &SqlitePool, user_id: i64) -> ApiResult<MemberGrants> {
     match user_grants(pool, user_id).await? {
         Some(grants) if grants.is_owner => Ok(grants),
@@ -161,7 +160,6 @@ pub async fn require_owner(pool: &SqlitePool, user_id: i64) -> ApiResult<MemberG
 
 /// Whether the user can use `permission` in the channel; false for a
 /// missing channel. A missing user still gets public channels.
-#[allow(dead_code)] // TEMP-S1: used by the channel handlers in the next commit.
 pub async fn has_channel(
     pool: &SqlitePool,
     user_id: i64,
@@ -181,7 +179,6 @@ pub async fn has_channel(
 
 /// Fails with `forbidden` unless the user holds `permission` in the channel.
 /// A missing channel fails the same way, so hidden channels do not show.
-#[allow(dead_code)] // TEMP-S1: used by the channel handlers in the next commit.
 pub async fn require_channel(
     pool: &SqlitePool,
     user_id: i64,

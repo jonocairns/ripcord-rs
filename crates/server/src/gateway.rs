@@ -149,6 +149,21 @@ impl Hub {
         presences
     }
 
+    /// Marks one connection idle or active.
+    pub fn set_idle(&self, id: ConnId, idle: bool) {
+        if let Some(conn) = self.conns.lock().expect("hub lock").get_mut(&id) {
+            conn.idle = idle;
+        }
+    }
+
+    /// Marks every connection of the user active.
+    pub fn set_user_active(&self, user_id: i64) {
+        let mut conns = self.conns.lock().expect("hub lock");
+        for conn in conns.values_mut().filter(|c| c.user_id == user_id) {
+            conn.idle = false;
+        }
+    }
+
     /// Closes the user's connections with `code`, except `keep`. Returns how
     /// many were closed.
     pub fn close_user(&self, user_id: i64, code: u16, reason: &str, keep: Option<ConnId>) -> usize {

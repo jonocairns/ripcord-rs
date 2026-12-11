@@ -2,7 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Empty, Invite, Method, ServerInfo, Tokens};
+use crate::{
+    Category, Channel, ChannelKind, ChannelOverride, ChannelPermission, Empty, Invite, Member,
+    Method, Permission, PresenceStatus, Role, ServerInfo, Tokens,
+};
 
 macro_rules! method {
     ($(#[$doc:meta])* $ty:ident, $name:literal, $params:ty => $output:ty) => {
@@ -57,6 +60,131 @@ method!(
     /// Needs `MANAGE_INVITES`.
     CreateInvite, "invites.create", CreateInviteParams => Invite
 );
+method!(
+    /// Needs `MANAGE_INVITES`. Every invite, oldest first.
+    ListInvites, "invites.list", Empty => Vec<Invite>
+);
+method!(
+    /// Needs `MANAGE_INVITES`.
+    DeleteInvite, "invites.delete", InviteIdParams => Empty
+);
+
+method!(
+    /// Needs `MANAGE_ROLES`. Creates "New Role" with no permissions.
+    CreateRole, "roles.create", Empty => Role
+);
+method!(
+    /// Needs `MANAGE_ROLES`, and the caller must hold every permission the
+    /// update adds. `permissions` replaces the role's list; the Owner role
+    /// keeps every permission whatever is sent.
+    UpdateRole, "roles.update", UpdateRoleParams => Role
+);
+method!(
+    /// Needs `MANAGE_ROLES`. Persistent roles and the default role cannot be
+    /// deleted. Members fall back to the default role.
+    DeleteRole, "roles.delete", RoleIdParams => Empty
+);
+method!(
+    /// Needs `MANAGE_ROLES`, plus what `users.addRole` needs for the role,
+    /// since every new account gets it.
+    SetDefaultRole, "roles.setDefault", RoleIdParams => Empty
+);
+method!(
+    /// Needs `MANAGE_USERS`, and the caller must hold every permission of the
+    /// role. A role with channel overrides also needs
+    /// `MANAGE_CHANNEL_PERMISSIONS`, and only Owners grant the Owner role or
+    /// change an Owner's roles.
+    AddUserRole, "users.addRole", UserRoleParams => Empty
+);
+method!(
+    /// Needs `MANAGE_USERS`. Only Owners remove the Owner role or change an
+    /// Owner's roles.
+    RemoveUserRole, "users.removeRole", UserRoleParams => Empty
+);
+
+method!(
+    /// Needs `MANAGE_CATEGORIES`. The category goes last.
+    CreateCategory, "categories.create", CreateCategoryParams => Category
+);
+method!(
+    /// Needs `MANAGE_CATEGORIES`.
+    UpdateCategory, "categories.update", UpdateCategoryParams => Category
+);
+method!(
+    /// Needs `MANAGE_CATEGORIES`. Deletes the category's channels too, which
+    /// also needs `MANAGE_CHANNELS` and access to each private one.
+    DeleteCategory, "categories.delete", CategoryIdParams => Empty
+);
+method!(
+    /// Needs `MANAGE_CATEGORIES`. Positions follow the list order.
+    ReorderCategories, "categories.reorder", ReorderCategoriesParams => Empty
+);
+
+method!(
+    /// Needs `MANAGE_CHANNELS`. The channel goes last in its category and
+    /// starts public.
+    CreateChannel, "channels.create", CreateChannelParams => Channel
+);
+method!(
+    /// Needs `MANAGE_CHANNELS`, and `VIEW_CHANNEL` on a private channel.
+    /// Absent fields stay unchanged.
+    UpdateChannel, "channels.update", UpdateChannelParams => Channel
+);
+method!(
+    /// Needs `MANAGE_CHANNELS`, and `VIEW_CHANNEL` on a private channel.
+    DeleteChannel, "channels.delete", ChannelIdParams => Empty
+);
+method!(
+    /// Needs `MANAGE_CHANNELS`. Orders the channels of one category that the
+    /// caller can see; hidden channels keep their slots, unknown ids are
+    /// ignored, and visible channels left out go after the listed ones.
+    ReorderChannels, "channels.reorder", ReorderChannelsParams => Empty
+);
+method!(
+    /// Needs `MANAGE_CHANNEL_PERMISSIONS`, and `VIEW_CHANNEL` on a private
+    /// channel.
+    GetChannelOverrides, "channels.getOverrides", ChannelIdParams => Vec<ChannelOverride>
+);
+method!(
+    /// Needs `MANAGE_CHANNEL_PERMISSIONS`, and `VIEW_CHANNEL` on a private
+    /// channel. Replaces the role's or user's override: it allows
+    /// `permissions` and denies the rest.
+    SetChannelOverride, "channels.setOverride", SetChannelOverrideParams => Empty
+);
+method!(
+    /// Same permissions as `channels.setOverride`. Removes the override.
+    DeleteChannelOverride, "channels.deleteOverride", ChannelOverrideSubject => Empty
+);
+
+method!(
+    /// The caller's own profile. Absent fields stay unchanged; an empty bio
+    /// clears it.
+    UpdateProfile, "users.updateProfile", UpdateProfileParams => Member
+);
+method!(
+    /// Sets the caller's presence. Returns their resulting status.
+    SetStatus, "users.setStatus", SetStatusParams => SetStatusOutput
+);
+method!(
+    /// Needs `MANAGE_USERS`. Clears the ban.
+    UnbanUser, "users.unban", UserIdParams => Empty
+);
+method!(
+    /// Owners only, not on themselves. Closes the user's connections with
+    /// `KICKED` and deletes the account with its messages.
+    DeleteUser, "users.delete", UserIdParams => Empty
+);
+method!(
+    /// Owners only, not on themselves. Sets a new password the user must
+    /// change at next sign-in, revokes their tokens, and closes their
+    /// connections with `KICKED`.
+    ResetUserPassword, "users.resetPassword", ResetPasswordParams => Empty
+);
+method!(
+    /// Owners only, not on themselves. Turns off the user's 2FA, revokes their
+    /// tokens, and closes their connections with `KICKED`.
+    ResetUserTotp, "users.resetTotp", UserIdParams => Empty
+);
 
 method!(
     /// Needs `MANAGE_USERS`, and only Owners act on Owners. Closes the user's
@@ -65,7 +193,7 @@ method!(
 );
 method!(
     /// Like `users.kick`, but sets the ban and closes with `BANNED`; the
-    /// reason becomes the close reason. Unban arrives in s1.
+    /// reason becomes the close reason.
     BanUser, "users.ban", ModerateUserParams => Empty
 );
 
@@ -159,4 +287,169 @@ pub struct CreateInviteParams {
     /// Epoch milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserIdParams {
+    pub user_id: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleIdParams {
+    pub role_id: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserRoleParams {
+    pub user_id: i64,
+    pub role_id: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteIdParams {
+    pub invite_id: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryIdParams {
+    pub category_id: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelIdParams {
+    pub channel_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateRoleParams {
+    pub role_id: i64,
+    /// 1 to 26 characters.
+    pub name: String,
+    /// `#rgb` or `#rrggbb`.
+    pub color: String,
+    pub permissions: Vec<Permission>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateCategoryParams {
+    /// 1 to 32 characters.
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCategoryParams {
+    pub category_id: i64,
+    /// 1 to 32 characters.
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReorderCategoriesParams {
+    pub category_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateChannelParams {
+    pub kind: ChannelKind,
+    /// 1 to 27 characters.
+    pub name: String,
+    pub category_id: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateChannelParams {
+    pub channel_id: i64,
+    /// 2 to 27 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Up to 128 characters; an empty topic clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private: Option<bool>,
+    /// 64000, 96000, or 128000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_bitrate: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_dtx: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReorderChannelsParams {
+    pub category_id: i64,
+    pub channel_ids: Vec<i64>,
+}
+
+/// A channel and the role or user whose override to change. Exactly one of
+/// `role_id` and `user_id` is set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelOverrideSubject {
+    pub channel_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetChannelOverrideParams {
+    #[serde(flatten)]
+    pub subject: ChannelOverrideSubject,
+    /// The permissions to allow; the rest are denied.
+    pub permissions: Vec<ChannelPermission>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProfileParams {
+    /// 1 to 24 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Up to 160 characters; empty clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bio: Option<String>,
+    /// `#rgb` or `#rrggbb`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner_color: Option<String>,
+}
+
+/// `online` or `away`.
+///
+/// Without `auto`, it is the user's own choice: it is stored and applies to
+/// every connection. With `auto`, the client reports activity on this
+/// connection: `away` means idle and `online` means active again. The user
+/// shows as `idle` once every connection is idle, and an `away` they chose
+/// themselves wins over both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetStatusParams {
+    pub status: PresenceStatus,
+    #[serde(default)]
+    pub auto: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetStatusOutput {
+    pub status: PresenceStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetPasswordParams {
+    pub user_id: i64,
+    /// 8 to 128 characters.
+    pub new_password: String,
 }
