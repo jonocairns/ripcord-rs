@@ -341,10 +341,11 @@ pub async fn refresh_rotation(env: &Env) -> Result<()> {
     let fourth = auth.refresh(&third.refresh_token).await?;
     auth.connect(&fourth.token).await?;
 
-    // Replaying a token rotated more than 10 s ago revokes its whole family.
+    // Replaying a token rotated more than 10 s ago revokes its whole family,
+    // walking through the superseded `lost` token to the live tip.
     tokio::time::sleep(Duration::from_secs(11)).await;
     expect_err(
-        auth.refresh(&retried.refresh_token).await,
+        auth.refresh(&first.refresh_token).await,
         ErrorCode::Unauthorized,
     )?;
     expect_err(
