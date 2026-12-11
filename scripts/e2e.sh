@@ -7,16 +7,20 @@
 # $work/reconnect.log, and the LiveKit restart scenario starts a fifth,
 # logging to $work/voice-restart.log. Each server runs the real
 # livekit-server through its own supervisor. Exits 0 only when every scenario passes. With --ios,
-# it then runs the iOS tests (scripts/e2e-ios.sh). Run from anywhere; it
+# it then runs the iOS tests (scripts/e2e-ios.sh), and with --docker the
+# Docker image's smoke test (scripts/docker-e2e.sh). Run from anywhere; it
 # enters the repo's Nix shell if needed.
 set -euo pipefail
 
 ios=false
-case "${1:-}" in
-  "") ;;
-  --ios) ios=true ;;
-  *) echo "usage: $0 [--ios]" >&2; exit 2 ;;
-esac
+docker=false
+for arg in "$@"; do
+  case "$arg" in
+    --ios) ios=true ;;
+    --docker) docker=true ;;
+    *) echo "usage: $0 [--ios] [--docker]" >&2; exit 2 ;;
+  esac
+done
 
 rust_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [ -z "${IN_NIX_SHELL:-}" ] && command -v nix >/dev/null; then
@@ -126,4 +130,8 @@ fi
 
 if $ios; then
   "$rust_dir/scripts/e2e-ios.sh"
+fi
+
+if $docker; then
+  "$rust_dir/scripts/docker-e2e.sh"
 fi
