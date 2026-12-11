@@ -19,7 +19,9 @@ The release bundle holds:
 - `Contents/Resources/Ripcord.icns`, made with `sips` and `iconutil` from `apps/desktop/assets/icons/icon.png`.
 - `Info.plist`: the bundle id, the version from `crates/desktop/Cargo.toml` (0.1.0) as both version keys, `LSMinimumSystemVersion` 14.0 (the deployment target of the binary and of `capture.swift`), and `NSMicrophoneUsageDescription`, `NSCameraUsageDescription` and `NSScreenCaptureUsageDescription`.
 
-The app is 52 MB and the dmg 24 MB. The dmg opens to the app next to an Applications link.
+The script also repoints the binary from the Nix shell's libiconv to the system's `/usr/lib/libiconv.2.dylib`, which has the same compatibility version, and fails if `otool -L` still shows any `/nix/store` path in the binary or the dylib. Without that, the app would launch only on Macs that have the same Nix store.
+
+The app is 52 MB and the dmg 24 MB. The dmg opens to the app next to an Applications link. **It runs only on Apple Silicon**: the binary is arm64 alone. An Intel or universal build would need the x86_64 target, a second libwebrtc, and `lipo`, and was not tried.
 
 ### The copied bundle passes every check on this Mac
 
@@ -27,6 +29,7 @@ The dmg was mounted and the app copied to the worktree's `.amp/in/live/install/`
 
 | Check | Result |
 | --- | --- |
+| Links nothing from the Nix store | `otool -L` on the binary and the dylib lists only `@rpath/libripcordmedia.dylib`, `/usr/lib` and `/System` paths; the script fails otherwise |
 | Loads the media dylib from the bundle | `lsof` shows `Ripcord.app/Contents/Frameworks/libripcordmedia.dylib` |
 | Chat | Signed in from the saved session; a message typed in the composer was sent and shown |
 | Voice | Joined General Voice; a synthetic peer received the real microphone; watching the peer's share ran at 30 fps |
@@ -68,7 +71,7 @@ The hardened runtime that notarization requires blocks the microphone and camera
 
 `rust/scripts/desktop-linux.sh` builds `crates/desktop/packaging/linux/Dockerfile` with a buildx builder of its own and writes `ripcord-desktop-<version>-linux-<arch>.tar.gz` to `$CARGO_TARGET_DIR/linux/`. The archive holds `bin/ripcord-desktop` (stripped, 73 MB), `share/applications/com.ripcord.desktop.desktop` and the icon at 128, 256 and 512 px, so `tar -xzf … -C ~/.local --strip-components=1` installs it for one user. The window's app id is `com.ripcord.desktop`, matching the `.desktop` file, so Wayland can find the icon.
 
-Building needs clang 21 or later: webrtc-sys refuses Debian trixie's clang 19, because LiveKit's libwebrtc ships Chromium's libc++, so the image takes clang 21 from apt.llvm.org. GPUI needs its `wayland` and `x11` features, which `gpui-pre-platform` leaves off by default; the crate turns them on for Linux. The binary links libc, ALSA, xcb, xkbcommon and freetype, and loads Wayland and Vulkan when it runs. It panics at start on a system without CA certificates, because the HTTP client loads the system's roots; every desktop distribution ships them.
+Building needs clang 21 or later: webrtc-sys refuses Debian trixie's clang 19, because LiveKit's libwebrtc ships Chromium's libc++, so the image takes clang 21 from apt.llvm.org. GPUI needs its `wayland` and `x11` features, which `gpui-pre-platform` leaves off by default; the crate turns them on for Linux. The binary links libc, ALSA, xcb, xkbcommon and freetype, and loads Wayland and Vulkan when it runs. **It needs glibc 2.39 or later**, because it is built on Debian trixie: it runs on Ubuntu 24.04 and Debian 13 but not on Ubuntu 22.04 or Debian 12. Building on an older base would need a clang 21 there too. It panics at start on a system without CA certificates, because the HTTP client loads the system's roots; every desktop distribution ships them.
 
 Docker here runs Linux on arm64, so only arm64 was built. An x86_64 build is the same Dockerfile with `RIPCORD_DOCKER_PLATFORM=linux/amd64`, under emulation, and was not run.
 
@@ -97,9 +100,9 @@ The media layer was macOS-only. Voice audio (cpal, the LiveKit SDK and its echo 
 
 | Part | macOS | Windows and Linux now |
 | --- | --- | --- |
-| Screen, window and camera capture | ScreenCaptureKit and AVFoundation in `capture.swift` | `capture::SUPPORTED` is false; Share and Camera are disabled and starting one fails with a message |
+| Screen, window and camera capture | ScreenCaptureKit and AVFoundation in `capture.swift` | `capture::SUPPORTED` is false; Share and Camera are disabled, the camera picker is hidden in Settings, and starting one fails with a message |
 | Drawing a watched video | GPUI's `surface` from the decoded CVPixelBuffer, no copy | libwebrtc converts each frame to BGRA and the stage draws it as an image, dropping the last one from the sprite atlas |
-| Global push-to-talk | `CGEventSourceKeyState` polling | A keybind is refused with "Global push-to-talk works only on macOS for now." |
+| Global push-to-talk | `CGEventSourceKeyState` polling | `ptt::SUPPORTED` is false; Settings hides the key, and a saved keybind is refused with "Global push-to-talk works only on macOS for now." |
 | Memory stats log | `proc_pid_rusage` | Not logged |
 
 ## Unproven on Windows and Linux
@@ -115,4 +118,5 @@ Nothing below has run on real hardware:
 - **Per-app audio.** v2.8's sidecar did WASAPI process loopback on Windows and PulseAudio or PipeWire capture on Linux; none of it is ported.
 - **Hardware encode.** The LiveKit Rust SDK has no Windows hardware encoder ([livekit/rust-sdks#835](https://github.com/livekit/rust-sdks/issues/835)), and on Linux only NVIDIA and VAAPI, untested. Shares would encode in software.
 - **Global push-to-talk.** Windows needs a low-level keyboard hook or raw input, X11 can poll or use XInput2, and Wayland offers no global key access to ordinary apps, only the GlobalShortcuts portal.
+- **The session's location on Windows.** It is saved under `%APPDATA%\Ripcord`, which no one has checked on Windows.
 - **Packaging beyond the tarball and zip.** No AppImage, Flatpak, .deb, MSI or MSIX, no Windows code signing (SmartScreen warns on an unsigned exe), and no x86_64 Linux build.
