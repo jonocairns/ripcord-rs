@@ -6,6 +6,9 @@
 //! fires. Message history is not part of the state: Swift loads it with
 //! [`Client::list_messages`] and applies the [`MessageEvent`]s the listener
 //! hears. Each request is its own typed method; there is no generic request.
+//! Voice seats are part of the state (`ClientState::voice`); the media goes
+//! through the LiveKit Swift SDK with the token [`Client::voice_join`]
+//! returns.
 //! Protocol types cross as records and enums with the same fields, and every
 //! failure is a [`RipcordError`].
 //!
@@ -16,14 +19,18 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use ripcord_client::State;
 use ripcord_client::protocol::{
-    Category, Channel, ChannelAccess, ChannelKind, ChannelPermission, Emoji, ErrorCode, Event,
-    FileRef, Me, Member, Message, MessagePage, Method, Permission, PresenceStatus, Reaction,
-    ReadState, Role, ServerInfo, Tokens,
+    Category, Channel, ChannelAccess, ChannelKind, ChannelPermission, Emoji, Empty, ErrorCode,
+    Event, FileRef, Me, Member, Message, MessagePage, Method, Permission, PresenceStatus, Reaction,
+    ReadState, Role, ServerInfo, Tokens, VoiceMember, VoiceSource, VoiceState,
     http::{LoginRequest, LoginResponse, Verify2faRequest},
     methods::{
         ChangePassword, ChangePasswordParams, DeleteMessage, EditMessage, EditMessageParams,
         ListMessages, ListMessagesParams, MarkChannelRead, MarkReadParams, MessageIdParams,
         SendMessage, SendMessageParams,
+    },
+    voice::{
+        VoiceJoin, VoiceJoinOutput, VoiceJoinParams, VoiceLeave, VoiceRestoreOrJoin,
+        VoiceUpdateState, VoiceUpdateStateParams,
     },
 };
 use tokio::{sync::broadcast::error::RecvError, task::JoinHandle};
@@ -314,6 +321,7 @@ impl Client {
             channel_permissions: state.channel_permissions.clone(),
             emojis: state.emojis.values().cloned().collect(),
             read_states: state.read_states.values().copied().collect(),
+            voice: state.voice.values().copied().collect(),
         }
     }
 
@@ -458,6 +466,66 @@ impl Client {
         self.request::<MarkChannelRead>(MarkReadParams { channel_id })
             .await
     }
+
+    /// Takes a seat in a voice channel, leaving any other first. Needs
+    /// `JoinVoiceChannels` and the channel's `Join`. Connect the LiveKit SDK
+    /// to the server's own origin, with `ws` or `wss` in place of `http` or
+    /// `https`, using the returned token. It may publish only the returned
+    /// `sources`; without the microphone the user listens only, and the
+    /// server keeps the mic muted. Joins are rate limited to 60 a minute.
+    pub async fn voice_join(
+        &self,
+        channel_id: i64,
+        mic_muted: bool,
+        sound_muted: bool,
+    ) -> Result<VoiceJoinOutput, RipcordError> {
+        self.request::<VoiceJoin>(VoiceJoinParams {
+            channel_id,
+            mic_muted,
+            sound_muted,
+        })
+        .await
+    }
+
+    /// After a reconnect (`generation` changed) while in voice: takes back
+    /// the seat the dropped connection held, or joins as `voice_join` does.
+    /// LiveKit media keeps flowing meanwhile, so keep the LiveKit room
+    /// unless it disconnected. Fails with `Conflict` when the seat is in
+    /// another channel or held by another open connection, and with
+    /// `Forbidden` for 60 s after a kick.
+    pub async fn voice_restore_or_join(
+        &self,
+        channel_id: i64,
+        mic_muted: bool,
+        sound_muted: bool,
+    ) -> Result<VoiceJoinOutput, RipcordError> {
+        self.request::<VoiceRestoreOrJoin>(VoiceJoinParams {
+            channel_id,
+            mic_muted,
+            sound_muted,
+        })
+        .await
+    }
+
+    /// Leaves voice; the server removes the user from the LiveKit room.
+    pub async fn voice_leave(&self) -> Result<(), RipcordError> {
+        self.request::<VoiceLeave>(Empty {}).await?;
+        Ok(())
+    }
+
+    /// Reports mute and deafen. A `None` stays unchanged, and unmuting
+    /// without the microphone source is ignored. Returns the resulting state.
+    pub async fn voice_update_state(
+        &self,
+        mic_muted: Option<bool>,
+        sound_muted: Option<bool>,
+    ) -> Result<VoiceState, RipcordError> {
+        self.request::<VoiceUpdateState>(VoiceUpdateStateParams {
+            mic_muted,
+            sound_muted,
+        })
+        .await
+    }
 }
 
 /// The URL path of a stored file, such as an avatar or a custom emoji image,
@@ -488,6 +556,9 @@ pub struct ClientState {
     /// The signed-in user's read state in channels with history, by channel
     /// id. A channel without an entry has nothing unread.
     pub read_states: Vec<ReadState>,
+    /// The voice seats in `channels`, by user id. A user holds at most one;
+    /// the signed-in user's is the one with `me.id`.
+    pub voice: Vec<VoiceMember>,
 }
 
 /// Where the client's connection stands.
@@ -678,6 +749,41 @@ pub enum ChannelPermission {
     ShareScreen,
     Webcam,
     Unknown,
+}
+
+#[uniffi::remote(Record)]
+pub struct VoiceState {
+    pub mic_muted: bool,
+    pub sound_muted: bool,
+    pub webcam_enabled: bool,
+    pub sharing_screen: bool,
+}
+
+#[uniffi::remote(Record)]
+pub struct VoiceMember {
+    pub channel_id: i64,
+    pub user_id: i64,
+    pub state: VoiceState,
+}
+
+#[uniffi::remote(Enum)]
+pub enum VoiceSource {
+    Microphone,
+    Camera,
+    ScreenShare,
+    ScreenShareAudio,
+    Unknown,
+}
+
+#[uniffi::remote(Record)]
+pub struct VoiceJoinOutput {
+    pub channel_id: i64,
+    pub token: String,
+    pub identity: String,
+    pub room: String,
+    pub sources: Vec<VoiceSource>,
+    pub members: Vec<VoiceMember>,
+    pub restored: bool,
 }
 
 #[uniffi::remote(Record)]
