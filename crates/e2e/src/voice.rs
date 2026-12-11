@@ -1089,7 +1089,7 @@ pub async fn livekit_restart(env: &Env) -> Result<()> {
     let port = std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
         .port();
-    let server = start_server(&env.server_bin, &data_dir, port, &log).await?;
+    let server = start_server(&env.server_bin, &data_dir, port, &log, &[]).await?;
     let url = format!("http://127.0.0.1:{port}");
     let auth = Auth::new(&url);
     let started = Instant::now();

@@ -19,6 +19,7 @@ base64 = "0.22"
 emojis = "0.9"
 futures-util.workspace = true
 hex = "0.4"
+ipnet = "2"
 hmac = "0.13"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }

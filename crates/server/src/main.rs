@@ -5,6 +5,7 @@
 mod access;
 mod auth;
 mod chat;
+mod client_ip;
 mod config;
 mod db;
 mod error;
@@ -69,7 +70,12 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("binding {}", config.listen))?;
     let addr = listener.local_addr()?;
-    tracing::info!(%addr, data_dir = %config.data_dir.display(), "listening");
+    tracing::info!(
+        %addr,
+        data_dir = %config.data_dir.display(),
+        trusted_proxies = ?config.trusted_proxies,
+        "listening"
+    );
 
     let (stop_voice, voice_stopped) = tokio::sync::watch::channel(false);
     let supervisor = tokio::spawn(voice::livekit::supervise(

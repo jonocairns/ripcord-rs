@@ -25,6 +25,10 @@ pub struct Config {
     /// (`RIPCORD_IDLE_TIMEOUT_SECS`, default 60). Clients ping every 20 s;
     /// only the e2e suite shortens this.
     pub idle_timeout: Duration,
+    /// Reverse proxies whose `X-Forwarded-For` is believed
+    /// (`RIPCORD_TRUSTED_PROXIES`: comma-separated addresses and CIDR ranges,
+    /// default none). See `client_ip`.
+    pub trusted_proxies: Vec<ipnet::IpNet>,
 }
 
 impl Config {
@@ -41,6 +45,12 @@ impl Config {
             None => ini_port(&data_dir.join("config.ini"))?.unwrap_or(4991),
         };
         let host = env_parse::<IpAddr>("RIPCORD_HOST")?.unwrap_or(Ipv4Addr::UNSPECIFIED.into());
+        let trusted_proxies = crate::client_ip::parse_list(
+            &std::env::var("RIPCORD_TRUSTED_PROXIES").unwrap_or_default(),
+        )
+        .map_err(|entry| {
+            anyhow::anyhow!("RIPCORD_TRUSTED_PROXIES: {entry} is not an address or CIDR range")
+        })?;
 
         Ok(Config {
             data_dir,
@@ -49,6 +59,7 @@ impl Config {
             idle_timeout: Duration::from_secs(
                 env_parse("RIPCORD_IDLE_TIMEOUT_SECS")?.unwrap_or(60),
             ),
+            trusted_proxies,
         })
     }
 

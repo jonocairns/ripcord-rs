@@ -2,11 +2,11 @@
 //! `ripcord_protocol::http`, matching `apps/server/src/http/login.ts`,
 //! `verify-2fa.ts`, `refresh.ts`, and `logout.ts`.
 
-use std::net::SocketAddr;
+use std::net::IpAddr;
 
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, State, rejection::JsonRejection},
     http::StatusCode,
     response::IntoResponse,
     routing::{any, get, post},
@@ -20,6 +20,7 @@ use serde_json::json;
 
 use crate::{
     auth::{password, tokens, totp},
+    client_ip::ClientIp,
     db::{activity, now_ms},
     error::{ApiError, ApiResult},
     gateway,
@@ -80,8 +81,8 @@ async fn healthz(State(state): State<SharedState>) -> impl IntoResponse {
     (status, Json(body))
 }
 
-fn ip_key(addr: SocketAddr) -> String {
-    format!("ip:{}", addr.ip())
+fn ip_key(ip: IpAddr) -> String {
+    format!("ip:{ip}")
 }
 
 struct UserRow {
@@ -245,11 +246,11 @@ async fn register(state: &AppState, req: &LoginRequest, ip: &str) -> ApiResult<(
 
 async fn login(
     State(state): State<SharedState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    ClientIp(ip): ClientIp,
     Body(req): Body<LoginRequest>,
 ) -> ApiResult<Json<LoginResponse>> {
     state.limits.login_ip.check(
-        &ip_key(addr),
+        &ip_key(ip),
         "Too many login attempts. Please try again shortly.",
     )?;
     let identity_len = req.identity.chars().count();
@@ -269,7 +270,7 @@ async fn login(
     }
     check_join_password(&state, req.server_password.as_deref()).await?;
 
-    let ip = addr.ip().to_string();
+    let ip = ip.to_string();
     let user = match user_by_identity(&state, &req.identity).await? {
         Some(user) => user,
         None => {
@@ -342,11 +343,11 @@ struct TwoFactorRow {
 
 async fn verify_2fa(
     State(state): State<SharedState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    ClientIp(ip): ClientIp,
     Body(req): Body<Verify2faRequest>,
 ) -> ApiResult<Json<Tokens>> {
     state.limits.login_ip.check(
-        &ip_key(addr),
+        &ip_key(ip),
         "Too many verification attempts. Please try again shortly.",
     )?;
     let challenge = tokens::verify::<ChallengeClaims>(&state, &req.challenge_token)
@@ -425,7 +426,7 @@ async fn verify_2fa(
             "USER_USED_RECOVERY_CODE",
             Some(challenge.user_id),
             Some(json!({ "remainingCodes": remaining_count })),
-            Some(&addr.ip().to_string()),
+            Some(&ip.to_string()),
         )
         .await?;
         tx.commit().await?;
@@ -449,11 +450,11 @@ async fn verify_2fa(
 
 async fn refresh(
     State(state): State<SharedState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    ClientIp(ip): ClientIp,
     Body(req): Body<RefreshRequest>,
 ) -> ApiResult<Json<Tokens>> {
     state.limits.refresh_ip.check(
-        &ip_key(addr),
+        &ip_key(ip),
         "Too many refresh attempts. Please try again shortly.",
     )?;
     Ok(Json(tokens::refresh(&state, &req.refresh_token).await?))
@@ -461,11 +462,11 @@ async fn refresh(
 
 async fn logout(
     State(state): State<SharedState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    ClientIp(ip): ClientIp,
     Body(req): Body<RefreshRequest>,
 ) -> ApiResult<Json<Empty>> {
     state.limits.logout_ip.check(
-        &ip_key(addr),
+        &ip_key(ip),
         "Too many logout attempts. Please try again shortly.",
     )?;
     tokens::logout(&state, &req.refresh_token).await?;

@@ -127,6 +127,12 @@ async fn main() -> Result<()> {
     )
     .await;
     run(
+        "login rate limits follow X-Forwarded-For only from trusted proxies",
+        f,
+        scenarios::trusted_proxy_rate_limits(&env),
+    )
+    .await;
+    run(
         "2FA enrolment, code and recovery code login",
         f,
         scenarios::two_factor(&env),

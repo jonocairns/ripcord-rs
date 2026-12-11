@@ -128,7 +128,7 @@ pub async fn reconnect(env: &Env) -> Result<()> {
     let port = std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
         .port();
-    let mut server = start_server(&env.server_bin, &data_dir, port, &log).await?;
+    let mut server = start_server(&env.server_bin, &data_dir, port, &log, &[]).await?;
     let auth = Auth::new(&format!("http://127.0.0.1:{port}"));
 
     let ray = Client::connect(
@@ -154,7 +154,7 @@ pub async fn reconnect(env: &Env) -> Result<()> {
         *status == Status::Reconnecting
     })
     .await?;
-    server = start_server(&env.server_bin, &data_dir, port, &log).await?;
+    server = start_server(&env.server_bin, &data_dir, port, &log, &[]).await?;
     wait_until(&ray, "ray reconnects to a fresh ready", |state, status| {
         *status == Status::Connected
             && state
@@ -178,7 +178,7 @@ pub async fn reconnect(env: &Env) -> Result<()> {
         *status == Status::Reconnecting
     })
     .await?;
-    let _server = start_server(&env.server_bin, &data_dir, port, &log).await?;
+    let _server = start_server(&env.server_bin, &data_dir, port, &log, &[]).await?;
     wait_until(&ray, "ray reconnects after the restart", |_, status| {
         *status == Status::Connected
     })
