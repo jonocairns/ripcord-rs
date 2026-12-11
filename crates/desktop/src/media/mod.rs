@@ -977,8 +977,8 @@ impl Worker {
         }
     }
 
-    /// Every 2 s: logs receiver fps for the watched video, source against
-    /// encoded frames for our own, and memory.
+    /// Every 2 s, at debug level: logs receiver fps for the watched video,
+    /// source against encoded frames for our own, and memory.
     async fn stats(&mut self) {
         if let Some(track) = &self.watched {
             let sid = track.sid();
@@ -992,7 +992,7 @@ impl Worker {
                 let decoded = s.inbound.frames_decoded as u64;
                 let before = self.last_frames.insert(sid.clone(), (decoded, 0, 0));
                 let fps = before.map_or(0.0, |(f, _, _)| decoded.saturating_sub(f) as f64 / 2.0);
-                tracing::info!(
+                tracing::debug!(
                     target: "ripcord_desktop::stats",
                     sid = sid.as_str(),
                     fps,
@@ -1025,7 +1025,7 @@ impl Worker {
                 let before = self.last_frames.insert(sid.clone(), now).unwrap_or(now);
                 // The encoder's frame dropper shows as encoded < source with
                 // limit=None.
-                tracing::info!(
+                tracing::debug!(
                     target: "ripcord_desktop::stats",
                     sid = sid.as_str(),
                     preset = video.preset.name,
@@ -1041,7 +1041,7 @@ impl Worker {
             }
         }
         let (rss, footprint) = memory_mb();
-        tracing::info!(
+        tracing::debug!(
             target: "ripcord_desktop::stats",
             rss_mb = rss,
             footprint_mb = footprint,
