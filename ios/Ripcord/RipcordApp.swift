@@ -1,11 +1,26 @@
 import SwiftUI
 
-/// A placeholder until i2 builds the app on the Rust core in `Generated`.
 @main
 struct RipcordApp: App {
+    @State private var session = SessionModel()
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some Scene {
         WindowGroup {
-            Text("Ripcord")
+            ContentView(session: session)
+                .tint(RipcordTheme.accent)
+                .task {
+                    // The unit tests run inside the app; they bring their own
+                    // sessions.
+                    guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
+                    else { return }
+                    await session.resume()
+                }
+                // A session that could not connect tries again when the user
+                // comes back to the app.
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active { Task { await session.retry() } }
+                }
         }
     }
 }

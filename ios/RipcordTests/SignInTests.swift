@@ -65,6 +65,35 @@ final class SignInTests: XCTestCase {
         try await changes.wait(timeout: .seconds(10)) { presence() == .offline }
     }
 
+    func testChangePasswordRenewsTokensAndTheListenerHears() async throws {
+        let url = try XCTUnwrap(ProcessInfo.processInfo.environment["RIPCORD_SERVER_URL"])
+        let auth = Auth(baseUrl: url)
+        let identity = "ios-c-\(UUID().uuidString.prefix(8).lowercased())"
+        let tokens = try await signIn(auth, identity)
+        let changes = Changes()
+        guard case .connected(let client) = await auth.connect(tokens: tokens, listener: changes)
+        else { return XCTFail("connect failed") }
+        defer { client.close() }
+        try await changes.wait(timeout: .seconds(5)) { true }
+
+        do {
+            try await client.changePassword(current: "wrong", new: "a-new-password")
+            XCTFail("a wrong current password changed it")
+        } catch RipcordError.Api(let code, _, let field, _) {
+            XCTAssertEqual(code, .badRequest)
+            XCTAssertEqual(field, "password")
+        }
+
+        try await client.changePassword(current: "\(identity)-password", new: "a-new-password")
+        try await changes.wait(timeout: .seconds(5)) {
+            client.tokens().refreshToken != tokens.refreshToken
+        }
+        XCTAssertEqual(client.status(), .connected)
+        guard case .ok = try await auth.login(
+            request: LoginRequest(identity: identity, password: "a-new-password"))
+        else { return XCTFail("the new password did not sign in") }
+    }
+
     private func signIn(_ auth: Auth, _ identity: String) async throws -> Tokens {
         let response = try await auth.login(
             request: LoginRequest(identity: identity, password: "\(identity)-password"))
