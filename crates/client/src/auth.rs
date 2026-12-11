@@ -1,6 +1,6 @@
 use reqwest::StatusCode;
 use ripcord_protocol::{
-    Empty, ErrorBody, ErrorCode, Ready, ServerInfo, Tokens,
+    Empty, ErrorBody, ErrorCode, FileRef, Ready, ServerInfo, TempFile, Tokens,
     http::{LoginRequest, LoginResponse, RefreshRequest, Verify2faRequest},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -48,6 +48,38 @@ impl Auth {
     pub async fn logout(&self, refresh_token: &str) -> Result<(), Error> {
         let _: Empty = self.post("/logout", &refresh_body(refresh_token)).await?;
         Ok(())
+    }
+
+    /// Uploads a file as a temporary file, to attach with `messages.send` or
+    /// use as an emoji, avatar, banner, or logo within 5 minutes.
+    pub async fn upload(
+        &self,
+        access_token: &str,
+        file_name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<TempFile, Error> {
+        let name: String = file_name
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-_.~ ".contains(&b) {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        let request = self
+            .http
+            .post(self.url("/upload"))
+            .header("x-token", access_token)
+            .header("x-file-name", name)
+            .body(bytes);
+        decode(request.send().await?).await
+    }
+
+    /// The full URL of a stored file, with its access token if it has one.
+    pub fn file_url(&self, file: &FileRef) -> String {
+        self.url(&file.path())
     }
 
     /// Opens the WebSocket and waits for the `ready` snapshot. Fails with

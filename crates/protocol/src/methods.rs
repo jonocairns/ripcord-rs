@@ -453,3 +453,8 @@ pub struct ResetPasswordParams {
     /// 8 to 128 characters.
     pub new_password: String,
 }
+
+// Messages, files, emoji, and read state, kept in their own file so the
+// admin methods above can grow without conflicts.
+mod messaging;
+pub use messaging::*;

@@ -8,17 +8,19 @@ use ripcord_protocol::{
 };
 use sqlx::SqlitePool;
 
+use crate::files;
 use crate::state::AppState;
 
 pub async fn server_info(pool: &SqlitePool) -> sqlx::Result<ServerInfo> {
-    let (id, name, description, password, allow_new_users): (
+    let (id, name, description, password, allow_new_users, logo_id): (
         String,
         String,
         Option<String>,
         Option<String>,
         bool,
+        Option<i64>,
     ) = sqlx::query_as(
-        "SELECT server_id, name, description, password, allow_new_users FROM settings LIMIT 1",
+        "SELECT server_id, name, description, password, allow_new_users, logo_id FROM settings LIMIT 1",
     )
     .fetch_one(pool)
     .await?;
@@ -29,6 +31,7 @@ pub async fn server_info(pool: &SqlitePool) -> sqlx::Result<ServerInfo> {
         version: env!("CARGO_PKG_VERSION").to_string(),
         has_password: password.is_some_and(|p| !p.is_empty()),
         allow_new_users,
+        logo: files::file_ref(pool, logo_id).await?,
     })
 }
 
@@ -40,12 +43,14 @@ type MemberRow = (
     bool,
     String,
     i64,
+    Option<i64>,
+    Option<i64>,
 );
 
 macro_rules! member_query {
     ($tail:literal) => {
         concat!(
-            "SELECT id, name, bio, banner_color, banned, presence_status, created_at FROM users ",
+            "SELECT id, name, bio, banner_color, banned, presence_status, created_at, avatar_id, banner_id FROM users ",
             $tail
         )
     };
@@ -53,8 +58,15 @@ macro_rules! member_query {
 
 /// `idle` is the hub's view of the user's connections: `None` when they have
 /// none, otherwise whether every one of them is idle.
-fn to_member(row: MemberRow, role_ids: Vec<i64>, idle: Option<bool>) -> Member {
-    let (id, name, bio, banner_color, banned, presence, created_at) = row;
+/// `images` holds the avatar and banner files by id.
+fn to_member(
+    row: MemberRow,
+    role_ids: Vec<i64>,
+    idle: Option<bool>,
+    images: &HashMap<i64, ripcord_protocol::FileRef>,
+) -> Member {
+    let (id, name, bio, banner_color, banned, presence, created_at, avatar_id, banner_id) = row;
+    let image = |id: Option<i64>| id.and_then(|id| images.get(&id).cloned());
     Member {
         id,
         name,
@@ -69,7 +81,17 @@ fn to_member(row: MemberRow, role_ids: Vec<i64>, idle: Option<bool>) -> Member {
             (Some(false), _) => PresenceStatus::Online,
         },
         created_at,
+        avatar: image(avatar_id),
+        banner: image(banner_id),
     }
+}
+
+async fn member_images(
+    pool: &SqlitePool,
+    rows: &[MemberRow],
+) -> sqlx::Result<HashMap<i64, ripcord_protocol::FileRef>> {
+    let ids: Vec<i64> = rows.iter().flat_map(|r| [r.7, r.8]).flatten().collect();
+    files::file_refs(pool, &ids).await
 }
 
 pub async fn member(state: &AppState, user_id: i64) -> sqlx::Result<Option<Member>> {
@@ -81,7 +103,13 @@ pub async fn member(state: &AppState, user_id: i64) -> sqlx::Result<Option<Membe
         return Ok(None);
     };
     let role_ids = role_ids(&state.db.read, user_id).await?;
-    Ok(Some(to_member(row, role_ids, state.hub.presence(user_id))))
+    let images = member_images(&state.db.read, std::slice::from_ref(&row)).await?;
+    Ok(Some(to_member(
+        row,
+        role_ids,
+        state.hub.presence(user_id),
+        &images,
+    )))
 }
 
 pub async fn members(state: &AppState) -> sqlx::Result<Vec<Member>> {
@@ -97,6 +125,7 @@ pub async fn members(state: &AppState) -> sqlx::Result<Vec<Member>> {
         roles.entry(user_id).or_default().push(role_id);
     }
     let presences = state.hub.presences();
+    let images = member_images(&state.db.read, &rows).await?;
     Ok(rows
         .into_iter()
         .map(|row| {
@@ -105,6 +134,7 @@ pub async fn members(state: &AppState) -> sqlx::Result<Vec<Member>> {
                 row,
                 roles.remove(&id).unwrap_or_default(),
                 presences.get(&id).copied(),
+                &images,
             )
         })
         .collect())
