@@ -12,19 +12,32 @@ final class ChatModel {
     let channelId: Int64
     private(set) var list = MessageList()
     private(set) var loadingOlder = false
+    /// Whether the last older page failed to load.
+    private(set) var olderFailed = false
     /// Why the newest page could not load, while nothing is shown.
     private(set) var loadError: String?
     /// Why the last send, edit, or delete failed.
     var errorMessage: String?
+    /// The client's connection generation the last reload asked at. The
+    /// server does not replay missed events, so a newer generation needs a
+    /// reload.
+    @ObservationIgnored private(set) var generation: UInt64
 
     @ObservationIgnored private let client: Client
     /// Counts reloads, so the answer to a superseded one is dropped.
     @ObservationIgnored private var reloads = 0
+    @ObservationIgnored private var markReadTask: Task<Void, Never>?
+    /// Rendered message text by id, for the `updatedAt` and the names it was
+    /// rendered with.
+    @ObservationIgnored private var rendered: [Int64: (updatedAt: Int64?, text: AttributedString)] = [:]
+    @ObservationIgnored private var renderedNames: [Int64: String] = [:]
+    @ObservationIgnored private var renderedEmojis: [Int64: String] = [:]
     @ObservationIgnored private let log = Logger(subsystem: "nz.ripcord", category: "chat")
 
     init(channelId: Int64, client: Client) {
         self.channelId = channelId
         self.client = client
+        generation = client.generation()
     }
 
     /// Loads the newest page and marks the channel read: when the chat
@@ -32,6 +45,8 @@ final class ChatModel {
     func reload() async {
         reloads += 1
         let reload = reloads
+        generation = client.generation()
+        list.reloadStarted()
         do {
             let page = try await client.listMessages(
                 channelId: channelId, before: nil, limit: Self.pageSize)
@@ -40,6 +55,7 @@ final class ChatModel {
             loadError = nil
         } catch {
             guard reload == reloads else { return }
+            list.reloadFailed()
             if list.loaded {
                 log.error("reloading messages failed: \(String(describing: error))")
             } else {
@@ -47,6 +63,8 @@ final class ChatModel {
             }
             return
         }
+        // The user may have left before the history arrived.
+        guard !Task.isCancelled else { return }
         await markRead()
     }
 
@@ -54,6 +72,7 @@ final class ChatModel {
     func loadOlder() async {
         guard let cursor = list.olderCursor, !loadingOlder else { return }
         loadingOlder = true
+        olderFailed = false
         defer { loadingOlder = false }
         do {
             let page = try await client.listMessages(
@@ -63,11 +82,12 @@ final class ChatModel {
             list.prependOlder(page)
         } catch {
             log.error("loading older messages failed: \(String(describing: error))")
+            olderFailed = true
         }
     }
 
     /// Applies a live event if it is for this channel. Another member's new
-    /// message is read at once, since the channel is on screen.
+    /// message is read soon after, since the channel is on screen.
     func apply(_ event: MessageEvent, myId: Int64?) {
         switch event {
         case .created(let message), .updated(let message):
@@ -79,8 +99,34 @@ final class ChatModel {
         }
         list.apply(event)
         if case .created(let message) = event, message.userId != myId {
-            Task { await markRead() }
+            // One request for a burst of messages.
+            markReadTask?.cancel()
+            markReadTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { return }
+                await self?.markRead()
+            }
         }
+    }
+
+    /// Forgets rendered text when the names it used change. Call once per
+    /// render, before `text(of:)`.
+    func prepareRendering(names: [Int64: String], emojis: [Int64: String]) {
+        guard names != renderedNames || emojis != renderedEmojis else { return }
+        rendered = [:]
+        renderedNames = names
+        renderedEmojis = emojis
+    }
+
+    /// A message's content as display text, rendered once per edit.
+    func text(of message: Message) -> AttributedString {
+        if let cached = rendered[message.id], cached.updatedAt == message.updatedAt {
+            return cached.text
+        }
+        let text = MessageText.attributed(
+            message.content, names: renderedNames, emojis: renderedEmojis)
+        rendered[message.id] = (message.updatedAt, text)
+        return text
     }
 
     /// Sends Markdown `content`; false if it failed.

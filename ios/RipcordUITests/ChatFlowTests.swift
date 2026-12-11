@@ -56,6 +56,59 @@ final class ChatFlowTests: RipcordUITestCase {
         XCTAssertTrue(edited.waitForNonExistence(timeout: 10), app.debugDescription)
     }
 
+    /// The fixture's #history holds 120 messages, three pages. Scrolling up
+    /// loads each older page until the channel's start, with every message
+    /// once and in order.
+    @MainActor
+    func testScrollingUpLoadsOlderPagesWithoutGapsOrDuplicates() async throws {
+        try launchFresh()
+        signIn()
+        openChannel("history")
+        XCTAssertTrue(message(containing: "History message 120").exists)
+
+        let start = app.descendants(matching: .any)["chatStart"]
+        let history = app.scrollViews.firstMatch
+        for _ in 0..<30 where !start.exists {
+            history.swipeDown(velocity: .fast)
+        }
+        XCTAssertTrue(start.waitForExistence(timeout: 5), app.debugDescription)
+
+        // One snapshot of the whole tree, rather than a query per row.
+        var numbers: [Int] = []
+        func collect(_ element: XCUIElementSnapshot) {
+            if element.identifier.hasPrefix("message-"),
+                let match = element.label.firstMatch(of: /History message (\d+)/)
+            {
+                numbers.append(Int(match.1)!)
+            }
+            element.children.forEach(collect)
+        }
+        collect(try app.snapshot())
+        XCTAssertEqual(numbers, Array(1...120))
+
+        // Reading old history stops following the latest message.
+        let jump = app.buttons["jumpToLatest"]
+        XCTAssertTrue(jump.waitForExistence(timeout: 5), app.debugDescription)
+        jump.tap()
+        XCTAssertTrue(jump.waitForNonExistence(timeout: 5))
+        await waitUntil(
+            message(containing: "History message 120"), NSPredicate(format: "isHittable == true"),
+            timeout: 5)
+    }
+
+    /// Members may read #announcements but not post there.
+    @MainActor
+    func testChannelWithoutSendPermissionIsReadOnly() throws {
+        try launchFresh()
+        signIn()
+        app.buttons["channel-announcements"].tap()
+        XCTAssertTrue(
+            message(containing: "Announcements land here").waitForExistence(timeout: 10),
+            app.debugDescription)
+        XCTAssertTrue(app.descendants(matching: .any)["readOnly"].exists, app.debugDescription)
+        XCTAssertFalse(composer.exists)
+    }
+
     /// The fixture's proxy cuts the app off while the peer, connected
     /// directly, posts. The server does not replay events, so the message
     /// shows only if the open chat reloads after reconnecting.

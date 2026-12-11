@@ -105,6 +105,7 @@ struct ChatView: View {
         -> some View
     {
         let messages = chat?.list.messages ?? []
+        chat?.prepareRendering(names: directory.names, emojis: directory.emojiNames)
         let scroll = ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 top(channel, proxy: proxy)
@@ -175,7 +176,11 @@ struct ChatView: View {
     /// first message is loaded.
     @ViewBuilder private func top(_ channel: Channel, proxy: ScrollViewProxy) -> some View {
         if let chat, chat.list.loaded {
-            if chat.list.hasOlder {
+            if chat.list.hasOlder && chat.olderFailed && !chat.loadingOlder {
+                Button("Try again") { loadOlder(chat, proxy: proxy) }
+                    .frame(maxWidth: .infinity).padding(.vertical, 12)
+                    .accessibilityLabel("Load older messages again")
+            } else if chat.list.hasOlder {
                 let older = ProgressView().frame(maxWidth: .infinity).padding(.vertical, 12)
                     .accessibilityIdentifier("loadingOlder")
                 if #available(iOS 18, *) {
@@ -230,8 +235,7 @@ struct ChatView: View {
             !newDay
             && previous.map { $0.userId == message.userId && message.createdAt - $0.createdAt < 300_000 }
                 ?? false
-        let text = MessageText.attributed(
-            message.content, names: directory.names, emojis: directory.emojiNames)
+        let text = chat?.text(of: message) ?? AttributedString(message.content)
         if newDay {
             HStack {
                 Rectangle().fill(RipcordTheme.border).frame(height: 1)

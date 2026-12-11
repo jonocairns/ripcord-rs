@@ -87,6 +87,39 @@ final class MessageListTests: XCTestCase {
         XCTAssertFalse(list.hasOlder)
     }
 
+    /// A live message newer than the gap must not make the page look joined
+    /// to the old history.
+    func testReloadAfterAGapIgnoresLiveMessagesInThePagesRange() {
+        var list = MessageList()
+        list.mergeNewest(page(Array(11...60), next: "c1"))
+        // 100 messages arrive while offline, then 161 live before the
+        // reload's page returns.
+        list.reloadStarted()
+        list.apply(.created(message: message(161)))
+        list.mergeNewest(page(Array(112...161), next: "c112"))
+
+        XCTAssertEqual(list.messages.map(\.id), Array(112...161))
+        XCTAssertEqual(list.olderCursor, "c112")
+    }
+
+    func testEventsDuringAReloadApplyOverItsPage() {
+        var list = MessageList()
+        list.mergeNewest(page([4, 5, 6], next: "c1"))
+        list.reloadStarted()
+        // The server answered the reload before these happened.
+        list.apply(.deleted(id: 5, channelId: 1))
+        list.apply(.updated(message: message(6, "edited", edited: true)))
+        list.apply(.created(message: message(7)))
+        list.mergeNewest(page([4, 5, 6], next: "c1"))
+
+        XCTAssertEqual(list.messages.map(\.id), [4, 6, 7])
+        XCTAssertEqual(list.messages[1].content, "edited")
+
+        // A later reload does not replay them again.
+        list.mergeNewest(page([4, 5, 6, 7], next: "c1"))
+        XCTAssertEqual(list.messages.map(\.id), [4, 5, 6, 7])
+    }
+
     func testEmptyChannelIsLoadedWithNothingOlder() {
         var list = MessageList()
         XCTAssertFalse(list.loaded)

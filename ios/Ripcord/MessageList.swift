@@ -12,35 +12,52 @@ struct MessageList: Equatable {
     private(set) var olderCursor: String?
     /// Whether the newest page has arrived once.
     private(set) var loaded = false
+    /// The events applied since a reload asked for the newest page, which
+    /// the page may predate; nil when no reload is in flight.
+    private var sinceReload: [MessageEvent]?
 
     var hasOlder: Bool { olderCursor != nil }
+
+    /// Call before asking for the newest page to reload, so the events
+    /// that arrive meanwhile apply again over the page.
+    mutating func reloadStarted() {
+        sinceReload = []
+    }
+
+    mutating func reloadFailed() {
+        sinceReload = nil
+    }
 
     /// Merges the channel's newest page, when the channel opens and again
     /// after missing events. The page replaces what the list held in its
     /// range, so messages deleted or edited meanwhile catch up. Older loaded
-    /// history stays when it still joins the page, and messages newer than
-    /// the page, from live events since it was answered, stay too. Edits and
-    /// deletions older than the page catch up when the channel reopens.
+    /// history stays when it holds the page's oldest message, so nothing is
+    /// missing between them. Messages newer than the page stay, and the
+    /// events since `reloadStarted` apply again, since the page may predate
+    /// them. Edits and deletions older than the page catch up when the
+    /// channel reopens.
     mutating func mergeNewest(_ page: MessagePage) {
+        let replay = sinceReload ?? []
+        sinceReload = nil
         let fresh = Array(page.messages.reversed())
-        guard let oldest = fresh.first?.id, let newest = fresh.last?.id else {
+        if let oldest = fresh.first?.id, let newest = fresh.last?.id {
+            var older: [Message] = []
+            if page.nextCursor == nil {
+                olderCursor = nil
+            } else if loaded, messages.contains(where: { $0.id == oldest }) {
+                older = messages.filter { $0.id < oldest }
+            } else {
+                // First load, or more arrived while away than one page
+                // holds, which leaves a gap: start over from this page.
+                olderCursor = page.nextCursor
+            }
+            messages = older + fresh + messages.filter { $0.id > newest }
+        } else {
             messages = []
             olderCursor = nil
-            loaded = true
-            return
         }
-        var older: [Message] = []
-        if page.nextCursor == nil {
-            olderCursor = nil
-        } else if loaded, messages.contains(where: { (oldest...newest).contains($0.id) }) {
-            older = messages.filter { $0.id < oldest }
-        } else {
-            // First load, or more arrived while away than one page holds,
-            // which leaves a gap: start over from this page.
-            olderCursor = page.nextCursor
-        }
-        messages = older + fresh + messages.filter { $0.id > newest }
         loaded = true
+        for event in replay { apply(event) }
     }
 
     /// Adds the next older page, from `olderCursor`.
@@ -52,6 +69,7 @@ struct MessageList: Equatable {
 
     /// Applies a live event, or a request's result, for this channel.
     mutating func apply(_ event: MessageEvent) {
+        sinceReload?.append(event)
         switch event {
         case .created(let message):
             if let index = messages.firstIndex(where: { $0.id == message.id }) {

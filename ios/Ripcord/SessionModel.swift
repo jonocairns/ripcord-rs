@@ -265,12 +265,13 @@ final class SessionModel {
             end(reason: Self.message(for: RipcordError.Closed(code: code, reason: reason)))
             return
         }
-        // The server does not replay the events missed while away.
-        let reconnected = self.status == .reconnecting && status == .connected
         self.status = status
         state = client.state()
         save(SavedSession(serverURL: clientURL, tokens: client.tokens()))
-        if reconnected, let chat { Task { await chat.reload() } }
+        // The server does not replay the events missed while reconnecting.
+        if let chat, chat.generation != client.generation() {
+            Task { await chat.reload() }
+        }
     }
 
     /// Hands a message event to the open chat. After missed events, it
