@@ -15,7 +15,7 @@ use livekit::prelude::TrackSource;
 use ripcord_client::{
     Auth, Client, Status,
     protocol::{
-        ChannelKind, Event, PresenceStatus,
+        ChannelKind, Event, PresenceStatus, Tokens,
         http::{LoginRequest, LoginResponse},
         methods::{
             ClaimOwnership, ClaimOwnershipParams, PasswordParams, SendMessage, SendMessageParams,
@@ -730,11 +730,20 @@ fn attach_edit_react_delete_page_back_and_read() {
     image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))
         .save(&png)
         .unwrap();
+    // With an access token the server refuses, as after an hour idle, the
+    // upload refreshes the tokens and retries on the same HTTP client.
+    let client = h.cx.update(|_, cx| chat.read(cx).client.clone());
+    let before = client.tokens();
+    client.set_tokens(Tokens {
+        token: "expired-for-testing".into(),
+        ..before.clone()
+    });
     h.cx.update(|window, cx| chat.update(cx, |c, cx| c.attach(png, window, cx)));
     let c = chat.clone();
     h.wait_until("the upload", |cx| {
         cx.update(|_, cx| c.read(cx).pending.len() == 1)
     });
+    assert_ne!(client.tokens().refresh_token, before.refresh_token);
     h.cx.update(|window, cx| chat.update(cx, |c, cx| c.send("look".into(), window, cx)));
     let l = list.clone();
     h.wait_until("the attachment message", |cx| {
