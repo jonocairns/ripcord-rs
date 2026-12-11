@@ -88,4 +88,4 @@ Chase these only as far as the budget, not further.
 
 - Server alone, idle with a small community: under 40 MB RSS.
 - Server plus LiveKit, with 8 participants and two 1080p shares: under 150 MB combined.
-- Desktop idle in a text channel: under 150 MB. While scrolling or otherwise drawing frames: under 250 MB, because the GPU driver holds about 100 MB while a window presents frames. In a five-person call watching one 1080p share: under 250 MB.
+- Desktop idle in a text channel: under 150 MB. While scrolling or otherwise drawing frames: under 250 MB, because the GPU driver holds about 100 MB while a window presents frames. In a five-person call watching one 1080p share: under 250 MB, including the macOS video decoder service. These desktop budgets apply at a window of about 1280x820 points. GPU drawables grow with the window's pixels in any GPU-drawn app, so record maximized figures (350 MB footprint, 383 MB with the decoder, maximized on a 6K display) but do not gate on them.

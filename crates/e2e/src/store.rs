@@ -148,6 +148,7 @@ pub async fn reconnect(env: &Env) -> Result<()> {
 
     // A dropped socket: the killed server sends no close frame and no
     // presence event, so only a fresh ready can show bo offline.
+    let generation = ray.generation();
     server.kill().await?;
     wait_until(&ray, "ray notices the drop", |_, status| {
         *status == Status::Reconnecting
@@ -162,6 +163,10 @@ pub async fn reconnect(env: &Env) -> Result<()> {
                 .is_some_and(|m| m.status == PresenceStatus::Offline)
     })
     .await?;
+    ensure(
+        ray.generation() == generation + 1,
+        "a reconnect bumps the generation once",
+    )?;
     ray.request::<TotpStatus>(Empty {}).await?;
 
     // A restart: the server closes with SERVER_SHUTDOWN, which reconnects,
@@ -178,6 +183,10 @@ pub async fn reconnect(env: &Env) -> Result<()> {
         *status == Status::Connected
     })
     .await?;
+    ensure(
+        ray.generation() == generation + 2,
+        "the restart bumps the generation again",
+    )?;
     ensure(
         ray.tokens().refresh_token != before.refresh_token,
         "reconnecting refreshed ray's tokens",

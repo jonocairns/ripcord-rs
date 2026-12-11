@@ -1,5 +1,8 @@
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -59,6 +62,8 @@ struct Shared {
     /// [`Client::refresh_tokens`] and the reconnect loop never spend the
     /// same one.
     refreshing: tokio::sync::Mutex<()>,
+    /// Counts the `ready` snapshots the state was built from.
+    generation: AtomicU64,
 }
 
 impl Client {
@@ -79,6 +84,7 @@ impl Client {
             changed: watch::Sender::new(()),
             events: broadcast::Sender::new(256),
             refreshing: tokio::sync::Mutex::new(()),
+            generation: AtomicU64::new(1),
         });
         let task = tokio::spawn(run(shared.clone(), events));
         Ok(Client { shared, task })
@@ -100,6 +106,14 @@ impl Client {
         self.shared.tokens.lock().expect("tokens lock").clone()
     }
 
+    /// Starts at 1 and goes up by one each time a reconnect replaces the
+    /// state with a fresh `ready`. Change wakes coalesce, so an app can miss
+    /// [`Status::Reconnecting`]; compare this instead to know when to refetch
+    /// what it keeps outside the state, such as the open channel's history.
+    pub fn generation(&self) -> u64 {
+        self.shared.generation.load(Ordering::Acquire)
+    }
+
     /// Wakes on every change to the state, the status, or the tokens.
     /// Changes that land between two reads coalesce into one wake.
     pub fn subscribe(&self) -> watch::Receiver<()> {
@@ -111,9 +125,8 @@ impl Client {
     /// for what `State` does not keep, such as `message.*` events.
     ///
     /// The server does not replay missed events, so refetch what you hold
-    /// outside the state, such as the open channel's history, when the
-    /// status goes from [`Status::Reconnecting`] back to
-    /// [`Status::Connected`], and when the receiver lags
+    /// outside the state, such as the open channel's history, when
+    /// [`Client::generation`] changes and when the receiver lags
     /// (`RecvError::Lagged`).
     pub fn events(&self) -> broadcast::Receiver<Event> {
         self.shared.events.subscribe()
@@ -288,6 +301,7 @@ async fn run(shared: Arc<Shared>, mut events: Events) {
             }
         };
         *shared.state.lock().expect("state lock") = Arc::new(State::new(ready));
+        shared.generation.fetch_add(1, Ordering::AcqRel);
         *shared.connection.lock().expect("connection lock") = Some(connection);
         shared.set_status(Status::Connected);
         connected_at = Instant::now();
