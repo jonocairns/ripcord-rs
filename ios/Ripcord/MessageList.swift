@@ -85,7 +85,7 @@ struct MessageList: Equatable {
             }
         case .deleted(let id, _):
             messages.removeAll { $0.id == id }
-        case .lagged:
+        case .typing, .fileAccessChanged, .lagged:
             break
         }
     }

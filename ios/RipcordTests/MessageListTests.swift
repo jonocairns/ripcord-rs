@@ -110,10 +110,15 @@ final class MessageListTests: XCTestCase {
         list.apply(.deleted(id: 5, channelId: 1))
         list.apply(.updated(message: message(6, "edited", edited: true)))
         list.apply(.created(message: message(7)))
+        // Reactions and attachments change without an edit.
+        var reacted = message(4)
+        reacted.reactions = [Reaction(userId: 3, emoji: "👍", createdAt: 1)]
+        list.apply(.updated(message: reacted))
         list.mergeNewest(page([4, 5, 6], next: "c1"))
 
         XCTAssertEqual(list.messages.map(\.id), [4, 6, 7])
         XCTAssertEqual(list.messages[1].content, "edited")
+        XCTAssertEqual(list.messages[0].reactions.map(\.emoji), ["👍"])
 
         // A later reload does not replay them again.
         list.mergeNewest(page([4, 5, 6, 7], next: "c1"))

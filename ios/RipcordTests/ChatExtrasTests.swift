@@ -1,0 +1,88 @@
+import XCTest
+
+@testable import Ripcord
+
+final class ChatExtrasTests: XCTestCase {
+    private func reaction(_ userId: Int64, _ emoji: String) -> Reaction {
+        Reaction(userId: userId, emoji: emoji, createdAt: 0)
+    }
+
+    func testReactionChipsGroupInFirstUseOrderAndMarkMine() {
+        let reactions = [
+            reaction(2, "👍"), reaction(3, "🎉"), reaction(9, "👍"), reaction(4, "<:party:3>"),
+            reaction(3, "👍"),
+        ]
+        XCTAssertEqual(
+            ReactionChip.chips(reactions, me: 9),
+            [
+                ReactionChip(emoji: "👍", count: 3, reacted: true),
+                ReactionChip(emoji: "🎉", count: 1, reacted: false),
+                ReactionChip(emoji: "<:party:3>", count: 1, reacted: false),
+            ])
+        // Signed out of the state, nothing is the user's.
+        XCTAssertFalse(ReactionChip.chips(reactions, me: nil).contains(where: \.reacted))
+    }
+
+    func testCustomEmojiChipsReadTheirNameAndDeletedOnesStayText() {
+        let custom = ReactionChip(emoji: "<:party_2:31>", count: 1, reacted: false)
+        XCTAssertEqual(custom.custom?.name, "party_2")
+        XCTAssertEqual(custom.custom?.id, 31)
+        XCTAssertEqual(custom.text, ":party_2:")
+        // The server sends `:name:` once the emoji is deleted.
+        let deleted = ReactionChip(emoji: ":party:", count: 1, reacted: false)
+        XCTAssertNil(deleted.custom)
+        XCTAssertEqual(deleted.text, ":party:")
+        XCTAssertNil(ReactionChip(emoji: "👍", count: 1, reacted: false).custom)
+    }
+
+    func testTypingShowsEachMemberForEightSecondsAfterTheirLatestSignal() {
+        let names: [Int64: String] = [1: "Sam", 2: "Ava", 3: "Ben"]
+        let start = Date(timeIntervalSince1970: 1_000)
+        var typing = TypingIndicator()
+        typing.signalled(1, at: start)
+        typing.signalled(2, at: start.addingTimeInterval(5))
+        XCTAssertEqual(
+            typing.line(names: names, now: start.addingTimeInterval(7)), "Ava and Sam are typing…")
+        // Sam's signal is exactly eight seconds old.
+        XCTAssertEqual(
+            typing.line(names: names, now: start.addingTimeInterval(8)), "Ava is typing…")
+
+        // A new signal keeps Sam shown.
+        typing.signalled(1, at: start.addingTimeInterval(9))
+        typing.expire(now: start.addingTimeInterval(14))
+        XCTAssertEqual(Set(typing.signals.keys), [1])
+        XCTAssertEqual(
+            typing.line(names: names, now: start.addingTimeInterval(14)), "Sam is typing…")
+        XCTAssertNil(typing.line(names: names, now: start.addingTimeInterval(17)))
+    }
+
+    func testTypingEndsWithTheMessageAndLeavesOutUnknownMembers() {
+        let names: [Int64: String] = [1: "Sam", 2: "Ava", 3: "Ben"]
+        let now = Date(timeIntervalSince1970: 1_000)
+        var typing = TypingIndicator()
+        for id: Int64 in [1, 2, 3] { typing.signalled(id, at: now) }
+        XCTAssertEqual(typing.line(names: names, now: now), "Several people are typing…")
+        typing.stopped(3)
+        typing.signalled(42, at: now)
+        XCTAssertEqual(typing.line(names: names, now: now), "Ava and Sam are typing…")
+    }
+
+    private func member(_ id: Int64, _ name: String, _ status: PresenceStatus, banned: Bool = false)
+        -> Member
+    {
+        Member(
+            id: id, name: name, bio: nil, bannerColor: nil, roleIds: [], banned: banned,
+            status: status, createdAt: 0, avatar: nil, banner: nil)
+    }
+
+    func testMembersGroupByPresenceSortedByNameWithoutBanned() {
+        let groups = MemberGroups([
+            member(1, "sam", .online), member(2, "Ava", .online), member(3, "Ben", .away),
+            member(4, "cleo", .idle), member(5, "Dan", .offline), member(6, "eve", .unknown),
+            member(7, "Ann", .online, banned: true),
+        ])
+        XCTAssertEqual(groups.online.map(\.name), ["Ava", "sam"])
+        XCTAssertEqual(groups.away.map(\.name), ["Ben", "cleo"])
+        XCTAssertEqual(groups.offline.map(\.name), ["Dan", "eve"])
+    }
+}

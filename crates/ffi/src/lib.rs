@@ -8,7 +8,8 @@
 //! hears. Each request is its own typed method; there is no generic request.
 //! Voice seats are part of the state (`ClientState::voice`); the media goes
 //! through the LiveKit Swift SDK with the token [`Client::voice_join`]
-//! returns.
+//! returns. Attachments go up over HTTP with [`Client::upload`], and the
+//! temporary files it returns ride along with [`Client::send_message`].
 //! Protocol types cross as records and enums with the same fields, and every
 //! failure is a [`RipcordError`].
 //!
@@ -21,12 +22,13 @@ use ripcord_client::State;
 use ripcord_client::protocol::{
     Category, Channel, ChannelAccess, ChannelKind, ChannelPermission, Emoji, Empty, ErrorCode,
     Event, FileRef, Me, Member, Message, MessagePage, Method, Permission, PresenceStatus, Reaction,
-    ReadState, Role, ServerInfo, Tokens, VoiceMember, VoiceSource, VoiceState,
+    ReadState, Role, ServerInfo, TempFile, Tokens, VoiceMember, VoiceSource, VoiceState,
     http::{LoginRequest, LoginResponse, Verify2faRequest},
     methods::{
-        ChangePassword, ChangePasswordParams, DeleteMessage, EditMessage, EditMessageParams,
-        ListMessages, ListMessagesParams, MarkChannelRead, MarkReadParams, MessageIdParams,
-        SendMessage, SendMessageParams,
+        ChangePassword, ChangePasswordParams, DeleteMessage, DeleteTempFile, EditMessage,
+        EditMessageParams, ListMessages, ListMessagesParams, MarkChannelRead, MarkReadParams,
+        MessageIdParams, SendMessage, SendMessageParams, SignalTyping, TempFileIdParams,
+        ToggleReaction, ToggleReactionParams, TypingParams,
     },
     voice::{
         VoiceJoin, VoiceJoinOutput, VoiceJoinParams, VoiceLeave, VoiceRestoreOrJoin,
@@ -157,6 +159,15 @@ impl Auth {
                                 id: deleted.id,
                                 channel_id: deleted.channel_id,
                             },
+                            Ok(Event::MessageTyping(typing)) => MessageEvent::Typing {
+                                channel_id: typing.channel_id,
+                                user_id: typing.user_id,
+                            },
+                            Ok(Event::ChannelFileAccess(changed)) => {
+                                MessageEvent::FileAccessChanged {
+                                    channel_id: changed.channel_id,
+                                }
+                            }
                             Ok(_) => continue,
                             Err(RecvError::Lagged(_)) => MessageEvent::Lagged,
                             Err(RecvError::Closed) => break,
@@ -166,6 +177,7 @@ impl Auth {
                 });
                 ConnectOutcome::Connected {
                     client: Arc::new(Client {
+                        auth: self.0.clone(),
                         session: Mutex::new(Session::Open(Arc::new(client))),
                         tasks: [notify, messages],
                     }),
@@ -196,9 +208,10 @@ pub trait ChangeListener: Send + Sync {
     fn message(&self, event: MessageEvent);
 }
 
-/// A change to message history, which the client does not keep. The server
-/// does not replay events, so reload the history you hold after `Lagged`,
-/// and when `Client::generation` changes.
+/// A change to message history, which the client does not keep, or news
+/// about a channel's messages. The server does not replay events, so reload
+/// the history you hold after `Lagged`, and when `Client::generation`
+/// changes.
 #[derive(Debug, uniffi::Enum)]
 pub enum MessageEvent {
     Created {
@@ -210,6 +223,18 @@ pub enum MessageEvent {
     },
     Deleted {
         id: i64,
+        channel_id: i64,
+    },
+    /// A member is typing, the signed-in user included. Show it for a few
+    /// seconds unless another arrives; their next message ends it.
+    Typing {
+        channel_id: i64,
+        user_id: i64,
+    },
+    /// The channel's attachment links were re-signed, so links held from
+    /// before stop working in a private channel. Reload its history for
+    /// fresh ones.
+    FileAccessChanged {
         channel_id: i64,
     },
     /// The app read events too slowly and missed some.
@@ -233,6 +258,8 @@ pub enum ConnectOutcome {
 /// Closing or dropping it closes the connection and stops the listener.
 #[derive(uniffi::Object)]
 pub struct Client {
+    /// For uploads, which go over HTTP.
+    auth: ripcord_client::Auth,
     session: Mutex<Session>,
     /// Forward changes and message events to the listener.
     tasks: [JoinHandle<()>; 2],
@@ -268,18 +295,20 @@ impl Client {
         }
     }
 
+    /// The core client, unless closed.
+    fn open(&self) -> Result<Arc<ripcord_client::Client>, RipcordError> {
+        match &*self.session() {
+            Session::Open(client) => Ok(client.clone()),
+            Session::Closed { .. } => Err(RipcordError::Closed {
+                code: Some(1000),
+                reason: "closed".into(),
+            }),
+        }
+    }
+
     /// Sends a request on the open connection.
     async fn request<M: Method>(&self, params: M::Params) -> Result<M::Output, RipcordError> {
-        let client = match &*self.session() {
-            Session::Open(client) => client.clone(),
-            Session::Closed { .. } => {
-                return Err(RipcordError::Closed {
-                    code: Some(1000),
-                    reason: "closed".into(),
-                });
-            }
-        };
-        Ok(client.request::<M>(params).await?)
+        Ok(self.open()?.request::<M>(params).await?)
     }
 }
 
@@ -423,19 +452,78 @@ impl Client {
         .await
     }
 
-    /// Sends Markdown `content` to a text channel. Needs `SendMessages` in
-    /// the channel (`has_channel_permission`). The `Created` event follows.
+    /// Sends Markdown `content` to a text channel, with `files` (the ids of
+    /// [`Client::upload`]'s temporary files) as attachments. `content` may be
+    /// empty when `files` is not. Needs `SendMessages` in the channel
+    /// (`has_channel_permission`). The `Created` event follows.
     pub async fn send_message(
         &self,
         channel_id: i64,
         content: String,
+        files: Vec<String>,
     ) -> Result<Message, RipcordError> {
         self.request::<SendMessage>(SendMessageParams {
             channel_id,
             content,
-            files: Vec::new(),
+            files,
         })
         .await
+    }
+
+    /// Adds the signed-in user's reaction, or removes it if present.
+    /// `emoji` is a Unicode emoji or `<:name:emojiId>` for a custom one.
+    /// Needs `ReactToMessages` in the channel. The `Updated` event follows.
+    pub async fn toggle_reaction(
+        &self,
+        message_id: i64,
+        emoji: String,
+    ) -> Result<Message, RipcordError> {
+        self.request::<ToggleReaction>(ToggleReactionParams { message_id, emoji })
+            .await
+    }
+
+    /// Tells the channel the user is typing. Send it again about every 3
+    /// seconds while they keep typing.
+    pub async fn signal_typing(&self, channel_id: i64) -> Result<(), RipcordError> {
+        self.request::<SignalTyping>(TypingParams { channel_id })
+            .await?;
+        Ok(())
+    }
+
+    /// Uploads a file over HTTP as a temporary file, which the server
+    /// deletes unless a message uses it within 5 minutes. Needs
+    /// `UploadFiles`. When the server refuses the access token, which
+    /// lasts 24 hours, this refreshes the tokens once and retries; save
+    /// the tokens when the listener hears, as after any change.
+    pub async fn upload(
+        &self,
+        file_name: String,
+        bytes: Vec<u8>,
+    ) -> Result<TempFile, RipcordError> {
+        let client = self.open()?;
+        let token = client.tokens().token;
+        match self.auth.upload(&token, &file_name, bytes.clone()).await {
+            Err(ripcord_client::Error::Api(body)) if body.code == ErrorCode::Unauthorized => {
+                // A reconnect may have refreshed them meanwhile; refresh
+                // tokens work once, so spend one only if not.
+                let current = client.tokens();
+                let fresh = if current.token == token {
+                    client.refresh_tokens().await?
+                } else {
+                    current
+                };
+                Ok(self.auth.upload(&fresh.token, &file_name, bytes).await?)
+            }
+            result => Ok(result?),
+        }
+    }
+
+    /// Deletes one of the signed-in user's temporary uploads, such as one
+    /// removed from the composer.
+    pub async fn delete_temp_file(&self, file_id: String) -> Result<(), RipcordError> {
+        self.request::<DeleteTempFile>(TempFileIdParams { file_id })
+            .await?;
+        Ok(())
     }
 
     /// Replaces the content of the caller's own message. The `Updated` event
@@ -640,6 +728,15 @@ pub struct Reaction {
     pub user_id: i64,
     pub emoji: String,
     pub created_at: i64,
+}
+
+#[uniffi::remote(Record)]
+pub struct TempFile {
+    pub id: String,
+    pub original_name: String,
+    pub size: i64,
+    pub md5: String,
+    pub extension: String,
 }
 
 #[uniffi::remote(Record)]

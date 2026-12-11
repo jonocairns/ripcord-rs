@@ -256,11 +256,12 @@ final class SessionModel {
         return chat
     }
 
-    /// Whether the signed-in user may send messages in a channel.
-    func canSend(in channelId: Int64) -> Bool {
+    /// Whether the signed-in user has `permission` in a channel, such as
+    /// `.sendMessages`, `.reactToMessages`, or `.uploadFiles`.
+    func can(_ permission: Permission, in channelId: Int64) -> Bool {
         // Reading `state` makes views that ask update when it changes.
         guard state != nil, let client else { return false }
-        return client.hasChannelPermission(channelId: channelId, permission: .sendMessages)
+        return client.hasChannelPermission(channelId: channelId, permission: permission)
     }
 
     /// Where to load a stored file, such as an avatar, from.
