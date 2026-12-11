@@ -1,0 +1,506 @@
+//! A synthetic voice participant: joins a Ripcord voice channel's LiveKit
+//! room with the `livekit` SDK, publishes a generated microphone tone and
+//! screen share, and decodes every track it subscribes to, so a test can tell
+//! that media flowed rather than only that a subscription exists.
+//!
+//! It carries the two client fixes the LiveKit spike found against
+//! livekit-server 1.14.0 (`rust/spikes/livekit/RESULTS.md`): dual peer
+//! connections, since a single one fails on hosts with several interfaces,
+//! and unpublishing a source on `ParticipantPermissionChanged` once the
+//! server revokes it, so a later reconnect does not republish it.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use futures_util::StreamExt;
+use livekit::{
+    options::{TrackPublishOptions, VideoCodec, VideoEncoding},
+    prelude::*,
+    webrtc::{
+        audio_source::native::NativeAudioSource,
+        audio_stream::native::NativeAudioStream,
+        prelude::{
+            AudioFrame, AudioSourceOptions, I420Buffer, RtcAudioSource, RtcVideoSource, VideoFrame,
+            VideoResolution, VideoRotation,
+        },
+        video_source::native::NativeVideoSource,
+        video_stream::native::NativeVideoStream,
+    },
+};
+use ripcord_client::{Connection, protocol::voice::VoiceJoinOutput};
+use tokio::sync::watch;
+
+/// Ripcord's screen-share ceiling for 1080p30.
+const SCREEN_MAX_BITRATE: u64 = 8_500_000;
+const FPS: u64 = 30;
+
+/// What a peer publishes once it joins.
+#[derive(Debug, Clone, Copy)]
+pub struct Media {
+    /// A sine tone at this pitch, in Hz.
+    pub mic: Option<f64>,
+    /// A generated screen share at this size.
+    pub screen: Option<(u32, u32)>,
+}
+
+/// What one subscriber decoded from one publisher's track.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Received {
+    pub frames: u64,
+    pub width: u32,
+    pub height: u32,
+    /// The loudest audio sample so far.
+    pub peak: i16,
+    /// The track is currently subscribed.
+    pub live: bool,
+}
+
+/// A publisher's user id and the source of their track, as LiveKit numbers
+/// it (`TrackSource` is not hashable).
+type Key = (i64, i32);
+
+fn code(source: TrackSource) -> i32 {
+    match source {
+        TrackSource::Unknown => 0,
+        TrackSource::Camera => 1,
+        TrackSource::Microphone => 2,
+        TrackSource::Screenshare => 3,
+        TrackSource::ScreenshareAudio => 4,
+    }
+}
+
+fn source_of(code: i32) -> TrackSource {
+    match code {
+        1 => TrackSource::Camera,
+        2 => TrackSource::Microphone,
+        3 => TrackSource::Screenshare,
+        4 => TrackSource::ScreenshareAudio,
+        _ => TrackSource::Unknown,
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    received: Mutex<HashMap<Key, Received>>,
+    log: Mutex<Vec<String>>,
+}
+
+pub struct Peer {
+    pub user_id: i64,
+    room: Arc<Room>,
+    shared: Arc<Shared>,
+    mic: Option<NativeAudioSource>,
+    screen: Option<NativeVideoSource>,
+    /// The disconnect reason once LiveKit ends the session.
+    disconnected: watch::Receiver<Option<String>>,
+    stop: Arc<AtomicBool>,
+}
+
+/// The LiveKit identity's user id.
+pub fn user_id_of(identity: &str) -> Option<i64> {
+    identity.strip_prefix("user-")?.parse().ok()
+}
+
+/// The LiveKit URL for a Ripcord server's HTTP origin: the same origin, since
+/// the server proxies signalling at `/rtc`.
+pub fn livekit_url(base_url: &str) -> String {
+    base_url
+        .replacen("https://", "wss://", 1)
+        .replacen("http://", "ws://", 1)
+}
+
+impl Peer {
+    /// Calls `voice.join` on `conn` and joins the room with `media`.
+    pub async fn join(
+        conn: &Connection,
+        base_url: &str,
+        channel_id: i64,
+        media: Media,
+    ) -> Result<(Peer, VoiceJoinOutput)> {
+        use ripcord_client::protocol::voice::{VoiceJoin, VoiceJoinParams};
+        let joined = conn
+            .request::<VoiceJoin>(VoiceJoinParams {
+                channel_id,
+                ..Default::default()
+            })
+            .await?;
+        let peer = Peer::connect(base_url, &joined, media).await?;
+        Ok((peer, joined))
+    }
+
+    /// Joins the LiveKit room a `voice.join` result names and publishes
+    /// `media`.
+    pub async fn connect(base_url: &str, joined: &VoiceJoinOutput, media: Media) -> Result<Peer> {
+        let mut options = RoomOptions::default();
+        // The SDK default of one peer connection fails against 1.14.0 on a
+        // host with several interfaces: offers exceed the server's
+        // 256-candidate limit.
+        options.single_peer_connection = false;
+        let (room, events) = Room::connect(&livekit_url(base_url), &joined.token, options)
+            .await
+            .context("connecting to LiveKit")?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mic = media.mic.map(|freq| {
+            let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 1000);
+            spawn_tone(source.clone(), freq, stop.clone());
+            source
+        });
+        let screen = media.screen.map(|(width, height)| {
+            let source = NativeVideoSource::new(VideoResolution { width, height }, true);
+            spawn_screen(source.clone(), width, height, stop.clone());
+            source
+        });
+        let (disconnected_tx, disconnected) = watch::channel(None);
+        let shared = Arc::new(Shared::default());
+        tokio::spawn(listen(events, shared.clone(), disconnected_tx));
+        let peer = Peer {
+            user_id: user_id_of(&joined.identity).context("identity")?,
+            room: Arc::new(room),
+            shared,
+            mic,
+            screen,
+            disconnected,
+            stop,
+        };
+        if peer.mic.is_some() {
+            peer.publish_mic().await?;
+        }
+        if peer.screen.is_some() {
+            peer.publish_screen().await?;
+        }
+        Ok(peer)
+    }
+
+    pub async fn publish_mic(&self) -> Result<()> {
+        let source = self.mic.clone().context("this peer has no microphone")?;
+        let track = LocalAudioTrack::create_audio_track("mic", RtcAudioSource::Native(source));
+        let options = TrackPublishOptions {
+            source: TrackSource::Microphone,
+            ..Default::default()
+        };
+        self.publish(LocalTrack::Audio(track), options).await
+    }
+
+    pub async fn publish_screen(&self) -> Result<()> {
+        let source = self.screen.clone().context("this peer has no screen")?;
+        let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(source));
+        let options = TrackPublishOptions {
+            source: TrackSource::Screenshare,
+            video_codec: VideoCodec::H264,
+            simulcast: true,
+            video_encoding: Some(VideoEncoding {
+                max_bitrate: SCREEN_MAX_BITRATE,
+                max_framerate: FPS as f64,
+            }),
+            ..Default::default()
+        };
+        self.publish(LocalTrack::Video(track), options).await
+    }
+
+    async fn publish(&self, track: LocalTrack, options: TrackPublishOptions) -> Result<()> {
+        let source = options.source;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            self.room.local_participant().publish_track(track, options),
+        )
+        .await
+        .map_err(|_| anyhow!("publishing {source:?} timed out"))??;
+        Ok(())
+    }
+
+    /// Stops publishing every track of `source`.
+    pub async fn unpublish(&self, source: TrackSource) -> Result<()> {
+        let local = self.room.local_participant();
+        for (sid, publication) in local.track_publications() {
+            if publication.source() == source {
+                local.unpublish_track(&sid).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The sources this peer is publishing.
+    pub fn publishing(&self) -> Vec<TrackSource> {
+        self.room
+            .local_participant()
+            .track_publications()
+            .values()
+            .map(|p| p.source())
+            .collect()
+    }
+
+    /// What this peer decoded from `publisher`'s `source` track.
+    pub fn received(&self, publisher: i64, source: TrackSource) -> Received {
+        self.shared
+            .received
+            .lock()
+            .unwrap()
+            .get(&(publisher, code(source)))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Everything decoded so far, by publisher and source.
+    pub fn all_received(&self) -> Vec<(i64, TrackSource, Received)> {
+        let mut all: Vec<_> = self
+            .shared
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(&(user, source), r)| (user, source, *r))
+            .collect();
+        all.sort_by_key(|(user, source, _)| (*user, *source));
+        all.into_iter()
+            .map(|(user, source, r)| (user, source_of(source), r))
+            .collect()
+    }
+
+    /// Waits until `check` accepts what this peer decoded from `publisher`'s
+    /// `source`, and returns it.
+    pub async fn wait_received(
+        &self,
+        publisher: i64,
+        source: TrackSource,
+        within: Duration,
+        what: &str,
+        mut check: impl FnMut(&Received) -> bool,
+    ) -> Result<Received> {
+        let deadline = Instant::now() + within;
+        loop {
+            let received = self.received(publisher, source);
+            if check(&received) {
+                return Ok(received);
+            }
+            if Instant::now() > deadline {
+                bail!(
+                    "user {} waited {within:?} for {what} from user {publisher}'s {source:?}; has {received:?}",
+                    self.user_id
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Waits for `count` more frames than now from `publisher`'s `source`.
+    pub async fn wait_more_frames(
+        &self,
+        publisher: i64,
+        source: TrackSource,
+        count: u64,
+        within: Duration,
+    ) -> Result<Received> {
+        let start = self.received(publisher, source).frames;
+        self.wait_received(publisher, source, within, "frames", |r| {
+            r.frames >= start + count
+        })
+        .await
+    }
+
+    /// The disconnect reason once LiveKit ended the session.
+    pub fn disconnected(&self) -> Option<String> {
+        self.disconnected.borrow().clone()
+    }
+
+    pub async fn wait_disconnected(&self, within: Duration) -> Result<String> {
+        let mut rx = self.disconnected.clone();
+        tokio::time::timeout(within, rx.wait_for(Option::is_some))
+            .await
+            .map_err(|_| anyhow!("user {} still in LiveKit after {within:?}", self.user_id))??
+            .clone()
+            .context("disconnected")
+    }
+
+    /// Notable room events, oldest first.
+    pub fn log(&self) -> Vec<String> {
+        self.shared.log.lock().unwrap().clone()
+    }
+
+    pub async fn close(self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.room.close().await.ok();
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+async fn listen(
+    mut events: tokio::sync::mpsc::UnboundedReceiver<RoomEvent>,
+    shared: Arc<Shared>,
+    disconnected: watch::Sender<Option<String>>,
+) {
+    let note = |line: String| shared.log.lock().unwrap().push(line);
+    while let Some(event) = events.recv().await {
+        match event {
+            RoomEvent::TrackSubscribed {
+                track,
+                publication,
+                participant,
+            } => {
+                let Some(publisher) = user_id_of(participant.identity().as_str()) else {
+                    continue;
+                };
+                spawn_reader(
+                    shared.clone(),
+                    (publisher, code(publication.source())),
+                    track,
+                );
+            }
+            RoomEvent::TrackUnsubscribed {
+                publication,
+                participant,
+                ..
+            } => {
+                if let Some(publisher) = user_id_of(participant.identity().as_str()) {
+                    let key = (publisher, code(publication.source()));
+                    if let Some(r) = shared.received.lock().unwrap().get_mut(&key) {
+                        r.live = false;
+                    }
+                    note(format!("unsubscribed {key:?}"));
+                }
+            }
+            RoomEvent::ParticipantPermissionChanged {
+                participant: Participant::Local(local),
+                permission,
+            } => {
+                // LiveKit stops forwarding a revoked source but the SDK keeps
+                // the publication and republishes it on its next full
+                // reconnect, so drop it here.
+                let allowed = permission
+                    .map(|p| p.can_publish_sources)
+                    .unwrap_or_default();
+                for (sid, publication) in local.track_publications() {
+                    let source = publication.source();
+                    if !allowed.contains(&code(source)) {
+                        local.unpublish_track(&sid).await.ok();
+                        note(format!("unpublished revoked {source:?}"));
+                    }
+                }
+            }
+            RoomEvent::Reconnecting => note("reconnecting".into()),
+            RoomEvent::Reconnected => note("reconnected".into()),
+            RoomEvent::Disconnected { reason } => {
+                note(format!("disconnected: {reason:?}"));
+                disconnected.send_replace(Some(format!("{reason:?}")));
+                return;
+            }
+            _ => {}
+        }
+    }
+    disconnected.send_replace(Some("event stream ended".into()));
+}
+
+fn spawn_reader(shared: Arc<Shared>, key: Key, track: RemoteTrack) {
+    {
+        let mut received = shared.received.lock().unwrap();
+        received.entry(key).or_default().live = true;
+    }
+    tokio::spawn(async move {
+        let record = |width: u32, height: u32, peak: i16| {
+            let mut received = shared.received.lock().unwrap();
+            let r = received.entry(key).or_default();
+            r.frames += 1;
+            if width > 0 {
+                r.width = width;
+                r.height = height;
+            }
+            r.peak = r.peak.max(peak);
+        };
+        match track {
+            RemoteTrack::Video(track) => {
+                let mut stream = NativeVideoStream::new(track.rtc_track());
+                while let Some(frame) = stream.next().await {
+                    record(frame.buffer.width(), frame.buffer.height(), 0);
+                }
+            }
+            RemoteTrack::Audio(track) => {
+                let mut stream = NativeAudioStream::new(track.rtc_track(), 48_000, 1);
+                while let Some(frame) = stream.next().await {
+                    let peak = frame
+                        .data
+                        .iter()
+                        .map(|s| s.saturating_abs())
+                        .max()
+                        .unwrap_or(0);
+                    record(0, 0, peak);
+                }
+            }
+        }
+    });
+}
+
+/// Feeds a 48 kHz mono sine wave in 10 ms frames; the source paces the loop.
+fn spawn_tone(source: NativeAudioSource, freq: f64, stop: Arc<AtomicBool>) {
+    tokio::spawn(async move {
+        let mut phase = 0u64;
+        while !stop.load(Ordering::SeqCst) {
+            let samples: Vec<i16> = (0..480)
+                .map(|_| {
+                    phase += 1;
+                    (0.3 * 32767.0 * (std::f64::consts::TAU * freq * phase as f64 / 48_000.0).sin())
+                        as i16
+                })
+                .collect();
+            let frame = AudioFrame {
+                data: samples.into(),
+                sample_rate: 48_000,
+                num_channels: 1,
+                samples_per_channel: 480,
+            };
+            if source.capture_frame(&frame).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    });
+}
+
+/// Generates a "desktop": a static fine pattern with a moving block of noise,
+/// so the encoder has work on every frame.
+fn spawn_screen(source: NativeVideoSource, width: u32, height: u32, stop: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        let (w, h) = (width as usize, height as usize);
+        let (noise_w, noise_h) = (w / 10, h / 10);
+        let base: Vec<u8> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                (40 + ((x / 6 + y / 12) % 2) * 120 + (x * 60 / w)) as u8
+            })
+            .collect();
+        let mut rng = 0x9e37_79b9u32 ^ width;
+        let mut frame_no = 0usize;
+        let period = Duration::from_micros(1_000_000 / FPS);
+        let mut next = Instant::now();
+        while !stop.load(Ordering::SeqCst) {
+            let mut buffer = I420Buffer::new(width, height);
+            let (y, u, v) = buffer.data_mut();
+            y[..w * h].copy_from_slice(&base);
+            u.fill(128);
+            v.fill(128);
+            let left = (frame_no * 8) % (w - noise_w);
+            let top = (h - noise_h) / 2;
+            for row in top..top + noise_h {
+                for byte in &mut y[row * w + left..row * w + left + noise_w] {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 17;
+                    rng ^= rng << 5;
+                    *byte = rng as u8;
+                }
+            }
+            source.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buffer));
+            frame_no += 1;
+            next += period;
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
+    });
+}

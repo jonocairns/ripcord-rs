@@ -4,7 +4,9 @@
 # fixture database, and on a fresh data dir with a 3 s WebSocket idle timeout
 # for the idle check), runs crates/e2e against them, and cleans up. The
 # reconnect scenario starts and restarts a fourth server itself, logging to
-# $work/reconnect.log. Exits 0 only when every scenario passes. With --ios,
+# $work/reconnect.log, and the LiveKit restart scenario starts a fifth,
+# logging to $work/voice-restart.log. Each server runs the real
+# livekit-server through its own supervisor. Exits 0 only when every scenario passes. With --ios,
 # it then runs the iOS tests (scripts/e2e-ios.sh). Run from anywhere; it
 # enters the repo's Nix shell if needed.
 set -euo pipefail
@@ -25,7 +27,12 @@ cd "$rust_dir"
 # One target dir per checkout: worktrees of this workspace share artifact
 # names, so a shared dir makes one worktree build against another's sources.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$(dirname "$rust_dir")")}"
-cargo build --locked --bin ripcord-server --bin ripcord-e2e
+cargo build --locked --bin ripcord-server --bin ripcord-e2e --bin ripcord-voice-peer
+
+# Every server supervises its own livekit-server. Share one verified copy of
+# the pinned binary across runs, and give each server free media ports.
+export RIPCORD_LIVEKIT_BIN="${RIPCORD_LIVEKIT_BIN:-$HOME/.cache/rc-livekit/livekit-server-1.14.0}"
+export RIPCORD_RTC_PORT=0
 
 bin="$CARGO_TARGET_DIR/debug"
 fixture="$rust_dir/crates/e2e/fixtures/v2.8"
@@ -36,6 +43,11 @@ cleanup() {
   local status=$?
   for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
   wait 2>/dev/null || true
+  # A server that was killed outright leaves its livekit-server running and
+  # its pid file behind; a clean stop removes the file.
+  for pid_file in "$work"/*/livekit-server.pid; do
+    [ -f "$pid_file" ] && kill -KILL "$(cat "$pid_file")" 2>/dev/null || true
+  done
   if [ "$status" -ne 0 ]; then
     for log in "$work"/*.log; do
       [ -f "$log" ] && { echo "--- last lines of $(basename "$log")"; tail -n 20 "$log"; }
@@ -92,6 +104,7 @@ RIPCORD_E2E_URL="$fresh_url" \
   RIPCORD_E2E_IDLE_TIMEOUT_SECS="$idle_timeout_secs" \
   RIPCORD_E2E_SERVER_BIN="$bin/ripcord-server" \
   RIPCORD_E2E_WORK="$work" \
+  RIPCORD_E2E_VOICE_PEER_BIN="$bin/ripcord-voice-peer" \
   "$bin/ripcord-e2e"
 
 if $ios; then
