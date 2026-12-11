@@ -3,8 +3,12 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use ripcord_protocol::{ErrorCode, Method, Ready, Tokens, close};
-use tokio::{sync::watch, task::JoinHandle, time::Instant};
+use ripcord_protocol::{ErrorCode, Event, Method, Ready, Tokens, close};
+use tokio::{
+    sync::{broadcast, watch},
+    task::JoinHandle,
+    time::Instant,
+};
 
 use crate::{Auth, CloseInfo, Connection, Error, Events, State};
 
@@ -50,6 +54,7 @@ struct Shared {
     /// `None` while reconnecting or stopped.
     connection: Mutex<Option<Connection>>,
     changed: watch::Sender<()>,
+    events: broadcast::Sender<Event>,
 }
 
 impl Client {
@@ -68,6 +73,7 @@ impl Client {
             status: Mutex::new(Status::Connected),
             connection: Mutex::new(Some(connection)),
             changed: watch::Sender::new(()),
+            events: broadcast::Sender::new(256),
         });
         let task = tokio::spawn(run(shared.clone(), events));
         Ok(Client { shared, task })
@@ -93,6 +99,19 @@ impl Client {
     /// Changes that land between two reads coalesce into one wake.
     pub fn subscribe(&self) -> watch::Receiver<()> {
         self.shared.changed.subscribe()
+    }
+
+    /// Every event the server sends, after it is applied to the state, so a
+    /// receiver that reads [`Client::state`] already sees its effect. Use it
+    /// for what `State` does not keep, such as `message.*` events.
+    ///
+    /// The server does not replay missed events, so refetch what you hold
+    /// outside the state, such as the open channel's history, when the
+    /// status goes from [`Status::Reconnecting`] back to
+    /// [`Status::Connected`], and when the receiver lags
+    /// (`RecvError::Lagged`).
+    pub fn events(&self) -> broadcast::Receiver<Event> {
+        self.shared.events.subscribe()
     }
 
     /// Sends a request on the current connection. Fails with
@@ -209,8 +228,9 @@ async fn run(shared: Arc<Shared>, mut events: Events) {
         while let Some(frame) = events.next().await {
             let changed = {
                 let mut state = shared.state.lock().expect("state lock");
-                Arc::make_mut(&mut state).apply(frame.event)
+                Arc::make_mut(&mut state).apply(frame.event.clone())
             };
+            shared.events.send(frame.event).ok();
             if changed {
                 shared.changed.send_replace(());
             }
