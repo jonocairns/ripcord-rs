@@ -21,8 +21,8 @@ use crate::{
     },
 };
 
-const OWNER: &str = "olive";
-const OWNER_PASSWORD: &str = "olive-password";
+pub const OWNER: &str = "olive";
+pub const OWNER_PASSWORD: &str = "olive-password";
 
 /// A method no server has, to check unknown methods fail cleanly.
 struct NoSuchMethod;
