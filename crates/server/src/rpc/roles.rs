@@ -164,6 +164,8 @@ pub async fn update((state, session): Ctx<'_>, p: UpdateRoleParams) -> ApiResult
     tx.commit().await?;
     let role = existing_role(state, p.role_id).await?;
     state.hub.broadcast(Event::RoleUpdated(role.clone()));
+    // Global permissions decide who may join voice and what they publish.
+    crate::voice::revalidate(state).await?;
     Ok(role)
 }
 

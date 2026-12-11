@@ -50,6 +50,9 @@ pub struct Client {
 
 struct Shared {
     auth: Auth,
+    /// Sent on every connect, so a reconnect can take back this client's
+    /// voice seat while the server still holds the dropped socket open.
+    instance_id: String,
     tokens: Mutex<Tokens>,
     /// Readers take a snapshot; events apply through `Arc::make_mut`.
     state: Mutex<Arc<State>>,
@@ -73,10 +76,12 @@ impl Client {
     /// longer works. Call it inside a tokio runtime; the client runs its
     /// connection there.
     pub async fn connect(auth: Auth, tokens: &mut Tokens) -> Result<Client, Error> {
+        let instance_id = new_instance_id();
         let (connection, ready, events) =
-            open(&auth, tokens.clone(), |fresh| *tokens = fresh).await?;
+            open(&auth, &instance_id, tokens.clone(), |fresh| *tokens = fresh).await?;
         let shared = Arc::new(Shared {
             auth,
+            instance_id,
             tokens: Mutex::new(tokens.clone()),
             state: Mutex::new(Arc::new(State::new(ready))),
             status: Mutex::new(Status::Connected),
@@ -206,12 +211,20 @@ impl Shared {
 /// access token. `save` gets the new pair as soon as the refresh succeeds,
 /// since the old refresh token is spent even if connecting then fails. A
 /// refused refresh becomes `close::UNAUTHORIZED`.
+/// A random id for one [`Client`], from the OS-seeded hasher keys std uses.
+fn new_instance_id() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    let half = || RandomState::new().hash_one(0u8);
+    format!("{:016x}{:016x}", half(), half())
+}
+
 async fn open(
     auth: &Auth,
+    instance_id: &str,
     tokens: Tokens,
     save: impl FnOnce(Tokens),
 ) -> Result<(Connection, Ready, Events), Error> {
-    match auth.connect(&tokens.token).await {
+    match auth.connect_as(&tokens.token, instance_id).await {
         Err(Error::Closed(Some(info))) if info.code == close::UNAUTHORIZED => {}
         other => return other,
     }
@@ -228,7 +241,7 @@ async fn open(
     };
     let token = fresh.token.clone();
     save(fresh);
-    auth.connect(&token).await
+    auth.connect_as(&token, instance_id).await
 }
 
 /// The close that ends the session, given the codes that do.
@@ -284,7 +297,7 @@ async fn run(shared: Arc<Shared>, mut events: Events) {
             let result = {
                 let _refreshing = shared.refreshing.lock().await;
                 let used = shared.tokens.lock().expect("tokens lock").clone();
-                open(&shared.auth, used.clone(), |fresh| {
+                open(&shared.auth, &shared.instance_id, used.clone(), |fresh| {
                     shared.save_refreshed(&used, fresh)
                 })
                 .await

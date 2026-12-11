@@ -14,6 +14,14 @@
 //! - `RIPCORD_E2E_SERVER_BIN`: the server binary, for the reconnect scenario,
 //!   which starts, kills, and restarts its own server.
 //! - `RIPCORD_E2E_WORK`: a scratch directory for that server's data and log.
+//! - `RIPCORD_E2E_VOICE_PEER_BIN`: the `ripcord-voice-peer` binary.
+//! - `RIPCORD_E2E_LIVEKIT_DEBUG_URL`: the fresh server's livekit-server pprof
+//!   handler on loopback, for the video memory check.
+//!
+//! Every server supervises its own `livekit-server`; the voice scenarios
+//! join it with synthetic participants from `ripcord_e2e::peer`.
+//!
+//! `RIPCORD_E2E_ONLY` runs only the scenarios whose names contain it.
 //!
 //! Each scenario uses its own accounts. Exits non-zero if any scenario fails.
 
@@ -22,6 +30,7 @@ mod messaging;
 mod scenarios;
 mod store;
 mod support;
+mod voice;
 
 use std::{future::Future, time::Instant};
 
@@ -37,6 +46,8 @@ pub struct Env {
     pub idle_timeout: std::time::Duration,
     pub server_bin: String,
     pub work_dir: std::path::PathBuf,
+    pub voice_peer_bin: String,
+    pub livekit_debug_url: String,
 }
 
 fn var(name: &str) -> Result<String> {
@@ -44,6 +55,9 @@ fn var(name: &str) -> Result<String> {
 }
 
 async fn run(name: &str, failures: &mut Vec<String>, scenario: impl Future<Output = Result<()>>) {
+    if std::env::var("RIPCORD_E2E_ONLY").is_ok_and(|only| !name.contains(&only)) {
+        return;
+    }
     let start = Instant::now();
     let result = tokio::time::timeout(std::time::Duration::from_secs(90), scenario)
         .await
@@ -76,6 +90,8 @@ async fn main() -> Result<()> {
         ),
         server_bin: var("RIPCORD_E2E_SERVER_BIN")?,
         work_dir: var("RIPCORD_E2E_WORK")?.into(),
+        voice_peer_bin: var("RIPCORD_E2E_VOICE_PEER_BIN")?,
+        livekit_debug_url: var("RIPCORD_E2E_LIVEKIT_DEBUG_URL")?,
     };
 
     let mut failures = Vec::new();
@@ -195,6 +211,60 @@ async fn main() -> Result<()> {
         "avatars, banners and the server logo",
         f,
         messaging::stored_images(&env),
+    )
+    .await;
+    run(
+        "voice: join with audio and a 1080p share decoded by others",
+        f,
+        voice::media_flows(&env),
+    )
+    .await;
+    run(
+        "voice: mute and deafen reach others",
+        f,
+        voice::mute_and_deafen(&env),
+    )
+    .await;
+    run(
+        "voice: listen-only members cannot publish",
+        f,
+        voice::listen_only(&env),
+    )
+    .await;
+    run(
+        "voice: revoking SHARE_SCREEN stops a live share",
+        f,
+        voice::revoke_share(&env),
+    )
+    .await;
+    run(
+        "voice: video churn keeps livekit-server's heap flat",
+        f,
+        voice::video_churn_stays_flat(&env),
+    )
+    .await;
+    run(
+        "voice: the seat survives a short disconnect",
+        f,
+        voice::seat_survives_disconnect(&env),
+    )
+    .await;
+    run(
+        "voice: kick and lost visibility remove the user",
+        f,
+        voice::kick_and_visibility(&env),
+    )
+    .await;
+    run(
+        "voice: the ripcord-voice-peer binary joins and publishes",
+        f,
+        voice::voice_peer_binary(&env),
+    )
+    .await;
+    run(
+        "voice: calls recover after livekit-server restarts",
+        f,
+        voice::livekit_restart(&env),
     )
     .await;
     run("v2.8 database adoption", f, scenarios::v28_fixture(&env)).await;

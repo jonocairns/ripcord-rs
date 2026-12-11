@@ -4,7 +4,7 @@ use anyhow::Result;
 
 use crate::{
     auth::totp::ReplayGuard, config::Config, db::Db, files::FileStore, gateway::Hub,
-    rate_limit::RateLimiter,
+    rate_limit::RateLimiter, voice::Voice,
 };
 
 pub type SharedState = Arc<AppState>;
@@ -22,6 +22,8 @@ pub struct AppState {
     /// See [`Config::idle_timeout`].
     pub idle_timeout: Duration,
     pub files: FileStore,
+    /// Voice seats and the LiveKit child. See `voice`.
+    pub voice: Voice,
 }
 
 /// The v2.8 limits. `login_ip` also covers `/verify-2fa`.
@@ -38,6 +40,8 @@ pub struct Limits {
     pub upload: RateLimiter,
     pub send_message: RateLimiter,
     pub reaction: RateLimiter,
+    /// Per user: `voice.join` and `voice.restoreOrJoin` together, as v2.8.
+    pub voice_join: RateLimiter,
 }
 
 impl AppState {
@@ -66,6 +70,7 @@ impl AppState {
             upload: RateLimiter::new(60, minute),
             send_message: RateLimiter::new(60, minute),
             reaction: RateLimiter::new(120, minute),
+            voice_join: RateLimiter::new(60, minute),
         };
         Ok(Arc::new(AppState {
             db,
@@ -76,6 +81,7 @@ impl AppState {
             limits,
             idle_timeout: config.idle_timeout,
             files: FileStore::open(&config.data_dir)?,
+            voice: Voice::new(&config.data_dir)?,
         }))
     }
 }
