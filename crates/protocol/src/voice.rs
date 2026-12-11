@@ -23,7 +23,9 @@ use serde::{Deserialize, Serialize};
 use crate::{Empty, Method};
 
 /// What others see of a user in voice. `webcam_enabled` and
-/// `sharing_screen` follow the tracks the user publishes to LiveKit;
+/// `sharing_screen` mean the user has an unmuted camera or screen track
+/// published in LiveKit, so a share kept published and muted between
+/// shares reads as not sharing (within about a second of the mute);
 /// `mic_muted` and `sound_muted` (deafen) are what the client reports.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]

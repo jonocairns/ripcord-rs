@@ -77,7 +77,11 @@ async fn main() -> Result<()> {
         addr,
         voice_stopped.clone(),
     ));
-    tokio::spawn(voice::livekit::idle_restarts(state.clone(), voice_stopped));
+    tokio::spawn(voice::livekit::idle_restarts(
+        state.clone(),
+        voice_stopped.clone(),
+    ));
+    tokio::spawn(voice::poll_video(state.clone(), voice_stopped));
 
     let app = http::router(state.clone());
     axum::serve(

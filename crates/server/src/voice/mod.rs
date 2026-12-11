@@ -59,6 +59,43 @@ struct Seat {
     /// Changes whenever the seat is taken anew, so a stale grace timer or
     /// LiveKit call leaves a newer seat alone.
     incarnation: u64,
+    /// The published camera and screen tracks by LiveKit track id, each with
+    /// whether it is muted. `webcam_enabled` and `sharing_screen` mean an
+    /// unmuted track of that source, so a client that keeps its share
+    /// published and mutes it shows as not sharing.
+    video: Video,
+    /// When a webhook last changed `video`, so an older poll leaves it alone.
+    video_at: Instant,
+}
+
+type Video = HashMap<String, (VoiceSource, bool)>;
+
+impl Seat {
+    /// Sets the state's video flags from `video`; true if they changed.
+    fn sync_video(&mut self) -> bool {
+        let live = |source| self.video.values().any(|&(s, muted)| s == source && !muted);
+        let (webcam, sharing) = (live(VoiceSource::Camera), live(VoiceSource::ScreenShare));
+        let before = self.state;
+        self.state.webcam_enabled = webcam;
+        self.state.sharing_screen = sharing;
+        self.state != before
+    }
+}
+
+/// The camera and screen tracks among a participant's tracks.
+fn video_tracks(tracks: &[livekit_protocol::TrackInfo]) -> Video {
+    tracks
+        .iter()
+        .filter_map(|t| Some((t.sid.clone(), (video_source(t.source)?, t.muted))))
+        .collect()
+}
+
+fn video_source(source: i32) -> Option<VoiceSource> {
+    match livekit_protocol::TrackSource::try_from(source) {
+        Ok(livekit_protocol::TrackSource::Camera) => Some(VoiceSource::Camera),
+        Ok(livekit_protocol::TrackSource::ScreenShare) => Some(VoiceSource::ScreenShare),
+        _ => None,
+    }
 }
 
 pub struct Voice {
@@ -225,6 +262,8 @@ impl Voice {
                     sources: sources.clone(),
                     conn: Some(conn),
                     incarnation: self.next_incarnation.fetch_add(1, Ordering::Relaxed),
+                    video: Video::new(),
+                    video_at: Instant::now(),
                 };
                 events.push((channel_id, Event::VoiceJoined(member(user_id, &seat))));
                 seats.insert(user_id, seat);
@@ -561,11 +600,10 @@ async fn livekit_restarted(state: &AppState) {
         let mut seats = state.voice.seats();
         seats
             .iter_mut()
-            .filter(|(_, s)| s.state.sharing_screen || s.state.webcam_enabled)
-            .map(|(&id, seat)| {
-                seat.state.sharing_screen = false;
-                seat.state.webcam_enabled = false;
-                member(id, seat)
+            .filter_map(|(&id, seat)| {
+                seat.video.clear();
+                seat.video_at = Instant::now();
+                seat.sync_video().then(|| member(id, seat))
             })
             .collect()
     };
@@ -580,9 +618,10 @@ async fn livekit_restarted(state: &AppState) {
     }
 }
 
-/// LiveKit's webhooks: they keep `webcam_enabled` and `sharing_screen` in
-/// line with published tracks, and remove participants that have no seat,
-/// such as a kicked user rejoining with an old token.
+/// LiveKit's webhooks: they keep each seat's camera and screen tracks in
+/// line with what is published (mutes come from [`poll_video`]), and remove
+/// participants that have no seat, such as a kicked user rejoining with an
+/// old token.
 pub async fn webhook(
     State(state): State<SharedState>,
     headers: HeaderMap,
@@ -628,12 +667,7 @@ pub async fn webhook(
         }
         return StatusCode::OK;
     };
-    let flag = |source: i32| match livekit_protocol::TrackSource::try_from(source) {
-        Ok(livekit_protocol::TrackSource::Camera) => Some(true),
-        Ok(livekit_protocol::TrackSource::ScreenShare) => Some(false),
-        _ => None,
-    };
-    let mut next = seat.state;
+    let mut video = seat.video.clone();
     match event.event.as_str() {
         "participant_joined" => {
             let granted: Vec<i32> = participant
@@ -651,37 +685,113 @@ pub async fn webhook(
                     .await;
             }
         }
-        "track_published" | "track_unpublished" => {
-            let published = event.event == "track_published";
-            match event.track.map(|t| flag(t.source)) {
-                Some(Some(true)) => next.webcam_enabled = published,
-                Some(Some(false)) => next.sharing_screen = published,
-                _ => {}
+        "track_published" => {
+            if let Some(track) = event.track
+                && let Some(source) = video_source(track.source)
+            {
+                video.insert(track.sid, (source, track.muted));
             }
         }
-        "participant_left" => {
-            next.webcam_enabled = false;
-            next.sharing_screen = false;
+        "track_unpublished" => {
+            if let Some(track) = event.track {
+                video.remove(&track.sid);
+            }
         }
+        "participant_left" => video.clear(),
         _ => {}
     }
-    if next != seat.state {
-        let updated = {
-            let mut seats = state.voice.seats();
-            seats
-                .get_mut(&user_id)
-                .filter(|s| s.incarnation == seat.incarnation)
-                .map(|s| {
-                    s.state.webcam_enabled = next.webcam_enabled;
-                    s.state.sharing_screen = next.sharing_screen;
-                    member(user_id, s)
-                })
-        };
-        if let Some(seat) = updated {
-            send(&state, channel_id, user_id, Event::VoiceStateUpdated(seat)).await;
-        }
+    if video != seat.video {
+        set_video(&state, user_id, seat.incarnation, None, video).await;
     }
     StatusCode::OK
+}
+
+/// Replaces a seat's video tracks and tells its channel if its flags
+/// changed. A poll that started at `polled` before a webhook last set them
+/// is stale and changes nothing. The caller holds `AppState::visibility`.
+async fn set_video(
+    state: &AppState,
+    user_id: i64,
+    incarnation: u64,
+    polled: Option<Instant>,
+    video: Video,
+) {
+    let updated = {
+        let mut seats = state.voice.seats();
+        let Some(seat) = seats
+            .get_mut(&user_id)
+            .filter(|s| s.incarnation == incarnation)
+            .filter(|s| polled.is_none_or(|at| at > s.video_at))
+        else {
+            return;
+        };
+        seat.video = video;
+        if polled.is_none() {
+            seat.video_at = Instant::now();
+        }
+        seat.sync_video().then(|| member(user_id, seat))
+    };
+    if let Some(seat) = updated {
+        send(
+            state,
+            seat.channel_id,
+            user_id,
+            Event::VoiceStateUpdated(seat),
+        )
+        .await;
+    }
+}
+
+/// How often [`poll_video`] reads track mute state.
+const VIDEO_POLL: Duration = Duration::from_secs(1);
+
+/// Follows mutes of published camera and screen tracks, which LiveKit sends
+/// no webhook for: a client may keep its share published for the whole
+/// session and mute it between shares. Polls only rooms where a seat has a
+/// published camera or screen track.
+pub async fn poll_video(state: SharedState, mut stop: tokio::sync::watch::Receiver<bool>) {
+    let mut tick = tokio::time::interval(VIDEO_POLL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = stop.changed() => return,
+        }
+        let mut channels: Vec<i64> = state
+            .voice
+            .seats()
+            .values()
+            .filter(|s| !s.video.is_empty())
+            .map(|s| s.channel_id)
+            .collect();
+        channels.sort_unstable();
+        channels.dedup();
+        for channel_id in channels {
+            let polled = Instant::now();
+            let Some(participants) = state.voice.livekit.participants(&room(channel_id)).await
+            else {
+                continue;
+            };
+            let _lock = state.visibility.read().await;
+            for participant in participants {
+                let Some(user_id) = parse_id(&participant.identity, "user-") else {
+                    continue;
+                };
+                let seat = state
+                    .voice
+                    .seats()
+                    .get(&user_id)
+                    .filter(|s| s.channel_id == channel_id)
+                    .map(|s| (s.incarnation, s.video.clone()));
+                let video = video_tracks(&participant.tracks);
+                if let Some((incarnation, old)) = seat
+                    && old != video
+                {
+                    set_video(&state, user_id, incarnation, Some(polled), video).await;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -720,6 +830,41 @@ mod tests {
             user_id: Some(7),
             permissions: permissions.to_vec(),
         }]
+    }
+
+    #[test]
+    fn only_unmuted_tracks_count_as_sharing() {
+        use livekit_protocol::{TrackInfo, TrackSource};
+        let track = |sid: &str, source: TrackSource, muted| TrackInfo {
+            sid: sid.into(),
+            source: source as i32,
+            muted,
+            ..Default::default()
+        };
+        let mut seat = Seat {
+            channel_id: 5,
+            state: VoiceState::default(),
+            sources: vec![],
+            conn: None,
+            incarnation: 1,
+            video: Video::new(),
+            video_at: Instant::now(),
+        };
+        seat.video = video_tracks(&[
+            track("TR_mic", TrackSource::Microphone, false),
+            track("TR_cam", TrackSource::Camera, false),
+            track("TR_screen", TrackSource::ScreenShare, true),
+        ]);
+        assert!(seat.sync_video());
+        assert!(seat.state.webcam_enabled && !seat.state.sharing_screen);
+        // A second, unmuted share counts even beside the muted one.
+        seat.video = video_tracks(&[
+            track("TR_screen", TrackSource::ScreenShare, true),
+            track("TR_screen2", TrackSource::ScreenShare, false),
+        ]);
+        assert!(seat.sync_video());
+        assert!(!seat.state.webcam_enabled && seat.state.sharing_screen);
+        assert!(!seat.sync_video());
     }
 
     #[test]
