@@ -15,8 +15,8 @@ use anyhow::{Context, Result, bail};
 use ripcord_client::{
     Auth, Client, Connection, Events,
     protocol::{
-        ChannelKind, ChannelPermission, Empty, ErrorCode, Event, FileRef, Message, Ready,
-        StorageOverflowAction, StorageSettings, Tokens, methods::*,
+        ChannelKind, ChannelPermission, Empty, ErrorCode, Event, FileRef, Message, Permission,
+        Ready, StorageOverflowAction, StorageSettings, Tokens, methods::*,
     },
 };
 
@@ -680,6 +680,32 @@ pub async fn uploads_and_range(env: &Env) -> Result<()> {
     expect_err(
         uma.conn.request::<GetStorageSettings>(Empty {}).await,
         ErrorCode::Forbidden,
+    )?;
+    // Manage Settings alone covers storage, as it did in v2.8.
+    let role = olive.conn.request::<CreateRole>(Empty {}).await?;
+    olive
+        .conn
+        .request::<UpdateRole>(UpdateRoleParams {
+            role_id: role.id,
+            name: "settings".into(),
+            color: "#3366ff".into(),
+            permissions: vec![Permission::ManageSettings],
+        })
+        .await?;
+    olive
+        .conn
+        .request::<AddUserRole>(UserRoleParams {
+            user_id: ulf.ready.me.id,
+            role_id: role.id,
+        })
+        .await?;
+    let settings = ulf
+        .conn
+        .request::<UpdateStorageSettings>(UpdateStorageParams::default())
+        .await?;
+    ensure(
+        settings == original,
+        "a Manage Settings role reads and updates storage",
     )?;
     let limits = async {
         set_storage(UpdateStorageParams {

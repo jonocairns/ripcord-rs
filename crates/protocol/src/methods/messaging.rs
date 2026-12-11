@@ -98,11 +98,12 @@ method!(
     SetServerLogo, "server.setLogo", SetImageParams => ServerInfo
 );
 method!(
-    /// Needs `MANAGE_STORAGE`.
+    /// Needs `MANAGE_STORAGE` or `MANAGE_SETTINGS`.
     GetStorageSettings, "server.getStorage", Empty => StorageSettings
 );
 method!(
-    /// Needs `MANAGE_STORAGE`. Absent fields stay unchanged.
+    /// Needs `MANAGE_STORAGE` or `MANAGE_SETTINGS`. Absent fields stay
+    /// unchanged.
     UpdateStorageSettings, "server.updateStorage", UpdateStorageParams => StorageSettings
 );
 

@@ -261,8 +261,22 @@ pub async fn set_logo((state, session): Ctx<'_>, p: SetImageParams) -> ApiResult
     Ok(info)
 }
 
+/// v2.8 read and changed storage through its server settings, under
+/// `MANAGE_SETTINGS`, so either permission works.
+async fn require_storage_access(state: &AppState, user_id: i64) -> ApiResult<()> {
+    let grants = access::user_grants(&state.db.read, user_id).await?;
+    if grants.is_some_and(|g| g.has(Permission::ManageStorage) || g.has(Permission::ManageSettings))
+    {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(
+            "Missing permission MANAGE_STORAGE or MANAGE_SETTINGS",
+        ))
+    }
+}
+
 pub async fn get_storage((state, session): Ctx<'_>) -> ApiResult<StorageSettings> {
-    access::require(&state.db.read, session.user_id, Permission::ManageStorage).await?;
+    require_storage_access(state, session.user_id).await?;
     Ok(files::storage_settings(&state.db.read).await?)
 }
 
@@ -270,7 +284,7 @@ pub async fn update_storage(
     (state, session): Ctx<'_>,
     p: UpdateStorageParams,
 ) -> ApiResult<StorageSettings> {
-    access::require(&state.db.read, session.user_id, Permission::ManageStorage).await?;
+    require_storage_access(state, session.user_id).await?;
     for (field, value) in [
         ("maxFileSize", p.max_file_size),
         ("quota", p.quota),
