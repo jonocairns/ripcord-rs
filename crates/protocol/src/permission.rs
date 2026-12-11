@@ -93,9 +93,70 @@ impl Permission {
     }
 }
 
+/// A per-channel permission, resolved from channel overrides on private
+/// channels. Public channels grant every channel permission. The strings
+/// match the v2.8 `channel_*_permissions.permission` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ChannelPermission {
+    ViewChannel,
+    SendMessages,
+    Join,
+    Speak,
+    ShareScreen,
+    Webcam,
+    /// A permission this client version does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ChannelPermission {
+    pub const ALL: [ChannelPermission; 6] = [
+        ChannelPermission::ViewChannel,
+        ChannelPermission::SendMessages,
+        ChannelPermission::Join,
+        ChannelPermission::Speak,
+        ChannelPermission::ShareScreen,
+        ChannelPermission::Webcam,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChannelPermission::ViewChannel => "VIEW_CHANNEL",
+            ChannelPermission::SendMessages => "SEND_MESSAGES",
+            ChannelPermission::Join => "JOIN",
+            ChannelPermission::Speak => "SPEAK",
+            ChannelPermission::ShareScreen => "SHARE_SCREEN",
+            ChannelPermission::Webcam => "WEBCAM",
+            ChannelPermission::Unknown => "UNKNOWN",
+        }
+    }
+
+    /// Parses a stored permission string; `None` for strings no version knows.
+    pub fn parse(value: &str) -> Option<ChannelPermission> {
+        ChannelPermission::ALL
+            .into_iter()
+            .find(|p| p.as_str() == value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_permission_as_str_matches_the_serde_name() {
+        for permission in ChannelPermission::ALL {
+            assert_eq!(
+                serde_json::to_value(permission).unwrap(),
+                permission.as_str()
+            );
+            assert_eq!(
+                ChannelPermission::parse(permission.as_str()),
+                Some(permission)
+            );
+        }
+    }
 
     #[test]
     fn as_str_matches_the_serde_name() {

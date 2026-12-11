@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use ripcord_protocol::{
-    Category, Channel, Event, Me, Member, OWNER_ROLE_ID, Permission, Ready, Role, ServerInfo,
+    Category, Channel, ChannelAccess, ChannelPermission, Event, Me, Member, MemberGrants,
+    OWNER_ROLE_ID, Permission, Ready, Role, ServerInfo, can_use_channel,
 };
 
 /// What the client knows about the server: the `ready` snapshot with every
@@ -19,6 +20,9 @@ pub struct State {
     pub categories: BTreeMap<i64, Category>,
     /// The channels the caller can see; the server sends no others.
     pub channels: BTreeMap<i64, Channel>,
+    /// The caller's permissions in each private channel they can see. Public
+    /// channels grant every channel permission, so they are not listed.
+    pub channel_permissions: Vec<ChannelAccess>,
 }
 
 fn by_id<T>(items: Vec<T>, id: impl Fn(&T) -> i64) -> BTreeMap<i64, T> {
@@ -34,6 +38,7 @@ impl State {
             members: by_id(ready.members, |m| m.id),
             categories: by_id(ready.categories, |c| c.id),
             channels: by_id(ready.channels, |c| c.id),
+            channel_permissions: ready.channel_permissions,
         }
     }
 
@@ -49,7 +54,29 @@ impl State {
                 Some(member) => member.status = update.status,
                 None => return false,
             },
+            Event::UserDeleted(deleted) => return self.members.remove(&deleted.id).is_some(),
             Event::ServerUpdated(server) => self.server = server,
+            Event::RoleCreated(role) | Event::RoleUpdated(role) => {
+                self.roles.insert(role.id, role);
+            }
+            Event::RoleDeleted(deleted) => return self.roles.remove(&deleted.id).is_some(),
+            Event::CategoryCreated(category) | Event::CategoryUpdated(category) => {
+                self.categories.insert(category.id, category);
+            }
+            Event::CategoryDeleted(deleted) => {
+                return self.categories.remove(&deleted.id).is_some();
+            }
+            // `channel.created` means the caller can see the channel now, so
+            // it is an upsert like `channel.updated`.
+            Event::ChannelCreated(channel) | Event::ChannelUpdated(channel) => {
+                self.channels.insert(channel.id, channel);
+            }
+            Event::ChannelDeleted(deleted) => {
+                self.channel_permissions
+                    .retain(|access| access.channel_id != deleted.id);
+                return self.channels.remove(&deleted.id).is_some();
+            }
+            Event::ChannelPermissions(update) => self.channel_permissions = update.channels,
             Event::Unknown => return false,
         }
         true
@@ -66,27 +93,38 @@ impl State {
     }
 
     /// A server-wide permission: held by any of the caller's roles, or by
-    /// every Owner.
+    /// every Owner. Evaluated by the same code the server enforces.
     pub fn has_permission(&self, permission: Permission) -> bool {
-        self.is_owner()
-            || self.my_member().is_some_and(|m| {
-                m.role_ids
-                    .iter()
-                    .filter_map(|id| self.roles.get(id))
-                    .any(|role| role.permissions.contains(&permission))
-            })
+        self.my_member().is_some_and(|m| {
+            let roles: Vec<Role> = self.roles.values().cloned().collect();
+            MemberGrants::new(m.id, &m.role_ids, m.banned, &roles).has(permission)
+        })
     }
 
-    /// Whether the caller has `permission` in a channel they can see.
-    ///
-    /// Public channels grant what the caller's roles grant. Until s1 sends
-    /// the caller's resolved permissions in private channels, only Owners
-    /// act in those.
+    /// Whether the caller has `permission` in a channel they can see: the
+    /// global permission, and in a private channel also the matching channel
+    /// permission from `channel_permissions`, as the server checks. Sending
+    /// pairs with SEND_MESSAGES, joining voice with JOIN, screen sharing with
+    /// SHARE_SCREEN, the webcam with WEBCAM, and everything else with
+    /// VIEW_CHANNEL. Owners hold everything.
     pub fn has_channel_permission(&self, channel_id: i64, permission: Permission) -> bool {
-        let Some(channel) = self.channels.get(&channel_id) else {
+        let (Some(channel), Some(me)) = (self.channels.get(&channel_id), self.my_member()) else {
             return false;
         };
-        self.has_permission(permission) && (!channel.private || self.is_owner())
+        let channel_permission = match permission {
+            Permission::SendMessages => ChannelPermission::SendMessages,
+            Permission::JoinVoiceChannels => ChannelPermission::Join,
+            Permission::ShareScreen => ChannelPermission::ShareScreen,
+            Permission::EnableWebcam => ChannelPermission::Webcam,
+            _ => ChannelPermission::ViewChannel,
+        };
+        self.has_permission(permission)
+            && can_use_channel(
+                &me.role_ids,
+                channel,
+                &self.channel_permissions,
+                channel_permission,
+            )
     }
 
     /// The channels the caller can see, by position.
@@ -99,7 +137,10 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use ripcord_protocol::{ChannelKind, PROTOCOL_VERSION, PresenceStatus, PresenceUpdate};
+    use ripcord_protocol::{
+        ChannelKind, ChannelPermissionsUpdate, Deleted, PROTOCOL_VERSION, PresenceStatus,
+        PresenceUpdate,
+    };
 
     use super::*;
 
@@ -140,6 +181,8 @@ mod tests {
             private,
             position,
             category_id: None,
+            voice_bitrate: 96_000,
+            voice_dtx: false,
         }
     }
 
@@ -173,6 +216,7 @@ mod tests {
             members: vec![member(ME, my_roles), member(8, vec![MEMBER_ROLE])],
             categories: vec![],
             channels: vec![channel(10, false, 2), channel(11, true, 1)],
+            channel_permissions: vec![],
         })
     }
 
@@ -218,6 +262,67 @@ mod tests {
 
         let both = state(vec![MEMBER_ROLE, MODERATOR_ROLE]);
         assert!(both.has_channel_permission(10, Permission::ManageMessages));
+    }
+
+    #[test]
+    fn private_channels_need_the_matching_channel_permission() {
+        let mut state = state(vec![MEMBER_ROLE, MODERATOR_ROLE]);
+        assert!(
+            state.apply(Event::ChannelPermissions(ChannelPermissionsUpdate {
+                channels: vec![ChannelAccess {
+                    channel_id: 11,
+                    permissions: vec![ChannelPermission::ViewChannel],
+                }],
+            }))
+        );
+        // MANAGE_MESSAGES pairs with VIEW_CHANNEL; sending needs SEND_MESSAGES.
+        assert!(state.has_channel_permission(11, Permission::ManageMessages));
+        assert!(!state.has_channel_permission(11, Permission::SendMessages));
+
+        state.apply(Event::ChannelPermissions(ChannelPermissionsUpdate {
+            channels: vec![ChannelAccess {
+                channel_id: 11,
+                permissions: vec![
+                    ChannelPermission::ViewChannel,
+                    ChannelPermission::SendMessages,
+                ],
+            }],
+        }));
+        assert!(state.has_channel_permission(11, Permission::SendMessages));
+        // The global permission is still needed.
+        assert!(!state.has_channel_permission(11, Permission::UploadFiles));
+
+        assert!(state.apply(Event::ChannelDeleted(Deleted { id: 11 })));
+        assert!(!state.channels.contains_key(&11) && state.channel_permissions.is_empty());
+        assert!(!state.has_channel_permission(11, Permission::SendMessages));
+    }
+
+    #[test]
+    fn admin_events_update_roles_categories_channels_and_members() {
+        let mut state = state(vec![MEMBER_ROLE]);
+        let category = Category {
+            id: 4,
+            name: "c".into(),
+            position: 1,
+        };
+        assert!(state.apply(Event::CategoryCreated(category.clone())));
+        assert!(state.apply(Event::RoleCreated(role(5, vec![]))));
+        let mut renamed = channel(10, false, 2);
+        renamed.name = "renamed".into();
+        assert!(state.apply(Event::ChannelUpdated(renamed)));
+        // A repeated create is an upsert.
+        assert!(state.apply(Event::ChannelCreated(channel(12, false, 3))));
+        assert!(state.apply(Event::ChannelCreated(channel(12, false, 4))));
+        assert_eq!(state.categories[&4], category);
+        assert_eq!(state.channels[&10].name, "renamed");
+        assert_eq!(state.channels[&12].position, 4);
+
+        assert!(state.apply(Event::RoleDeleted(Deleted { id: 5 })));
+        assert!(state.apply(Event::CategoryDeleted(Deleted { id: 4 })));
+        assert!(state.apply(Event::UserDeleted(Deleted { id: 8 })));
+        assert!(!state.apply(Event::UserDeleted(Deleted { id: 8 })));
+        assert!(!state.roles.contains_key(&5) && !state.categories.contains_key(&4));
+        assert!(!state.members.contains_key(&8));
     }
 
     #[test]

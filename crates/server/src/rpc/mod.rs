@@ -4,6 +4,9 @@
 
 mod account;
 mod admin;
+mod channels;
+mod roles;
+mod users;
 
 use std::future::Future;
 
@@ -66,8 +69,69 @@ pub async fn dispatch(
         CreateInvite::NAME => {
             call::<CreateInvite, _, _>(params, |p| admin::create_invite(s, p)).await
         }
+        ListInvites::NAME => call::<ListInvites, _, _>(params, |_| admin::list_invites(s)).await,
+        DeleteInvite::NAME => {
+            call::<DeleteInvite, _, _>(params, |p| admin::delete_invite(s, p)).await
+        }
         KickUser::NAME => call::<KickUser, _, _>(params, |p| admin::kick(s, p)).await,
         BanUser::NAME => call::<BanUser, _, _>(params, |p| admin::ban(s, p)).await,
+        UnbanUser::NAME => call::<UnbanUser, _, _>(params, |p| users::unban(s, p)).await,
+        DeleteUser::NAME => call::<DeleteUser, _, _>(params, |p| users::delete(s, p)).await,
+        ResetUserPassword::NAME => {
+            call::<ResetUserPassword, _, _>(params, |p| users::reset_password(s, p)).await
+        }
+        ResetUserTotp::NAME => {
+            call::<ResetUserTotp, _, _>(params, |p| users::reset_totp(s, p)).await
+        }
+        UpdateProfile::NAME => {
+            call::<UpdateProfile, _, _>(params, |p| users::update_profile(s, p)).await
+        }
+        SetStatus::NAME => call::<SetStatus, _, _>(params, |p| users::set_status(s, p)).await,
+
+        CreateRole::NAME => call::<CreateRole, _, _>(params, |_| roles::create(s)).await,
+        UpdateRole::NAME => call::<UpdateRole, _, _>(params, |p| roles::update(s, p)).await,
+        DeleteRole::NAME => call::<DeleteRole, _, _>(params, |p| roles::delete(s, p)).await,
+        SetDefaultRole::NAME => {
+            call::<SetDefaultRole, _, _>(params, |p| roles::set_default(s, p)).await
+        }
+        AddUserRole::NAME => call::<AddUserRole, _, _>(params, |p| roles::add_to_user(s, p)).await,
+        RemoveUserRole::NAME => {
+            call::<RemoveUserRole, _, _>(params, |p| roles::remove_from_user(s, p)).await
+        }
+
+        CreateCategory::NAME => {
+            call::<CreateCategory, _, _>(params, |p| channels::create_category(s, p)).await
+        }
+        UpdateCategory::NAME => {
+            call::<UpdateCategory, _, _>(params, |p| channels::update_category(s, p)).await
+        }
+        DeleteCategory::NAME => {
+            call::<DeleteCategory, _, _>(params, |p| channels::delete_category(s, p)).await
+        }
+        ReorderCategories::NAME => {
+            call::<ReorderCategories, _, _>(params, |p| channels::reorder_categories(s, p)).await
+        }
+        CreateChannel::NAME => {
+            call::<CreateChannel, _, _>(params, |p| channels::create_channel(s, p)).await
+        }
+        UpdateChannel::NAME => {
+            call::<UpdateChannel, _, _>(params, |p| channels::update_channel(s, p)).await
+        }
+        DeleteChannel::NAME => {
+            call::<DeleteChannel, _, _>(params, |p| channels::delete_channel(s, p)).await
+        }
+        ReorderChannels::NAME => {
+            call::<ReorderChannels, _, _>(params, |p| channels::reorder_channels(s, p)).await
+        }
+        GetChannelOverrides::NAME => {
+            call::<GetChannelOverrides, _, _>(params, |p| channels::get_overrides(s, p)).await
+        }
+        SetChannelOverride::NAME => {
+            call::<SetChannelOverride, _, _>(params, |p| channels::set_override(s, p)).await
+        }
+        DeleteChannelOverride::NAME => {
+            call::<DeleteChannelOverride, _, _>(params, |p| channels::delete_override(s, p)).await
+        }
         _ => Err(ApiError::new(
             ErrorCode::UnknownMethod,
             format!("Unknown method {method}"),
@@ -77,3 +141,17 @@ pub async fn dispatch(
 
 /// The handler's view of a request: the server and the calling connection.
 type Ctx<'a> = (&'a AppState, &'a Session);
+
+/// Fails with `bad_request` on `field` unless `value` has `min` to `max`
+/// characters.
+fn check_len(field: &str, value: &str, min: usize, max: usize) -> ApiResult<()> {
+    if (min..=max).contains(&value.chars().count()) {
+        Ok(())
+    } else {
+        Err(ApiError::field(
+            ErrorCode::BadRequest,
+            field,
+            format!("{field} must be {min} to {max} characters"),
+        ))
+    }
+}
