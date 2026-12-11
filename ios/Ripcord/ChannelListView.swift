@@ -1,10 +1,11 @@
 import SwiftUI
 
-/// The server's channels by category, with unread counts. Text channels open
-/// their chat; voice channels arrive with the voice chunk.
+/// The server's channels by category, with unread counts and who is in each
+/// voice channel. Text channels open their chat and voice channels their
+/// call. The voice bar stays under every screen while in a call.
 struct ChannelListView: View {
     let session: SessionModel
-    /// The open chats' channel ids.
+    /// The open channels' ids.
     @State private var path: [Int64] = []
     @ScaledMetric(relativeTo: .body) private var channelIconSize = 17
 
@@ -78,9 +79,14 @@ struct ChannelListView: View {
                 }
             }
             .navigationDestination(for: Int64.self) { channelId in
-                ChatView(session: session, channelId: channelId)
+                if session.state?.channels.first(where: { $0.id == channelId })?.kind == .voice {
+                    VoiceChannelView(session: session, channelId: channelId)
+                } else {
+                    ChatView(session: session, channelId: channelId)
+                }
             }
         }
+        .safeAreaInset(edge: .bottom, spacing: 0) { voiceBar }
         // A channel that disappears, such as one made private, closes its chat.
         .onChange(of: session.state?.channels) { _, channels in
             let visible = Set(channels?.map(\.id) ?? [])
@@ -121,12 +127,49 @@ struct ChannelListView: View {
         .accessibilityElement(children: .combine)
         .accessibilityHint(channel.kind == .voice ? "Voice channel" : "Text channel")
 
-        if channel.kind == .text {
-            NavigationLink(value: channel.id) { label }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("channel-\(channel.name)")
-        } else {
-            label.accessibilityIdentifier("channel-\(channel.name)")
+        NavigationLink(value: channel.id) { label }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("channel-\(channel.name)")
+        if channel.kind == .voice {
+            voiceMembers(channel)
+        }
+    }
+
+    /// Who sits in a voice channel, under its row.
+    @ViewBuilder private func voiceMembers(_ channel: Channel) -> some View {
+        let seats = (session.state?.voice ?? []).filter { $0.channelId == channel.id }
+            .sorted { $0.userId < $1.userId }
+        ForEach(seats, id: \.userId) { seat in
+            let name = session.state?.members.first { $0.id == seat.userId }?.name ?? "User \(seat.userId)"
+            HStack(spacing: 8) {
+                MemberAvatar(name: name, userId: seat.userId)
+                    .scaleEffect(0.6).frame(width: 24, height: 24)
+                Text(name).font(.subheadline).foregroundStyle(RipcordTheme.muted)
+                if seat.state.micMuted {
+                    Image(systemName: "mic.slash.fill").font(.caption)
+                        .foregroundStyle(RipcordTheme.danger).accessibilityLabel("Muted")
+                }
+                if seat.state.sharingScreen {
+                    Text("Live").font(.caption2.bold()).foregroundStyle(RipcordTheme.liveScreen)
+                        .accessibilityLabel("Sharing screen")
+                }
+                Spacer()
+            }
+            .padding(.leading, 44).padding(.vertical, 2)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("voiceSeat-\(name)")
+        }
+    }
+
+    /// The call's controls while in voice; tapping the channel opens it.
+    @ViewBuilder private var voiceBar: some View {
+        if let voice = session.voice, let channelId = voice.channelId {
+            VoiceBar(
+                voice: voice,
+                channelName: session.state?.channels.first { $0.id == channelId }?.name ?? "Voice"
+            ) {
+                if path.last != channelId { path.append(channelId) }
+            }
         }
     }
 

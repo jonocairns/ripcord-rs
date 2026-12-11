@@ -47,6 +47,8 @@ final class SessionModel {
     /// The latest snapshot of the signed-in session.
     private(set) var state: ClientState?
     private(set) var status = ConnectionStatus.connected
+    /// The voice call of the signed-in session.
+    private(set) var voice: VoiceModel?
 
     @ObservationIgnored private var client: Client?
     /// The chat on screen, if any.
@@ -219,6 +221,9 @@ final class SessionModel {
             clientURL = auth.baseUrl()
             phase = .signedIn
             refresh()
+            if let me = state?.me {
+                voice = VoiceModel(client: client, serverURL: clientURL, myId: me.id)
+            }
         case .failed(let error, let tokens):
             if case .Closed(let code, _) = error, code == 4001 || code == 4003 {
                 end(reason: Self.message(for: error))
@@ -268,6 +273,8 @@ final class SessionModel {
         self.status = status
         state = client.state()
         save(SavedSession(serverURL: clientURL, tokens: client.tokens()))
+        // A reconnect takes the voice seat back.
+        voice?.connectionChanged(status)
         // The server does not replay the events missed while reconnecting.
         if let chat, chat.generation != client.generation() {
             Task { await chat.reload() }
@@ -288,6 +295,8 @@ final class SessionModel {
     /// Closes the client, forgets the saved session, and shows sign-in with
     /// `reason`.
     private func end(reason: String?) {
+        voice?.close()
+        voice = nil
         client?.close()
         client = nil
         chat = nil
