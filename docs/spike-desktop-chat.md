@@ -1,15 +1,16 @@
 # Spike 3 on macOS: chat in GPUI
 
-No spike 3 check failed outright except memory while scrolling. Footprint (phys_footprint, the number Activity Monitor shows) is the gating metric. It is about 52 to 61 MB idle and settles at 133 to 140 MB after scrolling, inside the 150 MB budget. But it holds at 236 to 248 MB for as long as scrolling runs, so memory has not passed yet. 60 fps, IME and VoiceOver passed only through proxies, measured behind a locked screen, and stay unproven until an unlocked run.
+Memory fails while scrolling, and 60 fps passes. On a visible window with GPUI's normal display link, scrolling all 10,000 messages held 94.7 fps on the 95 Hz display, with a p99 frame interval of 11.75 ms. But footprint (phys_footprint, the number Activity Monitor shows, which is the gating metric) sat at 212 MB and peaked at 235 MB the whole time it scrolled, against a 150 MB budget, and settled at 109 MB afterwards. IME and VoiceOver are still unproven: the screen re-locked before the real input methods could run, and the runner has no Accessibility permission.
 
 | Check | Measured | Budget | Result |
 | --- | --- | --- | --- |
-| Footprint idle, channel open | 52 to 61 MB (RSS 107 to 110 MB) | < 150 MB | Pass |
-| Footprint after scrolling all 10,000 messages | 133 to 140 MB once scrolling stops; 236 to 248 MB the whole time it scrolls; flat across two round trips | < 150 MB | **Not yet passed** |
-| 60 fps while scrolling | Forced-frame CPU time p50 2.4 to 3.2 ms, p99 5.5 to 12.5 ms, max 106 ms to 3 s | 60 fps | Unproven, proxy passed |
+| Footprint idle, channel open | 52 to 61 MB behind the lock screen; visible, 182 MB 10 s after launch in one run and 84 MB 6 s after launch in another | < 150 MB | **Unresolved**: resample on a visible window |
+| Footprint while scrolling all 10,000 messages | Display-link run, visible: 212 MB flat, peak 235 MB. Forced frames, locked: 236 to 248 MB | < 150 MB | **Fail** |
+| Footprint after scrolling | 109 MB (visible run); 133 to 140 MB (forced, locked) | < 150 MB | Pass |
+| 60 fps while scrolling | 94.7 / 94.6 fps; frame interval p99 11.75 / 11.15 ms, max 31 / 78 ms, 0 / 1 frames over 50 ms | p99 < 16.7 ms | Pass |
 | Japanese IME commit | 日本語 marked, underlined, committed and sent through the text-input protocol | correct commit | Unproven, proxy passed |
 | Pinyin IME commit | "zhong wen" marked, replaced by 中文 on commit, sent | correct commit | Unproven, proxy passed |
-| VoiceOver: channel list, messages, composer | In-process AX tree has an AXList "Channels" with 8 items, rows titled with author and time and valued with the text, and an AXTextArea "Message composer" | readable | Unproven, proxy passed |
+| VoiceOver: channel list, messages, composer | In-process AX tree has an AXList "Channels" with 8 items, rows titled with author and time and valued with the text, and an AXTextArea "Message composer". The cross-process walk is refused without Accessibility permission | readable | Unproven, proxy passed |
 | Windows and Linux | not run | | Unproven, see the last section |
 
 ## What the spike builds
@@ -22,7 +23,9 @@ Machine: MacBook Pro Mac16,8 (M4 Pro, 12 cores, 48 GB), macOS 26.6.2, an externa
 
 ## Screenshots
 
-All of them are under `/Users/jono/ripcord-rust/.amp/in/artifacts/`, taken in-process with `Window::render_to_image`:
+All of them are under `/Users/jono/ripcord-rust/.amp/in/artifacts/`. `spike-chat-window-screencapture.png` is a real `screencapture -l` of the visible window at idle. The rest were taken behind the lock screen, in-process with `Window::render_to_image`; the self-test now uses `screencapture -l` whenever it has Screen Recording permission and the screen is unlocked, and falls back otherwise.
+
+- `spike-chat-window-screencapture.png`: the idle window as presented on screen. The empty dark circle over the second-to-last message is `MessageScroller`'s jump-to-latest button, shown even though the list sits at its tail and drawn without its icon. It also appears mid-fade in `spike-chat-attachment.png`. A gpui-component quirk to check in c2, not a blocker.
 
 - `spike-chat-general.png`: the channel at its tail, with Markdown, mentions, CJK and a code block.
 - `spike-chat-attachment.png`: scrolled up to an image attachment and emoji.
@@ -32,9 +35,24 @@ All of them are under `/Users/jono/ripcord-rust/.amp/in/artifacts/`, taken in-pr
 - `spike-chat-random.png`: after switching to `#random`.
 - `spike-chat-ime-protocol-marked.png`: 日本語 as underlined marked text in the composer.
 - `spike-chat-ime-protocol-sent.png`: the committed `日本語中文` message.
-- `spike-chat-ime-ja-*.png`, `spike-chat-ime-pinyin-composing.png` and `spike-chat-ime-sent.png`: keystrokes typed with the Japanese and Pinyin sources selected. The app could not become active behind the lock screen, so the input method never engaged and the letters arrived as plain `nihongo` and `zhongwen`.
+- `spike-chat-ime-ja-composing.png`, `spike-chat-ime-pinyin-composing.png` and `spike-chat-ime-sent.png`: keystrokes typed with the Japanese and Pinyin sources selected. The app could not become active behind the lock screen, so the input method never engaged and the letters arrived as plain `nihongo` and `zhongwen`.
 
-## Footprint settles under budget, but holds at about 240 MB while scrolling
+## Footprint holds at about 212 MB while scrolling, even with the real display link
+
+The unlocked run used the normal build with `RIPCORD_BENCH_SCROLL=10`, the window in front and visible, scrolling one 60 px step per display-link frame from the tail to the top and back. A background thread sampled footprint and RSS every second.
+
+| Point | Footprint | RSS |
+| --- | --- | --- |
+| Scroll start, 10 s after launch | 182 MB | 94 MB |
+| Throughout both passes (431 samples) | 212 MB on nearly every sample | rising in steps from 94 to 202 MB |
+| Peak, at the turn from up to down | 235 MB | 202 MB |
+| About 30 s after scrolling stops | 109 MB | 202 MB |
+
+So forcing frames was not the cause: the display-link run sits about 25 to 35 MB lower than the forced run, but far over 150 MB. After scrolling, the footprint is 45 MB of IOSurface, 26 MB of IOAccelerator, 17 MB of decoded attachments and 11 MB of small allocations. The RSS climb is mostly freed heap pages the allocator has not returned yet: `footprint` lists 87 MB of small-allocation memory as reclaimable, which RSS counts and footprint does not.
+
+The visible idle footprint is not settled. The display-link run already showed 182 MB at the 10 s mark, before any scrolling. A second launch showed 182 MB at 3 s and 84 MB at 6 s, but the display dimmed and locked about 17 s into that run, and it may already have been dimming at 6 s. An unlocked rerun has to sample idle for a minute with the window visible.
+
+### The forced-frame run behind the lock screen
 
 Footprint and `ps` RSS were sampled from inside the app at the end of each pass of the forced-frame bench. RSS counts shared framework pages; footprint counts private memory, including GPU memory, and is the metric that gates.
 
@@ -49,13 +67,22 @@ A separate review rerun measured footprint at about 61 MB idle, 236 to 248 MB wh
 
 Memory plateaus after the first pass and does not grow on the second round trip. The heap stays small: about 23 MB of small allocations, plus 17 MB of decoded attachment images, which are decoded at full size (up to 1725x920) though drawn at 360x200. The extra footprint while scrolling is GPU memory: 99 MB of driver-owned graphics memory, 60 MB of IOSurfaces and 29 MB of IOAccelerator, and about 100 MB of it is released once scrolling stops.
 
-All of this was measured on the forced-present path described below, behind a lock screen. An unlocked run with the display-link bench must show whether that GPU memory comes from the forced frames or from GPUI itself. Both benches now sample footprint and RSS about once a second while scrolling, from a background thread, and print the peaks (`MEM … peak`), so the run can be repeated.
+Both benches now sample footprint and RSS about once a second while scrolling, from a background thread, and print the peaks (`MEM … peak`), so the run can be repeated.
 
-## Frame cost is a CPU-time proxy; presented FPS is unproven
+## Scrolling holds the display's refresh rate, and the long stalls are gone
 
-GPUI stops its display link while a window is occluded, and a locked screen occludes every window. So animation frames, `request_animation_frame`, and a scroll benchmark driven by them never run there. The self-test build instead forces one frame per step. It dispatches a 60 px `ScrollEvent` through `Window::dispatch_event`, then calls the view's `displayLayer:`, which draws synchronously through GPUI's normal frame callback. One pass is 20,398 steps, about 1.22 million px, or 122 px per message.
+On the visible window, each pass is 20,398 display-link frames of 60 px. The frame interval is the time between successive renders of the view, so it includes GPU and display pacing; the work figure is render start to the end of paint on the CPU.
 
-Each sample spans dispatch, render, layout, prepaint, paint, the Metal command buffer's commit and `waitUntilScheduled`. That is CPU time only. GPU execution time is not in it, and neither is the wait for the display.
+| Pass | Frames | Mean fps | Interval p50 | p95 | p99 | Max | Over 16.7 ms | Over 50 ms | Work p99 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Up | 20,398 | 94.7 | 10.52 ms | 10.99 ms | 11.75 ms | 31.07 ms | 70 | 0 | 3.75 ms |
+| Down | 20,397 | 94.6 | 10.52 ms | 10.90 ms | 11.15 ms | 78.03 ms | 82 | 1 | 1.02 ms |
+
+That passes the 60 fps check with room to spare: the display is 95 Hz, and 99% of frames land on the next refresh. The 0.1 to 3 s stalls from the locked runs did not appear; the worst frame is 78 ms. So the hidden window was the likely cause of those stalls, though that is still an inference.
+
+### The forced-frame proxy behind the lock screen
+
+GPUI stops its display link while a window is occluded, and a locked screen occludes every window. The self-test build instead forces one frame per step: it dispatches a 60 px `ScrollEvent` through `Window::dispatch_event`, then calls the view's `displayLayer:`. Each sample spans dispatch, render, layout, prepaint, paint, the Metal command buffer's commit and `waitUntilScheduled`, which is CPU time only.
 
 | Pass | Steps | p50 | p95 | p99 | Max | Over 16.7 ms | Over 33.4 ms |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -63,12 +90,6 @@ Each sample spans dispatch, render, layout, prepaint, paint, the Metal command b
 | Down 1 | 20,398 | 3.21 ms | 6.10 ms | 12.47 ms | 635 ms | 124 | 61 |
 | Up 2 | 20,398 | 2.39 ms | 4.37 ms | 5.51 ms | 106 ms | 7 | 1 |
 | Down 2 | 20,398 | 2.57 ms | 4.31 ms | 6.08 ms | 717 ms | 26 | 13 |
-
-An earlier run of the same bench measured p99 8.66 ms up and 7.17 ms down, with single stalls of 1.0 s and 3.0 s.
-
-**The 0.1 to 3 s stalls are unexplained.** The hidden window is a likely cause, for example waits for a `CAMetalLayer` drawable that an occluded window does not hand back promptly, but that is unproven. Image decoding and text shaping as new rows appear are the other candidates.
-
-Pass condition for the unlocked run: the normal build with `RIPCORD_BENCH_SCROLL=<delay>` scrolls one step per display-link frame and prints the frame interval, the render-to-paint cost, and the per-second memory samples. The window must be in front. Pass means the frame interval's p99 is under 16.7 ms. Report its maximum and the count of frames over 50 ms alongside p99, and whether the stalls remain.
 
 ## IME commits correctly through AppKit's text-input protocol
 
@@ -80,7 +101,7 @@ The runner process had no Accessibility, Screen Recording or event-posting permi
 - `setMarkedText:"zhong wen"` then `insertText:"中文"`: the composer is `日本語中文`, with the pinyin replaced rather than appended.
 - Enter sends `日本語中文`.
 
-Manual checklist for the real Kotoeri and Pinyin input methods, which the self-test drives once the screen is unlocked (see "Rerunning"):
+The screen re-locked (display-dim auto-lock) before the real input methods could run, so they are still unproven. Manual checklist for the real Kotoeri and Pinyin input methods, which the self-test drives once the screen is unlocked (see "Rerunning"):
 
 - [ ] Typing `nihongo` with Japanese selected shows underlined kana, and Space opens conversion.
 - [ ] **Enter or Space while composing commits the text and does not send the message.**
@@ -94,7 +115,7 @@ Input sources were restored afterwards: Australian is selected, and the Japanese
 
 ## The accessibility tree exposes what VoiceOver needs
 
-The self-test walks the NSAccessibility tree in-process: from the window, `accessibilityRole`, `Title`, `Value` and `Children` on each node. These `AccessKitNode` objects are what macOS hands VoiceOver. The cross-process `AXUIElement` API needs Accessibility permission, which the runner lacked. Excerpt from `ax-tree.txt`:
+The self-test walks the NSAccessibility tree in-process: from the window, `accessibilityRole`, `Title`, `Value` and `Children` on each node. These `AccessKitNode` objects are what macOS hands VoiceOver. The cross-process walk in `tools/axwalk.swift` uses `AXUIElement`, as VoiceOver does, but without Accessibility permission macOS refuses it (`kAXErrorAPIDisabled`, -25211), even for Finder. It and VoiceOver itself stay manual until Amp is granted Accessibility. Excerpt from `ax-tree.txt`:
 
 ```
 AXWindow "Ripcord chat spike"
@@ -149,4 +170,6 @@ RIPCORD_TIS=/tmp/tis RIPCORD_SELFTEST=<dir> $CARGO_TARGET_DIR/release/desktop-ch
 RIPCORD_SELFTEST_BENCH=1 $CARGO_TARGET_DIR/release/desktop-chat-spike   # forced-frame scroll bench
 # Display-link scroll bench (needs a visible window); either build has it
 RIPCORD_BENCH_SCROLL=10 $CARGO_TARGET_DIR/release/desktop-chat-spike
+# Cross-process accessibility walk (needs Accessibility permission)
+swiftc -O rust/spikes/desktop-chat/tools/axwalk.swift -o /tmp/axwalk && /tmp/axwalk <pid>
 ```
