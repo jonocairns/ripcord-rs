@@ -1,5 +1,6 @@
 //! In-process checks that need no Screen Recording, Accessibility or
-//! event-posting permission: screenshots through `Window::render_to_image`,
+//! event-posting permission: screenshots through `screencapture -l` when
+//! permitted and `Window::render_to_image` otherwise,
 //! keystrokes as NSEvents sent to our own window (so they pass through the
 //! selected input method like hardware keys), and a walk of the
 //! NSAccessibility tree that VoiceOver reads.
@@ -334,15 +335,30 @@ fn force_frame() {
     }
 }
 
+/// Captures the real window with `screencapture -l` when this process has
+/// Screen Recording permission, and renders the scene in-process otherwise.
 fn shot(cx: &mut AsyncWindowContext, dir: &std::path::Path, name: &str) {
     force_frame();
     let path = dir.join(format!("spike-chat-{name}.png"));
-    let image = cx
-        .update(|window, _| window.render_to_image())
-        .unwrap()
-        .expect("render to image");
-    image.save(&path).expect("save screenshot");
-    log(&format!("shot {}", path.display()));
+    let window_id = ns_window().windowNumber().to_string();
+    let captured = Command::new("screencapture")
+        .args(["-o", "-x", "-l", &window_id])
+        .arg(&path)
+        .status()
+        .is_ok_and(|status| status.success());
+    if !captured {
+        let image = cx
+            .update(|window, _| window.render_to_image())
+            .unwrap()
+            .expect("render to image");
+        image.save(&path).expect("save screenshot");
+    }
+    let how = if captured {
+        "screencapture"
+    } else {
+        "render_to_image"
+    };
+    log(&format!("shot ({how}) {}", path.display()));
 }
 
 fn focus_composer(this: &WeakEntity<ChatApp>, cx: &mut AsyncWindowContext) {
