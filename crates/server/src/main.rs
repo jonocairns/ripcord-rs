@@ -31,7 +31,7 @@ fn main() -> Result<()> {
     // Each password hash or check allocates argon2's 19 MiB on a blocking
     // thread. glibc raises its mmap threshold after the first such free, so
     // later ones come from that thread's arena and stay resident: eight
-    // logins at once held 138 MB. A fixed threshold, set before any thread
+    // logins at once kept 8 x 19 MiB resident. A fixed threshold, set before any thread
     // starts, returns every block over 128 KiB on free and turns off the
     // dynamic one. See docs/memory.md.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
