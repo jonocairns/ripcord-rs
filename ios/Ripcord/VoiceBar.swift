@@ -48,6 +48,7 @@ struct VoiceBar: View {
                     .foregroundStyle(RipcordTheme.muted)
                     .frame(width: 44, height: 44)
                     .accessibilityLabel("Listen only")
+                    .accessibilityValue(voice.publishing ? "Publishing" : "Not publishing")
                     .accessibilityIdentifier("listenOnly")
             }
             control(
