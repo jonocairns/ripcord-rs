@@ -4,6 +4,7 @@ use anyhow::Result;
 
 use crate::{
     auth::totp::ReplayGuard, config::Config, db::Db, gateway::Hub, rate_limit::RateLimiter,
+    voice::Voice,
 };
 
 pub type SharedState = Arc<AppState>;
@@ -20,6 +21,8 @@ pub struct AppState {
     pub limits: Limits,
     /// See [`Config::idle_timeout`].
     pub idle_timeout: Duration,
+    /// Voice seats and the LiveKit child. See `voice`.
+    pub voice: Voice,
 }
 
 /// The v2.8 limits. `login_ip` also covers `/verify-2fa`.
@@ -66,6 +69,7 @@ impl AppState {
             totp_replay: ReplayGuard::default(),
             limits,
             idle_timeout: config.idle_timeout,
+            voice: Voice::new(&config.data_dir)?,
         }))
     }
 }

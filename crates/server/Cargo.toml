@@ -18,8 +18,13 @@ axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 futures-util.workspace = true
 hex = "0.4"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+livekit-api = { version = "0.12.1", default-features = false, features = ["services", "access-token", "webhooks"] }
+livekit-protocol = "0.11"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 rand = "0.10"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"

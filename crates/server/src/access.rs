@@ -24,7 +24,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ripcord_protocol::{
-    Channel, ChannelAccess, ChannelOverride, ChannelPermission, ChannelPermissionsUpdate, Deleted,
+    Channel, ChannelAccess, ChannelKind, ChannelOverride, ChannelPermission, ChannelPermissionsUpdate, Deleted,
     Event, MemberGrants, OWNER_ROLE_ID, Permission,
 };
 use sqlx::SqlitePool;
@@ -356,15 +356,24 @@ impl<'a> Change<'a> {
         })
     }
 
-    /// Sends every connected user what changed in their view.
+    /// Sends every connected user what changed in their view, with the
+    /// voice seats of voice channels that came into view, then brings voice
+    /// seats and their LiveKit grants in line with the change.
     pub async fn publish(self) -> sqlx::Result<()> {
         let after = Access::load(&self.state.db.read).await?;
         for user_id in self.state.hub.online_users() {
             for event in self.before.diff(&after, user_id) {
+                let opened = match &event {
+                    Event::ChannelCreated(c) if c.kind == ChannelKind::Voice => Some(c.id),
+                    _ => None,
+                };
                 self.state.hub.send_to_user(user_id, event);
+                if let Some(channel_id) = opened {
+                    crate::voice::send_channel_members(self.state, user_id, channel_id);
+                }
             }
         }
-        Ok(())
+        crate::voice::revalidate(self.state).await
     }
 }
 

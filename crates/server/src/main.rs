@@ -14,6 +14,7 @@ mod rpc;
 mod seed;
 mod state;
 mod store;
+mod voice;
 
 use std::net::SocketAddr;
 
@@ -65,6 +66,14 @@ async fn main() -> Result<()> {
     let addr = listener.local_addr()?;
     tracing::info!(%addr, data_dir = %config.data_dir.display(), "listening");
 
+    let (stop_voice, voice_stopped) = tokio::sync::watch::channel(false);
+    let supervisor = tokio::spawn(voice::livekit::supervise(
+        state.clone(),
+        addr,
+        voice_stopped.clone(),
+    ));
+    tokio::spawn(voice::livekit::idle_restarts(state.clone(), voice_stopped));
+
     let app = http::router(state.clone());
     axum::serve(
         listener,
@@ -78,6 +87,9 @@ async fn main() -> Result<()> {
             .close_all(close::SERVER_SHUTDOWN, "Server shutting down");
     })
     .await?;
+    // Take the LiveKit child down with us instead of orphaning it.
+    stop_voice.send(true).ok();
+    supervisor.await.ok();
     db.close().await;
     Ok(())
 }

@@ -233,9 +233,12 @@ async fn run(state: SharedState, mut socket: WebSocket) {
     }
 
     let result = serve(&state, &session, &mut socket, &mut registration).await;
+    let mut close_code = None;
     if let Err((code, reason)) = result {
+        close_code = Some(code);
         send_close(&mut socket, code, &reason).await;
     }
+    crate::voice::disconnected(&state, session.conn_id, user_id, close_code).await;
 
     if state.hub.unregister(session.conn_id, user_id) {
         broadcast_presence(&state, user_id).await;
@@ -407,12 +410,17 @@ pub async fn build_ready(state: &AppState, user_id: i64) -> sqlx::Result<Ready> 
             categories: vec![],
             channels: vec![],
             channel_permissions: vec![],
+            voice: vec![],
         });
     }
     // Changes to who sees what wait until the snapshot is taken; their events
     // reach this connection, which is already registered, after `ready`.
     let _lock = state.visibility.read().await;
     let access = Access::load(pool).await?;
+    let channels = access.visible_channels(user_id);
+    let voice = state
+        .voice
+        .members(|id| channels.iter().any(|c| c.id == id));
     Ok(Ready {
         protocol_version: PROTOCOL_VERSION,
         server,
@@ -420,8 +428,9 @@ pub async fn build_ready(state: &AppState, user_id: i64) -> sqlx::Result<Ready> 
         roles: store::roles(pool).await?,
         members: store::members(state).await?,
         categories: store::categories(pool).await?,
-        channels: access.visible_channels(user_id),
+        channels,
         channel_permissions: access.channel_permissions(user_id),
+        voice,
     })
 }
 
