@@ -125,6 +125,24 @@ final class MessageListTests: XCTestCase {
         XCTAssertEqual(list.messages.map(\.id), [4, 5, 6, 7])
     }
 
+    /// After a channel's attachment links are signed again, older loaded
+    /// pages hold links that stopped working, so they go.
+    func testStartingOverDropsOlderHistoryThatJoinsThePage() {
+        var list = MessageList()
+        list.mergeNewest(page([4, 5, 6], next: "c1"))
+        list.prependOlder(page([2, 3], next: "c2"))
+        list.reloadStarted(startingOver: true)
+        list.mergeNewest(page([4, 5, 6], next: "c1"))
+        XCTAssertEqual(list.messages.map(\.id), [4, 5, 6])
+        XCTAssertEqual(list.olderCursor, "c1")
+
+        // The next reload keeps what joins it again.
+        list.prependOlder(page([2, 3], next: "c2"))
+        list.reloadStarted()
+        list.mergeNewest(page([4, 5, 6], next: "c1"))
+        XCTAssertEqual(list.messages.map(\.id), [2, 3, 4, 5, 6])
+    }
+
     func testEmptyChannelIsLoadedWithNothingOlder() {
         var list = MessageList()
         XCTAssertFalse(list.loaded)

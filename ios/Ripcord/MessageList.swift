@@ -15,17 +15,23 @@ struct MessageList: Equatable {
     /// The events applied since a reload asked for the newest page, which
     /// the page may predate; nil when no reload is in flight.
     private var sinceReload: [MessageEvent]?
+    /// Whether the reload in flight drops the older loaded history.
+    private var startingOver = false
 
     var hasOlder: Bool { olderCursor != nil }
 
     /// Call before asking for the newest page to reload, so the events
-    /// that arrive meanwhile apply again over the page.
-    mutating func reloadStarted() {
+    /// that arrive meanwhile apply again over the page. `startingOver`
+    /// drops the older loaded history when the page arrives, as when its
+    /// attachment links stopped working.
+    mutating func reloadStarted(startingOver: Bool = false) {
         sinceReload = []
+        self.startingOver = startingOver
     }
 
     mutating func reloadFailed() {
         sinceReload = nil
+        startingOver = false
     }
 
     /// Merges the channel's newest page, when the channel opens and again
@@ -39,16 +45,19 @@ struct MessageList: Equatable {
     mutating func mergeNewest(_ page: MessagePage) {
         let replay = sinceReload ?? []
         sinceReload = nil
+        let keepOlder = !startingOver
+        startingOver = false
         let fresh = Array(page.messages.reversed())
         if let oldest = fresh.first?.id, let newest = fresh.last?.id {
             var older: [Message] = []
             if page.nextCursor == nil {
                 olderCursor = nil
-            } else if loaded, messages.contains(where: { $0.id == oldest }) {
+            } else if keepOlder, loaded, messages.contains(where: { $0.id == oldest }) {
                 older = messages.filter { $0.id < oldest }
             } else {
-                // First load, or more arrived while away than one page
-                // holds, which leaves a gap: start over from this page.
+                // First load, starting over, or more arrived while away
+                // than one page holds, which leaves a gap: start over from
+                // this page.
                 olderCursor = page.nextCursor
             }
             messages = older + fresh + messages.filter { $0.id > newest }

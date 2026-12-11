@@ -73,12 +73,14 @@ final class ChatModel {
     }
 
     /// Loads the newest page and marks the channel read: when the chat
-    /// opens, after a reconnect, and after the app missed events.
-    func reload() async {
+    /// opens, after a reconnect, and after the app missed events. With
+    /// `startingOver`, older loaded pages go too, as when their links stop
+    /// working.
+    func reload(startingOver: Bool = false) async {
         reloads += 1
         let reload = reloads
         generation = client.generation()
-        list.reloadStarted()
+        list.reloadStarted(startingOver: startingOver)
         do {
             let page = try await client.listMessages(
                 channelId: channelId, before: nil, limit: Self.pageSize)
@@ -136,8 +138,9 @@ final class ChatModel {
             }
             return
         case .fileAccessChanged(let channelId):
-            // Attachment links signed before stopped working, as on desktop.
-            if channelId == self.channelId { Task { await reload() } }
+            // Attachment links signed before stopped working, older pages'
+            // included, so start over as desktop does.
+            if channelId == self.channelId { Task { await reload(startingOver: true) } }
             return
         case .lagged:
             return
