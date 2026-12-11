@@ -23,7 +23,7 @@ Machine: MacBook Pro Mac16,8 (M4 Pro, 12 cores, 48 GB), macOS 26.6.2, an externa
 
 ## Screenshots
 
-All of them are under `/Users/jono/ripcord-rust/.amp/in/artifacts/`. `spike-chat-window-screencapture.png`, `spike-chat-general.png`, `spike-chat-ime-ja-composing.png`, `spike-chat-ime-ja-converted.png`, `spike-chat-ime-pinyin-composing.png` and `spike-chat-ime-sent.png` are real `screencapture -l` captures of the visible window, and `spike-chat-ime-pinyin-candidates.png` is a screen-region capture. The rest were taken behind the lock screen, in-process with `Window::render_to_image`; the self-test now uses `screencapture -l` whenever it has Screen Recording permission and the screen is unlocked, and falls back otherwise.
+All of them are under `/Users/jono/ripcord-rust/.amp/in/artifacts/`. `spike-chat-window-screencapture.png`, `spike-chat-general.png`, `spike-chat-ime-ja-composing.png`, `spike-chat-ime-ja-converted.png`, `spike-chat-ime-pinyin-composing.png` and `spike-chat-ime-sent.png` are real `screencapture -l` captures of the visible window, and `spike-chat-ime-pinyin-candidates.png` is the input method candidate panel, which is its own window, captured with `-l`. The rest were taken behind the lock screen, in-process with `Window::render_to_image`; the self-test now uses `screencapture -l` whenever it has Screen Recording permission and the screen is unlocked, and falls back otherwise.
 
 - `spike-chat-window-screencapture.png`: the idle window as presented on screen. The empty dark circle over the second-to-last message is `MessageScroller`'s jump-to-latest button, shown even though the list sits at its tail and drawn without its icon. It also appears mid-fade in `spike-chat-attachment.png`. A gpui-component quirk to check in c2, not a blocker.
 
@@ -131,7 +131,7 @@ The self-test fails (logs `SELFTEST FAIL` and exits 1) if a message is sent betw
 
 ### The real input methods, unlocked
 
-With the screen unlocked and Amp granted Accessibility, the coordinator ran the checklist above with real key events posted through `CGEventPost` from outside the app, the path a keyboard takes. All five items pass: 日本語 and 中文 commit on Return and Space without sending, a second Return sends, and the Pinyin candidate list sits directly under the caret (`spike-chat-ime-pinyin-candidates.png`, a screen-region capture, since `screencapture -l` leaves out the input method's own window).
+With the screen unlocked and Amp granted Accessibility, the coordinator ran the checklist above with real key events posted through `CGEventPost` from outside the app, the path a keyboard takes. All five items pass: 日本語 and 中文 commit on Return and Space without sending, a second Return sends, and the Pinyin candidate list sits directly under the caret (`spike-chat-ime-pinyin-candidates.png`, the candidate panel captured as its own window with `screencapture -l`).
 
 **The input methods engage only when the app runs from an `.app` bundle.** Run as a bare executable, the same key events reach the composer as plain `nihongo`, and TextEdit given the same events produces 日本語, so the Mac's input setup is fine. From a minimal bundle (an `Info.plist` with `CFBundleIdentifier` and `CFBundlePackageType APPL`, launched with `open`), they work. c2 should run the desktop app from a bundle in development too, and c4 ships one anyway. The in-app self-test still fails its real-IME part because it posts `NSEvent`s to its own window, which bypasses the input method; drive it from outside with `CGEventPost` instead.
 

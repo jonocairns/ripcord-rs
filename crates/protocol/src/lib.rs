@@ -14,6 +14,7 @@ mod error;
 mod event;
 pub mod frame;
 pub mod http;
+mod messaging;
 mod method;
 pub mod methods;
 mod model;
@@ -22,6 +23,10 @@ mod permission;
 pub use access::{MemberGrants, can_use_channel};
 pub use error::{ErrorBody, ErrorCode};
 pub use event::{ChannelPermissionsUpdate, Deleted, Event, PresenceUpdate};
+pub use messaging::{
+    Emoji, FileAccessChanged, FileRef, Message, MessageDeleted, MessagePage, Reaction, ReadState,
+    StorageOverflowAction, StorageSettings, TempFile, Typing,
+};
 pub use method::{Empty, Method};
 pub use model::{
     Category, Channel, ChannelAccess, ChannelKind, ChannelOverride, Invite, Me, Member,

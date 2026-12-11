@@ -5,6 +5,8 @@
 mod account;
 mod admin;
 mod channels;
+mod media;
+mod messages;
 mod roles;
 mod users;
 
@@ -131,6 +133,45 @@ pub async fn dispatch(
         }
         DeleteChannelOverride::NAME => {
             call::<DeleteChannelOverride, _, _>(params, |p| channels::delete_override(s, p)).await
+        }
+        SendMessage::NAME => call::<SendMessage, _, _>(params, |p| messages::send(s, p)).await,
+        EditMessage::NAME => call::<EditMessage, _, _>(params, |p| messages::edit(s, p)).await,
+        DeleteMessage::NAME => {
+            call::<DeleteMessage, _, _>(params, |p| messages::delete(s, p)).await
+        }
+        ListMessages::NAME => call::<ListMessages, _, _>(params, |p| messages::list(s, p)).await,
+        ToggleReaction::NAME => {
+            call::<ToggleReaction, _, _>(params, |p| messages::toggle_reaction(s, p)).await
+        }
+        SignalTyping::NAME => call::<SignalTyping, _, _>(params, |p| messages::typing(s, p)).await,
+        MarkChannelRead::NAME => {
+            call::<MarkChannelRead, _, _>(params, |p| messages::mark_read(s, p)).await
+        }
+        RotateFileAccessToken::NAME => {
+            call::<RotateFileAccessToken, _, _>(params, |p| messages::rotate_file_access(s, p))
+                .await
+        }
+        DeleteTempFile::NAME => {
+            call::<DeleteTempFile, _, _>(params, |p| messages::delete_temp(s, p)).await
+        }
+        DeleteAttachment::NAME => {
+            call::<DeleteAttachment, _, _>(params, |p| messages::delete_attachment(s, p)).await
+        }
+        RefreshFileAccessTokens::NAME => {
+            call::<RefreshFileAccessTokens, _, _>(params, |p| messages::refresh_access_tokens(s, p))
+                .await
+        }
+        CreateEmoji::NAME => call::<CreateEmoji, _, _>(params, |p| media::create_emoji(s, p)).await,
+        RenameEmoji::NAME => call::<RenameEmoji, _, _>(params, |p| media::rename_emoji(s, p)).await,
+        DeleteEmoji::NAME => call::<DeleteEmoji, _, _>(params, |p| media::delete_emoji(s, p)).await,
+        SetAvatar::NAME => call::<SetAvatar, _, _>(params, |p| media::set_avatar(s, p)).await,
+        SetBanner::NAME => call::<SetBanner, _, _>(params, |p| media::set_banner(s, p)).await,
+        SetServerLogo::NAME => call::<SetServerLogo, _, _>(params, |p| media::set_logo(s, p)).await,
+        GetStorageSettings::NAME => {
+            call::<GetStorageSettings, _, _>(params, |_| media::get_storage(s)).await
+        }
+        UpdateStorageSettings::NAME => {
+            call::<UpdateStorageSettings, _, _>(params, |p| media::update_storage(s, p)).await
         }
         _ => Err(ApiError::new(
             ErrorCode::UnknownMethod,

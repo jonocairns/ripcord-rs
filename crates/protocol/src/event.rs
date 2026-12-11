@@ -1,7 +1,10 @@
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::Value;
 
-use crate::{Category, Channel, ChannelAccess, Member, PresenceStatus, Ready, Role, ServerInfo};
+use crate::{
+    Category, Channel, ChannelAccess, Emoji, FileAccessChanged, Member, Message, MessageDeleted,
+    PresenceStatus, ReadState, Ready, Role, ServerInfo, Typing,
+};
 
 /// A server event. On the wire `e` holds the name and `d` the payload.
 ///
@@ -63,6 +66,31 @@ pub enum Event {
     /// or `channel.deleted` events of the same change.
     #[serde(rename = "channel.permissions")]
     ChannelPermissions(ChannelPermissionsUpdate),
+    /// The receiver's read state in a channel changed: they read it on some
+    /// connection, or the channel just became visible to them.
+    #[serde(rename = "channel.readState")]
+    ChannelReadState(ReadState),
+    /// A channel's attachment tokens were rotated.
+    #[serde(rename = "channel.fileAccess")]
+    ChannelFileAccess(FileAccessChanged),
+    /// A message was sent in a channel the receiver can see.
+    #[serde(rename = "message.created")]
+    MessageCreated(Message),
+    /// A message was edited, a reaction was toggled, or an attachment was
+    /// removed. Replace the whole message.
+    #[serde(rename = "message.updated")]
+    MessageUpdated(Message),
+    #[serde(rename = "message.deleted")]
+    MessageDeleted(MessageDeleted),
+    #[serde(rename = "message.typing")]
+    MessageTyping(Typing),
+    #[serde(rename = "emoji.created")]
+    EmojiCreated(Emoji),
+    /// A custom emoji was renamed.
+    #[serde(rename = "emoji.updated")]
+    EmojiUpdated(Emoji),
+    #[serde(rename = "emoji.deleted")]
+    EmojiDeleted(Deleted),
     /// An event this client version does not know. Servers never send it.
     #[serde(skip)]
     Unknown,
@@ -88,6 +116,15 @@ impl Event {
             "channel.updated" => Event::ChannelUpdated(serde_json::from_value(data)?),
             "channel.deleted" => Event::ChannelDeleted(serde_json::from_value(data)?),
             "channel.permissions" => Event::ChannelPermissions(serde_json::from_value(data)?),
+            "channel.readState" => Event::ChannelReadState(serde_json::from_value(data)?),
+            "channel.fileAccess" => Event::ChannelFileAccess(serde_json::from_value(data)?),
+            "message.created" => Event::MessageCreated(serde_json::from_value(data)?),
+            "message.updated" => Event::MessageUpdated(serde_json::from_value(data)?),
+            "message.deleted" => Event::MessageDeleted(serde_json::from_value(data)?),
+            "message.typing" => Event::MessageTyping(serde_json::from_value(data)?),
+            "emoji.created" => Event::EmojiCreated(serde_json::from_value(data)?),
+            "emoji.updated" => Event::EmojiUpdated(serde_json::from_value(data)?),
+            "emoji.deleted" => Event::EmojiDeleted(serde_json::from_value(data)?),
             _ => Event::Unknown,
         })
     }
@@ -128,7 +165,7 @@ pub struct ChannelPermissionsUpdate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ChannelKind, ChannelPermission, Me, PROTOCOL_VERSION};
+    use crate::{ChannelKind, ChannelPermission, FileRef, Me, PROTOCOL_VERSION};
 
     #[test]
     fn every_variant_round_trips_through_from_parts() {
@@ -139,6 +176,7 @@ mod tests {
             version: "1".into(),
             has_password: false,
             allow_new_users: true,
+            logo: None,
         };
         let member = Member {
             id: 2,
@@ -149,6 +187,8 @@ mod tests {
             banned: false,
             status: PresenceStatus::Online,
             created_at: 1,
+            avatar: None,
+            banner: None,
         };
         let role = Role {
             id: 3,
@@ -174,6 +214,39 @@ mod tests {
             voice_bitrate: 96_000,
             voice_dtx: false,
         };
+        let file = crate::FileRef {
+            id: 8,
+            name: "0190-a.png".into(),
+            original_name: "a.png".into(),
+            mime_type: "image/png".into(),
+            size: 3,
+            access_token: Some("t".into()),
+        };
+        let message = Message {
+            id: 9,
+            channel_id: 5,
+            user_id: 2,
+            content: "hi <@2> <:party:4>".into(),
+            editable: true,
+            created_at: 1,
+            updated_at: None,
+            files: vec![file.clone()],
+            reactions: vec![crate::Reaction {
+                user_id: 2,
+                emoji: "👍".into(),
+                created_at: 2,
+            }],
+        };
+        let emoji = Emoji {
+            id: 4,
+            name: "party".into(),
+            file: FileRef {
+                access_token: None,
+                ..file
+            },
+            user_id: 2,
+            created_at: 1,
+        };
         let events = [
             Event::Ready(Box::new(Ready {
                 protocol_version: PROTOCOL_VERSION,
@@ -189,6 +262,8 @@ mod tests {
                 categories: vec![],
                 channels: vec![],
                 channel_permissions: vec![],
+                emojis: vec![],
+                read_states: vec![],
             })),
             Event::UserCreated(member.clone()),
             Event::UserUpdated(member),
@@ -213,6 +288,25 @@ mod tests {
                     permissions: vec![ChannelPermission::ViewChannel],
                 }],
             }),
+            Event::ChannelReadState(ReadState {
+                channel_id: 5,
+                last_read_message_id: Some(9),
+                unread_count: 0,
+            }),
+            Event::ChannelFileAccess(FileAccessChanged { channel_id: 5 }),
+            Event::MessageCreated(message.clone()),
+            Event::MessageUpdated(message),
+            Event::MessageDeleted(MessageDeleted {
+                id: 9,
+                channel_id: 5,
+            }),
+            Event::MessageTyping(Typing {
+                channel_id: 5,
+                user_id: 2,
+            }),
+            Event::EmojiCreated(emoji.clone()),
+            Event::EmojiUpdated(emoji),
+            Event::EmojiDeleted(Deleted { id: 4 }),
         ];
         for event in events {
             let wire = serde_json::to_value(&event).unwrap();
