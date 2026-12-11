@@ -3,7 +3,7 @@
 //! desktop-media-spike [--identity ID] [--room R] [--url U] [--share 1440p30|1080p60]
 //!   [--synthetic] [--no-mic] [--no-apm] [--no-agc] [--cycles N] [--headless] [--duration S] [--publish-raw] [--echo-bot [--echo-file WAV]]
 //!   [--screenshot PNG AFTER_S] (needs --features screenshot) [--at X,Y] [--size W,H] [--float]
-//!   [--animate] [--noise PCT] [--capture-window PID] [--bitrate BPS]
+//!   [--animate (show the synthetic source in the window)] [--noise PCT] [--capture-window PID] [--bitrate BPS]
 
 mod audio;
 mod echo;
@@ -148,8 +148,6 @@ struct MediaView {
     ui: Arc<Ui>,
     cmds: UnboundedSender<Cmd>,
     title: SharedString,
-    /// Redraw a moving box on every display refresh, as screen content for capture tests.
-    animate: Option<Instant>,
 }
 
 impl MediaView {
@@ -175,7 +173,7 @@ impl MediaView {
 }
 
 impl Render for MediaView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (frame, status, sharing) = {
             let state = self.ui.state.lock().unwrap();
             (
@@ -188,25 +186,9 @@ impl Render for MediaView {
             Some(preset) => format!("Sharing {}", preset.name),
             None => "Not sharing".into(),
         };
-        let stage = match (frame, self.animate) {
-            (Some(frame), _) => surface(frame).size_full().into_any_element(),
-            (None, Some(started)) => {
-                window.request_animation_frame();
-                let x = (started.elapsed().as_secs_f32() * 700.0) % 1100.0;
-                div()
-                    .relative()
-                    .size_full()
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(x))
-                            .top(px(200.))
-                            .size(px(160.))
-                            .bg(rgb(0xffffff)),
-                    )
-                    .into_any_element()
-            }
-            (None, None) => div()
+        let stage = match frame {
+            Some(frame) => surface(frame).size_full().into_any_element(),
+            None => div()
                 .m_auto()
                 .child("No remote screen share")
                 .into_any_element(),
@@ -295,6 +277,9 @@ fn main() -> anyhow::Result<()> {
         return Ok(runtime.block_on(media)?);
     }
 
+    if args.animate {
+        media::show_synthetic(ui.clone(), args.noise);
+    }
     gpui_platform::application().run(move |cx: &mut App| {
         let window_size = size(px(args.size.0), px(args.size.1));
         let bounds = match args.at {
@@ -338,12 +323,7 @@ fn main() -> anyhow::Result<()> {
                         }
                     })
                     .detach();
-                    MediaView {
-                        ui,
-                        cmds,
-                        title,
-                        animate: args.animate.then(Instant::now),
-                    }
+                    MediaView { ui, cmds, title }
                 })
             },
         )

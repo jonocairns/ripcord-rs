@@ -150,6 +150,22 @@ extern "C" fn on_audio(ctx: *mut c_void, samples: *const f32, len: usize) {
     }
 }
 
+/// Shows the synthetic source (with `--noise` rows) in this app's window instead of a
+/// remote share, as screen content for window-capture tests. Runs until exit.
+pub fn show_synthetic(ui: Arc<Ui>, noise: i32) {
+    extern "C" fn on_frame(ctx: *mut c_void, pixel_buffer: *mut c_void) {
+        // SAFETY: ctx is the leaked Ui below; Swift passes a +1 retained CVPixelBuffer.
+        let ui = unsafe { &*(ctx as *const Ui) };
+        let buffer = NonNull::new(pixel_buffer as *mut CVPixelBuffer).unwrap();
+        let buffer = unsafe { CFRetained::from_raw(buffer) };
+        ui.update(|s| s.frame = Some(Frame(buffer)));
+    }
+    extern "C" fn no_audio(_: *mut c_void, _: *const f32, _: usize) {}
+    let ctx = Arc::into_raw(ui) as *mut c_void;
+    // SAFETY: ctx is leaked, so it outlives the capture, which is never stopped.
+    unsafe { rc_capture_start(1920, 1080, 60, true, noise, 0, ctx, on_frame, no_audio) };
+}
+
 struct Handle(*mut c_void);
 // SAFETY: the Swift capture object is only started and stopped, from any thread.
 unsafe impl Send for Handle {}
