@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # The iOS end-to-end tests. Builds the server, starts it on a fresh data dir,
 # builds the XCFramework, generates the Xcode project, and runs the app's
-# tests on an iPhone simulator against the server, then cleans up. Xcode's
-# build output stays in rust/ios/build. Run from anywhere; it enters the
+# tests on an iPhone simulator against the server, then cleans up, shutting
+# the simulator down again if it booted it. Xcode's build output stays in
+# rust/ios/build. RIPCORD_IOS_SIMULATOR_ID picks a simulator by UDID; the
+# default is the iPhone 17 on iOS 26.5. Run from anywhere; it enters the
 # repo's Nix shell if needed.
 set -euo pipefail
 
@@ -14,21 +16,35 @@ fi
 cd "$rust_dir"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$(dirname "$rust_dir")")}"
 ios="$rust_dir/ios"
-simulator="${RIPCORD_IOS_SIMULATOR:-platform=iOS Simulator,name=iPhone 17,OS=26.5}"
 xcodegen=$(PATH="$PATH:/opt/homebrew/bin" command -v xcodegen) || {
   echo "xcodegen is missing: brew install xcodegen" >&2
   exit 1
 }
+
+# Xcode runs outside the Nix shell, whose compiler, SDK, and DEVELOPER_DIR
+# are macOS-only.
+xcode() {
+  env -i HOME="$HOME" USER="$USER" TMPDIR="${TMPDIR:-/tmp}" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+    DEVELOPER_DIR="$(env -u DEVELOPER_DIR /usr/bin/xcode-select -p)" "$@"
+}
+devices=$(xcode xcrun simctl list devices available)
+simulator="${RIPCORD_IOS_SIMULATOR_ID:-$(awk '/^-- /{ios265 = $0 == "-- iOS 26.5 --"; next}
+  ios265 && /^    iPhone 17 \(/{match($0, /\([0-9A-F-]+\)/); print substr($0, RSTART + 1, RLENGTH - 2); exit}' <<<"$devices")}"
+[ -n "$simulator" ] || { echo "no iPhone 17 simulator on iOS 26.5" >&2; exit 1; }
 
 cargo build --locked --bin ripcord-server
 ios/build-xcframework.sh
 
 work="$(mktemp -d)"
 server_pid=
+shut_down_simulator=false
 cleanup() {
   local status=$?
   [ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null || true
   wait 2>/dev/null || true
+  # xcodebuild usually shuts down a simulator it booted; this covers runs it
+  # did not finish.
+  if $shut_down_simulator; then xcode xcrun simctl shutdown "$simulator" >/dev/null 2>&1 || true; fi
   if [ "$status" -ne 0 ] && [ -f "$work/server.log" ]; then
     echo "--- last lines of server.log"
     tail -n 20 "$work/server.log"
@@ -51,16 +67,12 @@ for _ in $(seq 200); do
 done
 [ -n "$url" ] || { echo "the server did not start listening" >&2; exit 1; }
 
-# Xcode runs outside the Nix shell, whose compiler, SDK, and DEVELOPER_DIR
-# are macOS-only. xcodebuild passes TEST_RUNNER_-prefixed variables to the
-# tests without the prefix.
-xcode() {
-  env -i HOME="$HOME" USER="$USER" TMPDIR="${TMPDIR:-/tmp}" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
-    DEVELOPER_DIR="$(env -u DEVELOPER_DIR /usr/bin/xcode-select -p)" "$@"
-}
+[[ "$(xcode xcrun simctl list devices)" == *"$simulator) (Booted)"* ]] || shut_down_simulator=true
+# xcodebuild passes TEST_RUNNER_-prefixed variables to the tests without the
+# prefix.
 xcode "$xcodegen" generate --quiet --spec "$ios/project.yml"
 xcode TEST_RUNNER_RIPCORD_SERVER_URL="$url" xcodebuild test \
-  -project "$ios/Ripcord.xcodeproj" -scheme Ripcord -destination "$simulator" \
+  -project "$ios/Ripcord.xcodeproj" -scheme Ripcord -destination "id=$simulator" \
   -derivedDataPath "$ios/build/DerivedData" \
   -clonedSourcePackagesDirPath "$ios/build/SourcePackages" \
   -quiet
