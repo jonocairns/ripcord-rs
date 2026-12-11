@@ -43,7 +43,7 @@ private struct ResumeView: View {
                     .buttonStyle(.borderedProminent)
                     .foregroundStyle(RipcordTheme.onAccent)
                     .disabled(session.busy)
-                Button("Sign out", role: .destructive) { session.signOut() }
+                Button("Sign out", role: .destructive) { Task { await session.signOut() } }
                     .disabled(session.busy)
             } else {
                 ProgressView("Connecting…")

@@ -24,6 +24,9 @@ class RipcordUITestCase: XCTestCase {
         app = XCUIApplication()
         app.launchEnvironment["RIPCORD_SERVER_URL"] = try serverURL ?? fixture("RIPCORD_SERVER_URL")
         app.launchEnvironment["RIPCORD_RESET_SESSION"] = "1"
+        // The simulator's audio I/O can time out on start; voice uses a tone
+        // in place of the microphone and no speaker.
+        app.launchEnvironment["RIPCORD_SYNTHETIC_AUDIO"] = "1"
         app.launch()
     }
 

@@ -32,7 +32,10 @@ final class SignInTests: XCTestCase {
         // read-only #announcements but not the private #moderators.
         XCTAssertEqual(
             state.channels.map(\.name),
-            ["General Text", "General Voice", "General Text 2", "General Voice 2", "announcements", "history"])
+            [
+                "General Text", "General Voice", "General Text 2", "General Voice 2", "announcements",
+                "history", "stage",
+            ])
         XCTAssertTrue(client.hasChannelPermission(channelId: state.channels[0].id, permission: .sendMessages))
         XCTAssertFalse(client.hasPermission(permission: .manageChannels))
 
