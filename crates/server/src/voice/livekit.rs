@@ -9,9 +9,10 @@
 //!   by the pinned release download, checked against its sha256 pins.
 //! - `RIPCORD_RTC_PORT`, else `SHARKORD_WEBRTC_PORT` (default 40000): the one
 //!   TCP and one UDP port media uses. 0 picks a port free for both.
-//! - `RIPCORD_RTC_IP`, else `SHARKORD_WEBRTC_ANNOUNCED_ADDRESS`: the address
-//!   clients reach media on. Defaults to this host's LAN address; behind NAT,
-//!   set the public one.
+//! - `RIPCORD_RTC_IP`, else `SHARKORD_WEBRTC_IPV4_ANNOUNCED_ADDRESS` or
+//!   `SHARKORD_WEBRTC_ANNOUNCED_ADDRESS`: the address clients reach media on,
+//!   or a hostname resolved at start. Defaults to this host's LAN address;
+//!   behind NAT or in a container, set the public one.
 //! - `RIPCORD_LIVEKIT_DEBUG_PORT`: LiveKit's pprof handler on loopback, for
 //!   diagnosing its memory; 0 picks a free port, logged at start. Off by
 //!   default, so production listens only on our HTTP port and the media
@@ -149,6 +150,23 @@ fn lan_ip() -> Result<IpAddr> {
     Ok(socket.local_addr()?.ip())
 }
 
+/// An address, or a hostname resolved once at start (v2.8 accepted either),
+/// preferring IPv4.
+fn announced_ip(value: &str) -> Result<IpAddr> {
+    if let Ok(ip) = value.parse() {
+        return Ok(ip);
+    }
+    let ips: Vec<IpAddr> = std::net::ToSocketAddrs::to_socket_addrs(&(value, 0))
+        .with_context(|| format!("RIPCORD_RTC_IP: cannot resolve {value}"))?
+        .map(|a| a.ip())
+        .collect();
+    ips.iter()
+        .find(|ip| ip.is_ipv4())
+        .or(ips.first())
+        .copied()
+        .with_context(|| format!("RIPCORD_RTC_IP: {value} has no address"))
+}
+
 /// A port free for both TCP and UDP on every interface.
 fn free_rtc_port() -> Result<u16> {
     for _ in 0..50 {
@@ -178,8 +196,12 @@ impl LiveKit {
         } else {
             rtc_port
         };
-        let node_ip = match env_var(&["RIPCORD_RTC_IP", "SHARKORD_WEBRTC_ANNOUNCED_ADDRESS"]) {
-            Some(ip) => ip.parse().context("RIPCORD_RTC_IP")?,
+        let node_ip = match env_var(&[
+            "RIPCORD_RTC_IP",
+            "SHARKORD_WEBRTC_IPV4_ANNOUNCED_ADDRESS",
+            "SHARKORD_WEBRTC_ANNOUNCED_ADDRESS",
+        ]) {
+            Some(ip) => announced_ip(&ip)?,
             None => lan_ip()?,
         };
         let debug_port = match env_var(&["RIPCORD_LIVEKIT_DEBUG_PORT"]) {
