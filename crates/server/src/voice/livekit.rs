@@ -150,6 +150,15 @@ fn lan_ip() -> Result<IpAddr> {
     Ok(socket.local_addr()?.ip())
 }
 
+/// A private-range, link-local or unique-local address, which only hosts on
+/// the same network reach.
+fn is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+    }
+}
+
 /// An address, or a hostname resolved once at start (v2.8 accepted either),
 /// preferring IPv4.
 fn announced_ip(value: &str) -> Result<IpAddr> {
@@ -202,7 +211,20 @@ impl LiveKit {
             "SHARKORD_WEBRTC_ANNOUNCED_ADDRESS",
         ]) {
             Some(ip) => announced_ip(&ip)?,
-            None => lan_ip()?,
+            None => {
+                let ip = lan_ip()?;
+                if is_private(ip) {
+                    // v2.8 looked up its public address at start; we do not,
+                    // so an upgrade that only swaps the image lands here.
+                    tracing::warn!(
+                        "RIPCORD_RTC_IP is not set, so voice announces this host's private \
+                         address {ip}; clients outside its network (or outside the \
+                         container) cannot reach it. Set RIPCORD_RTC_IP to the address \
+                         clients reach this server on"
+                    );
+                }
+                ip
+            }
         };
         let debug_port = match env_var(&["RIPCORD_LIVEKIT_DEBUG_PORT"]) {
             Some(port) => match port.parse().context("RIPCORD_LIVEKIT_DEBUG_PORT")? {
