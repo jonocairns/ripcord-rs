@@ -453,7 +453,8 @@ struct ChatView: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .disabled(!canReact)
+        // The server refuses reactions with a deleted custom emoji.
+        .disabled(!canReact || chip.deleted(emojis: directory.emojis))
         .accessibilityLabel("\(chip.text), \(chip.count)")
         .accessibilityAddTraits(chip.reacted ? .isSelected : [])
         .accessibilityIdentifier("reaction-\(chip.text)")

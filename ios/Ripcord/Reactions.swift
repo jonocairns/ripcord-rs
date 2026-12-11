@@ -34,6 +34,13 @@ struct ReactionChip: Equatable {
         return (String(match.1), id)
     }
 
+    /// Whether this is a custom emoji since deleted: `:name:` as the server
+    /// sends it, or a token whose emoji is not in `emojis`.
+    func deleted(emojis: [Int64: Emoji]) -> Bool {
+        if let custom { return emojis[custom.id] == nil }
+        return emoji.wholeMatch(of: /:[a-zA-Z0-9_]+:/) != nil
+    }
+
     /// What to show when there is no image: the emoji itself, or `:name:`
     /// for a custom one.
     var text: String {

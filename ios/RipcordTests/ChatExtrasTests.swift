@@ -35,6 +35,24 @@ final class ChatExtrasTests: XCTestCase {
         XCTAssertNil(ReactionChip(emoji: "👍", count: 1, reacted: false).custom)
     }
 
+    func testChipsOfDeletedCustomEmojiAreMarkedDeleted() {
+        let party = Emoji(
+            id: 3, name: "party",
+            file: FileRef(
+                id: 1, name: "p.png", originalName: "p.png", mimeType: "image/png", size: 1,
+                accessToken: nil),
+            userId: 1, createdAt: 0)
+        let emojis: [Int64: Emoji] = [3: party]
+        func chip(_ emoji: String) -> ReactionChip {
+            ReactionChip(emoji: emoji, count: 1, reacted: false)
+        }
+        XCTAssertFalse(chip("<:party:3>").deleted(emojis: emojis))
+        XCTAssertFalse(chip("👍").deleted(emojis: emojis))
+        // As the server sends it once deleted, and a token not yet updated.
+        XCTAssertTrue(chip(":party:").deleted(emojis: emojis))
+        XCTAssertTrue(chip("<:gone:9>").deleted(emojis: emojis))
+    }
+
     func testPendingPhotosExpireBeforeTheServerDeletesThem() {
         let uploaded = Date(timeIntervalSince1970: 1_000)
         let file = PendingFile(
