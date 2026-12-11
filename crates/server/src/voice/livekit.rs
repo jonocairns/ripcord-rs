@@ -583,11 +583,14 @@ pub async fn supervise(state: SharedState, listen: SocketAddr, mut stop: watch::
 }
 
 /// Restarts the child once nobody has been in voice for two minutes and it holds
-/// more than [`IDLE_RESTART_RSS_KB`]. Screen-share churn leaves livekit-server
-/// holding memory that only a restart returns, and a restart costs nothing
-/// while no one is in a call.
+/// more than [`IDLE_RESTART_RSS_KB`]. A safety net: on macOS, Go's freed heap
+/// stays in livekit-server's RSS after a call, and a client that republishes
+/// simulcast video leaks about 1.4 MB a cycle until it leaves. A restart
+/// costs nothing while no one is in a call.
 pub async fn idle_restarts(state: SharedState, mut stop: watch::Receiver<bool>) {
-    let mut tick = tokio::time::interval(Duration::from_secs(60));
+    // Sample often enough that a short call between two samples still
+    // resets the count; a minute apart, a 50 s call went unseen.
+    let mut tick = tokio::time::interval(Duration::from_secs(10));
     let mut empty_ticks = 0;
     loop {
         tokio::select! {
@@ -600,8 +603,8 @@ pub async fn idle_restarts(state: SharedState, mut stop: watch::Receiver<bool>) 
         }
         empty_ticks += 1;
         let pid = state.voice.livekit.pid();
-        if let Some(rss) = rss_kb(pid)
-            && empty_ticks >= 2
+        if empty_ticks >= 12
+            && let Some(rss) = rss_kb(pid)
             && rss > IDLE_RESTART_RSS_KB
         {
             tracing::info!(
