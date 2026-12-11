@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use ripcord_protocol::{
-    Category, Channel, ChannelKind, Member, Permission, PresenceStatus, Role, ServerInfo,
+    Category, Channel, ChannelKind, Invite, Member, Permission, PresenceStatus, Role, ServerInfo,
 };
 use sqlx::SqlitePool;
 
@@ -203,4 +203,44 @@ pub async fn user_exists(pool: &SqlitePool, user_id: i64) -> sqlx::Result<bool> 
         .bind(user_id)
         .fetch_one(pool)
         .await
+}
+
+pub async fn channel(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Channel>> {
+    Ok(channels(pool, Some(id)).await?.pop())
+}
+
+pub async fn category(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Category>> {
+    let row: Option<(i64, String, i64)> =
+        sqlx::query_as("SELECT id, name, position FROM categories WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|(id, name, position)| Category { id, name, position }))
+}
+
+pub async fn role(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Role>> {
+    Ok(roles(pool).await?.into_iter().find(|role| role.id == id))
+}
+
+pub async fn invites(pool: &SqlitePool) -> sqlx::Result<Vec<Invite>> {
+    type InviteRow = (i64, String, i64, Option<i64>, i64, Option<i64>, i64);
+    let rows: Vec<InviteRow> = sqlx::query_as(
+        "SELECT id, code, creator_id, max_uses, uses, expires_at, created_at FROM invites ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, code, creator_id, max_uses, uses, expires_at, created_at)| Invite {
+                id,
+                code,
+                creator_id,
+                max_uses,
+                uses,
+                expires_at,
+                created_at,
+            },
+        )
+        .collect())
 }

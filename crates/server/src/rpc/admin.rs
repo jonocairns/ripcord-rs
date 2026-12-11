@@ -1,6 +1,4 @@
-//! The ownership claim and the few admin methods s0 needs to exercise login:
-//! server settings (the join password), invites, and kick and ban. s1 owns
-//! the full admin and moderation surface.
+//! The ownership claim, server settings, invites, and kick and ban.
 
 use ripcord_protocol::{
     Empty, ErrorCode, Event, Invite, OWNER_ROLE_ID, Permission, ServerInfo, close, methods::*,
@@ -65,7 +63,7 @@ pub async fn claim_ownership(
     Ok(Empty {})
 }
 
-async fn publish_user(state: &crate::state::AppState, user_id: i64) -> ApiResult<()> {
+pub(super) async fn publish_user(state: &crate::state::AppState, user_id: i64) -> ApiResult<()> {
     if let Some(member) = store::member(state, user_id).await? {
         state.hub.broadcast(Event::UserUpdated(member));
     }
@@ -77,15 +75,15 @@ pub async fn update_settings(
     p: UpdateServerSettingsParams,
 ) -> ApiResult<ServerInfo> {
     access::require(&state.db.read, session.user_id, Permission::ManageSettings).await?;
-    if p.name
-        .as_ref()
-        .is_some_and(|n| n.trim().is_empty() || n.len() > 64)
-    {
-        return Err(ApiError::field(
-            ErrorCode::BadRequest,
-            "name",
-            "Name must be 1 to 64 characters",
-        ));
+    // The v2.8 limits.
+    if let Some(name) = &p.name {
+        super::check_len("name", name.trim(), 2, 24)?;
+    }
+    if let Some(description) = &p.description {
+        super::check_len("description", description, 0, 128)?;
+    }
+    if let Some(password) = &p.password {
+        super::check_len("password", password, 0, 32)?;
     }
     let password_hash = match &p.password {
         None => None,
@@ -185,6 +183,34 @@ pub async fn create_invite((state, session): Ctx<'_>, p: CreateInviteParams) -> 
     })
 }
 
+pub async fn list_invites((state, session): Ctx<'_>) -> ApiResult<Vec<Invite>> {
+    access::require(&state.db.read, session.user_id, Permission::ManageInvites).await?;
+    Ok(store::invites(&state.db.read).await?)
+}
+
+pub async fn delete_invite((state, session): Ctx<'_>, p: InviteIdParams) -> ApiResult<Empty> {
+    access::require(&state.db.read, session.user_id, Permission::ManageInvites).await?;
+    let mut tx = state.db.write.begin().await?;
+    let code: Option<String> =
+        sqlx::query_scalar("DELETE FROM invites WHERE id = ? RETURNING code")
+            .bind(p.invite_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(code) = code else {
+        return Err(ApiError::not_found("Invite not found"));
+    };
+    activity(
+        &mut tx,
+        "DELETED_INVITE",
+        Some(session.user_id),
+        Some(json!({ "code": code })),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Empty {})
+}
+
 fn random_code(len: usize) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     (0..len)
@@ -192,11 +218,15 @@ fn random_code(len: usize) -> String {
         .collect()
 }
 
-/// Checks `MANAGE_USERS` and that only Owners act on Owners.
-async fn can_moderate((state, session): Ctx<'_>, target: i64) -> ApiResult<()> {
+/// Checks `MANAGE_USERS` and that only Owners act on Owners. Returns the
+/// caller's grants.
+pub(super) async fn can_moderate(
+    (state, session): Ctx<'_>,
+    target: i64,
+) -> ApiResult<ripcord_protocol::MemberGrants> {
     let grants = access::require(&state.db.read, session.user_id, Permission::ManageUsers).await?;
     if !store::user_exists(&state.db.read, target).await? {
-        return Err(ApiError::new(ErrorCode::NotFound, "User not found"));
+        return Err(ApiError::not_found("User not found"));
     }
     let target_is_owner = store::role_ids(&state.db.read, target)
         .await?
@@ -204,7 +234,7 @@ async fn can_moderate((state, session): Ctx<'_>, target: i64) -> ApiResult<()> {
     if target_is_owner && !grants.is_owner {
         return Err(ApiError::forbidden("Only Owners can act on an Owner"));
     }
-    Ok(())
+    Ok(grants)
 }
 
 pub async fn kick(ctx: Ctx<'_>, p: ModerateUserParams) -> ApiResult<Empty> {
