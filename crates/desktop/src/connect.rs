@@ -34,10 +34,7 @@ pub struct Connected {
 enum Step {
     Server,
     Login(ServerInfo),
-    TwoFactor {
-        info: ServerInfo,
-        challenge: String,
-    },
+    TwoFactor { info: ServerInfo, challenge: String },
 }
 
 pub struct ConnectView {
@@ -91,17 +88,20 @@ impl ConnectView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = |placeholder: &str, masked: bool, window: &mut Window, cx: &mut Context<Self>| {
-            let placeholder = placeholder.to_string();
-            cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(placeholder)
-                    .masked(masked)
-            })
-        };
+        let input =
+            |placeholder: &str, masked: bool, window: &mut Window, cx: &mut Context<Self>| {
+                let placeholder = placeholder.to_string();
+                cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(placeholder)
+                        .masked(masked)
+                })
+            };
         let url = input("chat.example.com", false, window, cx);
         if let Some(server_url) = &server_url {
-            url.update(cx, |state, cx| state.set_value(server_url.clone(), window, cx));
+            url.update(cx, |state, cx| {
+                state.set_value(server_url.clone(), window, cx)
+            });
         }
         let identity = input("Username", false, window, cx);
         let password = input("Password", true, window, cx);
@@ -319,7 +319,8 @@ pub fn connect(
         let server_url = auth.base_url().to_string();
         let mut tokens = tokens;
         let result = Client::connect(auth, &mut tokens).await;
-        let refused = matches!(&result, Err(Error::Closed(Some(info))) if info.code == close::UNAUTHORIZED);
+        let refused =
+            matches!(&result, Err(Error::Closed(Some(info))) if info.code == close::UNAUTHORIZED);
         store::save(
             &dir,
             &store::Saved {
@@ -337,7 +338,12 @@ impl Render for ConnectView {
         let field = |label: &'static str, input: &Entity<InputState>| {
             v_flex()
                 .gap_1()
-                .child(div().text_sm().text_color(theme.muted_foreground).child(label))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(label),
+                )
                 .child(Input::new(input).aria_label(label))
         };
         let (title, subtitle): (SharedString, Option<SharedString>) = match &self.step {
@@ -409,12 +415,7 @@ impl Render for ConnectView {
                     .child(
                         v_flex()
                             .gap_1()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(title),
-                            )
+                            .child(div().text_xl().font_weight(FontWeight::BOLD).child(title))
                             .when_some(subtitle, |el, subtitle| {
                                 el.child(
                                     div()
@@ -442,12 +443,9 @@ impl Render for ConnectView {
                             )
                             .when(!matches!(self.step, Step::Server), |el| {
                                 el.child(
-                                    Button::new("back")
-                                        .ghost()
-                                        .label("Change server")
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| this.back(window, cx)),
-                                        ),
+                                    Button::new("back").ghost().label("Change server").on_click(
+                                        cx.listener(|this, _, window, cx| this.back(window, cx)),
+                                    ),
                                 )
                             }),
                     ),
@@ -461,7 +459,13 @@ mod tests {
 
     #[test]
     fn bare_hosts_get_http() {
-        assert_eq!(normalize_url(" chat.example.com:4991/ "), "http://chat.example.com:4991");
-        assert_eq!(normalize_url("https://chat.example.com"), "https://chat.example.com");
+        assert_eq!(
+            normalize_url(" chat.example.com:4991/ "),
+            "http://chat.example.com:4991"
+        );
+        assert_eq!(
+            normalize_url("https://chat.example.com"),
+            "https://chat.example.com"
+        );
     }
 }

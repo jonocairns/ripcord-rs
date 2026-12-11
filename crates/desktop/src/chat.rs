@@ -122,7 +122,13 @@ pub fn avatar(name: &str, id: i64, size: f32) -> impl IntoElement {
         .justify_center()
         .text_color(gpui::white())
         .font_weight(FontWeight::BOLD)
-        .child(name.chars().next().unwrap_or('?').to_uppercase().to_string())
+        .child(
+            name.chars()
+                .next()
+                .unwrap_or('?')
+                .to_uppercase()
+                .to_string(),
+        )
 }
 
 /// `epoch_ms` as a local date.
@@ -158,11 +164,12 @@ impl ChatView {
                 }
             }
         });
-        let _subscriptions = vec![cx.subscribe_in(
-            &composer,
-            window,
-            |this, _, submit: &Submit, window, cx| this.send(submit.0.clone(), window, cx),
-        )];
+        let _subscriptions =
+            vec![
+                cx.subscribe_in(&composer, window, |this, _, submit: &Submit, window, cx| {
+                    this.send(submit.0.clone(), window, cx)
+                }),
+            ];
         let password = |placeholder: &str, window: &mut Window, cx: &mut Context<Self>| {
             let placeholder = placeholder.to_string();
             cx.new(|cx| {
@@ -198,7 +205,9 @@ impl ChatView {
         let tokens = self.client.tokens();
         if let Status::Stopped(close) = &self.status {
             store::save(&self.dir, &self.saved(None));
-            cx.emit(SignedOut(Some(close.reason.clone()).filter(|r| !r.is_empty())));
+            cx.emit(SignedOut(
+                Some(close.reason.clone()).filter(|r| !r.is_empty()),
+            ));
             return;
         }
         if tokens != self.saved_tokens {
@@ -220,7 +229,8 @@ impl ChatView {
             self.select(first, window, cx);
         }
         let state = self.state.clone();
-        self.composer.update(cx, |composer, _| composer.set_state(state));
+        self.composer
+            .update(cx, |composer, _| composer.set_state(state));
         self.update_composer(window, cx);
         if let Some(settings) = &self.settings {
             settings.update(cx, |settings, cx| settings.refresh(self.state.clone(), cx));
@@ -297,7 +307,10 @@ impl ChatView {
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
         let refresh_token = self.client.tokens().refresh_token;
         let auth = Auth::new(&self.server_url);
-        drop(net::spawn(cx, async move { auth.logout(&refresh_token).await }));
+        drop(net::spawn(
+            cx,
+            async move { auth.logout(&refresh_token).await },
+        ));
         store::save(&self.dir, &self.saved(None));
         cx.emit(SignedOut(None));
     }
@@ -339,7 +352,9 @@ impl ChatView {
         cx: &gpui::App,
     ) -> gpui::AnyElement {
         let Some(member) = self.state.members.get(&user_id) else {
-            return div().child("This user no longer exists.").into_any_element();
+            return div()
+                .child("This user no longer exists.")
+                .into_any_element();
         };
         let theme = cx.theme();
         let state = &self.state;
@@ -361,8 +376,8 @@ impl ChatView {
                 .when(danger, |b| b.danger())
                 .when(!danger, |b| b.outline())
                 .on_click(move |_, window, cx| {
-                    let reason = Some(reason.read(cx).value().trim().to_string())
-                        .filter(|r| !r.is_empty());
+                    let reason =
+                        Some(reason.read(cx).value().trim().to_string()).filter(|r| !r.is_empty());
                     let password = new_password.read(cx).value().to_string();
                     chat.update(cx, |this, cx| {
                         this.moderate(user_id, run, reason, password, window, cx)
@@ -373,14 +388,11 @@ impl ChatView {
         v_flex()
             .gap_3()
             .child(
-                div()
-                    .h(px(56.))
-                    .rounded_md()
-                    .bg(member
-                        .banner_color
-                        .as_deref()
-                        .and_then(parse_color)
-                        .unwrap_or(theme.accent)),
+                div().h(px(56.)).rounded_md().bg(member
+                    .banner_color
+                    .as_deref()
+                    .and_then(parse_color)
+                    .unwrap_or(theme.accent)),
             )
             .child(
                 h_flex()
@@ -428,32 +440,47 @@ impl ChatView {
                 ),
             )
             .when(can_moderate, |el| {
-                el.child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Roles"))
-                    .child(h_flex().flex_wrap().gap_3().children(roles.iter().map(|role| {
-                        let has = member.role_ids.contains(&role.id);
-                        let chat = chat.clone();
-                        let role_id = role.id;
-                        Checkbox::new(("role", role.id as u64))
-                            .label(role.name.clone())
-                            .checked(has)
-                            .on_click(move |checked, window, cx| {
-                                chat.update(cx, |this, cx| {
-                                    this.set_role(user_id, role_id, *checked, window, cx)
+                el.child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Roles"),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .children(roles.iter().map(|role| {
+                            let has = member.role_ids.contains(&role.id);
+                            let chat = chat.clone();
+                            let role_id = role.id;
+                            Checkbox::new(("role", role.id as u64))
+                                .label(role.name.clone())
+                                .checked(has)
+                                .on_click(move |checked, window, cx| {
+                                    chat.update(cx, |this, cx| {
+                                        this.set_role(user_id, role_id, *checked, window, cx)
+                                    })
                                 })
-                            })
-                    })))
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Moderation"))
-                    .child(Input::new(reason).aria_label("Reason"))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(action("kick", "Kick", false, Action::Kick))
-                            .child(if member.banned {
-                                action("unban", "Unban", false, Action::Unban)
-                            } else {
-                                action("ban", "Ban", true, Action::Ban)
-                            }),
-                    )
+                        })),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Moderation"),
+                )
+                .child(Input::new(reason).aria_label("Reason"))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(action("kick", "Kick", false, Action::Kick))
+                        .child(if member.banned {
+                            action("unban", "Unban", false, Action::Unban)
+                        } else {
+                            action("ban", "Ban", true, Action::Ban)
+                        }),
+                )
             })
             .when(owner_only, |el| {
                 el.child(Input::new(new_password).aria_label("New password"))
@@ -523,10 +550,12 @@ impl ChatView {
             Action::ResetTotp => {
                 call::<ResetUserTotp, _>(&client, user, window, cx, done("2FA turned off"))
             }
-            Action::Delete => call::<DeleteUser, _>(&client, user, window, cx, |_, _, window, cx| {
-                window.close_dialog(cx);
-                window.push_notification(Notification::success("User deleted"), cx)
-            }),
+            Action::Delete => {
+                call::<DeleteUser, _>(&client, user, window, cx, |_, _, window, cx| {
+                    window.close_dialog(cx);
+                    window.push_notification(Notification::success("User deleted"), cx)
+                })
+            }
         }
     }
 
@@ -585,17 +614,17 @@ impl ChatView {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.select(Some(id), window, cx)
                             }))
-                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                    this.select(Some(id), window, cx)
-                                }
-                            }))
+                            .on_key_down(cx.listener(
+                                move |this, event: &KeyDownEvent, window, cx| {
+                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                        this.select(Some(id), window, cx)
+                                    }
+                                },
+                            ))
                     })
                     .child(div().w(px(16.)).child(sigil))
                     .child(div().flex_1().truncate().child(channel.name.clone()))
-                    .when(channel.private, |el| {
-                        el.child(div().text_xs().child("🔒"))
-                    })
+                    .when(channel.private, |el| el.child(div().text_xs().child("🔒")))
                     .into_any_element(),
             );
         }
@@ -633,7 +662,9 @@ impl ChatView {
                 .rounded_md()
                 .cursor_pointer()
                 .hover(|el| el.bg(cx.theme().accent.opacity(0.5)))
-                .when(member.status == PresenceStatus::Offline, |el| el.opacity(0.5))
+                .when(member.status == PresenceStatus::Offline, |el| {
+                    el.opacity(0.5)
+                })
                 .on_click(cx.listener(move |this, _, window, cx| this.open_profile(id, window, cx)))
                 .child(
                     div()
@@ -775,9 +806,9 @@ impl ChatView {
                         Button::new("change-password")
                             .primary()
                             .label("Change password")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.change_password(window, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.change_password(window, cx)),
+                            ),
                     )
                     .child(
                         Button::new("sign-out")
@@ -830,7 +861,14 @@ impl Render for ChatView {
                     .font_weight(FontWeight::BOLD)
                     .child(div().truncate().child(self.state.server.name.clone())),
             )
-            .child(div().flex_1().min_h_0().p_2().flex().child(self.render_channels(cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .p_2()
+                    .flex()
+                    .child(self.render_channels(cx)),
+            )
             .child(
                 h_flex()
                     .p_2()
@@ -842,7 +880,12 @@ impl Render for ChatView {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(my_name))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(my_name),
+                            )
                             .child(
                                 div()
                                     .text_xs()
@@ -854,9 +897,9 @@ impl Render for ChatView {
                         Button::new("open-settings")
                             .ghost()
                             .label("Settings")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_settings(window, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
+                            ),
                     ),
             );
 
@@ -866,7 +909,9 @@ impl Render for ChatView {
             .text_color(theme.foreground)
             .child(sidebar)
             .child(self.render_main(cx))
-            .when(self.settings.is_none(), |el| el.child(self.render_members(cx)))
+            .when(self.settings.is_none(), |el| {
+                el.child(self.render_members(cx))
+            })
             .into_any_element()
     }
 }

@@ -52,8 +52,8 @@ impl Composer {
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
         });
-        let _subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
-            match event {
+        let _subscription =
+            cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
                 InputEvent::Change => this.update_completion(cx),
                 InputEvent::PressEnter { shift: false, .. } => {
                     if this.completion.is_some() {
@@ -63,8 +63,7 @@ impl Composer {
                     }
                 }
                 _ => {}
-            }
-        });
+            });
         Self {
             input,
             state,
@@ -104,7 +103,8 @@ impl Composer {
             let candidates = candidates(&self.state, trigger, query);
             (!candidates.is_empty()).then_some((start..cursor, candidates))
         });
-        if next.as_ref().map(|(range, _)| range.start) != self.completion.as_ref().map(|c| c.0.start)
+        if next.as_ref().map(|(range, _)| range.start)
+            != self.completion.as_ref().map(|c| c.0.start)
         {
             self.selected = 0;
         }
@@ -122,7 +122,10 @@ impl Composer {
         };
         let token = InlineToken::new(candidate.token.clone(), candidate.label.clone());
         self.input.update(cx, |input, cx| {
-            if input.replace_range_with_token(range, token, window, cx).is_ok() {
+            if input
+                .replace_range_with_token(range, token, window, cx)
+                .is_ok()
+            {
                 input.insert(" ", window, cx);
             }
         });
@@ -289,7 +292,10 @@ mod tests {
     fn triggers_start_a_word_and_stop_at_the_cursor() {
         assert_eq!(completion_query("hi @al", 6), Some((3, '@', "al")));
         assert_eq!(completion_query("@", 1), Some((0, '@', "")));
-        assert_eq!(completion_query("hi @alice there", 9), Some((3, '@', "alice")));
+        assert_eq!(
+            completion_query("hi @alice there", 9),
+            Some((3, '@', "alice"))
+        );
         assert_eq!(completion_query("hi @alice there", 15), None);
         assert_eq!(completion_query("bob@alice", 9), None);
         assert_eq!(completion_query("nice :pa", 8), Some((5, ':', "pa")));

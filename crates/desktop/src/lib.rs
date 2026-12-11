@@ -5,8 +5,8 @@
 //! the headless tests in `tests/flows.rs` drive it against a real server.
 
 pub mod app;
-pub mod composer;
 pub mod chat;
+pub mod composer;
 pub mod connect;
 pub mod net;
 pub mod settings;
