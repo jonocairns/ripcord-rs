@@ -1,0 +1,31 @@
+//! Wire types shared by the Ripcord server and clients.
+//!
+//! One WebSocket at `/ws` carries three frame kinds after the client's `auth`
+//! frame: requests, responses, and events (see [`frame`]). HTTP keeps login,
+//! 2FA, refresh, and logout (see [`http`]).
+//!
+//! Changes here must stay additive: new request methods go in [`methods`], new
+//! events in [`Event`], and new snapshot sections in [`Ready`] as
+//! `#[serde(default)]` fields, so older clients keep decoding newer servers.
+
+pub mod close;
+mod error;
+mod event;
+pub mod frame;
+pub mod http;
+mod method;
+pub mod methods;
+mod model;
+mod permission;
+
+pub use error::{ErrorBody, ErrorCode};
+pub use event::{Event, PresenceUpdate};
+pub use method::{Empty, Method};
+pub use model::{
+    Category, Channel, ChannelKind, Invite, Me, Member, PresenceStatus, Ready, Role, ServerInfo,
+    Tokens,
+};
+pub use permission::Permission;
+
+/// Bumped only for a change that older clients cannot decode.
+pub const PROTOCOL_VERSION: u32 = 1;

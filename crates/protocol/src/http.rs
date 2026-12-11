@@ -1,0 +1,83 @@
+//! HTTP auth endpoints. Every endpoint takes and returns JSON; failures return
+//! a 4xx or 5xx status with an [`ErrorBody`](crate::ErrorBody).
+//!
+//! | Route | Body | Reply |
+//! | --- | --- | --- |
+//! | `GET /info` | | [`ServerInfo`](crate::ServerInfo) |
+//! | `GET /healthz` | | `{"status":"ok"}` or 503 |
+//! | `POST /login` | [`LoginRequest`] | [`LoginResponse`] |
+//! | `POST /verify-2fa` | [`Verify2faRequest`] | [`Tokens`](crate::Tokens) |
+//! | `POST /refresh` | [`RefreshRequest`] | [`Tokens`](crate::Tokens) |
+//! | `POST /logout` | [`RefreshRequest`] | `{}` |
+
+use serde::{Deserialize, Serialize};
+
+use crate::Tokens;
+
+/// Signs in, registering an unknown identity when the server allows new users
+/// or `invite` is valid.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginRequest {
+    pub identity: String,
+    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite: Option<String>,
+    /// The join password, required when `ServerInfo::has_password` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_password: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum LoginResponse {
+    Ok(Tokens),
+    /// Send a TOTP or recovery code to `/verify-2fa` within 5 minutes.
+    #[serde(rename_all = "camelCase")]
+    TwoFactorRequired {
+        challenge_token: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Verify2faRequest {
+    pub challenge_token: String,
+    pub code: String,
+    #[serde(default)]
+    pub is_recovery_code: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshRequest {
+    pub refresh_token: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn login_response_is_tagged_by_status() {
+        let ok = LoginResponse::Ok(Tokens {
+            token: "a".into(),
+            refresh_token: "b".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(&ok).unwrap(),
+            json!({"status": "ok", "token": "a", "refreshToken": "b"})
+        );
+        let challenge: LoginResponse =
+            serde_json::from_value(json!({"status": "twoFactorRequired", "challengeToken": "c"}))
+                .unwrap();
+        assert_eq!(
+            challenge,
+            LoginResponse::TwoFactorRequired {
+                challenge_token: "c".into()
+            }
+        );
+    }
+}

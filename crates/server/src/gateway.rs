@@ -1,0 +1,389 @@
+//! The WebSocket gateway at `/ws` and the hub that fans events out to every
+//! open connection. See `ripcord_protocol::frame` for the wire format.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Mutex,
+        atomic::{AtomicI64, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use axum::{
+    extract::{
+        State, WebSocketUpgrade,
+        ws::{CloseFrame, Message, WebSocket},
+    },
+    response::Response,
+};
+use ripcord_protocol::{
+    Event, Me, PROTOCOL_VERSION, PresenceStatus, PresenceUpdate, Ready, close,
+    frame::{ClientFrame, EventFrame, Outcome, Response as ResponseFrame, ServerFrame},
+};
+use tokio::sync::{mpsc, watch};
+
+use crate::{
+    auth::tokens,
+    db::now_ms,
+    error::ApiError,
+    rpc,
+    state::{AppState, SharedState},
+    store,
+};
+
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Clients ping every 20 s; a connection silent for this long is dead.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Events a connection may have queued before it is closed with `TOO_SLOW`.
+const EVENT_BUFFER: usize = 512;
+/// WebSocket close reasons are limited to 123 bytes.
+const MAX_CLOSE_REASON_BYTES: usize = 123;
+
+pub type ConnId = u64;
+type CloseSignal = Option<(u16, String)>;
+
+struct Conn {
+    user_id: i64,
+    events: mpsc::Sender<Event>,
+    close: watch::Sender<CloseSignal>,
+}
+
+/// Every authenticated connection.
+#[derive(Default)]
+pub struct Hub {
+    next_id: AtomicU64,
+    conns: Mutex<HashMap<ConnId, Conn>>,
+}
+
+struct Registration {
+    id: ConnId,
+    events: mpsc::Receiver<Event>,
+    close: watch::Receiver<CloseSignal>,
+    first_for_user: bool,
+}
+
+impl Hub {
+    fn register(&self, user_id: i64) -> Registration {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (events_tx, events) = mpsc::channel(EVENT_BUFFER);
+        let (close_tx, close) = watch::channel(None);
+        let mut conns = self.conns.lock().expect("hub lock");
+        let first_for_user = !conns.values().any(|c| c.user_id == user_id);
+        conns.insert(
+            id,
+            Conn {
+                user_id,
+                events: events_tx,
+                close: close_tx,
+            },
+        );
+        Registration {
+            id,
+            events,
+            close,
+            first_for_user,
+        }
+    }
+
+    /// Removes a connection; true if it was the user's last.
+    fn unregister(&self, id: ConnId, user_id: i64) -> bool {
+        let mut conns = self.conns.lock().expect("hub lock");
+        conns.remove(&id);
+        !conns.values().any(|c| c.user_id == user_id)
+    }
+
+    /// Queues an event on every connection. A connection whose queue is full
+    /// is closed with `TOO_SLOW` and resyncs from a fresh `ready`.
+    pub fn broadcast(&self, event: Event) {
+        let conns = self.conns.lock().expect("hub lock");
+        for conn in conns.values() {
+            if conn.events.try_send(event.clone()).is_err() {
+                conn.close
+                    .send_replace(Some((close::TOO_SLOW, "Event queue overflowed".into())));
+            }
+        }
+    }
+
+    /// Closes the user's connections with `code`, except `keep`. Returns how
+    /// many were closed.
+    pub fn close_user(&self, user_id: i64, code: u16, reason: &str, keep: Option<ConnId>) -> usize {
+        let reason = truncate_reason(reason);
+        let conns = self.conns.lock().expect("hub lock");
+        let mut closed = 0;
+        for (id, conn) in conns.iter() {
+            if conn.user_id == user_id && Some(*id) != keep && conn.close.borrow().is_none() {
+                conn.close.send_replace(Some((code, reason.clone())));
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    pub fn close_all(&self, code: u16, reason: &str) {
+        let conns = self.conns.lock().expect("hub lock");
+        for conn in conns.values() {
+            conn.close.send_replace(Some((code, reason.to_string())));
+        }
+    }
+
+    pub fn is_online(&self, user_id: i64) -> bool {
+        let conns = self.conns.lock().expect("hub lock");
+        conns.values().any(|c| c.user_id == user_id)
+    }
+
+    pub fn online_users(&self) -> HashSet<i64> {
+        let conns = self.conns.lock().expect("hub lock");
+        conns.values().map(|c| c.user_id).collect()
+    }
+}
+
+fn truncate_reason(reason: &str) -> String {
+    let mut end = reason.len().min(MAX_CLOSE_REASON_BYTES);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    reason[..end].to_string()
+}
+
+/// One authenticated connection, as request handlers see it.
+pub struct Session {
+    pub conn_id: ConnId,
+    pub user_id: i64,
+    /// The access token version this connection is valid for. Credential
+    /// changes made on this connection move it forward.
+    pub token_version: AtomicI64,
+}
+
+pub async fn upgrade(State(state): State<SharedState>, ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(move |socket| run(state, socket))
+}
+
+async fn run(state: SharedState, mut socket: WebSocket) {
+    let session = match authenticate(&state, &mut socket).await {
+        Ok(session) => session,
+        Err((code, reason)) => {
+            send_close(&mut socket, code, &reason).await;
+            return;
+        }
+    };
+    let user_id = session.user_id;
+    let mut registration = state.hub.register(user_id);
+    let session = Session {
+        conn_id: registration.id,
+        ..session
+    };
+    if registration.first_for_user {
+        broadcast_presence(&state, user_id, true).await;
+    }
+
+    let result = serve(&state, &session, &mut socket, &mut registration).await;
+    if let Err((code, reason)) = result {
+        send_close(&mut socket, code, &reason).await;
+    }
+
+    if state.hub.unregister(session.conn_id, user_id) {
+        broadcast_presence(&state, user_id, false).await;
+    }
+}
+
+async fn broadcast_presence(state: &AppState, user_id: i64, online: bool) {
+    let status = if !online {
+        PresenceStatus::Offline
+    } else {
+        match store::member(state, user_id).await {
+            Ok(Some(member)) => member.status,
+            _ => return,
+        }
+    };
+    state
+        .hub
+        .broadcast(Event::UserPresence(PresenceUpdate { user_id, status }));
+}
+
+/// Waits for the `auth` frame and checks the token and the account.
+async fn authenticate(state: &AppState, socket: &mut WebSocket) -> Result<Session, (u16, String)> {
+    let unauthorized = |reason: &str| (close::UNAUTHORIZED, reason.to_string());
+    let frame = match tokio::time::timeout(AUTH_TIMEOUT, socket.recv()).await {
+        Ok(Some(Ok(Message::Text(text)))) => serde_json::from_str::<ClientFrame>(&text).ok(),
+        Ok(_) => None,
+        Err(_) => return Err(unauthorized("Authentication timed out")),
+    };
+    let Some(ClientFrame::Auth { token }) = frame else {
+        return Err(unauthorized("The first frame must be auth"));
+    };
+    let Some(claims) = tokens::verify_access(state, &token) else {
+        return Err(unauthorized("Invalid or expired access token"));
+    };
+    check_account(state, claims.user_id, claims.token_version).await?;
+    // Mirrors v2.8's joinServer, which counted a join as a sign-in.
+    let _ = sqlx::query("UPDATE users SET last_login_at = ? WHERE id = ?")
+        .bind(now_ms())
+        .bind(claims.user_id)
+        .execute(&state.db.write)
+        .await;
+    Ok(Session {
+        conn_id: 0,
+        user_id: claims.user_id,
+        token_version: AtomicI64::new(claims.token_version),
+    })
+}
+
+/// Fails with the close code for a deleted or banned account or a revoked
+/// token. Returns whether the user must change their password.
+async fn check_account(
+    state: &AppState,
+    user_id: i64,
+    token_version: i64,
+) -> Result<bool, (u16, String)> {
+    let row: Option<(bool, Option<String>, i64, bool)> = sqlx::query_as(
+        "SELECT banned, ban_reason, token_version, must_change_password FROM users WHERE id = ?",
+    )
+    .bind(user_id)
+    .fetch_optional(&state.db.read)
+    .await
+    .map_err(|e| (close::SERVER_SHUTDOWN, e.to_string()))?;
+    match row {
+        None => Err((close::UNAUTHORIZED, "Account not found".into())),
+        Some((true, reason, ..)) => Err((close::BANNED, reason.unwrap_or_default())),
+        Some((_, _, version, _)) if version != token_version => Err((
+            close::UNAUTHORIZED,
+            "Your session is no longer valid. Please sign in again.".into(),
+        )),
+        Some((.., must_change_password)) => Ok(must_change_password),
+    }
+}
+
+async fn serve(
+    state: &AppState,
+    session: &Session,
+    socket: &mut WebSocket,
+    registration: &mut Registration,
+) -> Result<(), (u16, String)> {
+    let internal = |e: sqlx::Error| {
+        tracing::error!(error = %e, "building ready");
+        (close::SERVER_SHUTDOWN, "Internal server error".to_string())
+    };
+    let ready = build_ready(state, session.user_id)
+        .await
+        .map_err(internal)?;
+    let mut seq = 1;
+    send(
+        socket,
+        &ServerFrame::Ev(EventFrame {
+            seq,
+            event: Event::Ready(Box::new(ready)),
+        }),
+    )
+    .await?;
+
+    loop {
+        tokio::select! {
+            changed = registration.close.changed() => {
+                let signal = registration.close.borrow_and_update().clone();
+                return match (changed, signal) {
+                    (Ok(()), Some(close)) => Err(close),
+                    _ => Ok(()),
+                };
+            }
+            event = registration.events.recv() => {
+                let Some(event) = event else { return Ok(()) };
+                seq += 1;
+                send(socket, &ServerFrame::Ev(EventFrame { seq, event })).await?;
+            }
+            message = tokio::time::timeout(IDLE_TIMEOUT, socket.recv()) => {
+                let text = match message {
+                    Err(_) => return Err((close::SERVER_SHUTDOWN, "Idle timeout".into())),
+                    Ok(None | Some(Err(_)) | Some(Ok(Message::Close(_)))) => return Ok(()),
+                    Ok(Some(Ok(Message::Text(text)))) => text,
+                    Ok(Some(Ok(_))) => continue,
+                };
+                match serde_json::from_str::<ClientFrame>(&text) {
+                    Ok(ClientFrame::Ping) => send(socket, &ServerFrame::Pong).await?,
+                    Ok(ClientFrame::Req { id, m, p }) => {
+                        let version = session.token_version.load(Ordering::SeqCst);
+                        let must_change_password =
+                            check_account(state, session.user_id, version).await?;
+                        let outcome = match rpc::dispatch(state, session, must_change_password, &m, p).await {
+                            Ok(value) => Outcome::Ok(value),
+                            Err(ApiError(body)) => Outcome::Err(body),
+                        };
+                        send(socket, &ServerFrame::Res(ResponseFrame { id, outcome })).await?;
+                    }
+                    // Without a request id there is nothing to answer.
+                    Ok(ClientFrame::Auth { .. }) | Err(_) => {
+                        tracing::debug!(user_id = session.user_id, "ignored a malformed frame");
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub async fn build_ready(state: &AppState, user_id: i64) -> sqlx::Result<Ready> {
+    let pool = &state.db.read;
+    let (identity, must_change_password, totp_secret): (String, bool, Option<String>) =
+        sqlx::query_as(
+            "SELECT identity, must_change_password, totp_secret FROM users WHERE id = ?",
+        )
+        .bind(user_id)
+        .fetch_one(pool)
+        .await?;
+    let me = Me {
+        id: user_id,
+        identity,
+        must_change_password,
+        totp_enabled: totp_secret.is_some(),
+    };
+    let server = store::server_info(pool).await?;
+    if must_change_password {
+        return Ok(Ready {
+            protocol_version: PROTOCOL_VERSION,
+            server,
+            me,
+            roles: vec![],
+            members: vec![],
+            categories: vec![],
+            channels: vec![],
+        });
+    }
+    let grants = store::grants(pool, user_id).await?;
+    Ok(Ready {
+        protocol_version: PROTOCOL_VERSION,
+        server,
+        me,
+        roles: store::roles(pool).await?,
+        members: store::members(state).await?,
+        categories: store::categories(pool).await?,
+        channels: store::visible_channels(pool, grants.is_owner).await?,
+    })
+}
+
+async fn send(socket: &mut WebSocket, frame: &ServerFrame) -> Result<(), (u16, String)> {
+    let text = serde_json::to_string(frame).expect("frames serialize");
+    socket
+        .send(Message::Text(text.into()))
+        .await
+        .map_err(|_| (close::SERVER_SHUTDOWN, String::new()))
+}
+
+async fn send_close(socket: &mut WebSocket, code: u16, reason: &str) {
+    let frame = CloseFrame {
+        code,
+        reason: truncate_reason(reason).into(),
+    };
+    let _ = socket.send(Message::Close(Some(frame))).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_reasons_are_cut_on_a_char_boundary() {
+        let reason = "é".repeat(100);
+        let cut = truncate_reason(&reason);
+        assert!(cut.len() <= MAX_CLOSE_REASON_BYTES);
+        assert!(reason.starts_with(&cut));
+    }
+}

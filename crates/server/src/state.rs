@@ -1,0 +1,64 @@
+use std::{sync::Arc, time::Duration};
+
+use anyhow::Result;
+
+use crate::{
+    auth::totp::ReplayGuard, config::Config, db::Db, gateway::Hub, rate_limit::RateLimiter,
+};
+
+pub type SharedState = Arc<AppState>;
+
+pub struct AppState {
+    pub db: Db,
+    /// `settings.auth_token_secret`: signs JWTs and keys the TOTP encryption.
+    pub auth_secret: String,
+    pub hub: Hub,
+    pub totp_replay: ReplayGuard,
+    pub limits: Limits,
+}
+
+/// The v2.8 limits. `login_ip` also covers `/verify-2fa`.
+pub struct Limits {
+    pub login_ip: RateLimiter,
+    pub login_account: RateLimiter,
+    pub two_factor_account: RateLimiter,
+    pub refresh_ip: RateLimiter,
+    pub logout_ip: RateLimiter,
+    /// Shared by every request that checks the caller's current password.
+    pub password_check: RateLimiter,
+    pub secret_token: RateLimiter,
+}
+
+impl AppState {
+    pub async fn new(config: &Config, db: Db) -> Result<SharedState> {
+        let mut auth_secret: String =
+            sqlx::query_scalar("SELECT auth_token_secret FROM settings LIMIT 1")
+                .fetch_one(&db.read)
+                .await?;
+        if auth_secret.is_empty() {
+            auth_secret = format!("{}.{}", uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+            sqlx::query("UPDATE settings SET auth_token_secret = ?")
+                .bind(&auth_secret)
+                .execute(&db.write)
+                .await?;
+        }
+        let minute = Duration::from_secs(60);
+        let quarter_hour = Duration::from_secs(15 * 60);
+        let limits = Limits {
+            login_ip: RateLimiter::new(config.login_attempts_per_minute, minute),
+            login_account: RateLimiter::new(10, quarter_hour),
+            two_factor_account: RateLimiter::new(10, quarter_hour),
+            refresh_ip: RateLimiter::new(60, minute),
+            logout_ip: RateLimiter::new(60, minute),
+            password_check: RateLimiter::new(10, minute),
+            secret_token: RateLimiter::new(5, quarter_hour),
+        };
+        Ok(Arc::new(AppState {
+            db,
+            auth_secret,
+            hub: Hub::default(),
+            totp_replay: ReplayGuard::default(),
+            limits,
+        }))
+    }
+}

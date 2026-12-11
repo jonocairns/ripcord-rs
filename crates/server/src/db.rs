@@ -1,0 +1,231 @@
+//! SQLite access. The schema is the v2.8 Drizzle schema: a new database is
+//! created by replaying the same Drizzle migration files the Bun server runs,
+//! recorded in `__drizzle_migrations` the same way, so the old server can
+//! still open a database this server created.
+
+use std::{path::Path, str::FromStr, time::Duration};
+
+use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
+use sqlx::{
+    SqliteConnection, SqlitePool,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
+};
+
+/// The write pool has one connection, so writes and write transactions run
+/// one at a time; reads use the read-only pool and never wait on a writer.
+#[derive(Clone)]
+pub struct Db {
+    pub write: SqlitePool,
+    pub read: SqlitePool,
+}
+
+impl Db {
+    pub async fn open(path: &Path) -> Result<Db> {
+        let options = SqliteConnectOptions::from_str("sqlite://")?
+            .filename(path)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+        let write = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone().create_if_missing(true))
+            .await
+            .with_context(|| format!("opening {}", path.display()))?;
+        run_drizzle_migrations(&mut *write.acquire().await?).await?;
+        let read = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(options.read_only(true))
+            .await?;
+        Ok(Db { write, read })
+    }
+
+    pub async fn close(&self) {
+        self.read.close().await;
+        self.write.close().await;
+    }
+}
+
+/// The Drizzle migrations from `apps/server/src/db/migrations`, copied
+/// byte-for-byte because their sha256 is recorded in `__drizzle_migrations`.
+/// Each entry is the journal's `when` and the file contents.
+const DRIZZLE_MIGRATIONS: [(i64, &str); 16] = [
+    (
+        1769619685540,
+        include_str!("../drizzle/0000_rich_jetstream.sql"),
+    ),
+    (
+        1771401600000,
+        include_str!("../drizzle/0001_bright_refresh_tokens.sql"),
+    ),
+    (
+        1772064000000,
+        include_str!("../drizzle/0002_glossy_auth_token_secret.sql"),
+    ),
+    (
+        1772150400000,
+        include_str!("../drizzle/0003_user_token_version.sql"),
+    ),
+    (
+        1772236800000,
+        include_str!("../drizzle/0004_user_must_change_password.sql"),
+    ),
+    (1772780671172, include_str!("../drizzle/0005_cold_chat.sql")),
+    (
+        1772791707162,
+        include_str!("../drizzle/0006_red_radioactive_man.sql"),
+    ),
+    (
+        1772843085571,
+        include_str!("../drizzle/0007_fluffy_champions.sql"),
+    ),
+    (
+        1772853323401,
+        include_str!("../drizzle/0008_peaceful_juggernaut.sql"),
+    ),
+    (
+        1773047549219,
+        include_str!("../drizzle/0009_kind_susan_delgado.sql"),
+    ),
+    (
+        1774167655495,
+        include_str!("../drizzle/0010_robust_dazzler.sql"),
+    ),
+    (
+        1774221527882,
+        include_str!("../drizzle/0011_motionless_morph.sql"),
+    ),
+    (
+        1776937022109,
+        include_str!("../drizzle/0012_fuzzy_jetstream.sql"),
+    ),
+    (
+        1777071090620,
+        include_str!("../drizzle/0013_zippy_blue_marvel.sql"),
+    ),
+    (
+        1790918544349,
+        include_str!("../drizzle/0014_delete_command_messages.sql"),
+    ),
+    (
+        1796946163774,
+        include_str!("../drizzle/0015_luxuriant_chat.sql"),
+    ),
+];
+
+/// Applies every Drizzle migration newer than the newest recorded one, as
+/// drizzle-orm's SQLite migrator does. A database the v2.8 server created
+/// already has all of them, so this changes nothing there.
+///
+/// Rust-only migrations (additive tables and columns) run after this, tracked
+/// in their own table, once a later chunk needs one.
+async fn run_drizzle_migrations(conn: &mut SqliteConnection) -> Result<()> {
+    sqlx::raw_sql(
+        r#"CREATE TABLE IF NOT EXISTS "__drizzle_migrations" (
+				id SERIAL PRIMARY KEY,
+				hash text NOT NULL,
+				created_at numeric
+			)"#,
+    )
+    .execute(&mut *conn)
+    .await?;
+    let last: Option<i64> = sqlx::query_scalar(
+        r#"SELECT CAST(created_at AS INTEGER) FROM "__drizzle_migrations" ORDER BY created_at DESC LIMIT 1"#,
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+
+    let pending: Vec<_> = DRIZZLE_MIGRATIONS
+        .iter()
+        .filter(|(when, _)| last.is_none_or(|last| last < *when))
+        .collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+
+    sqlx::raw_sql("BEGIN").execute(&mut *conn).await?;
+    let result: Result<()> = async {
+        for (when, sql) in &pending {
+            for statement in sql.split("--> statement-breakpoint") {
+                if !statement.trim().is_empty() {
+                    sqlx::raw_sql(statement)
+                        .execute(&mut *conn)
+                        .await
+                        .with_context(|| format!("drizzle migration {when}"))?;
+                }
+            }
+            sqlx::query(
+                r#"INSERT INTO "__drizzle_migrations" ("hash", "created_at") VALUES (?, ?)"#,
+            )
+            .bind(hex::encode(Sha256::digest(sql.as_bytes())))
+            .bind(when)
+            .execute(&mut *conn)
+            .await?;
+        }
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => {
+            sqlx::raw_sql("COMMIT").execute(&mut *conn).await?;
+            tracing::info!(applied = pending.len(), "applied drizzle migrations");
+            Ok(())
+        }
+        Err(error) => {
+            sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await?;
+            Err(error)
+        }
+    }
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn sha256_hex(value: &str) -> String {
+    hex::encode(Sha256::digest(value.as_bytes()))
+}
+
+/// Writes an `activity_log` row. `kind` is a v2.8 `ActivityLogType` value.
+pub async fn activity(
+    conn: &mut SqliteConnection,
+    kind: &str,
+    user_id: Option<i64>,
+    details: Option<serde_json::Value>,
+    ip: Option<&str>,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO activity_log (user_id, type, details, ip, created_at) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(user_id)
+    .bind(kind)
+    .bind(details.map(|d| d.to_string()))
+    .bind(ip)
+    .bind(now_ms())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrations_match_the_drizzle_journal() {
+        let journal: serde_json::Value =
+            serde_json::from_str(include_str!("../drizzle/meta/_journal.json")).unwrap();
+        let whens: Vec<i64> = journal["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["when"].as_i64().unwrap())
+            .collect();
+        let ours: Vec<i64> = DRIZZLE_MIGRATIONS.iter().map(|(when, _)| *when).collect();
+        assert_eq!(ours, whens);
+    }
+}
