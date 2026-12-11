@@ -1,6 +1,8 @@
 // On macOS, builds src/media/capture.swift (ScreenCaptureKit and camera
 // capture) into a dylib with Xcode's swiftc. The Nix shell's SDK has no Swift
 // toolchain, so DEVELOPER_DIR and SDKROOT are cleared for this one command.
+// The dylib loads through @rpath: from the build dir in development, and from
+// Contents/Frameworks in the Ripcord.app that scripts/desktop-app.sh makes.
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
@@ -21,7 +23,7 @@ fn main() {
         .args(["--sdk", "macosx", "swiftc", "-O", "-emit-library"])
         .args(["-target", &target, "-module-name", "ripcordmedia"])
         .args(["-Xlinker", "-install_name", "-Xlinker"])
-        .arg(&lib)
+        .arg("@rpath/libripcordmedia.dylib")
         .arg("src/media/capture.swift")
         .arg("-o")
         .arg(&lib)
@@ -30,4 +32,6 @@ fn main() {
     assert!(status.success(), "swiftc failed");
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=dylib=ripcordmedia");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", out.display());
 }
