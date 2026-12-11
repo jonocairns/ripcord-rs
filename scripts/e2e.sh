@@ -4,9 +4,17 @@
 # fixture database, and on a fresh data dir with a 3 s WebSocket idle timeout
 # for the idle check), runs crates/e2e against them, and cleans up. The
 # reconnect scenario starts and restarts a fourth server itself, logging to
-# $work/reconnect.log. Exits 0 only when every scenario passes. Run from
-# anywhere; it enters the repo's Nix shell if needed.
+# $work/reconnect.log. Exits 0 only when every scenario passes. With --ios,
+# it then runs the iOS tests (scripts/e2e-ios.sh). Run from anywhere; it
+# enters the repo's Nix shell if needed.
 set -euo pipefail
+
+ios=false
+case "${1:-}" in
+  "") ;;
+  --ios) ios=true ;;
+  *) echo "usage: $0 [--ios]" >&2; exit 2 ;;
+esac
 
 rust_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [ -z "${IN_NIX_SHELL:-}" ] && command -v nix >/dev/null; then
@@ -85,3 +93,7 @@ RIPCORD_E2E_URL="$fresh_url" \
   RIPCORD_E2E_SERVER_BIN="$bin/ripcord-server" \
   RIPCORD_E2E_WORK="$work" \
   "$bin/ripcord-e2e"
+
+if $ios; then
+  "$rust_dir/scripts/e2e-ios.sh"
+fi
