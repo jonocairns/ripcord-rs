@@ -3,7 +3,9 @@
 //! high-pass) runs in between, laid out as in the media spike and Zed: cpal
 //! runs on its own thread, mic chunks of 10 ms go through `process_stream`,
 //! and everything played goes through `process_reverse_stream`. The stream
-//! delay comes from cpal's capture and playback timestamps.
+//! delay comes from cpal's capture and playback timestamps. The APM and the
+//! tracks run at 48 kHz; a device without 48 kHz, such as a Bluetooth
+//! headset's mic at 16 or 24 kHz, opens at its own rate and is resampled.
 //!
 //! `RIPCORD_FAKE_AUDIO=1` replaces the mic with a 440 Hz tone and plays
 //! nothing, for the headless tests.
@@ -17,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use futures_util::StreamExt;
 use livekit::{
@@ -26,7 +28,7 @@ use livekit::{
         audio_frame::AudioFrame,
         audio_source::{AudioSourceOptions, RtcAudioSource, native::NativeAudioSource},
         audio_stream::native::NativeAudioStream,
-        native::apm::AudioProcessingModule,
+        native::{apm::AudioProcessingModule, audio_resampler::AudioResampler},
     },
 };
 
@@ -224,14 +226,81 @@ fn spawn_tone(mic: PcmSender, flags: Arc<Flags>, stop: std::sync::mpsc::Receiver
     });
 }
 
-fn config_48k(
-    configs: impl Iterator<Item = cpal::SupportedStreamConfigRange>,
+/// 48 kHz float when the device offers it, otherwise its default format,
+/// which the streams resample.
+fn stream_config(
+    mut configs: impl Iterator<Item = cpal::SupportedStreamConfigRange>,
+    default: cpal::SupportedStreamConfig,
 ) -> Result<cpal::StreamConfig> {
-    configs
-        .filter(|c| c.sample_format() == cpal::SampleFormat::F32)
-        .find(|c| c.min_sample_rate().0 <= RATE && c.max_sample_rate().0 >= RATE)
-        .map(|c| c.with_sample_rate(cpal::SampleRate(RATE)).config())
-        .ok_or_else(|| anyhow!("the device has no 48 kHz float format"))
+    let at_48k = configs.find(|c| {
+        c.sample_format() == cpal::SampleFormat::F32
+            && c.min_sample_rate().0 <= RATE
+            && c.max_sample_rate().0 >= RATE
+    });
+    if let Some(config) = at_48k {
+        return Ok(config.with_sample_rate(cpal::SampleRate(RATE)).config());
+    }
+    anyhow::ensure!(
+        default.sample_format() == cpal::SampleFormat::F32,
+        "the device has no float format"
+    );
+    Ok(default.config())
+}
+
+/// Converts 10 ms mono chunks from one sample rate to another.
+struct Resample {
+    from: u32,
+    to: u32,
+    resampler: AudioResampler,
+}
+
+impl Resample {
+    fn new(from: u32, to: u32) -> Resample {
+        Resample {
+            from,
+            to,
+            resampler: AudioResampler::default(),
+        }
+    }
+
+    /// Samples in 10 ms at the source rate.
+    fn chunk(&self) -> usize {
+        self.from as usize / 100
+    }
+
+    fn convert(&mut self, chunk: &[i16]) -> Vec<i16> {
+        if self.from == self.to {
+            return chunk.to_vec();
+        }
+        self.resampler
+            .remix_and_resample(chunk, self.chunk() as u32, 1, self.from, 1, self.to)
+            .to_vec()
+    }
+}
+
+/// The next 10 ms of every remote track mixed, at 48 kHz.
+fn mix(mixer: &Mixer, deafened: bool) -> Vec<i16> {
+    let mut mixer = mixer.lock().unwrap();
+    (0..CHUNK)
+        .map(|_| {
+            let mut sum = 0i32;
+            for jitter in mixer.values_mut() {
+                // Start each track once 20 ms is buffered, and rebuffer after
+                // an underrun.
+                jitter.playing = jitter.playing || jitter.buf.len() >= 960;
+                match jitter.buf.pop_front() {
+                    Some(sample) if jitter.playing => sum += sample as i32,
+                    Some(sample) => jitter.buf.push_front(sample),
+                    None => jitter.playing = false,
+                }
+            }
+            if deafened {
+                0
+            } else {
+                sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+            }
+        })
+        .collect()
 }
 
 /// The device called `name`, or the default when it is unset or gone.
@@ -260,7 +329,10 @@ fn run_devices(
         host.default_output_device(),
     )
     .context("no speakers or headphones are connected")?;
-    let out_config = config_48k(output.supported_output_configs()?)?;
+    let out_config = stream_config(
+        output.supported_output_configs()?,
+        output.default_output_config()?,
+    )?;
     let mut streams = Vec::new();
 
     // The APM needs the time from a sample being written for playback to its
@@ -274,10 +346,20 @@ fn run_devices(
             host.default_input_device(),
         )
         .context("no microphone is connected")?;
-        let in_config = config_48k(input.supported_input_configs()?)?;
-        tracing::info!(input = ?input.name(), output = ?output.name(), "audio devices");
+        let in_config = stream_config(
+            input.supported_input_configs()?,
+            input.default_input_config()?,
+        )?;
+        tracing::info!(
+            input = ?input.name(),
+            input_hz = in_config.sample_rate.0,
+            output = ?output.name(),
+            output_hz = out_config.sample_rate.0,
+            "audio devices"
+        );
         let in_channels = in_config.channels as usize;
         let (apm, output_delay_ms, flags) = (apm.clone(), output_delay_ms.clone(), flags.clone());
+        let mut to_48k = Resample::new(in_config.sample_rate.0, RATE);
         let mut pending: Vec<i16> = Vec::with_capacity(CHUNK * 4);
         let stream = input.build_input_stream(
             &in_config,
@@ -290,8 +372,9 @@ fn run_devices(
                     let mono = frame.iter().sum::<f32>() / in_channels as f32;
                     pending.push((mono.clamp(-1.0, 1.0) * i16::MAX as f32) as i16);
                 }
-                while pending.len() >= CHUNK {
-                    let mut chunk: Vec<i16> = pending.drain(..CHUNK).collect();
+                while pending.len() >= to_48k.chunk() {
+                    let raw: Vec<i16> = pending.drain(..to_48k.chunk()).collect();
+                    let mut chunk = to_48k.convert(&raw);
                     // Processed while muted too, so the canceller stays converged.
                     {
                         let mut apm = apm.lock().unwrap();
@@ -311,7 +394,9 @@ fn run_devices(
     }
 
     let out_channels = out_config.channels as usize;
-    let mut far_end: Vec<i16> = Vec::with_capacity(CHUNK * 4);
+    let mut from_48k = Resample::new(RATE, out_config.sample_rate.0);
+    // Mixed audio at the device's rate, waiting to be played.
+    let mut ready: VecDeque<i16> = VecDeque::with_capacity(CHUNK * 2);
     let stream = output.build_output_stream(
         &out_config,
         move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
@@ -319,34 +404,18 @@ fn run_devices(
             let delay = ts.playback.duration_since(&ts.callback).unwrap_or_default();
             output_delay_ms.store(delay.as_millis() as i32, Ordering::Relaxed);
             let deafened = flags.deafened.load(Ordering::Relaxed);
-            let mut mixer = mixer.lock().unwrap();
             for frame in data.chunks_mut(out_channels) {
-                let mut sum = 0i32;
-                for jitter in mixer.values_mut() {
-                    // Start each track once 20 ms is buffered, and rebuffer
-                    // after an underrun.
-                    jitter.playing = jitter.playing || jitter.buf.len() >= 960;
-                    match jitter.buf.pop_front() {
-                        Some(sample) if jitter.playing => sum += sample as i32,
-                        Some(sample) => jitter.buf.push_front(sample),
-                        None => jitter.playing = false,
-                    }
+                if ready.is_empty() {
+                    let chunk = mix(&mixer, deafened);
+                    let mut far_end = chunk.clone();
+                    let _ =
+                        apm.lock()
+                            .unwrap()
+                            .process_reverse_stream(&mut far_end, RATE as i32, 1);
+                    ready.extend(from_48k.convert(&chunk));
                 }
-                let sample = if deafened {
-                    0
-                } else {
-                    sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16
-                };
+                let sample = ready.pop_front().unwrap_or(0);
                 frame.fill(sample as f32 / i16::MAX as f32);
-                far_end.push(sample);
-            }
-            drop(mixer);
-            while far_end.len() >= CHUNK {
-                let mut chunk: Vec<i16> = far_end.drain(..CHUNK).collect();
-                let _ = apm
-                    .lock()
-                    .unwrap()
-                    .process_reverse_stream(&mut chunk, RATE as i32, 1);
             }
         },
         |error| tracing::warn!(%error, "speaker stream"),
@@ -355,4 +424,77 @@ fn run_devices(
     stream.play()?;
     streams.push(stream);
     Ok(streams)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Zero crossings in `samples`, which is twice the cycles of a tone.
+    fn crossings(samples: &[i16]) -> usize {
+        samples
+            .windows(2)
+            .filter(|w| (w[0] < 0) != (w[1] < 0))
+            .count()
+    }
+
+    fn tone(rate: u32, hz: f64, chunks: usize) -> Vec<Vec<i16>> {
+        let step = std::f64::consts::TAU * hz / rate as f64;
+        let n = rate as usize / 100;
+        (0..chunks)
+            .map(|c| {
+                (0..n)
+                    .map(|i| (((c * n + i) as f64 * step).sin() * 10_000.0) as i16)
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_24_khz_mic_and_16_khz_speakers_resample_to_and_from_48_khz() {
+        // A 24 kHz mic's 10 ms chunks become 480 samples at 48 kHz, with the
+        // tone's pitch and level kept: 1 kHz crosses zero 20 times per 10 ms.
+        let mut up = Resample::new(24_000, RATE);
+        assert_eq!(up.chunk(), 240);
+        let out: Vec<Vec<i16>> = tone(24_000, 1000.0, 10)
+            .iter()
+            .map(|c| up.convert(c))
+            .collect();
+        assert!(out.iter().all(|c| c.len() == CHUNK));
+        let settled = out[5..].concat();
+        let per_chunk = crossings(&settled) as f64 / 5.0;
+        assert!((19.0..=21.0).contains(&per_chunk), "{per_chunk} crossings");
+        let peak = settled.iter().map(|s| s.saturating_abs()).max().unwrap();
+        assert!((9_000..=11_000).contains(&peak), "peak {peak}");
+
+        // The 48 kHz mix becomes 160 samples per 10 ms for 16 kHz speakers.
+        let mut down = Resample::new(RATE, 16_000);
+        let out: Vec<Vec<i16>> = tone(RATE, 1000.0, 10)
+            .iter()
+            .map(|c| down.convert(c))
+            .collect();
+        assert!(out.iter().all(|c| c.len() == 160));
+        let per_chunk = crossings(&out[5..].concat()) as f64 / 5.0;
+        assert!((19.0..=21.0).contains(&per_chunk), "{per_chunk} crossings");
+    }
+
+    #[test]
+    fn devices_without_48_khz_open_at_their_default_rate() {
+        use cpal::{SampleFormat::F32, SampleRate, SupportedBufferSize::Unknown};
+        let range = |min, max| {
+            cpal::SupportedStreamConfigRange::new(1, SampleRate(min), SampleRate(max), Unknown, F32)
+        };
+        let default = |rate| cpal::SupportedStreamConfig::new(1, SampleRate(rate), Unknown, F32);
+        // A headset mic offering only 16 and 24 kHz opens at its default.
+        let headset = stream_config(
+            [range(16_000, 16_000), range(24_000, 24_000)].into_iter(),
+            default(24_000),
+        )
+        .unwrap();
+        assert_eq!(headset.sample_rate.0, 24_000);
+        // A device whose range covers 48 kHz opens at 48 kHz, whatever its
+        // default.
+        let wide = stream_config([range(8_000, 96_000)].into_iter(), default(44_100)).unwrap();
+        assert_eq!(wide.sample_rate.0, RATE);
+    }
 }
