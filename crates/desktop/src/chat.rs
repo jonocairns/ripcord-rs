@@ -1,0 +1,872 @@
+//! The signed-in window: the channel list, the open channel with its composer,
+//! the member list with presence, and profiles. Settings and administration
+//! open in place of the channel.
+
+use std::{path::PathBuf, sync::Arc};
+
+use gpui::{
+    AppContext as _, Context, Entity, EventEmitter, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    prelude::FluentBuilder as _, px,
+};
+use gpui_component::{
+    ActiveTheme as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
+    h_flex,
+    input::{Input, InputState},
+    notification::Notification,
+    tag::Tag,
+    v_flex,
+};
+use ripcord_client::{
+    Auth, Client, Status,
+    protocol::{
+        ChannelKind, Member, Method, OWNER_ROLE_ID, Permission, PresenceStatus, Tokens,
+        methods::{
+            AddUserRole, BanUser, ChangePassword, ChangePasswordParams, DeleteUser, KickUser,
+            ModerateUserParams, RemoveUserRole, ResetPasswordParams, ResetUserPassword,
+            ResetUserTotp, UnbanUser, UserIdParams, UserRoleParams,
+        },
+    },
+};
+
+use crate::{
+    composer::{Composer, Submit},
+    connect::{Connected, describe},
+    net, parse_color,
+    settings::SettingsView,
+    store,
+};
+
+/// The session ended. Carries the reason to show, or `None` after the user
+/// signed out.
+pub struct SignedOut(pub Option<String>);
+
+pub struct ChatView {
+    pub client: Arc<Client>,
+    server_url: String,
+    dir: PathBuf,
+    pub state: Arc<ripcord_client::State>,
+    status: Status,
+    saved_tokens: Tokens,
+    pub selected: Option<i64>,
+    pub composer: Entity<Composer>,
+    pub settings: Option<Entity<SettingsView>>,
+    current_password: Entity<InputState>,
+    new_password: Entity<InputState>,
+    _watch: Task<()>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<SignedOut> for ChatView {}
+
+/// Sends `M` on the client and runs `then` with the result, or shows the
+/// error as a notification.
+pub fn call<M, V>(
+    client: &Arc<Client>,
+    params: M::Params,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    then: impl FnOnce(&mut V, M::Output, &mut Window, &mut Context<V>) + 'static,
+) where
+    M: Method + 'static,
+    M::Params: Send + 'static,
+    M::Output: Send + 'static,
+    V: 'static,
+{
+    let client = client.clone();
+    let response = net::spawn(cx, async move { client.request::<M>(params).await });
+    cx.spawn_in(window, async move |this, cx| {
+        let response = response.await;
+        this.update_in(cx, |this, window, cx| match response {
+            Ok(output) => then(this, output, window, cx),
+            Err(error) => window.push_notification(Notification::error(describe(&error)), cx),
+        })
+        .ok();
+    })
+    .detach();
+}
+
+pub fn presence_color(status: PresenceStatus, cx: &gpui::App) -> Hsla {
+    match status {
+        PresenceStatus::Online => cx.theme().success,
+        PresenceStatus::Away | PresenceStatus::Idle => cx.theme().warning,
+        _ => cx.theme().muted_foreground,
+    }
+}
+
+fn presence_label(status: PresenceStatus) -> &'static str {
+    match status {
+        PresenceStatus::Online => "online",
+        PresenceStatus::Away => "away",
+        PresenceStatus::Idle => "idle",
+        _ => "offline",
+    }
+}
+
+/// A stable colour per user for names and avatars.
+pub fn user_color(id: i64) -> Hsla {
+    gpui::hsla((id.unsigned_abs() as f32 * 0.618_034) % 1.0, 0.55, 0.6, 1.)
+}
+
+pub fn avatar(name: &str, id: i64, size: f32) -> impl IntoElement {
+    div()
+        .flex_none()
+        .size(px(size))
+        .rounded_full()
+        .bg(user_color(id))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(gpui::white())
+        .font_weight(FontWeight::BOLD)
+        .child(name.chars().next().unwrap_or('?').to_uppercase().to_string())
+}
+
+/// `epoch_ms` as a local date.
+pub fn local_date(epoch_ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(epoch_ms)
+        .map(|t| {
+            t.to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%-d %b %Y")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+impl ChatView {
+    pub fn new(
+        connected: Connected,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let Connected { client, server_url } = connected;
+        let state = client.state();
+        let composer = cx.new(|cx| Composer::new(state.clone(), window, cx));
+        let mut changes = client.subscribe();
+        // `watch` works on any executor; the tokio side only wakes this task.
+        let _watch = cx.spawn_in(window, async move |this, cx| {
+            while changes.changed().await.is_ok() {
+                if this
+                    .update_in(cx, |this, window, cx| this.refresh(window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let _subscriptions = vec![cx.subscribe_in(
+            &composer,
+            window,
+            |this, _, submit: &Submit, window, cx| this.send(submit.0.clone(), window, cx),
+        )];
+        let password = |placeholder: &str, window: &mut Window, cx: &mut Context<Self>| {
+            let placeholder = placeholder.to_string();
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .masked(true)
+            })
+        };
+        let mut this = Self {
+            saved_tokens: client.tokens(),
+            status: client.status(),
+            client,
+            server_url,
+            dir,
+            state,
+            selected: None,
+            composer,
+            settings: None,
+            current_password: password("Current password", window, cx),
+            new_password: password("New password", window, cx),
+            _watch,
+            _subscriptions,
+        };
+        this.refresh(window, cx);
+        this
+    }
+
+    /// Reads the client after a change: saves new tokens, follows the
+    /// status, and keeps the selection on a channel that still exists.
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state = self.client.state();
+        self.status = self.client.status();
+        let tokens = self.client.tokens();
+        if let Status::Stopped(close) = &self.status {
+            store::save(&self.dir, &self.saved(None));
+            cx.emit(SignedOut(Some(close.reason.clone()).filter(|r| !r.is_empty())));
+            return;
+        }
+        if tokens != self.saved_tokens {
+            store::save(&self.dir, &self.saved(Some(tokens.clone())));
+            self.saved_tokens = tokens;
+        }
+        let text_channel = |id: &i64| {
+            self.state
+                .channels
+                .get(id)
+                .is_some_and(|c| c.kind == ChannelKind::Text)
+        };
+        if !self.selected.as_ref().is_some_and(text_channel) {
+            let first = self
+                .ordered_channels()
+                .into_iter()
+                .find(|c| c.kind == ChannelKind::Text)
+                .map(|c| c.id);
+            self.select(first, window, cx);
+        }
+        let state = self.state.clone();
+        self.composer.update(cx, |composer, _| composer.set_state(state));
+        self.update_composer(window, cx);
+        if let Some(settings) = &self.settings {
+            settings.update(cx, |settings, cx| settings.refresh(self.state.clone(), cx));
+        }
+        cx.notify();
+    }
+
+    fn saved(&self, tokens: Option<Tokens>) -> store::Saved {
+        store::Saved {
+            server_url: Some(self.server_url.clone()),
+            tokens,
+        }
+    }
+
+    /// Visible channels in sidebar order: uncategorised ones first, then each
+    /// category by position.
+    pub fn ordered_channels(&self) -> Vec<&ripcord_client::protocol::Channel> {
+        let mut categories: Vec<_> = self.state.categories.values().collect();
+        categories.sort_by_key(|c| (c.position, c.id));
+        let rank = |category_id: Option<i64>| {
+            category_id
+                .and_then(|id| categories.iter().position(|c| c.id == id))
+                .map_or(0, |ix| ix + 1)
+        };
+        let mut channels = self.state.visible_channels();
+        channels.sort_by_key(|c| (rank(c.category_id), c.position, c.id));
+        channels
+    }
+
+    pub fn select(&mut self, channel_id: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected = channel_id;
+        self.settings = None;
+        self.update_composer(window, cx);
+        cx.notify();
+    }
+
+    fn update_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(channel) = self.selected.and_then(|id| self.state.channels.get(&id)) else {
+            return;
+        };
+        let can_send = self
+            .state
+            .has_channel_permission(channel.id, Permission::SendMessages);
+        let placeholder = if can_send {
+            format!("Message #{}", channel.name)
+        } else {
+            "You cannot send messages in this channel".into()
+        };
+        self.composer.update(cx, |composer, cx| {
+            composer.set_placeholder(placeholder, window, cx);
+            composer.set_disabled(!can_send, cx);
+        });
+    }
+
+    fn send(&mut self, _content: String, window: &mut Window, cx: &mut Context<Self>) {
+        // Messaging arrives with s2.
+        window.push_notification(Notification::info("Sending arrives with messaging."), cx);
+    }
+
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let state = self.state.clone();
+        let chat = cx.entity().downgrade();
+        self.settings = Some(cx.new(|cx| SettingsView::new(client, state, chat, window, cx)));
+        cx.notify();
+    }
+
+    pub fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings = None;
+        cx.notify();
+    }
+
+    /// Revokes the refresh token and forgets the session.
+    pub fn sign_out(&mut self, cx: &mut Context<Self>) {
+        let refresh_token = self.client.tokens().refresh_token;
+        let auth = Auth::new(&self.server_url);
+        drop(net::spawn(cx, async move { auth.logout(&refresh_token).await }));
+        store::save(&self.dir, &self.saved(None));
+        cx.emit(SignedOut(None));
+    }
+
+    fn change_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let params = ChangePasswordParams {
+            current_password: self.current_password.read(cx).value().to_string(),
+            new_password: self.new_password.read(cx).value().to_string(),
+        };
+        call::<ChangePassword, _>(&self.client, params, window, cx, |this, tokens, _, _| {
+            this.client.set_tokens(tokens)
+        });
+    }
+
+    /// Opens a member's profile, with the moderation actions the caller may
+    /// take on them.
+    pub fn open_profile(&mut self, user_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = cx.entity();
+        let reason = cx.new(|cx| InputState::new(window, cx).placeholder("Reason (optional)"));
+        let new_password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("New password for them")
+                .masked(true)
+        });
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let content = chat
+                .read(cx)
+                .render_profile(user_id, &chat, &reason, &new_password, cx);
+            dialog.w(px(440.)).child(content)
+        });
+    }
+
+    fn render_profile(
+        &self,
+        user_id: i64,
+        chat: &Entity<Self>,
+        reason: &Entity<InputState>,
+        new_password: &Entity<InputState>,
+        cx: &gpui::App,
+    ) -> gpui::AnyElement {
+        let Some(member) = self.state.members.get(&user_id) else {
+            return div().child("This user no longer exists.").into_any_element();
+        };
+        let theme = cx.theme();
+        let state = &self.state;
+        let mut roles: Vec<_> = state.roles.values().collect();
+        roles.sort_by_key(|r| r.id);
+        let target_is_owner = member.role_ids.contains(&OWNER_ROLE_ID);
+        let is_me = member.id == state.me.id;
+        let can_moderate = state.has_permission(Permission::ManageUsers)
+            && !is_me
+            && (!target_is_owner || state.is_owner());
+        let owner_only = state.is_owner() && !is_me;
+
+        let action = |id: &'static str, label: &'static str, danger: bool, run: Action| {
+            let chat = chat.clone();
+            let reason = reason.clone();
+            let new_password = new_password.clone();
+            Button::new(id)
+                .label(label)
+                .when(danger, |b| b.danger())
+                .when(!danger, |b| b.outline())
+                .on_click(move |_, window, cx| {
+                    let reason = Some(reason.read(cx).value().trim().to_string())
+                        .filter(|r| !r.is_empty());
+                    let password = new_password.read(cx).value().to_string();
+                    chat.update(cx, |this, cx| {
+                        this.moderate(user_id, run, reason, password, window, cx)
+                    });
+                })
+        };
+
+        v_flex()
+            .gap_3()
+            .child(
+                div()
+                    .h(px(56.))
+                    .rounded_md()
+                    .bg(member
+                        .banner_color
+                        .as_deref()
+                        .and_then(parse_color)
+                        .unwrap_or(theme.accent)),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(avatar(&member.name, member.id, 48.))
+                    .child(
+                        v_flex()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(member.name.clone()),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child(
+                                        div()
+                                            .size(px(8.))
+                                            .rounded_full()
+                                            .bg(presence_color(member.status, cx)),
+                                    )
+                                    .child(presence_label(member.status))
+                                    .when(member.banned, |el| el.child("· banned")),
+                            ),
+                    ),
+            )
+            .when_some(member.bio.clone(), |el, bio| {
+                el.child(div().text_sm().child(bio))
+            })
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("Member since {}", local_date(member.created_at))),
+            )
+            .child(
+                h_flex().flex_wrap().gap_1().children(
+                    roles
+                        .iter()
+                        .filter(|r| member.role_ids.contains(&r.id))
+                        .map(|r| role_tag(&r.name, &r.color)),
+                ),
+            )
+            .when(can_moderate, |el| {
+                el.child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Roles"))
+                    .child(h_flex().flex_wrap().gap_3().children(roles.iter().map(|role| {
+                        let has = member.role_ids.contains(&role.id);
+                        let chat = chat.clone();
+                        let role_id = role.id;
+                        Checkbox::new(("role", role.id as u64))
+                            .label(role.name.clone())
+                            .checked(has)
+                            .on_click(move |checked, window, cx| {
+                                chat.update(cx, |this, cx| {
+                                    this.set_role(user_id, role_id, *checked, window, cx)
+                                })
+                            })
+                    })))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Moderation"))
+                    .child(Input::new(reason).aria_label("Reason"))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(action("kick", "Kick", false, Action::Kick))
+                            .child(if member.banned {
+                                action("unban", "Unban", false, Action::Unban)
+                            } else {
+                                action("ban", "Ban", true, Action::Ban)
+                            }),
+                    )
+            })
+            .when(owner_only, |el| {
+                el.child(Input::new(new_password).aria_label("New password"))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(action(
+                                "reset-password",
+                                "Reset password",
+                                false,
+                                Action::ResetPassword,
+                            ))
+                            .child(action("reset-2fa", "Reset 2FA", false, Action::ResetTotp))
+                            .child(action("delete", "Delete user", true, Action::Delete)),
+                    )
+            })
+            .into_any_element()
+    }
+
+    fn set_role(
+        &mut self,
+        user_id: i64,
+        role_id: i64,
+        add: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let params = UserRoleParams { user_id, role_id };
+        if add {
+            call::<AddUserRole, _>(&self.client, params, window, cx, |_, _, _, _| {});
+        } else {
+            call::<RemoveUserRole, _>(&self.client, params, window, cx, |_, _, _, _| {});
+        }
+    }
+
+    fn moderate(
+        &mut self,
+        user_id: i64,
+        action: Action,
+        reason: Option<String>,
+        new_password: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let done = |message: &'static str| {
+            move |_: &mut Self, _, window: &mut Window, cx: &mut Context<Self>| {
+                window.push_notification(Notification::success(message), cx)
+            }
+        };
+        let moderate = ModerateUserParams { user_id, reason };
+        let user = UserIdParams { user_id };
+        let client = self.client.clone();
+        match action {
+            Action::Kick => call::<KickUser, _>(&client, moderate, window, cx, done("Kicked")),
+            Action::Ban => call::<BanUser, _>(&client, moderate, window, cx, done("Banned")),
+            Action::Unban => call::<UnbanUser, _>(&client, user, window, cx, done("Unbanned")),
+            Action::ResetPassword => call::<ResetUserPassword, _>(
+                &client,
+                ResetPasswordParams {
+                    user_id,
+                    new_password,
+                },
+                window,
+                cx,
+                done("Password reset. They must change it at next sign-in."),
+            ),
+            Action::ResetTotp => {
+                call::<ResetUserTotp, _>(&client, user, window, cx, done("2FA turned off"))
+            }
+            Action::Delete => call::<DeleteUser, _>(&client, user, window, cx, |_, _, window, cx| {
+                window.close_dialog(cx);
+                window.push_notification(Notification::success("User deleted"), cx)
+            }),
+        }
+    }
+
+    fn render_channels(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let mut rows: Vec<gpui::AnyElement> = Vec::new();
+        let mut category = None;
+        for channel in self.ordered_channels() {
+            if channel.category_id != category {
+                category = channel.category_id;
+                if let Some(c) = category.and_then(|id| self.state.categories.get(&id)) {
+                    rows.push(
+                        div()
+                            .id(("category", c.id as u64))
+                            .role(gpui::Role::Heading)
+                            .aria_label(SharedString::from(c.name.clone()))
+                            .pt_3()
+                            .px_2()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .child(c.name.to_uppercase())
+                            .into_any_element(),
+                    );
+                }
+            }
+            let id = channel.id;
+            let selected = self.selected == Some(id);
+            let text = channel.kind == ChannelKind::Text;
+            let sigil = if text { "#" } else { "🔊" };
+            let label = format!(
+                "{sigil}{}{}",
+                channel.name,
+                if channel.private { ", private" } else { "" }
+            );
+            rows.push(
+                h_flex()
+                    .id(("channel", id as u64))
+                    .role(gpui::Role::ListItem)
+                    .aria_label(SharedString::from(label))
+                    .aria_selected(selected)
+                    .tab_index(0)
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .text_color(if selected {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .when(selected, |el| el.bg(theme.accent))
+                    .when(text, |el| {
+                        el.cursor_pointer()
+                            .hover(|el| el.bg(theme.accent.opacity(0.5)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select(Some(id), window, cx)
+                            }))
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    this.select(Some(id), window, cx)
+                                }
+                            }))
+                    })
+                    .child(div().w(px(16.)).child(sigil))
+                    .child(div().flex_1().truncate().child(channel.name.clone()))
+                    .when(channel.private, |el| {
+                        el.child(div().text_xs().child("🔒"))
+                    })
+                    .into_any_element(),
+            );
+        }
+        v_flex()
+            .id("channels")
+            .role(gpui::Role::List)
+            .aria_label("Channels")
+            .flex_1()
+            .overflow_y_scroll()
+            .gap_0p5()
+            .children(rows)
+    }
+
+    fn render_members(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let mut members: Vec<&Member> = self.state.members.values().filter(|m| !m.banned).collect();
+        members.sort_by_key(|m| m.name.to_lowercase());
+        let (online, offline): (Vec<&Member>, Vec<&Member>) = members
+            .into_iter()
+            .partition(|m| !matches!(m.status, PresenceStatus::Offline | PresenceStatus::Unknown));
+        let row = |member: &Member, cx: &Context<Self>| {
+            let id = member.id;
+            h_flex()
+                .id(("member", id as u64))
+                .role(gpui::Role::ListItem)
+                .aria_label(SharedString::from(format!(
+                    "{}, {}",
+                    member.name,
+                    presence_label(member.status)
+                )))
+                .tab_index(0)
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|el| el.bg(cx.theme().accent.opacity(0.5)))
+                .when(member.status == PresenceStatus::Offline, |el| el.opacity(0.5))
+                .on_click(cx.listener(move |this, _, window, cx| this.open_profile(id, window, cx)))
+                .child(
+                    div()
+                        .relative()
+                        .child(avatar(&member.name, member.id, 28.))
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .right_0()
+                                .size(px(10.))
+                                .rounded_full()
+                                .border_2()
+                                .border_color(cx.theme().sidebar)
+                                .bg(presence_color(member.status, cx)),
+                        ),
+                )
+                .child(div().truncate().child(member.name.clone()))
+        };
+        let heading = |text: String| {
+            div()
+                .pt_3()
+                .px_2()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .child(text)
+        };
+        let online_heading = heading(format!("ONLINE — {}", online.len()));
+        let offline_heading = heading(format!("OFFLINE — {}", offline.len()));
+        let online: Vec<_> = online.into_iter().map(|m| row(m, cx)).collect();
+        let offline: Vec<_> = offline.into_iter().map(|m| row(m, cx)).collect();
+        v_flex()
+            .id("members")
+            .role(gpui::Role::List)
+            .aria_label("Members")
+            .w(px(220.))
+            .h_full()
+            .p_2()
+            .overflow_y_scroll()
+            .bg(cx.theme().sidebar)
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .child(online_heading)
+            .children(online)
+            .child(offline_heading)
+            .children(offline)
+    }
+
+    fn render_main(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        if let Some(settings) = &self.settings {
+            return settings.clone().into_any_element();
+        }
+        let theme = cx.theme();
+        let channel = self.selected.and_then(|id| self.state.channels.get(&id));
+        v_flex()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .child(
+                h_flex()
+                    .h(px(48.))
+                    .px_4()
+                    .gap_3()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(channel.map_or_else(String::new, |c| format!("# {}", c.name))),
+                    )
+                    .when_some(channel.and_then(|c| c.topic.clone()), |el, topic| {
+                        el.child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(topic),
+                        )
+                    })
+                    .when(self.status == Status::Reconnecting, |el| {
+                        el.child(Tag::warning().child("Reconnecting…"))
+                    }),
+            )
+            .child(
+                div()
+                    .id("messages")
+                    .role(gpui::Role::List)
+                    .aria_label("Messages")
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(theme.muted_foreground)
+                    .child(match channel {
+                        Some(c) => format!("This is the start of #{}.", c.name),
+                        None => "No text channels you can see.".into(),
+                    }),
+            )
+            .when(channel.is_some(), |el| {
+                el.child(div().px_4().pb_4().child(self.composer.clone()))
+            })
+            .into_any_element()
+    }
+
+    fn render_must_change_password(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.background)
+            .child(
+                v_flex()
+                    .w(px(380.))
+                    .p_6()
+                    .gap_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.sidebar)
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::BOLD)
+                            .child("Choose a new password"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("An owner reset your password. Set your own to continue."),
+                    )
+                    .child(Input::new(&self.current_password).aria_label("Current password"))
+                    .child(Input::new(&self.new_password).aria_label("New password"))
+                    .child(
+                        Button::new("change-password")
+                            .primary()
+                            .label("Change password")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.change_password(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("sign-out")
+                            .ghost()
+                            .label("Sign out")
+                            .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
+                    ),
+            )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Kick,
+    Ban,
+    Unban,
+    ResetPassword,
+    ResetTotp,
+    Delete,
+}
+
+pub fn role_tag(name: &str, color: &str) -> impl IntoElement {
+    let color = parse_color(color).unwrap_or(gpui::white());
+    Tag::custom(color.opacity(0.15), color, color.opacity(0.5))
+        .rounded_full()
+        .child(name.to_string())
+}
+
+impl Render for ChatView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.state.me.must_change_password {
+            return self.render_must_change_password(cx).into_any_element();
+        }
+        let theme = cx.theme();
+        let me = self.state.my_member();
+        let my_name = me.map_or(self.state.me.identity.clone(), |m| m.name.clone());
+        let my_status = me.map_or(PresenceStatus::Online, |m| m.status);
+        let sidebar = v_flex()
+            .w(px(240.))
+            .h_full()
+            .bg(theme.sidebar)
+            .border_r_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .h(px(48.))
+                    .px_4()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .font_weight(FontWeight::BOLD)
+                    .child(div().truncate().child(self.state.server.name.clone())),
+            )
+            .child(div().flex_1().min_h_0().p_2().flex().child(self.render_channels(cx)))
+            .child(
+                h_flex()
+                    .p_2()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(avatar(&my_name, self.state.me.id, 32.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(my_name))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(presence_color(my_status, cx))
+                                    .child(presence_label(my_status)),
+                            ),
+                    )
+                    .child(
+                        Button::new("open-settings")
+                            .ghost()
+                            .label("Settings")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_settings(window, cx)
+                            })),
+                    ),
+            );
+
+        h_flex()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(sidebar)
+            .child(self.render_main(cx))
+            .when(self.settings.is_none(), |el| el.child(self.render_members(cx)))
+            .into_any_element()
+    }
+}

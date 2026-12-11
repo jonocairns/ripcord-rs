@@ -1,0 +1,1352 @@
+//! Settings and the owner's administration, shown in place of the channel:
+//! the account (profile, presence, password, 2FA), server settings and the
+//! ownership claim, channels and categories with private channels and
+//! overrides, roles, and invites. Each page shows only to members holding its
+//! permission. Moderation lives on member profiles in `chat.rs`.
+
+use std::sync::Arc;
+
+use gpui::{
+    AppContext as _, ClipboardItem, Context, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+};
+use gpui_component::{
+    ActiveTheme as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
+    h_flex,
+    input::{Input, InputState},
+    notification::Notification,
+    v_flex,
+};
+use ripcord_client::{
+    Client, State,
+    protocol::{
+        ChannelKind, ChannelOverride, ChannelPermission, Empty, Invite, OWNER_ROLE_ID,
+        Permission, PresenceStatus,
+        methods::{
+            CategoryIdParams, ChangePassword, ChangePasswordParams, ChannelIdParams,
+            ChannelOverrideSubject, ClaimOwnership, ClaimOwnershipParams, CreateCategory,
+            CreateCategoryParams, CreateChannel, CreateChannelParams, CreateInvite,
+            CreateInviteParams, CreateRole, DeleteCategory, DeleteChannel, DeleteChannelOverride,
+            DeleteInvite, DeleteRole, GetChannelOverrides, InviteIdParams, ListInvites,
+            PasswordAndCodeParams, PasswordParams, ReorderCategories, ReorderCategoriesParams,
+            ReorderChannels, ReorderChannelsParams, RoleIdParams, SetChannelOverride,
+            SetChannelOverrideParams, SetDefaultRole, SetStatus, SetStatusParams, TotpConfirm,
+            TotpConfirmParams, TotpDisable, TotpRegenerateRecoveryCodes, TotpSetup,
+            TotpSetupOutput, UpdateCategory, UpdateCategoryParams, UpdateChannel,
+            UpdateChannelParams, UpdateProfile, UpdateProfileParams, UpdateRole,
+            UpdateRoleParams, UpdateServerSettings, UpdateServerSettingsParams,
+        },
+    },
+};
+
+use crate::chat::{ChatView, call, local_date, role_tag};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Account,
+    Server,
+    Channels,
+    Roles,
+    Invites,
+}
+
+impl Page {
+    fn label(self) -> &'static str {
+        match self {
+            Page::Account => "My account",
+            Page::Server => "Server",
+            Page::Channels => "Channels",
+            Page::Roles => "Roles",
+            Page::Invites => "Invites",
+        }
+    }
+}
+
+pub struct Inputs {
+    pub name: Entity<InputState>,
+    pub bio: Entity<InputState>,
+    pub banner: Entity<InputState>,
+    pub current_password: Entity<InputState>,
+    pub new_password: Entity<InputState>,
+    pub totp_password: Entity<InputState>,
+    pub totp_code: Entity<InputState>,
+    pub server_name: Entity<InputState>,
+    pub server_description: Entity<InputState>,
+    pub server_password: Entity<InputState>,
+    pub claim_token: Entity<InputState>,
+    /// The name for a new category or channel, or a category rename.
+    pub new_name: Entity<InputState>,
+    pub channel_name: Entity<InputState>,
+    pub channel_topic: Entity<InputState>,
+    pub override_user: Entity<InputState>,
+    pub role_name: Entity<InputState>,
+    pub role_color: Entity<InputState>,
+    pub invite_uses: Entity<InputState>,
+}
+
+fn input(
+    placeholder: &str,
+    masked: bool,
+    window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) -> Entity<InputState> {
+    let placeholder = placeholder.to_string();
+    cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(placeholder)
+            .masked(masked)
+    })
+}
+
+pub struct SettingsView {
+    client: Arc<Client>,
+    state: Arc<State>,
+    chat: WeakEntity<ChatView>,
+    pub page: Page,
+    pub inputs: Inputs,
+    /// `Me::totp_enabled` holds until the next `ready`, so enrolment here
+    /// tracks its own result.
+    totp_enabled: bool,
+    totp_setup: Option<TotpSetupOutput>,
+    recovery_codes: Vec<String>,
+    pub channel: Option<i64>,
+    pub overrides: Vec<ChannelOverride>,
+    pub role: Option<i64>,
+    role_permissions: Vec<Permission>,
+    pub invites: Vec<Invite>,
+}
+
+/// `SEND_MESSAGES` as "Send messages".
+fn permission_label(name: &str) -> String {
+    let words = name.to_lowercase().replace('_', " ");
+    let mut chars = words.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+fn channel_permission_label(permission: ChannelPermission) -> &'static str {
+    match permission {
+        ChannelPermission::ViewChannel => "View",
+        ChannelPermission::SendMessages => "Send messages",
+        ChannelPermission::Join => "Join",
+        ChannelPermission::Speak => "Speak",
+        ChannelPermission::ShareScreen => "Share screen",
+        ChannelPermission::Webcam => "Webcam",
+        ChannelPermission::Unknown => "Unknown",
+    }
+}
+
+fn notify_done<V: 'static>(
+    message: &'static str,
+) -> impl FnOnce(&mut V, Empty, &mut Window, &mut Context<V>) + 'static {
+    move |_, _, window, cx| window.push_notification(Notification::success(message), cx)
+}
+
+fn value(input: &Entity<InputState>, cx: &gpui::App) -> String {
+    input.read(cx).value().trim().to_string()
+}
+
+fn heading(text: impl Into<SharedString>) -> impl IntoElement {
+    div()
+        .pt_2()
+        .text_lg()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+
+fn field(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
+    v_flex()
+        .gap_1()
+        .child(div().text_sm().child(label))
+        .child(Input::new(input).aria_label(label))
+}
+
+impl SettingsView {
+    pub fn new(
+        client: Arc<Client>,
+        state: Arc<State>,
+        chat: WeakEntity<ChatView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let inputs = Inputs {
+            name: input("Display name", false, window, cx),
+            bio: input("About me", false, window, cx),
+            banner: input("#5865f2", false, window, cx),
+            current_password: input("Current password", true, window, cx),
+            new_password: input("New password", true, window, cx),
+            totp_password: input("Password", true, window, cx),
+            totp_code: input("123456", false, window, cx),
+            server_name: input("Server name", false, window, cx),
+            server_description: input("Description", false, window, cx),
+            server_password: input("New join password", true, window, cx),
+            claim_token: input("Secret token from the server log", true, window, cx),
+            new_name: input("Name", false, window, cx),
+            channel_name: input("Channel name", false, window, cx),
+            channel_topic: input("Topic", false, window, cx),
+            override_user: input("Username", false, window, cx),
+            role_name: input("Role name", false, window, cx),
+            role_color: input("#99aab5", false, window, cx),
+            invite_uses: input("Unlimited", false, window, cx),
+        };
+        if let Some(me) = state.my_member() {
+            let (name, bio, banner) = (
+                me.name.clone(),
+                me.bio.clone().unwrap_or_default(),
+                me.banner_color.clone().unwrap_or_default(),
+            );
+            inputs.name.update(cx, |i, cx| i.set_value(name, window, cx));
+            inputs.bio.update(cx, |i, cx| i.set_value(bio, window, cx));
+            inputs.banner.update(cx, |i, cx| i.set_value(banner, window, cx));
+        }
+        let (server_name, description) = (
+            state.server.name.clone(),
+            state.server.description.clone().unwrap_or_default(),
+        );
+        inputs
+            .server_name
+            .update(cx, |i, cx| i.set_value(server_name, window, cx));
+        inputs
+            .server_description
+            .update(cx, |i, cx| i.set_value(description, window, cx));
+        Self {
+            totp_enabled: state.me.totp_enabled,
+            client,
+            state,
+            chat,
+            page: Page::Account,
+            inputs,
+            totp_setup: None,
+            recovery_codes: Vec::new(),
+            channel: None,
+            overrides: Vec::new(),
+            role: None,
+            role_permissions: Vec::new(),
+            invites: Vec::new(),
+        }
+    }
+
+    /// Follows the client's state and drops a selection that went away.
+    pub fn refresh(&mut self, state: Arc<State>, cx: &mut Context<Self>) {
+        if self.channel.is_some_and(|id| !state.channels.contains_key(&id)) {
+            self.channel = None;
+        }
+        if self.role.is_some_and(|id| !state.roles.contains_key(&id)) {
+            self.role = None;
+        }
+        self.state = state;
+        cx.notify();
+    }
+
+    /// The pages the caller may open.
+    pub fn pages(&self) -> Vec<Page> {
+        let s = &self.state;
+        let mut pages = vec![Page::Account, Page::Server];
+        if s.has_permission(Permission::ManageChannels)
+            || s.has_permission(Permission::ManageCategories)
+        {
+            pages.push(Page::Channels);
+        }
+        if s.has_permission(Permission::ManageRoles) {
+            pages.push(Page::Roles);
+        }
+        if s.has_permission(Permission::ManageInvites) {
+            pages.push(Page::Invites);
+        }
+        pages
+    }
+
+    pub fn open(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = page;
+        if page == Page::Invites {
+            call::<ListInvites, _>(&self.client, Empty {}, window, cx, |this, invites, _, cx| {
+                this.invites = invites;
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.chat
+            .update(cx, |chat, cx| chat.close_settings(cx))
+            .ok();
+    }
+
+    // Account.
+
+    fn save_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = value(&self.inputs.name, cx);
+        let banner = value(&self.inputs.banner, cx);
+        let params = UpdateProfileParams {
+            name: (!name.is_empty()).then_some(name),
+            bio: Some(value(&self.inputs.bio, cx)),
+            banner_color: (!banner.is_empty()).then_some(banner),
+        };
+        call::<UpdateProfile, _>(&self.client, params, window, cx, |_, _, window, cx| {
+            window.push_notification(Notification::success("Profile saved"), cx)
+        });
+    }
+
+    fn set_status(&mut self, status: PresenceStatus, window: &mut Window, cx: &mut Context<Self>) {
+        let params = SetStatusParams {
+            status,
+            auto: false,
+        };
+        call::<SetStatus, _>(&self.client, params, window, cx, |_, _, _, _| {});
+    }
+
+    fn change_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let params = ChangePasswordParams {
+            current_password: self.inputs.current_password.read(cx).value().to_string(),
+            new_password: self.inputs.new_password.read(cx).value().to_string(),
+        };
+        call::<ChangePassword, _>(&self.client, params, window, cx, |this, tokens, window, cx| {
+            this.client.set_tokens(tokens);
+            for input in [&this.inputs.current_password, &this.inputs.new_password] {
+                input.update(cx, |i, cx| i.set_value("", window, cx));
+            }
+            window.push_notification(Notification::success("Password changed"), cx);
+        });
+    }
+
+    fn totp_password_and_code(&self, cx: &gpui::App) -> PasswordAndCodeParams {
+        PasswordAndCodeParams {
+            password: self.inputs.totp_password.read(cx).value().to_string(),
+            code: value(&self.inputs.totp_code, cx),
+        }
+    }
+
+    fn clear_totp_inputs(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for input in [&self.inputs.totp_password, &self.inputs.totp_code] {
+            input.update(cx, |i, cx| i.set_value("", window, cx));
+        }
+    }
+
+    pub fn start_totp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let params = PasswordParams {
+            password: self.inputs.totp_password.read(cx).value().to_string(),
+        };
+        call::<TotpSetup, _>(&self.client, params, window, cx, |this, setup, window, cx| {
+            this.recovery_codes = setup.recovery_codes.clone();
+            this.totp_setup = Some(setup);
+            this.clear_totp_inputs(window, cx);
+            cx.notify();
+        });
+    }
+
+    /// The secret of a started enrolment, for tests.
+    pub fn totp_secret(&self) -> Option<&str> {
+        self.totp_setup.as_ref().map(|s| s.secret.as_str())
+    }
+
+    pub fn totp_enabled(&self) -> bool {
+        self.totp_enabled
+    }
+
+    pub fn confirm_totp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(setup) = &self.totp_setup else {
+            return;
+        };
+        let params = TotpConfirmParams {
+            setup_token: setup.setup_token.clone(),
+            code: value(&self.inputs.totp_code, cx),
+        };
+        call::<TotpConfirm, _>(&self.client, params, window, cx, |this, tokens, window, cx| {
+            this.client.set_tokens(tokens);
+            this.totp_enabled = true;
+            this.totp_setup = None;
+            this.clear_totp_inputs(window, cx);
+            window.push_notification(Notification::success("Two-factor sign-in is on"), cx);
+            cx.notify();
+        });
+    }
+
+    fn disable_totp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let params = self.totp_password_and_code(cx);
+        call::<TotpDisable, _>(&self.client, params, window, cx, |this, tokens, window, cx| {
+            this.client.set_tokens(tokens);
+            this.totp_enabled = false;
+            this.recovery_codes.clear();
+            this.clear_totp_inputs(window, cx);
+            cx.notify();
+        });
+    }
+
+    fn regenerate_codes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let params = self.totp_password_and_code(cx);
+        call::<TotpRegenerateRecoveryCodes, _>(
+            &self.client,
+            params,
+            window,
+            cx,
+            |this, codes, window, cx| {
+                this.recovery_codes = codes.recovery_codes;
+                this.clear_totp_inputs(window, cx);
+                cx.notify();
+            },
+        );
+    }
+
+    // Server.
+
+    fn save_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let password = self.inputs.server_password.read(cx).value().to_string();
+        let params = UpdateServerSettingsParams {
+            name: Some(value(&self.inputs.server_name, cx)),
+            description: Some(value(&self.inputs.server_description, cx)),
+            password: (!password.is_empty()).then_some(password),
+            allow_new_users: None,
+        };
+        call::<UpdateServerSettings, _>(&self.client, params, window, cx, |this, _, window, cx| {
+            this.inputs
+                .server_password
+                .update(cx, |i, cx| i.set_value("", window, cx));
+            window.push_notification(Notification::success("Server settings saved"), cx);
+        });
+    }
+
+    fn update_server(
+        &mut self,
+        params: UpdateServerSettingsParams,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        call::<UpdateServerSettings, _>(&self.client, params, window, cx, |_, _, _, _| {});
+    }
+
+    fn claim(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let params = ClaimOwnershipParams {
+            token: value(&self.inputs.claim_token, cx),
+        };
+        call::<ClaimOwnership, _>(&self.client, params, window, cx, notify_done("You are now an owner"));
+    }
+
+    // Channels and categories.
+
+    /// Categories by position, each with its channels by position. Channels
+    /// without a category come first, under `None`.
+    fn channel_tree(&self) -> Vec<(Option<i64>, Vec<i64>)> {
+        let mut categories: Vec<_> = self.state.categories.values().collect();
+        categories.sort_by_key(|c| (c.position, c.id));
+        std::iter::once(None)
+            .chain(categories.iter().map(|c| Some(c.id)))
+            .map(|category| {
+                let channels: Vec<i64> = self
+                    .state
+                    .visible_channels()
+                    .into_iter()
+                    .filter(|c| c.category_id == category)
+                    .map(|c| c.id)
+                    .collect();
+                (category, channels)
+            })
+            .filter(|(category, channels)| category.is_some() || !channels.is_empty())
+            .collect()
+    }
+
+    pub fn create_category(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let params = CreateCategoryParams {
+            name: value(&self.inputs.new_name, cx),
+        };
+        call::<CreateCategory, _>(&self.client, params, window, cx, |this, _, window, cx| {
+            this.inputs
+                .new_name
+                .update(cx, |i, cx| i.set_value("", window, cx));
+        });
+    }
+
+    fn rename_category(&mut self, category_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let params = UpdateCategoryParams {
+            category_id,
+            name: value(&self.inputs.new_name, cx),
+        };
+        call::<UpdateCategory, _>(&self.client, params, window, cx, |_, _, _, _| {});
+    }
+
+    fn delete_category(&mut self, category_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let params = CategoryIdParams { category_id };
+        call::<DeleteCategory, _>(&self.client, params, window, cx, |_, _, _, _| {});
+    }
+
+    /// Moves a category one place up (`-1`) or down (`1`).
+    fn move_category(&mut self, category_id: i64, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let mut ids: Vec<i64> = self.channel_tree().into_iter().filter_map(|(c, _)| c).collect();
+        if !swap_with_neighbour(&mut ids, category_id, by) {
+            return;
+        }
+        let params = ReorderCategoriesParams { category_ids: ids };
+        call::<ReorderCategories, _>(&self.client, params, window, cx, |_, _, _, _| {});
+    }
+
+    pub fn create_channel(
+        &mut self,
+        category_id: i64,
+        kind: ChannelKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let params = CreateChannelParams {
+            kind,
+            name: value(&self.inputs.new_name, cx),
+            category_id,
+        };
+        call::<CreateChannel, _>(&self.client, params, window, cx, |this, channel, window, cx| {
+            this.inputs
+                .new_name
+                .update(cx, |i, cx| i.set_value("", window, cx));
+            this.edit_channel(channel.id, window, cx);
+        });
+    }
+
+    pub fn edit_channel(&mut self, channel_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(channel) = self.state.channels.get(&channel_id) else {
+            return;
+        };
+        let (name, topic) = (channel.name.clone(), channel.topic.clone().unwrap_or_default());
+        self.inputs
+            .channel_name
+            .update(cx, |i, cx| i.set_value(name, window, cx));
+        self.inputs
+            .channel_topic
+            .update(cx, |i, cx| i.set_value(topic, window, cx));
+        self.channel = Some(channel_id);
+        self.overrides.clear();
+        self.load_overrides(window, cx);
+        cx.notify();
+    }
+
+    fn load_overrides(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(channel_id) = self.channel else {
+            return;
+        };
+        if !self.state.has_permission(Permission::ManageChannelPermissions) {
+            return;
+        }
+        let params = ChannelIdParams { channel_id };
+        call::<GetChannelOverrides, _>(&self.client, params, window, cx, move |this, overrides, _, cx| {
+            if this.channel == Some(channel_id) {
+                this.overrides = overrides;
+                cx.notify();
+            }
+        });
+    }
+
+    pub fn update_channel(
+        &mut self,
+        params: UpdateChannelParams,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        call::<UpdateChannel, _>(&self.client, params, window, cx, |_, _, _, _| {});
+    }
+
+    fn save_channel(&mut self, channel_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let params = UpdateChannelParams {
+            channel_id,
+            name: Some(value(&self.inputs.channel_name, cx)),
+            topic: Some(value(&self.inputs.channel_topic, cx)),
+            ..Default::default()
+        };
+        call::<UpdateChannel, _>(&self.client, params, window, cx, |_, _, window, cx| {
+            window.push_notification(Notification::success("Channel saved"), cx)
+        });
+    }
+
+    fn delete_channel(&mut self, channel_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let params = ChannelIdParams { channel_id };
+        call::<DeleteChannel, _>(&self.client, params, window, cx, |_, _, _, _| {});
+    }
+
+    fn move_channel(&mut self, channel_id: i64, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((Some(category_id), mut ids)) = self
+            .channel_tree()
+            .into_iter()
+            .find(|(_, ids)| ids.contains(&channel_id))
+        else {
+            return;
+        };
+        if !swap_with_neighbour(&mut ids, channel_id, by) {
+            return;
+        }
+        let params = ReorderChannelsParams {
+            category_id,
+            channel_ids: ids,
+        };
+        call::<ReorderChannels, _>(&self.client, params, window, cx, |_, _, _, _| {});
+    }
+
+    /// Sets the override for a role or user in the edited channel.
+    pub fn set_override(
+        &mut self,
+        subject: ChannelOverrideSubject,
+        permissions: Vec<ChannelPermission>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let params = SetChannelOverrideParams {
+            subject,
+            permissions,
+        };
+        call::<SetChannelOverride, _>(&self.client, params, window, cx, |this, _, window, cx| {
+            this.load_overrides(window, cx)
+        });
+    }
+
+    fn delete_override(
+        &mut self,
+        subject: ChannelOverrideSubject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        call::<DeleteChannelOverride, _>(&self.client, subject, window, cx, |this, _, window, cx| {
+            this.load_overrides(window, cx)
+        });
+    }
+
+    fn add_user_override(&mut self, channel_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let name = value(&self.inputs.override_user, cx).to_lowercase();
+        let Some(user_id) = self
+            .state
+            .members
+            .values()
+            .find(|m| m.name.to_lowercase() == name)
+            .map(|m| m.id)
+        else {
+            window.push_notification(Notification::error("No member has that name"), cx);
+            return;
+        };
+        self.inputs
+            .override_user
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        let subject = ChannelOverrideSubject {
+            channel_id,
+            role_id: None,
+            user_id: Some(user_id),
+        };
+        self.set_override(subject, ChannelPermission::ALL.to_vec(), window, cx);
+    }
+
+    // Roles.
+
+    pub fn edit_role(&mut self, role_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(role) = self.state.roles.get(&role_id) else {
+            return;
+        };
+        let (name, color) = (role.name.clone(), role.color.clone());
+        self.role_permissions = role.permissions.clone();
+        self.inputs
+            .role_name
+            .update(cx, |i, cx| i.set_value(name, window, cx));
+        self.inputs
+            .role_color
+            .update(cx, |i, cx| i.set_value(color, window, cx));
+        self.role = Some(role_id);
+        cx.notify();
+    }
+
+    fn create_role(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        call::<CreateRole, _>(&self.client, Empty {}, window, cx, |this, role, window, cx| {
+            this.edit_role(role.id, window, cx)
+        });
+    }
+
+    pub fn toggle_role_permission(&mut self, permission: Permission, on: bool, cx: &mut Context<Self>) {
+        self.role_permissions.retain(|p| *p != permission);
+        if on {
+            self.role_permissions.push(permission);
+        }
+        cx.notify();
+    }
+
+    pub fn save_role(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(role_id) = self.role else {
+            return;
+        };
+        let params = UpdateRoleParams {
+            role_id,
+            name: value(&self.inputs.role_name, cx),
+            color: value(&self.inputs.role_color, cx),
+            permissions: self.role_permissions.clone(),
+        };
+        call::<UpdateRole, _>(&self.client, params, window, cx, |_, _, window, cx| {
+            window.push_notification(Notification::success("Role saved"), cx)
+        });
+    }
+
+    fn set_default_role(&mut self, role_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let params = RoleIdParams { role_id };
+        call::<SetDefaultRole, _>(&self.client, params, window, cx, |_, _, _, _| {});
+    }
+
+    fn delete_role(&mut self, role_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let params = RoleIdParams { role_id };
+        call::<DeleteRole, _>(&self.client, params, window, cx, |_, _, _, _| {});
+    }
+
+    // Invites.
+
+    pub fn create_invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let uses = value(&self.inputs.invite_uses, cx);
+        let max_uses = match uses.parse::<i64>() {
+            Ok(n) => Some(n),
+            Err(_) if uses.is_empty() => None,
+            Err(_) => {
+                window.push_notification(Notification::error("Uses must be a number"), cx);
+                return;
+            }
+        };
+        let params = CreateInviteParams {
+            max_uses,
+            ..Default::default()
+        };
+        call::<CreateInvite, _>(&self.client, params, window, cx, |this, invite, window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(invite.code.clone()));
+            window.push_notification(Notification::success("Invite created and copied"), cx);
+            this.invites.push(invite);
+            cx.notify();
+        });
+    }
+
+    fn delete_invite(&mut self, invite_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let params = InviteIdParams { invite_id };
+        call::<DeleteInvite, _>(&self.client, params, window, cx, move |this, _, _, cx| {
+            this.invites.retain(|i| i.id != invite_id);
+            cx.notify();
+        });
+    }
+}
+
+/// Swaps `id` with its neighbour `by` places away; false at either end.
+fn swap_with_neighbour(ids: &mut [i64], id: i64, by: isize) -> bool {
+    let Some(ix) = ids.iter().position(|x| *x == id) else {
+        return false;
+    };
+    let Some(other) = ix.checked_add_signed(by).filter(|o| *o < ids.len()) else {
+        return false;
+    };
+    ids.swap(ix, other);
+    true
+}
+
+impl SettingsView {
+    fn render_account(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let status = self.state.my_member().map(|m| m.status);
+        let status_button = |id: &'static str, label: &'static str, value: PresenceStatus| {
+            Button::new(id)
+                .label(label)
+                .when(status == Some(value), |b| b.primary())
+                .when(status != Some(value), |b| b.outline())
+                .on_click(cx.listener(move |this, _, window, cx| this.set_status(value, window, cx)))
+        };
+        let totp = if self.totp_enabled {
+            v_flex()
+                .gap_2()
+                .child(div().text_sm().child("Two-factor sign-in is on."))
+                .child(field("Password", &self.inputs.totp_password))
+                .child(field("Authenticator code", &self.inputs.totp_code))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("regenerate-codes")
+                                .outline()
+                                .label("New recovery codes")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.regenerate_codes(window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("disable-totp")
+                                .danger()
+                                .label("Turn off 2FA")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.disable_totp(window, cx)
+                                })),
+                        ),
+                )
+        } else if let Some(setup) = &self.totp_setup {
+            v_flex()
+                .gap_2()
+                .child(div().text_sm().child(
+                    "Add this secret to your authenticator app, then enter the code it shows.",
+                ))
+                .child(
+                    div()
+                        .id("totp-secret")
+                        .aria_label("Authenticator secret")
+                        .p_2()
+                        .rounded_md()
+                        .bg(theme.muted)
+                        .font_family("Menlo")
+                        .child(setup.secret.clone()),
+                )
+                .child(field("Authenticator code", &self.inputs.totp_code))
+                .child(
+                    Button::new("confirm-totp")
+                        .primary()
+                        .label("Turn on 2FA")
+                        .on_click(cx.listener(|this, _, window, cx| this.confirm_totp(window, cx))),
+                )
+        } else {
+            v_flex()
+                .gap_2()
+                .child(field("Password", &self.inputs.totp_password))
+                .child(
+                    Button::new("start-totp")
+                        .outline()
+                        .label("Set up two-factor sign-in")
+                        .on_click(cx.listener(|this, _, window, cx| this.start_totp(window, cx))),
+                )
+        };
+        v_flex()
+            .gap_3()
+            .child(heading("Profile"))
+            .child(field("Display name", &self.inputs.name))
+            .child(field("About me", &self.inputs.bio))
+            .child(field("Banner colour", &self.inputs.banner))
+            .child(
+                Button::new("save-profile")
+                    .primary()
+                    .label("Save profile")
+                    .on_click(cx.listener(|this, _, window, cx| this.save_profile(window, cx))),
+            )
+            .child(heading("Status"))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(status_button("status-online", "Online", PresenceStatus::Online))
+                    .child(status_button("status-away", "Away", PresenceStatus::Away)),
+            )
+            .child(heading("Password"))
+            .child(field("Current password", &self.inputs.current_password))
+            .child(field("New password", &self.inputs.new_password))
+            .child(
+                Button::new("change-password")
+                    .outline()
+                    .label("Change password")
+                    .on_click(cx.listener(|this, _, window, cx| this.change_password(window, cx))),
+            )
+            .child(heading("Two-factor sign-in"))
+            .child(totp)
+            .when(!self.recovery_codes.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.warning)
+                        .child("Recovery codes, shown once. Each signs in once in place of a code."),
+                )
+                .child(
+                    div()
+                        .id("recovery-codes")
+                        .aria_label("Recovery codes")
+                        .p_2()
+                        .rounded_md()
+                        .bg(theme.muted)
+                        .font_family("Menlo")
+                        .child(self.recovery_codes.join("  ")),
+                )
+            })
+            .child(heading("Session"))
+            .child(
+                Button::new("sign-out")
+                    .danger()
+                    .label("Sign out")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.chat.update(cx, |chat, cx| chat.sign_out(cx)).ok();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_server(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let can_manage = self.state.has_permission(Permission::ManageSettings);
+        let server = &self.state.server;
+        let allow_new_users = server.allow_new_users;
+        v_flex()
+            .gap_3()
+            .child(heading(server.name.clone()))
+            .when_some(server.description.clone(), |el, d| el.child(div().text_sm().child(d)))
+            .child(div().text_sm().child(format!("Version {}", server.version)))
+            .when(can_manage, |el| {
+                el.child(heading("Settings"))
+                    .child(field("Server name", &self.inputs.server_name))
+                    .child(field("Description", &self.inputs.server_description))
+                    .child(field("Join password (leave empty to keep)", &self.inputs.server_password))
+                    .child(
+                        Checkbox::new("allow-new-users")
+                            .label("Anyone can register without an invite")
+                            .checked(allow_new_users)
+                            .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                                let params = UpdateServerSettingsParams {
+                                    allow_new_users: Some(*checked),
+                                    ..Default::default()
+                                };
+                                this.update_server(params, window, cx)
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("save-server")
+                                    .primary()
+                                    .label("Save")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_server(window, cx)
+                                    })),
+                            )
+                            .when(server.has_password, |el| {
+                                el.child(
+                                    Button::new("remove-join-password")
+                                        .outline()
+                                        .label("Remove join password")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let params = UpdateServerSettingsParams {
+                                                password: Some(String::new()),
+                                                ..Default::default()
+                                            };
+                                            this.update_server(params, window, cx)
+                                        })),
+                                )
+                            }),
+                    )
+            })
+            .when(!self.state.is_owner(), |el| {
+                el.child(heading("Claim ownership"))
+                    .child(field("Secret token", &self.inputs.claim_token))
+                    .child(
+                        Button::new("claim")
+                            .outline()
+                            .label("Claim")
+                            .on_click(cx.listener(|this, _, window, cx| this.claim(window, cx))),
+                    )
+            })
+            .into_any_element()
+    }
+
+    fn render_channels(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let s = &self.state;
+        let manage_categories = s.has_permission(Permission::ManageCategories);
+        let manage_channels = s.has_permission(Permission::ManageChannels);
+        let mut rows: Vec<gpui::AnyElement> = Vec::new();
+        for (category, channels) in self.channel_tree() {
+            if let Some(category_id) = category {
+                let name = s.categories.get(&category_id).map(|c| c.name.clone()).unwrap_or_default();
+                rows.push(
+                    h_flex()
+                        .id(("admin-category", category_id as u64))
+                        .gap_1()
+                        .pt_2()
+                        .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(name.to_uppercase()))
+                        .when(manage_categories, |el| {
+                            el.child(small_button(("cat-up", category_id), "↑", cx, move |this, window, cx| {
+                                this.move_category(category_id, -1, window, cx)
+                            }))
+                            .child(small_button(("cat-down", category_id), "↓", cx, move |this, window, cx| {
+                                this.move_category(category_id, 1, window, cx)
+                            }))
+                            .child(small_button(("cat-rename", category_id), "Rename", cx, move |this, window, cx| {
+                                this.rename_category(category_id, window, cx)
+                            }))
+                            .child(small_button(("cat-delete", category_id), "Delete", cx, move |this, window, cx| {
+                                this.delete_category(category_id, window, cx)
+                            }))
+                        })
+                        .when(manage_channels, |el| {
+                            el.child(small_button(("new-text", category_id), "+ Text", cx, move |this, window, cx| {
+                                this.create_channel(category_id, ChannelKind::Text, window, cx)
+                            }))
+                            .child(small_button(("new-voice", category_id), "+ Voice", cx, move |this, window, cx| {
+                                this.create_channel(category_id, ChannelKind::Voice, window, cx)
+                            }))
+                        })
+                        .into_any_element(),
+                );
+            }
+            for channel_id in channels {
+                let Some(channel) = s.channels.get(&channel_id) else {
+                    continue;
+                };
+                let selected = self.channel == Some(channel_id);
+                let sigil = if channel.kind == ChannelKind::Text { "#" } else { "🔊" };
+                rows.push(
+                    h_flex()
+                        .id(("admin-channel", channel_id as u64))
+                        .role(gpui::Role::ListItem)
+                        .aria_label(SharedString::from(format!("{sigil}{}", channel.name)))
+                        .aria_selected(selected)
+                        .gap_1()
+                        .pl_3()
+                        .rounded_md()
+                        .when(selected, |el| el.bg(theme.accent))
+                        .child(
+                            div()
+                                .flex_1()
+                                .cursor_pointer()
+                                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                    this.edit_channel(channel_id, window, cx)
+                                }))
+                                .child(format!("{sigil} {}{}", channel.name, if channel.private { " 🔒" } else { "" })),
+                        )
+                        .when(manage_channels && channel.category_id.is_some(), |el| {
+                            el.child(small_button(("ch-up", channel_id), "↑", cx, move |this, window, cx| {
+                                this.move_channel(channel_id, -1, window, cx)
+                            }))
+                            .child(small_button(("ch-down", channel_id), "↓", cx, move |this, window, cx| {
+                                this.move_channel(channel_id, 1, window, cx)
+                            }))
+                        })
+                        .into_any_element(),
+                );
+            }
+        }
+        h_flex()
+            .items_start()
+            .gap_4()
+            .child(
+                v_flex()
+                    .w(px(320.))
+                    .gap_1()
+                    .child(heading("Channels"))
+                    .child(field("Name for a new channel or category", &self.inputs.new_name))
+                    .when(manage_categories, |el| {
+                        el.child(
+                            Button::new("create-category")
+                                .outline()
+                                .label("Create category")
+                                .on_click(cx.listener(|this, _, window, cx| this.create_category(window, cx))),
+                        )
+                    })
+                    .child(v_flex().id("admin-channels").role(gpui::Role::List).aria_label("Channels").children(rows)),
+            )
+            .when_some(self.channel, |el, channel_id| {
+                el.child(self.render_channel_editor(channel_id, cx))
+            })
+            .into_any_element()
+    }
+
+    fn render_channel_editor(&self, channel_id: i64, cx: &Context<Self>) -> gpui::AnyElement {
+        let s = &self.state;
+        let Some(channel) = s.channels.get(&channel_id) else {
+            return div().into_any_element();
+        };
+        let private = channel.private;
+        let manage_channels = s.has_permission(Permission::ManageChannels);
+        let manage_overrides = s.has_permission(Permission::ManageChannelPermissions);
+        let mut roles: Vec<_> = s.roles.values().filter(|r| r.id != OWNER_ROLE_ID).collect();
+        roles.sort_by_key(|r| r.id);
+        let overrides = self.overrides.clone();
+        let override_rows = overrides.into_iter().map(|o| {
+            let subject = ChannelOverrideSubject {
+                channel_id,
+                role_id: o.role_id,
+                user_id: o.user_id,
+            };
+            let name = match (o.role_id, o.user_id) {
+                (Some(id), _) => s.roles.get(&id).map(|r| format!("Role {}", r.name)),
+                (_, Some(id)) => s.members.get(&id).map(|m| format!("User {}", m.name)),
+                _ => None,
+            }
+            .unwrap_or_else(|| "Unknown".into());
+            let key = o.role_id.map_or(o.user_id.unwrap_or(0) * 2, |r| r * 2 + 1);
+            let allowed = o.permissions.clone();
+            v_flex()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(name))
+                        .child(small_button(("override-delete", key), "Remove", cx, move |this, window, cx| {
+                            this.delete_override(subject, window, cx)
+                        })),
+                )
+                .child(h_flex().flex_wrap().gap_3().children(ChannelPermission::ALL.into_iter().map(|p| {
+                    let on = allowed.contains(&p);
+                    let allowed = allowed.clone();
+                    Checkbox::new(SharedString::from(format!("override-{key}-{p:?}")))
+                        .label(channel_permission_label(p))
+                        .checked(on)
+                        .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                            let mut next: Vec<_> = allowed.iter().copied().filter(|x| *x != p).collect();
+                            if *checked {
+                                next.push(p);
+                            }
+                            this.set_override(subject, next, window, cx)
+                        }))
+                })))
+        });
+        v_flex()
+            .flex_1()
+            .gap_2()
+            .child(heading(format!("Edit #{}", channel.name)))
+            .when(manage_channels, |el| {
+                el.child(field("Name", &self.inputs.channel_name))
+                    .child(field("Topic", &self.inputs.channel_topic))
+                    .child(
+                        Checkbox::new("channel-private")
+                            .label("Private: only roles and users with an override can see it")
+                            .checked(private)
+                            .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                                let params = UpdateChannelParams {
+                                    channel_id,
+                                    private: Some(*checked),
+                                    ..Default::default()
+                                };
+                                this.update_channel(params, window, cx)
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("save-channel")
+                                    .primary()
+                                    .label("Save channel")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.save_channel(channel_id, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("delete-channel")
+                                    .danger()
+                                    .label("Delete channel")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.delete_channel(channel_id, window, cx)
+                                    })),
+                            ),
+                    )
+            })
+            .when(manage_overrides, |el| {
+                el.child(heading("Permission overrides"))
+                    .children(override_rows)
+                    .child(div().text_sm().child("Add an override for a role:"))
+                    .child(h_flex().flex_wrap().gap_1().children(roles.into_iter().map(|role| {
+                        let subject = ChannelOverrideSubject {
+                            channel_id,
+                            role_id: Some(role.id),
+                            user_id: None,
+                        };
+                        small_button(("override-role", role.id), &role.name, cx, move |this, window, cx| {
+                            this.set_override(subject, ChannelPermission::ALL.to_vec(), window, cx)
+                        })
+                    })))
+                    .child(field("Add an override for a user", &self.inputs.override_user))
+                    .child(
+                        Button::new("add-user-override")
+                            .outline()
+                            .label("Add user override")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.add_user_override(channel_id, window, cx)
+                            })),
+                    )
+            })
+            .into_any_element()
+    }
+
+    fn render_roles(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let mut roles: Vec<_> = self.state.roles.values().collect();
+        roles.sort_by_key(|r| r.id);
+        let list = roles.iter().map(|role| {
+            let id = role.id;
+            let selected = self.role == Some(id);
+            h_flex()
+                .id(("admin-role", id as u64))
+                .role(gpui::Role::ListItem)
+                .aria_label(SharedString::from(role.name.clone()))
+                .aria_selected(selected)
+                .gap_2()
+                .p_1()
+                .rounded_md()
+                .cursor_pointer()
+                .when(selected, |el| el.bg(theme.accent))
+                .on_click(cx.listener(move |this, _, window, cx| this.edit_role(id, window, cx)))
+                .child(role_tag(&role.name, &role.color))
+                .when(role.is_default, |el| el.child(div().text_xs().child("default")))
+        });
+        let editor = self.role.and_then(|id| self.state.roles.get(&id)).map(|role| {
+            let id = role.id;
+            let deletable = !role.is_persistent && !role.is_default;
+            let is_default = role.is_default;
+            v_flex()
+                .flex_1()
+                .gap_2()
+                .child(heading(format!("Edit {}", role.name)))
+                .child(field("Name", &self.inputs.role_name))
+                .child(field("Colour", &self.inputs.role_color))
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Permissions"))
+                .child(v_flex().gap_1().children(Permission::ALL.into_iter().map(|p| {
+                    Checkbox::new(SharedString::from(format!("perm-{}", p.as_str())))
+                        .label(permission_label(p.as_str()))
+                        .checked(id == OWNER_ROLE_ID || self.role_permissions.contains(&p))
+                        .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                            this.toggle_role_permission(p, *checked, cx)
+                        }))
+                })))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("save-role")
+                                .primary()
+                                .label("Save role")
+                                .on_click(cx.listener(|this, _, window, cx| this.save_role(window, cx))),
+                        )
+                        .when(!is_default && id != OWNER_ROLE_ID, |el| {
+                            el.child(
+                                Button::new("default-role")
+                                    .outline()
+                                    .label("Make default")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.set_default_role(id, window, cx)
+                                    })),
+                            )
+                        })
+                        .when(deletable, |el| {
+                            el.child(
+                                Button::new("delete-role")
+                                    .danger()
+                                    .label("Delete role")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.delete_role(id, window, cx)
+                                    })),
+                            )
+                        }),
+                )
+        });
+        h_flex()
+            .items_start()
+            .gap_4()
+            .child(
+                v_flex()
+                    .w(px(240.))
+                    .gap_1()
+                    .child(heading("Roles"))
+                    .child(
+                        Button::new("create-role")
+                            .outline()
+                            .label("Create role")
+                            .on_click(cx.listener(|this, _, window, cx| this.create_role(window, cx))),
+                    )
+                    .child(v_flex().id("admin-roles").role(gpui::Role::List).aria_label("Roles").children(list)),
+            )
+            .children(editor)
+            .into_any_element()
+    }
+
+    fn render_invites(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let rows = self.invites.iter().map(|invite| {
+            let id = invite.id;
+            let uses = match invite.max_uses {
+                Some(max) if max > 0 => format!("{} of {max} uses", invite.uses),
+                _ => format!("{} uses", invite.uses),
+            };
+            let creator = self
+                .state
+                .members
+                .get(&invite.creator_id)
+                .map_or_else(String::new, |m| m.name.clone());
+            h_flex()
+                .id(("invite", id as u64))
+                .gap_3()
+                .child(div().w(px(160.)).font_family("Menlo").child(invite.code.clone()))
+                .child(div().w(px(120.)).text_sm().child(uses))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("by {creator}, {}", local_date(invite.created_at))),
+                )
+                .child(small_button(("invite-delete", id), "Delete", cx, move |this, window, cx| {
+                    this.delete_invite(id, window, cx)
+                }))
+        });
+        v_flex()
+            .gap_2()
+            .child(heading("Invites"))
+            .child(field("Uses (empty for unlimited)", &self.inputs.invite_uses))
+            .child(
+                Button::new("create-invite")
+                    .primary()
+                    .label("Create invite")
+                    .on_click(cx.listener(|this, _, window, cx| this.create_invite(window, cx))),
+            )
+            .children(rows)
+            .into_any_element()
+    }
+}
+
+fn small_button(
+    id: (&'static str, i64),
+    label: &str,
+    cx: &Context<SettingsView>,
+    run: impl Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + 'static,
+) -> Button {
+    Button::new(SharedString::from(format!("{}-{}", id.0, id.1)))
+        .ghost()
+        .compact()
+        .label(label.to_string())
+        .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let page = self.page;
+        let nav = self.pages().into_iter().map(|p| {
+            Button::new(SharedString::from(format!("page-{}", p.label())))
+                .label(p.label())
+                .when(p == page, |b| b.primary())
+                .when(p != page, |b| b.ghost())
+                .on_click(cx.listener(move |this, _, window, cx| this.open(p, window, cx)))
+        });
+        let content = match page {
+            Page::Account => self.render_account(cx),
+            Page::Server => self.render_server(cx),
+            Page::Channels => self.render_channels(cx),
+            Page::Roles => self.render_roles(cx),
+            Page::Invites => self.render_invites(cx),
+        };
+        v_flex()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .bg(theme.background)
+            .child(
+                h_flex()
+                    .h(px(48.))
+                    .px_4()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .children(nav)
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("close-settings")
+                            .ghost()
+                            .label("Close")
+                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("settings-page")
+                    .role(gpui::Role::Group)
+                    .aria_label(page.label())
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .p_6()
+                    .child(div().max_w(px(900.)).child(content)),
+            )
+    }
+}
