@@ -35,12 +35,34 @@ final class SignInTests: XCTestCase {
         XCTAssertFalse(client.hasPermission(permission: .manageChannels))
 
         let before = Set(state.members.map(\.id))
-        _ = try await signIn(auth, "ios-b-\(run)")
+        let second = try await signIn(auth, "ios-b-\(run)")
         try await changes.wait(timeout: .seconds(10)) {
             client.state().members.contains { !before.contains($0.id) }
         }
         let added = client.state().members.filter { !before.contains($0.id) }
         XCTAssertEqual(added.count, 1)
+
+        // A refused access token makes connect refresh, and the listener hears
+        // about it. The user is already online, so nothing else would wake it.
+        let refreshedChanges = Changes()
+        guard case .connected(let refreshed) = await auth.connect(
+            tokens: Tokens(token: "not-a-token", refreshToken: tokens.refreshToken),
+            listener: refreshedChanges)
+        else { return XCTFail("connect with a refused access token failed") }
+        try await refreshedChanges.wait(timeout: .seconds(5)) { true }
+        XCTAssertNotEqual(refreshed.tokens().refreshToken, tokens.refreshToken)
+        refreshed.close()
+
+        // Closing disconnects: the first client sees the second user go
+        // offline.
+        guard case .connected(let other) = await auth.connect(tokens: second, listener: Changes())
+        else { return XCTFail("the second user did not connect") }
+        let otherID = other.state().me.id
+        let presence = { @Sendable in client.state().members.first { $0.id == otherID }?.status }
+        try await changes.wait(timeout: .seconds(10)) { presence() == .online }
+        other.close()
+        XCTAssertEqual(other.status(), .stopped(code: 1000, reason: "closed"))
+        try await changes.wait(timeout: .seconds(10)) { presence() == .offline }
     }
 
     private func signIn(_ auth: Auth, _ identity: String) async throws -> Tokens {

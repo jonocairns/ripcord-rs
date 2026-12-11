@@ -20,6 +20,9 @@ bindgen = ["uniffi/cli"]
 
 [dependencies]
 ripcord-client.workspace = true
+# uniffi runs async calls on async-compat's fallback runtime. Without this
+# feature it has one thread, so a slow listener would stall pings and events.
+async-compat = { version = "0.2.7", features = ["multi-thread"] }
 thiserror.workspace = true
 tokio.workspace = true
 uniffi = { version = "0.33", features = ["tokio"] }

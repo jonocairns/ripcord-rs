@@ -9,8 +9,9 @@
 //! `rust/ios/build-xcframework.sh` builds this crate as a static library and
 //! generates the Swift bindings.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
+use ripcord_client::State;
 use ripcord_client::protocol::{
     Category, Channel, ChannelAccess, ChannelKind, ChannelPermission, ErrorCode, Me, Member,
     Permission, PresenceStatus, Role, ServerInfo, Tokens,
@@ -106,8 +107,9 @@ impl Auth {
     /// Connects and waits for the first state. If the server refuses the
     /// access token, this refreshes the tokens first; refresh tokens work
     /// once, so save the tokens from the outcome whether it connected or not
-    /// (`Client::tokens` when connected). `listener` hears every later change
-    /// until the client is dropped.
+    /// (`Client::tokens` when connected). `listener` hears once right after
+    /// connecting, so it can save tokens this refreshed, then every change
+    /// until the client closes or drops.
     pub async fn connect(
         &self,
         tokens: Tokens,
@@ -117,13 +119,19 @@ impl Auth {
         match ripcord_client::Client::connect(self.0.clone(), &mut tokens).await {
             Ok(client) => {
                 let mut changes = client.subscribe();
+                // The receiver starts out seen, which would hide a refresh
+                // during connect from an app that saves tokens on change.
+                changes.mark_changed();
                 let notify = tokio::spawn(async move {
                     while changes.changed().await.is_ok() {
                         listener.changed();
                     }
                 });
                 ConnectOutcome::Connected {
-                    client: Arc::new(Client { client, notify }),
+                    client: Arc::new(Client {
+                        session: Mutex::new(Session::Open(client)),
+                        notify,
+                    }),
                 }
             }
             Err(error) => ConnectOutcome::Failed {
@@ -136,7 +144,12 @@ impl Auth {
 
 /// Hears that the client's state, status, or tokens changed. Changes that land
 /// before Swift reads again coalesce into one call. Calls come from a
-/// background thread, so hop to the main actor before touching the UI.
+/// background thread, so hop to the main actor before touching the UI, and
+/// return quickly: the call shares threads with the connection.
+///
+/// Rust holds the listener until the client closes or drops, so the listener
+/// must not hold the `Client` strongly; that cycle would keep it connected
+/// forever. Hold it weakly, or call `Client::close`.
 #[uniffi::export(callback_interface)]
 pub trait ChangeListener: Send + Sync {
     fn changed(&self);
@@ -156,11 +169,30 @@ pub enum ConnectOutcome {
 }
 
 /// A signed-in session that keeps itself connected and its state current.
-/// Dropping it closes the connection and stops the listener.
+/// Closing or dropping it closes the connection and stops the listener.
 #[derive(uniffi::Object)]
 pub struct Client {
-    client: ripcord_client::Client,
+    session: Mutex<Session>,
     notify: JoinHandle<()>,
+}
+
+/// The core client while open, and what it last held once closed.
+enum Session {
+    Open(ripcord_client::Client),
+    Closed { state: Arc<State>, tokens: Tokens },
+}
+
+impl Client {
+    fn session(&self) -> MutexGuard<'_, Session> {
+        self.session.lock().expect("session lock")
+    }
+
+    fn snapshot(&self) -> Arc<State> {
+        match &*self.session() {
+            Session::Open(client) => client.state(),
+            Session::Closed { state, .. } => state.clone(),
+        }
+    }
 }
 
 impl Drop for Client {
@@ -171,9 +203,23 @@ impl Drop for Client {
 
 #[uniffi::export]
 impl Client {
+    /// Closes the connection and stops the listener. The client keeps its
+    /// last state and tokens, and its status becomes `Stopped` with code 1000.
+    pub fn close(&self) {
+        self.notify.abort();
+        let mut session = self.session();
+        if let Session::Open(client) = &*session {
+            // Replacing the core client drops it, which closes the socket.
+            *session = Session::Closed {
+                state: client.state(),
+                tokens: client.tokens(),
+            };
+        }
+    }
+
     /// A snapshot of the current state. Read it again after each change.
     pub fn state(&self) -> ClientState {
-        let state = self.client.state();
+        let state = self.snapshot();
         let mut categories: Vec<Category> = state.categories.values().cloned().collect();
         categories.sort_by_key(|c| (c.position, c.id));
         ClientState {
@@ -188,7 +234,16 @@ impl Client {
     }
 
     pub fn status(&self) -> ConnectionStatus {
-        match self.client.status() {
+        let status = match &*self.session() {
+            Session::Open(client) => client.status(),
+            Session::Closed { .. } => {
+                return ConnectionStatus::Stopped {
+                    code: 1000,
+                    reason: "closed".into(),
+                };
+            }
+        };
+        match status {
             ripcord_client::Status::Connected => ConnectionStatus::Connected,
             ripcord_client::Status::Reconnecting => ConnectionStatus::Reconnecting,
             ripcord_client::Status::Stopped(info) => ConnectionStatus::Stopped {
@@ -201,29 +256,34 @@ impl Client {
     /// The current tokens. Refresh tokens work once, so save these after each
     /// change if the app persists the session.
     pub fn tokens(&self) -> Tokens {
-        self.client.tokens()
+        match &*self.session() {
+            Session::Open(client) => client.tokens(),
+            Session::Closed { tokens, .. } => tokens.clone(),
+        }
     }
 
     /// Adopts tokens that a request renewed, such as a password change.
     pub fn set_tokens(&self, tokens: Tokens) {
-        self.client.set_tokens(tokens);
+        match &mut *self.session() {
+            Session::Open(client) => client.set_tokens(tokens),
+            Session::Closed { tokens: kept, .. } => *kept = tokens,
+        }
     }
 
     pub fn is_owner(&self) -> bool {
-        self.client.state().is_owner()
+        self.snapshot().is_owner()
     }
 
     /// A server-wide permission of the signed-in user.
     pub fn has_permission(&self, permission: Permission) -> bool {
-        self.client.state().has_permission(permission)
+        self.snapshot().has_permission(permission)
     }
 
     /// Whether the signed-in user has `permission` in a channel they can see,
     /// as the server checks it: the global permission, plus the matching
     /// channel permission in a private channel.
     pub fn has_channel_permission(&self, channel_id: i64, permission: Permission) -> bool {
-        self.client
-            .state()
+        self.snapshot()
             .has_channel_permission(channel_id, permission)
     }
 }
@@ -254,8 +314,8 @@ pub enum ConnectionStatus {
     /// it held before until it reconnects.
     Reconnecting,
     /// The client gave up: kicked (4000), banned (4001, `reason` holds the ban
-    /// reason), or signed out because the refresh token was refused (4003).
-    /// Sign in again.
+    /// reason), or signed out because the refresh token was refused (4003);
+    /// sign in again. Code 1000 means the app called `Client::close`.
     Stopped {
         code: u16,
         reason: String,
