@@ -66,6 +66,26 @@ pub async fn wait_for<T>(
     .map_err(|_| anyhow!("no matching event within {WAIT:?}"))?
 }
 
+/// Collects events until `done` accepts one, and returns the events before
+/// it.
+pub async fn collect_until(
+    events: &mut Events,
+    mut done: impl FnMut(&Event) -> bool,
+) -> Result<Vec<Event>> {
+    tokio::time::timeout(WAIT, async {
+        let mut before = Vec::new();
+        while let Some(frame) = events.next().await {
+            if done(&frame.event) {
+                return Ok(before);
+            }
+            before.push(frame.event);
+        }
+        bail!("connection ended first: {:?}", events.ended())
+    })
+    .await
+    .map_err(|_| anyhow!("no matching event within {WAIT:?}"))?
+}
+
 /// Waits for the server to close the connection and returns its close frame.
 pub async fn wait_closed(events: &mut Events) -> Result<CloseInfo> {
     tokio::time::timeout(WAIT, async { while events.next().await.is_some() {} })

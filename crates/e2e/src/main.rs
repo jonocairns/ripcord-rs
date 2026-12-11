@@ -14,6 +14,7 @@
 //!
 //! Each scenario uses its own accounts. Exits non-zero if any scenario fails.
 
+mod admin;
 mod scenarios;
 mod support;
 
@@ -107,6 +108,31 @@ async fn main() -> Result<()> {
     )
     .await;
     run("kick and ban close codes", f, scenarios::kick_and_ban(&env)).await;
+    run(
+        "channel and role administration",
+        f,
+        admin::channel_and_role_admin(&env),
+    )
+    .await;
+    run(
+        "private channel visibility across clients",
+        f,
+        admin::private_channel_visibility(&env),
+    )
+    .await;
+    run(
+        "profile, status and presence",
+        f,
+        admin::profile_and_presence(&env),
+    )
+    .await;
+    run("owner bypass", f, admin::owner_bypass(&env)).await;
+    run(
+        "moderation: unban, reset password, reset 2FA, delete",
+        f,
+        admin::moderation(&env),
+    )
+    .await;
     run("v2.8 database adoption", f, scenarios::v28_fixture(&env)).await;
     run(
         "silent socket closes at the idle timeout while receiving events",
