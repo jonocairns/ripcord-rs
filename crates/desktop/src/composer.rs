@@ -23,7 +23,8 @@ use gpui_component::{
 };
 use ripcord_client::State;
 
-/// The composer's text in wire form, ready for `messages.send`.
+/// The composer's text in wire form, ready for `messages.send`. It may be
+/// empty, for a message of attachments alone.
 pub struct Submit(pub String);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,11 +134,8 @@ impl Composer {
         cx.notify();
     }
 
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let wire = to_wire(&self.input.read(cx).content());
-        if wire.trim().is_empty() {
-            return;
-        }
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.completion = None;
@@ -192,7 +190,15 @@ fn candidates(state: &State, trigger: char, query: &str) -> Vec<Candidate> {
                 token: format!("<@{}>", m.id),
             })
             .collect(),
-        _ => Vec::new(),
+        _ => state
+            .emojis
+            .values()
+            .filter(|e| e.name.starts_with(&query))
+            .map(|e| Candidate {
+                label: format!(":{}:", e.name),
+                token: format!("<:{}:{}>", e.name, e.id),
+            })
+            .collect(),
     };
     found.sort_by_key(|c| c.label.to_lowercase());
     found.truncate(8);
@@ -212,6 +218,53 @@ pub fn to_wire(content: &InputContent) -> String {
     }
     wire.push_str(&text[at..]);
     wire
+}
+
+/// Wire content as composer text, with each mention and custom emoji token
+/// as an inline token again, for editing a sent message.
+pub fn from_wire(wire: &str, state: &State) -> InputContent {
+    let mut text = String::with_capacity(wire.len());
+    let mut tokens = Vec::new();
+    let mut rest = wire;
+    while let Some(at) = rest.find('<') {
+        text.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let token = rest.find('>').map(|end| &rest[..=end]).and_then(|t| {
+            let inner = t.strip_prefix('<')?.strip_suffix('>')?;
+            let label = if let Some(id) = inner.strip_prefix('@') {
+                format!("@{}", state.members.get(&id.parse().ok()?)?.name)
+            } else {
+                let (name, _) = inner.strip_prefix(':')?.rsplit_once(':')?;
+                format!(":{name}:")
+            };
+            Some((t, label))
+        });
+        match token {
+            Some((token, label)) => {
+                tokens.push((
+                    text.len()..text.len() + label.len(),
+                    token.to_string(),
+                    label.clone(),
+                ));
+                text.push_str(&label);
+                rest = &rest[token.len()..];
+            }
+            None => {
+                text.push('<');
+                rest = &rest[1..];
+            }
+        }
+    }
+    text.push_str(rest);
+    tokens.into_iter().fold(
+        InputContent::new(text.clone()),
+        |content, (range, id, label)| {
+            content
+                .clone()
+                .with_token(range, InlineToken::new(id, label))
+                .unwrap_or(content)
+        },
+    )
 }
 
 impl Render for Composer {
@@ -316,5 +369,21 @@ mod tests {
             .with_token(3..9, InlineToken::new("<@12>", "@alice"))
             .unwrap();
         assert_eq!(to_wire(&content), "hi <@12> and @bob@x.com <@9>");
+    }
+
+    #[test]
+    fn wire_tokens_round_trip_through_composer_text() {
+        let ready = serde_json::json!({
+            "protocolVersion": ripcord_client::protocol::PROTOCOL_VERSION,
+            "server": {"id": "s", "name": "s", "description": null, "version": "1", "hasPassword": false, "allowNewUsers": true},
+            "me": {"id": 1, "identity": "me", "totpEnabled": false, "mustChangePassword": false},
+            "roles": [], "categories": [], "channels": [], "channelPermissions": [], "emojis": [], "readStates": [],
+            "members": [{"id": 12, "name": "alice", "bio": null, "bannerColor": null, "roleIds": [], "banned": false, "status": "online", "createdAt": 1}]
+        });
+        let state = State::new(serde_json::from_value(ready).unwrap());
+        let wire = "hi <@12> <:party:3> a<b <@404>";
+        let content = from_wire(wire, &state);
+        assert_eq!(content.text().as_ref(), "hi @alice :party: a<b <@404>");
+        assert_eq!(to_wire(&content), wire);
     }
 }

@@ -23,18 +23,21 @@ use gpui_component::{
 use ripcord_client::{
     Auth, Client, Status,
     protocol::{
-        ChannelKind, Member, Method, OWNER_ROLE_ID, Permission, PresenceStatus, Tokens,
+        ChannelKind, Member, Method, OWNER_ROLE_ID, Permission, PresenceStatus, TempFile, Tokens,
         methods::{
             AddUserRole, BanUser, ChangePassword, ChangePasswordParams, DeleteUser, KickUser,
-            ModerateUserParams, RemoveUserRole, ResetPasswordParams, ResetUserPassword,
-            ResetUserTotp, UnbanUser, UserIdParams, UserRoleParams,
+            MarkChannelRead, MarkReadParams, ModerateUserParams, RemoveUserRole,
+            ResetPasswordParams, ResetUserPassword, ResetUserTotp, SendMessage, SendMessageParams,
+            UnbanUser, UserIdParams, UserRoleParams,
         },
     },
 };
+use tokio::sync::broadcast::error::RecvError;
 
 use crate::{
     composer::{Composer, Submit},
     connect::{Connected, describe},
+    messages::{MessageList, Thumbnails},
     net, parse_color,
     settings::SettingsView,
     store,
@@ -53,10 +56,17 @@ pub struct ChatView {
     saved_tokens: Tokens,
     pub selected: Option<i64>,
     pub composer: Entity<Composer>,
+    pub messages: Entity<MessageList>,
+    pub thumbnails: Entity<Thumbnails>,
+    /// Uploaded files waiting to be sent with the next message.
+    pub pending: Vec<TempFile>,
+    pub uploading: usize,
+    marking_read: bool,
     pub settings: Option<Entity<SettingsView>>,
     current_password: Entity<InputState>,
     new_password: Entity<InputState>,
     _watch: Task<()>,
+    _events: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -198,12 +208,34 @@ impl ChatView {
                 }
             }
         });
-        let _subscriptions =
-            vec![
-                cx.subscribe_in(&composer, window, |this, _, submit: &Submit, window, cx| {
-                    this.send(submit.0.clone(), window, cx)
-                }),
-            ];
+        // Messages are not kept in the state, so they come from the event
+        // stream. A lagged stream may have dropped some: reload instead.
+        let mut events = client.events();
+        let _events = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let event = events.recv().await;
+                let updated = this.update(cx, |this, cx| match event {
+                    Ok(event) => this
+                        .messages
+                        .update(cx, |messages, cx| messages.apply(&event, cx)),
+                    Err(RecvError::Lagged(_)) => {
+                        this.messages.update(cx, |messages, cx| messages.reload(cx))
+                    }
+                    Err(RecvError::Closed) => {}
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        });
+        let messages = cx.new(|cx| MessageList::new(client.clone(), server_url.clone(), cx));
+        let thumbnails = cx.new(Thumbnails::new);
+        let _subscriptions = vec![
+            cx.subscribe_in(&composer, window, |this, _, submit: &Submit, window, cx| {
+                this.send(submit.0.clone(), window, cx)
+            }),
+            cx.observe_window_activation(window, |this, window, cx| this.mark_read(window, cx)),
+        ];
         let password = |placeholder: &str, window: &mut Window, cx: &mut Context<Self>| {
             let placeholder = placeholder.to_string();
             cx.new(|cx| {
@@ -221,10 +253,16 @@ impl ChatView {
             state,
             selected: None,
             composer,
+            messages,
+            thumbnails,
+            pending: Vec::new(),
+            uploading: 0,
+            marking_read: false,
             settings: None,
             current_password: password("Current password", window, cx),
             new_password: password("New password", window, cx),
             _watch,
+            _events,
             _subscriptions,
         };
         // Tokens refreshed before `subscribe()` would never wake `refresh`.
@@ -237,7 +275,7 @@ impl ChatView {
     /// status, and keeps the selection on a channel that still exists.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state = self.client.state();
-        self.status = self.client.status();
+        let was = std::mem::replace(&mut self.status, self.client.status());
         let tokens = self.client.tokens();
         if let Status::Stopped(close) = &self.status {
             store::save(&self.dir, &self.saved(None));
@@ -265,7 +303,15 @@ impl ChatView {
         }
         let state = self.state.clone();
         self.composer
-            .update(cx, |composer, _| composer.set_state(state));
+            .update(cx, |composer, _| composer.set_state(state.clone()));
+        self.messages.update(cx, |messages, cx| {
+            messages.set_state(state, cx);
+            // The server does not replay what was sent while disconnected.
+            if was == Status::Reconnecting && self.status == Status::Connected {
+                messages.reload(cx);
+            }
+        });
+        self.mark_read(window, cx);
         self.update_composer(window, cx);
         if let Some(settings) = &self.settings {
             settings.update(cx, |settings, cx| settings.refresh(self.state.clone(), cx));
@@ -296,10 +342,46 @@ impl ChatView {
     }
 
     pub fn select(&mut self, channel_id: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
+        let changed = self.selected != channel_id;
         self.selected = channel_id;
         self.settings = None;
+        if changed {
+            self.pending.clear();
+            self.messages
+                .update(cx, |messages, cx| messages.open(channel_id, cx));
+        }
         self.update_composer(window, cx);
+        self.mark_read(window, cx);
         cx.notify();
+    }
+
+    /// Marks the open channel read while someone can see it: the window is
+    /// active and the channel, not settings, is showing.
+    fn mark_read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(channel_id) = self.selected else {
+            return;
+        };
+        let unread = self
+            .state
+            .read_states
+            .get(&channel_id)
+            .is_some_and(|r| r.unread_count > 0);
+        if !unread || self.marking_read || self.settings.is_some() || !window.is_window_active() {
+            return;
+        }
+        self.marking_read = true;
+        let params = MarkReadParams { channel_id };
+        let client = self.client.clone();
+        let done = net::spawn(cx, async move {
+            client.request::<MarkChannelRead>(params).await
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = done.await {
+                tracing::warn!(%error, "marking a channel read");
+            }
+            this.update(cx, |this, _| this.marking_read = false).ok();
+        })
+        .detach();
     }
 
     fn update_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -320,9 +402,93 @@ impl ChatView {
         });
     }
 
-    fn send(&mut self, _content: String, window: &mut Window, cx: &mut Context<Self>) {
-        // Messaging arrives with s2.
-        window.push_notification(Notification::info("Sending arrives with messaging."), cx);
+    pub fn send(&mut self, content: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(channel_id) = self.selected else {
+            return;
+        };
+        if content.is_empty() && self.pending.is_empty() {
+            return;
+        }
+        if self.uploading > 0 {
+            window.push_notification(Notification::info("Wait for the uploads to finish."), cx);
+            return;
+        }
+        let files = self.pending.drain(..).map(|f| f.id).collect();
+        let params = SendMessageParams {
+            channel_id,
+            content,
+            files,
+        };
+        call::<SendMessage, _>(&self.client, params, window, cx, |_, _, _, _| {});
+        cx.notify();
+    }
+
+    /// Asks for files to attach to the next message.
+    fn pick_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| this.attach_paths(paths, window, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    pub fn attach_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for path in paths {
+            let name = path
+                .file_name()
+                .map_or("file".into(), |n| n.to_string_lossy().into_owned());
+            match std::fs::read(&path) {
+                Ok(bytes) => self.attach(name, bytes, window, cx),
+                Err(error) => window.push_notification(
+                    Notification::error(format!("Could not read {name}: {error}")),
+                    cx,
+                ),
+            }
+        }
+    }
+
+    /// Uploads `bytes` as a temporary file for the next message.
+    pub fn attach(
+        &mut self,
+        name: String,
+        bytes: Vec<u8>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.uploading += 1;
+        let auth = Auth::new(&self.server_url);
+        let token = self.client.tokens().token;
+        let upload = net::spawn(cx, async move { auth.upload(&token, &name, bytes).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let upload = upload.await;
+            this.update_in(cx, |this, window, cx| {
+                this.uploading -= 1;
+                match upload {
+                    Ok(file) => this.pending.push(file),
+                    Err(error) => {
+                        window.push_notification(Notification::error(describe(&error)), cx)
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -621,10 +787,20 @@ impl ChatView {
             let selected = self.selected == Some(id);
             let text = channel.kind == ChannelKind::Text;
             let sigil = if text { "#" } else { "🔊" };
+            let unread = self
+                .state
+                .read_states
+                .get(&id)
+                .map_or(0, |r| r.unread_count);
             let label = format!(
-                "{sigil}{}{}",
+                "{sigil}{}{}{}",
                 channel.name,
-                if channel.private { ", private" } else { "" }
+                if channel.private { ", private" } else { "" },
+                if unread > 0 {
+                    format!(", {unread} unread")
+                } else {
+                    String::new()
+                }
             );
             rows.push(
                 h_flex()
@@ -658,8 +834,33 @@ impl ChatView {
                             ))
                     })
                     .child(div().w(px(22.)).flex_none().child(sigil))
-                    .child(div().flex_1().truncate().child(channel.name.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .when(unread > 0, |el| {
+                                el.font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                            })
+                            .child(channel.name.clone()),
+                    )
                     .when(channel.private, |el| el.child(div().text_xs().child("🔒")))
+                    .when(unread > 0, |el| {
+                        el.child(
+                            div()
+                                .px_1p5()
+                                .rounded_full()
+                                .bg(theme.danger)
+                                .text_color(gpui::white())
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .child(if unread > 99 {
+                                    "99+".to_string()
+                                } else {
+                                    unread.to_string()
+                                }),
+                        )
+                    })
                     .into_any_element(),
             );
         }
@@ -798,25 +999,91 @@ impl ChatView {
                         el.child(Tag::warning().child("Reconnecting…"))
                     }),
             )
-            .child(
-                div()
-                    .id("messages")
-                    .role(gpui::Role::List)
-                    .aria_label("Messages")
+            .child(match channel {
+                // Every image in the list loads through the thumbnail cache.
+                Some(_) => div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .image_cache(self.thumbnails.clone())
+                    .child(self.messages.clone())
+                    .into_any_element(),
+                None => div()
                     .flex_1()
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_color(theme.muted_foreground)
-                    .child(match channel {
-                        Some(c) => format!("This is the start of #{}.", c.name),
-                        None => "No text channels you can see.".into(),
-                    }),
-            )
-            .when(channel.is_some(), |el| {
-                el.child(div().px_4().pb_4().child(self.composer.clone()))
+                    .child("No text channels you can see.")
+                    .into_any_element(),
             })
+            .when(channel.is_some(), |el| el.child(self.render_composer(cx)))
             .into_any_element()
+    }
+
+    fn render_composer(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let can_upload = self.selected.is_some_and(|id| {
+            self.state
+                .has_channel_permission(id, Permission::UploadFiles)
+        }) && self.state.has_permission(Permission::UploadFiles);
+        let chips = self.pending.iter().enumerate().map(|(ix, file)| {
+            h_flex()
+                .id(("pending", ix))
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(theme.secondary)
+                .text_sm()
+                .child(file.original_name.clone())
+                .child(
+                    Button::new(("remove-pending", ix))
+                        .ghost()
+                        .compact()
+                        .label("×")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if ix < this.pending.len() {
+                                this.pending.remove(ix);
+                            }
+                            cx.notify();
+                        })),
+                )
+        });
+        v_flex()
+            .px_4()
+            .pb_4()
+            .gap_2()
+            .when(!self.pending.is_empty() || self.uploading > 0, |el| {
+                el.child(h_flex().flex_wrap().gap_2().children(chips).when(
+                    self.uploading > 0,
+                    |el| {
+                        el.child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("Uploading {}…", self.uploading)),
+                        )
+                    },
+                ))
+            })
+            .child(
+                h_flex()
+                    .items_end()
+                    .gap_2()
+                    .when(can_upload, |el| {
+                        el.child(
+                            Button::new("attach")
+                                .outline()
+                                .label("+")
+                                .tooltip("Attach files")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.pick_files(window, cx)),
+                                ),
+                        )
+                    })
+                    .child(div().flex_1().child(self.composer.clone())),
+            )
     }
 
     fn render_must_change_password(&self, cx: &Context<Self>) -> impl IntoElement {

@@ -12,13 +12,13 @@ use std::{
 use gpui::{AppContext as _, Entity, TestAppContext, TestDispatcher, VisualTestContext};
 use gpui_component::Root;
 use ripcord_client::{
-    Auth, Client,
+    Auth, Client, Status,
     protocol::{
-        ChannelKind, PresenceStatus,
+        ChannelKind, Event, PresenceStatus,
         http::{LoginRequest, LoginResponse},
         methods::{
-            ClaimOwnership, ClaimOwnershipParams, PasswordParams, TotpConfirm, TotpConfirmParams,
-            TotpSetup,
+            ClaimOwnership, ClaimOwnershipParams, PasswordParams, SendMessage, SendMessageParams,
+            TotpConfirm, TotpConfirmParams, TotpSetup, UpdateProfile, UpdateProfileParams,
         },
     },
 };
@@ -149,8 +149,12 @@ impl Harness {
 
     /// Server step, then login with `identity`, ending on the step after it.
     fn sign_in(&mut self, identity: &str) -> Entity<ConnectView> {
+        self.sign_in_at(&url(), identity)
+    }
+
+    fn sign_in_at(&mut self, server: &str, identity: &str) -> Entity<ConnectView> {
         let view = self.connect_view();
-        self.type_into(|v| &v.url, &view, &url());
+        self.type_into(|v| &v.url, &view, server);
         self.submit(&view);
         let v = view.clone();
         self.wait_until("the login step", |cx| {
@@ -476,4 +480,188 @@ fn a_saved_session_resumes_and_survives_two_factor_enrolment() {
         .cx
         .update(|_, cx| chat.read(cx).state.me.identity.clone());
     assert_eq!(me, identity);
+}
+
+/// A server this flow can stop and restart on the same port and data.
+struct OwnServer {
+    bin: String,
+    data: TempDir,
+    port: u16,
+    child: Option<std::process::Child>,
+}
+
+impl OwnServer {
+    fn start() -> OwnServer {
+        let bin = std::env::var("RIPCORD_E2E_SERVER_BIN").expect("RIPCORD_E2E_SERVER_BIN");
+        let data = TempDir(std::env::temp_dir().join(unique("ripcord-desktop-server-")));
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut server = OwnServer {
+            bin,
+            data,
+            port,
+            child: None,
+        };
+        server.run();
+        server
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn run(&mut self) {
+        std::fs::create_dir_all(&self.data.0).unwrap();
+        let child = std::process::Command::new(&self.bin)
+            .env("RIPCORD_DATA_DIR", &self.data.0)
+            .env("RIPCORD_HOST", "127.0.0.1")
+            .env("RIPCORD_PORT", self.port.to_string())
+            .env("RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE", "1000")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        self.child = Some(child);
+        let rt = tokio();
+        let auth = Auth::new(&self.url());
+        let start = Instant::now();
+        while rt.block_on(auth.info()).is_err() {
+            assert!(start.elapsed() < WAIT, "the server did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// SIGTERM, so it closes sockets as a restart does.
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            std::process::Command::new("kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status()
+                .unwrap();
+            child.wait().unwrap();
+        }
+    }
+}
+
+impl Drop for OwnServer {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn messages_arrive_send_and_survive_a_restart() {
+    let mut server = OwnServer::start();
+    let rt = tokio();
+    let auth = Auth::new(&server.url());
+    let bob = unique("bob");
+    let mut bob_tokens = register(&auth, &rt, &bob);
+    let bob_client = rt
+        .block_on(Client::connect(auth.clone(), &mut bob_tokens))
+        .unwrap();
+    let mut bob_events = bob_client.events();
+
+    let mut h = open_app();
+    h.sign_in_at(&server.url(), &unique("alice"));
+    let chat = h.chat_view();
+    let channel_id = h.cx.update(|_, cx| chat.read(cx).selected).unwrap();
+    let shown = |h: &mut Harness, content: &str, what: &str| {
+        let c = chat.clone();
+        let content = content.to_string();
+        h.wait_until(what, |cx| {
+            cx.update(|_, cx| {
+                c.read(cx)
+                    .messages
+                    .read(cx)
+                    .messages
+                    .iter()
+                    .any(|m| m.content == content)
+            })
+        });
+    };
+    let send = |client: &Client, content: &str| {
+        rt.block_on(client.request::<SendMessage>(SendMessageParams {
+            channel_id,
+            content: content.into(),
+            files: vec![],
+        }))
+        .unwrap()
+    };
+
+    // A message from bob arrives in the open channel.
+    send(&bob_client, "hello from bob");
+    shown(&mut h, "hello from bob", "bob's message");
+
+    // Typing `@` and part of bob's name offers him; accepting inserts the
+    // mention token, and sending reaches bob in wire form. New accounts share
+    // a default display name, so bob takes his own first.
+    rt.block_on(bob_client.request::<UpdateProfile>(UpdateProfileParams {
+        name: Some(bob.clone()),
+        bio: None,
+        banner_color: None,
+    }))
+    .unwrap();
+    let bob_id = bob_client.state().me.id;
+    let c = chat.clone();
+    h.wait_until("bob's new name", |cx| {
+        cx.update(|_, cx| {
+            c.read(cx)
+                .state
+                .members
+                .get(&bob_id)
+                .is_some_and(|m| m.name == bob)
+        })
+    });
+    let composer = h.cx.update(|_, cx| chat.read(cx).composer.clone());
+    let input = h.cx.update(|_, cx| composer.read(cx).input.clone());
+    h.cx.update(|window, cx| input.update(cx, |i, cx| i.focus(window, cx)));
+    h.cx.simulate_input(&format!("hi @{}", &bob[..4]));
+    let completions = h.cx.update(|_, cx| composer.read(cx).completions());
+    assert!(completions.contains(&format!("@{bob}")), "{completions:?}");
+    h.cx.update(|window, cx| composer.update(cx, |c, cx| c.accept(window, cx)));
+    h.cx.update(|window, cx| composer.update(cx, |c, cx| c.submit(window, cx)));
+    let sent = format!("hi <@{bob_id}>");
+    let received = rt.block_on(async {
+        loop {
+            match bob_events.recv().await.unwrap() {
+                Event::MessageCreated(m) if m.user_id != bob_id => break m,
+                _ => {}
+            }
+        }
+    });
+    assert_eq!(received.content, sent);
+    shown(&mut h, &sent, "my own message");
+
+    // A message sent while the app is disconnected shows once it reconnects:
+    // the server does not replay events, so the app reloads the channel.
+    drop(bob_client);
+    server.stop();
+    let c = chat.clone();
+    h.wait_until("reconnecting", |cx| {
+        cx.update(|_, cx| c.read(cx).client.status() == Status::Reconnecting)
+    });
+    // Stay down through three failed retries (0.5, 1 and 2 s, give or take
+    // 20%), so the next one waits at least 3.2 s and bob can send first.
+    std::thread::sleep(Duration::from_millis(4500));
+    server.run();
+    let mut bob_tokens = register(&auth, &rt, &bob);
+    let bob_client = rt.block_on(Client::connect(auth, &mut bob_tokens)).unwrap();
+    send(&bob_client, "sent during the gap");
+    assert_eq!(
+        h.cx.update(|_, cx| chat.read(cx).client.status()),
+        Status::Reconnecting,
+        "the app reconnected before bob sent, so this proves nothing"
+    );
+    shown(
+        &mut h,
+        "sent during the gap",
+        "the message sent during the gap",
+    );
 }

@@ -98,6 +98,7 @@ RIPCORD_E2E_URL="$fresh_url" \
 # RIPCORD_SKIP_DESKTOP=1 skips them (see check.sh).
 if [ "${RIPCORD_SKIP_DESKTOP:-}" != 1 ]; then
   RIPCORD_E2E_URL="$fresh_url" RIPCORD_E2E_SECRET_TOKEN="$secret_token" \
+    RIPCORD_E2E_SERVER_BIN="$bin/ripcord-server" \
     cargo test --locked -p ripcord-desktop --test flows -- --ignored --test-threads 1
 fi
 

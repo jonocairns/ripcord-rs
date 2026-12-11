@@ -8,6 +8,7 @@ pub mod app;
 pub mod chat;
 pub mod composer;
 pub mod connect;
+pub mod messages;
 pub mod net;
 pub mod settings;
 pub mod store;
