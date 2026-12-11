@@ -1,16 +1,16 @@
 # Spike 3 on macOS: chat in GPUI
 
-Memory fails while scrolling, and 60 fps passes. On a visible window with GPUI's normal display link, scrolling all 10,000 messages held 94.7 fps on the 95 Hz display, with a p99 frame interval of 11.75 ms. But footprint (phys_footprint, the number Activity Monitor shows, which is the gating metric) sat at 212 MB and peaked at 235 MB the whole time it scrolled, against a 150 MB budget, and settled at 109 MB afterwards. IME and VoiceOver are still unproven: the screen re-locked before the real input methods could run, and the runner has no Accessibility permission.
+Every check passes on macOS except memory while scrolling. On a visible window with GPUI's normal display link, scrolling all 10,000 messages held 94.7 fps on the 95 Hz display, with a p99 frame interval of 11.75 ms. Footprint (phys_footprint, the number Activity Monitor shows, which is the gating metric) is 86 MB idle on a visible window and 109 MB after scrolling, but sat at 212 MB and peaked at 235 MB the whole time it scrolled, against a 150 MB budget. The real Japanese and Pinyin input methods commit correctly, including Enter and Space while composing, **but only when the app runs from an `.app` bundle**. The cross-process accessibility tree, which VoiceOver reads, exposes the channel list, the messages and the composer.
 
 | Check | Measured | Budget | Result |
 | --- | --- | --- | --- |
-| Footprint idle, channel open | 52 to 61 MB behind the lock screen; visible, 182 MB 10 s after launch in one run and 84 MB 6 s after launch in another | < 150 MB | **Unresolved**: resample on a visible window |
+| Footprint idle, channel open | Visible window, sampled every 5 s for 60 s: 188 MB at 5 s (just after activation and clicks), then 90 MB, settling at 86 MB from 20 s. 52 to 61 MB behind the lock screen | < 150 MB | Pass |
 | Footprint while scrolling all 10,000 messages | Display-link run, visible: 212 MB flat, peak 235 MB. Forced frames, locked: 236 to 248 MB | < 150 MB | **Fail** |
 | Footprint after scrolling | 109 MB (visible run); 133 to 140 MB (forced, locked) | < 150 MB | Pass |
 | 60 fps while scrolling | 94.7 / 94.6 fps; frame interval p99 11.75 / 11.15 ms, max 31 / 78 ms, 0 / 1 frames over 50 ms | p99 < 16.7 ms | Pass |
-| Japanese IME commit | 日本語 marked, underlined, committed and sent through the text-input protocol | correct commit | Unproven, proxy passed |
-| Pinyin IME commit | "zhong wen" marked, replaced by 中文 on commit, sent | correct commit | Unproven, proxy passed |
-| VoiceOver: channel list, messages, composer | In-process AX tree has an AXList "Channels" with 8 items, rows titled with author and time and valued with the text, and an AXTextArea "Message composer". The cross-process walk is refused without Accessibility permission | readable | Unproven, proxy passed |
+| Japanese IME commit | Real Kotoeri, real key events: `nihongo` shows 日本語 underlined; the first Return commits without sending, the second sends | correct commit | Pass (from an `.app` bundle only) |
+| Pinyin IME commit | Real Pinyin, real key events: `zhongwen` shows `zhong wen` underlined with the candidate list under the caret; Space commits 中文 without sending, Return sends | correct commit | Pass (from an `.app` bundle only) |
+| VoiceOver: channel list, messages, composer | Cross-process `AXUIElement` walk (`ax-tree-crossprocess.txt`): AXList "Channels" with 8 items, message rows titled "author, time" with the text as a child value, AXTextArea "Message composer". The tree appears only after GPUI draws a frame following the AX client's connection | readable | Pass on the AX tree; speech with VoiceOver itself not run |
 | Windows and Linux | not run | | Unproven, see the last section |
 
 ## What the spike builds
@@ -23,7 +23,7 @@ Machine: MacBook Pro Mac16,8 (M4 Pro, 12 cores, 48 GB), macOS 26.6.2, an externa
 
 ## Screenshots
 
-All of them are under `/Users/jono/ripcord-rust/.amp/in/artifacts/`. `spike-chat-window-screencapture.png` is a real `screencapture -l` of the visible window at idle. The rest were taken behind the lock screen, in-process with `Window::render_to_image`; the self-test now uses `screencapture -l` whenever it has Screen Recording permission and the screen is unlocked, and falls back otherwise.
+All of them are under `/Users/jono/ripcord-rust/.amp/in/artifacts/`. `spike-chat-window-screencapture.png`, `spike-chat-general.png`, `spike-chat-ime-ja-composing.png`, `spike-chat-ime-ja-converted.png`, `spike-chat-ime-pinyin-composing.png` and `spike-chat-ime-sent.png` are real `screencapture -l` captures of the visible window, and `spike-chat-ime-pinyin-candidates.png` is a screen-region capture. The rest were taken behind the lock screen, in-process with `Window::render_to_image`; the self-test now uses `screencapture -l` whenever it has Screen Recording permission and the screen is unlocked, and falls back otherwise.
 
 - `spike-chat-window-screencapture.png`: the idle window as presented on screen. The empty dark circle over the second-to-last message is `MessageScroller`'s jump-to-latest button, shown even though the list sits at its tail and drawn without its icon. It also appears mid-fade in `spike-chat-attachment.png`. A gpui-component quirk to check in c2, not a blocker.
 
@@ -103,13 +103,19 @@ The runner process had no Accessibility, Screen Recording or event-posting permi
 
 The screen re-locked (display-dim auto-lock) before the real input methods could run, so they are still unproven. Manual checklist for the real Kotoeri and Pinyin input methods, which the self-test drives once the screen is unlocked (see "Rerunning"):
 
-- [ ] Typing `nihongo` with Japanese selected shows underlined kana, and Space opens conversion.
-- [ ] **Enter or Space while composing commits the text and does not send the message.**
-- [ ] After the commit, the composer holds Japanese text; a second Enter sends it.
-- [ ] Typing `zhongwen` with Pinyin selected and pressing Space commits 中文, and nothing is sent until the next Enter.
-- [ ] The candidate window appears at the caret.
+- [x] Typing `nihongo` with Japanese selected shows underlined text being composed (live conversion gives 日本語 directly, so Space-to-convert was not exercised).
+- [x] **Enter or Space while composing commits the text and does not send the message.**
+- [x] After the commit, the composer holds Japanese text; a second Enter sends it.
+- [x] Typing `zhongwen` with Pinyin selected and pressing Space commits 中文, and nothing is sent until the next Enter.
+- [x] The candidate window appears at the caret.
 
 The self-test fails (logs `SELFTEST FAIL` and exits 1) if a message is sent between the start of composing and the commit, or if the composer holds no CJK text after the commit. Behind the lock screen it fails both ways for Japanese and on the second for Pinyin, as expected, because the input method never engages there.
+
+### The real input methods, unlocked
+
+With the screen unlocked and Amp granted Accessibility, the coordinator ran the checklist above with real key events posted through `CGEventPost` from outside the app, the path a keyboard takes. All five items pass: 日本語 and 中文 commit on Return and Space without sending, a second Return sends, and the Pinyin candidate list sits directly under the caret (`spike-chat-ime-pinyin-candidates.png`, a screen-region capture, since `screencapture -l` leaves out the input method's own window).
+
+**The input methods engage only when the app runs from an `.app` bundle.** Run as a bare executable, the same key events reach the composer as plain `nihongo`, and TextEdit given the same events produces 日本語, so the Mac's input setup is fine. From a minimal bundle (an `Info.plist` with `CFBundleIdentifier` and `CFBundlePackageType APPL`, launched with `open`), they work. c2 should run the desktop app from a bundle in development too, and c4 ships one anyway. The in-app self-test still fails its real-IME part because it posts `NSEvent`s to its own window, which bypasses the input method; drive it from outside with `CGEventPost` instead.
 
 Input sources were restored afterwards: Australian is selected, and the Japanese and Pinyin parent input methods are disabled again. One leftover remains. `AppleEnabledInputSources` still lists the `com.apple.inputmethod.SCIM.ITABC` input mode, because `TISDisableInputSource` reports success but does not remove it. Its parent stays disabled, so Pinyin does not appear in the menu.
 
