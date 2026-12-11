@@ -644,6 +644,28 @@ fn messages_arrive_send_and_survive_a_restart() {
     assert_eq!(received.content, sent);
     shown(&mut h, &sent, "my own message");
 
+    // In voice when the server restarts, with its LiveKit.
+    let voice = h.cx.update(|_, cx| chat.read(cx).voice.clone());
+    let voice_channel = h.cx.update(|_, cx| {
+        chat.read(cx)
+            .ordered_channels()
+            .into_iter()
+            .find(|c| c.kind == ChannelKind::Voice)
+            .map(|c| c.id)
+            .unwrap()
+    });
+    h.cx.update(|window, cx| voice.update(cx, |v, cx| v.join(voice_channel, window, cx)));
+    let in_voice = |h: &mut Harness, what: &str| {
+        let (c, v) = (chat.clone(), voice.clone());
+        h.wait_until(what, |cx| {
+            cx.update(|_, cx| {
+                v.read(cx).session.is_some()
+                    && c.read(cx).state.my_voice().map(|s| s.channel_id) == Some(voice_channel)
+            })
+        });
+    };
+    in_voice(&mut h, "the desktop in voice");
+
     // A message sent while the app is disconnected shows once it reconnects:
     // the server does not replay events, so the app reloads the channel.
     drop(bob_client);
@@ -669,6 +691,11 @@ fn messages_arrive_send_and_survive_a_restart() {
         "sent during the gap",
         "the message sent during the gap",
     );
+    // voice.restoreOrJoin puts the desktop back in the same channel.
+    in_voice(&mut h, "the desktop back in voice after the restart");
+    // and stays there once the old LiveKit session has gone.
+    std::thread::sleep(Duration::from_secs(3));
+    in_voice(&mut h, "the desktop still in voice");
 }
 
 #[test]
