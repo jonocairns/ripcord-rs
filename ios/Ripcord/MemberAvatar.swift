@@ -1,9 +1,11 @@
 import SwiftUI
 
-/// A member's initials on their stable `userId % 8` color.
+/// A member's avatar image, over their initials on their stable `userId % 8`
+/// color, which show while it loads and when they have none.
 struct MemberAvatar: View {
     let name: String
     let userId: Int64
+    var imageURL: URL? = nil
     var prominent = false
     @ScaledMetric(relativeTo: .body) private var size = 38
     @ScaledMetric(relativeTo: .subheadline) private var initialsSize = 15
@@ -19,6 +21,17 @@ struct MemberAvatar: View {
             .foregroundStyle(.white)
             .frame(width: side, height: side)
             .background(RipcordTheme.avatarColor(for: userId), in: Circle())
+            .overlay {
+                if let imageURL {
+                    AsyncImage(url: imageURL) { image in
+                        image.resizable().scaledToFill()
+                    } placeholder: {
+                        Color.clear
+                    }
+                    .frame(width: side, height: side)
+                    .clipShape(Circle())
+                }
+            }
             .accessibilityHidden(true)
     }
 }
