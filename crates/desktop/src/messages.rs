@@ -7,7 +7,11 @@
 //! plugins here render. Raw HTML is off, and the only images that load are
 //! custom emoji and attachments from the server, all through [`Thumbnails`].
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     AppContext as _, Context, Entity, EntityId, FontWeight, ImageCache, ImageCacheError,
@@ -38,13 +42,15 @@ use ripcord_client::{
 };
 
 use crate::{
-    chat::{avatar, call, user_color},
+    chat::{call, member_avatar, user_color},
     composer::{Composer, Submit},
     net,
 };
 
 /// Messages per `messages.list` page.
 const PAGE: u32 = 50;
+/// How long "x is typing…" shows after each `message.typing`.
+const TYPING_SHOWN: Duration = Duration::from_secs(8);
 /// Reactions offered in the picker besides the server's custom emoji.
 const QUICK_REACTIONS: &[&str] = &["👍", "❤️", "😂", "🎉", "😮", "😢", "🔥", "👀"];
 
@@ -57,22 +63,35 @@ pub struct MessageList {
     /// Oldest first.
     pub messages: Vec<Message>,
     pub next_cursor: Option<String>,
-    loading: bool,
+    pub loading: bool,
     /// Bumped on every reload, so a page that arrives after a channel switch
     /// or a newer reload is dropped.
     generation: u64,
     scroller: Entity<MessageScrollerState>,
     markdown: MarkdownExtensions,
+    names: Names,
+    /// The window's image cache; dialogs render outside it, so they set it.
+    thumbnails: Entity<Thumbnails>,
+    /// Members typing in the open channel, and when they last signalled.
+    typing: HashMap<i64, Instant>,
 }
 
 impl MessageList {
-    pub fn new(client: Arc<Client>, origin: String, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        client: Arc<Client>,
+        origin: String,
+        thumbnails: Entity<Thumbnails>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let state = client.state();
         let scroller =
             cx.new(|cx| MessageScrollerState::new(0, cx).with_alignment(ListAlignment::Bottom));
+        let names = Names::default();
         let markdown = MarkdownExtensions::default()
             .raw_html(false)
-            .plugin(MentionPlugin)
+            .plugin(MentionPlugin {
+                names: names.clone(),
+            })
             .plugin(ImagePlugin {
                 allowed: format!("{origin}/public/"),
             })
@@ -88,10 +107,20 @@ impl MessageList {
             generation: 0,
             scroller,
             markdown,
+            names,
+            thumbnails,
+            typing: HashMap::new(),
         }
     }
 
     pub fn set_state(&mut self, state: Arc<State>, cx: &mut Context<Self>) {
+        if let Ok(mut names) = self.names.write() {
+            *names = state
+                .members
+                .values()
+                .map(|m| (m.id, m.name.clone()))
+                .collect();
+        }
         self.state = state;
         cx.notify();
     }
@@ -100,6 +129,7 @@ impl MessageList {
     pub fn open(&mut self, channel_id: Option<i64>, cx: &mut Context<Self>) {
         if self.channel_id != channel_id {
             self.channel_id = channel_id;
+            self.typing.clear();
             self.messages.clear();
             self.next_cursor = None;
             self.scroller.update(cx, |s, cx| s.reset(0, cx));
@@ -159,6 +189,15 @@ impl MessageList {
                 };
                 let mut messages = page.messages;
                 messages.reverse();
+                if !older {
+                    // Keep what arrived live while the page was in flight.
+                    if let Some(newest) = messages.last().map(|m| m.id) {
+                        messages.extend(this.messages.drain(..).filter(|m| m.id > newest));
+                    }
+                } else {
+                    // Rows the list already holds are not added twice.
+                    messages.retain(|m| this.messages.iter().all(|held| held.id != m.id));
+                }
                 this.next_cursor = page.next_cursor;
                 let count = messages.len();
                 if older {
@@ -186,6 +225,7 @@ impl MessageList {
         let position = |this: &Self, id: i64| this.messages.iter().position(|m| m.id == id);
         match event {
             Event::MessageCreated(m) if Some(m.channel_id) == self.channel_id => {
+                self.typing.remove(&m.user_id);
                 if position(self, m.id).is_none() {
                     self.messages.push(m.clone());
                     let mine = m.user_id == self.state.me.id;
@@ -214,9 +254,40 @@ impl MessageList {
                     });
                 }
             }
+            Event::MessageTyping(t)
+                if Some(t.channel_id) == self.channel_id && t.user_id != self.state.me.id =>
+            {
+                self.typing.insert(t.user_id, Instant::now());
+                // Redraw once it has expired, so the line goes away.
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(TYPING_SHOWN).await;
+                    this.update(cx, |_, cx| cx.notify()).ok();
+                })
+                .detach();
+            }
+            // Attachment links signed before the rotation stopped working.
+            Event::ChannelFileAccess(f) if Some(f.channel_id) == self.channel_id => self.reload(cx),
             _ => return,
         }
         cx.notify();
+    }
+
+    /// "alice is typing…" for the members who signalled in the last
+    /// [`TYPING_SHOWN`], or `None`.
+    pub fn typing_line(&self) -> Option<String> {
+        let mut names: Vec<&str> = self
+            .typing
+            .iter()
+            .filter(|(_, at)| at.elapsed() < TYPING_SHOWN)
+            .filter_map(|(id, _)| self.state.members.get(id).map(|m| m.name.as_str()))
+            .collect();
+        names.sort_unstable();
+        match names.as_slice() {
+            [] => None,
+            [one] => Some(format!("{one} is typing…")),
+            [a, b] => Some(format!("{a} and {b} are typing…")),
+            _ => Some("Several people are typing…".into()),
+        }
     }
 
     fn url(&self, file: &FileRef) -> String {
@@ -279,6 +350,7 @@ impl MessageList {
                 h_flex()
                     .flex_wrap()
                     .gap_1()
+                    .image_cache(this.thumbnails.clone())
                     .children(
                         choices
                             .into_iter()
@@ -316,7 +388,8 @@ impl MessageList {
         let message_id = message.id;
         let state = self.state.clone();
         let content = crate::composer::from_wire(&message.content, &state);
-        let editor = cx.new(|cx| Composer::new(state, window, cx));
+        let origin = self.origin.clone();
+        let editor = cx.new(|cx| Composer::new(state, origin, window, cx));
         editor.update(cx, |editor, cx| {
             editor.input.update(cx, |input, cx| {
                 input.set_value(content, window, cx);
@@ -394,14 +467,13 @@ impl MessageList {
         let can_delete = mine || state.has_permission(Permission::ManageMessages);
 
         let avatar_column = div().w(px(36.)).flex_none().when(!continued, |el| {
-            el.child(match author.and_then(|m| m.avatar.as_ref()) {
-                Some(file) => img(self.url(file))
-                    .size(px(36.))
-                    .rounded_full()
-                    .object_fit(ObjectFit::Cover)
-                    .into_any_element(),
-                None => avatar(&name, message.user_id, 36.).into_any_element(),
-            })
+            el.child(member_avatar(
+                author,
+                &name,
+                message.user_id,
+                &self.origin,
+                36.,
+            ))
         });
         let header = (!continued).then(|| {
             h_flex()
@@ -510,7 +582,7 @@ impl MessageList {
         };
         let toolbar = h_flex()
             .absolute()
-            .top(px(-12.))
+            .top_1()
             .right_4()
             .gap_0p5()
             .p_0p5()
@@ -626,6 +698,17 @@ impl gpui::Render for MessageList {
                     .flex_1(),
                 )
             })
+            .child(
+                div()
+                    .id("typing")
+                    .role(gpui::Role::Status)
+                    .h(px(20.))
+                    .flex_none()
+                    .px_4()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .children(self.typing_line()),
+            )
     }
 }
 
@@ -727,7 +810,16 @@ fn plain_text(nodes: &[markdown_ast::Node]) -> String {
 }
 
 /// Renders `[@name](mention:id)` as a highlighted name.
-struct MentionPlugin;
+/// Renders `[@name](mention:id)` as the member's current name. The link
+/// text is ignored, so a sender who writes the link by hand cannot show one
+/// member's name on another's mention.
+struct MentionPlugin {
+    names: Names,
+}
+
+/// Member names by id, shared with [`MentionPlugin`] and kept current by
+/// [`MessageList::set_state`].
+type Names = Arc<std::sync::RwLock<HashMap<i64, String>>>;
 
 impl MarkdownPlugin for MentionPlugin {
     fn name(&self) -> &str {
@@ -743,16 +835,21 @@ impl MarkdownPlugin for MentionPlugin {
             return None;
         };
         let id: i64 = link.url.strip_prefix("mention:")?.parse().ok()?;
+        // The plain text, for selection and copying, is still the name.
         Some(MarkdownNode::new("mention", id).text(plain_text(&link.children)))
     }
 
     fn render(&self, node: &MarkdownNode, _: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        let name = node
+            .data::<i64>()
+            .and_then(|id| self.names.read().ok()?.get(id).cloned())
+            .unwrap_or_else(|| "unknown".into());
         div()
             .px_0p5()
             .rounded_sm()
             .bg(cx.theme().primary.opacity(0.2))
             .text_color(cx.theme().primary)
-            .child(node.as_text().to_string())
+            .child(format!("@{name}"))
     }
 }
 
@@ -774,15 +871,17 @@ impl MarkdownPlugin for ImagePlugin {
         node: &markdown_ast::Node,
         _: &MarkdownParseContext<'_>,
     ) -> Option<MarkdownNode> {
-        let markdown_ast::Node::Image(image) = node else {
-            return None;
+        let (url, alt) = match node {
+            markdown_ast::Node::Image(image) => (Some(image.url.as_str()), &image.alt),
+            // `![x][r]` with `[r]: https://…` defined elsewhere: alt text only.
+            markdown_ast::Node::ImageReference(image) => (None, &image.alt),
+            _ => return None,
         };
-        let emoji = image
-            .url
-            .strip_prefix("emoji:")
+        let emoji = url
+            .and_then(|url| url.strip_prefix("emoji:"))
             .filter(|url| url.starts_with(&self.allowed))
             .map(str::to_string);
-        Some(MarkdownNode::new("image", emoji).text(image.alt.clone()))
+        Some(MarkdownNode::new("image", emoji).text(alt.clone()))
     }
 
     fn render(&self, node: &MarkdownNode, _: &mut Window, _: &mut gpui::App) -> impl IntoElement {
@@ -821,6 +920,8 @@ pub fn human_size(bytes: i64) -> String {
 /// it loads without a cache like this.
 pub struct Thumbnails {
     this: WeakEntity<Self>,
+    /// `{origin}/public/`: nothing else is fetched.
+    allowed: String,
     http: reqwest::Client,
     entries: HashMap<String, Thumbnail>,
     tick: u64,
@@ -845,9 +946,10 @@ impl Thumbnails {
     /// display.
     const MAX: (u32, u32) = (720, 480);
 
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(origin: &str, cx: &mut Context<Self>) -> Self {
         Self {
             this: cx.entity().downgrade(),
+            allowed: format!("{origin}/public/"),
             http: reqwest::Client::new(),
             entries: HashMap::new(),
             tick: 0,
@@ -861,6 +963,12 @@ impl Thumbnails {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Drops failed loads, so they are fetched again, as after a reconnect.
+    pub fn forget_failures(&mut self) {
+        self.entries
+            .retain(|_, e| !matches!(e.load, Load::Failed(_)));
     }
 
     fn finish(
@@ -946,8 +1054,13 @@ impl ImageCache for Thumbnails {
                 "only server images load"
             )))));
         };
-        self.tick += 1;
         let url = uri.to_string();
+        if !url.starts_with(&self.allowed) {
+            return Some(Err(ImageCacheError::Other(Arc::new(anyhow::anyhow!(
+                "only server images load"
+            )))));
+        }
+        self.tick += 1;
         if let Some(entry) = self.entries.get_mut(&url) {
             entry.used = self.tick;
             return match &mut entry.load {

@@ -7,8 +7,8 @@ use std::{path::PathBuf, sync::Arc};
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, FontWeight, Hsla, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, div,
-    prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, WeakEntity,
+    Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, WindowExt as _,
@@ -23,19 +23,20 @@ use gpui_component::{
 use ripcord_client::{
     Auth, Client, Status,
     protocol::{
-        ChannelKind, Member, Method, OWNER_ROLE_ID, Permission, PresenceStatus, TempFile, Tokens,
+        ChannelKind, ErrorCode, Member, Method, OWNER_ROLE_ID, Permission, PresenceStatus,
+        TempFile, Tokens,
         methods::{
             AddUserRole, BanUser, ChangePassword, ChangePasswordParams, DeleteUser, KickUser,
             MarkChannelRead, MarkReadParams, ModerateUserParams, RemoveUserRole,
             ResetPasswordParams, ResetUserPassword, ResetUserTotp, SendMessage, SendMessageParams,
-            UnbanUser, UserIdParams, UserRoleParams,
+            SignalTyping, TypingParams, UnbanUser, UserIdParams, UserRoleParams,
         },
     },
 };
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::{
-    composer::{Composer, Submit},
+    composer::{Composer, Submit, Typed},
     connect::{Connected, describe},
     messages::{MessageList, Thumbnails},
     net, parse_color,
@@ -62,6 +63,10 @@ pub struct ChatView {
     pub pending: Vec<TempFile>,
     pub uploading: usize,
     marking_read: bool,
+    /// A `messages.send` is in flight; Enter again does nothing.
+    sending: bool,
+    /// When `messages.typing` last went out for the open channel.
+    typed_at: Option<std::time::Instant>,
     pub settings: Option<Entity<SettingsView>>,
     current_password: Entity<InputState>,
     new_password: Entity<InputState>,
@@ -150,6 +155,48 @@ fn presence_label(status: PresenceStatus) -> &'static str {
     }
 }
 
+/// Reads `path` and uploads it as a temporary file. An access token the
+/// server refuses as expired is refreshed once and the upload retried.
+pub async fn upload_file(client: &Client, origin: &str, path: PathBuf) -> Result<TempFile, String> {
+    let name = path
+        .file_name()
+        .map_or("file".into(), |n| n.to_string_lossy().into_owned());
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|error| format!("Could not read {name}: {error}"))?;
+    let auth = Auth::new(origin);
+    let result = match auth
+        .upload(&client.tokens().token, &name, bytes.clone())
+        .await
+    {
+        Err(ripcord_client::Error::Api(body)) if body.code == ErrorCode::Unauthorized => {
+            client.refresh_tokens().await.map_err(|e| describe(&e))?;
+            auth.upload(&client.tokens().token, &name, bytes).await
+        }
+        other => other,
+    };
+    result.map_err(|e| describe(&e))
+}
+
+/// A member's avatar image, or their initial on their colour.
+pub fn member_avatar(
+    member: Option<&Member>,
+    name: &str,
+    id: i64,
+    origin: &str,
+    size: f32,
+) -> gpui::AnyElement {
+    match member.and_then(|m| m.avatar.as_ref()) {
+        Some(file) => gpui::img(format!("{origin}{}", file.path()))
+            .flex_none()
+            .size(px(size))
+            .rounded_full()
+            .object_fit(gpui::ObjectFit::Cover)
+            .into_any_element(),
+        None => avatar(name, id, size).into_any_element(),
+    }
+}
+
 /// A stable colour per user for names and avatars.
 pub fn user_color(id: i64) -> Hsla {
     gpui::hsla((id.unsigned_abs() as f32 * 0.618_034) % 1.0, 0.55, 0.6, 1.)
@@ -195,7 +242,7 @@ impl ChatView {
     ) -> Self {
         let Connected { client, server_url } = connected;
         let state = client.state();
-        let composer = cx.new(|cx| Composer::new(state.clone(), window, cx));
+        let composer = cx.new(|cx| Composer::new(state.clone(), server_url.clone(), window, cx));
         let mut changes = client.subscribe();
         // `watch` works on any executor; the tokio side only wakes this task.
         let _watch = cx.spawn_in(window, async move |this, cx| {
@@ -228,12 +275,15 @@ impl ChatView {
                 }
             }
         });
-        let messages = cx.new(|cx| MessageList::new(client.clone(), server_url.clone(), cx));
-        let thumbnails = cx.new(Thumbnails::new);
+        let thumbnails = cx.new(|cx| Thumbnails::new(&server_url, cx));
+        let messages = cx
+            .new(|cx| MessageList::new(client.clone(), server_url.clone(), thumbnails.clone(), cx));
         let _subscriptions = vec![
             cx.subscribe_in(&composer, window, |this, _, submit: &Submit, window, cx| {
+                this.typed_at = None;
                 this.send(submit.0.clone(), window, cx)
             }),
+            cx.subscribe(&composer, |this, _, _: &Typed, cx| this.signal_typing(cx)),
             cx.observe_window_activation(window, |this, window, cx| this.mark_read(window, cx)),
         ];
         let password = |placeholder: &str, window: &mut Window, cx: &mut Context<Self>| {
@@ -258,6 +308,8 @@ impl ChatView {
             pending: Vec::new(),
             uploading: 0,
             marking_read: false,
+            sending: false,
+            typed_at: None,
             settings: None,
             current_password: password("Current password", window, cx),
             new_password: password("New password", window, cx),
@@ -304,6 +356,9 @@ impl ChatView {
         let state = self.state.clone();
         self.composer
             .update(cx, |composer, _| composer.set_state(state.clone()));
+        if was == Status::Reconnecting && self.status == Status::Connected {
+            self.thumbnails.update(cx, |t, _| t.forget_failures());
+        }
         self.messages.update(cx, |messages, cx| {
             messages.set_state(state, cx);
             // The server does not replay what was sent while disconnected.
@@ -347,6 +402,7 @@ impl ChatView {
         self.settings = None;
         if changed {
             self.pending.clear();
+            self.typed_at = None;
             self.messages
                 .update(cx, |messages, cx| messages.open(channel_id, cx));
         }
@@ -375,11 +431,16 @@ impl ChatView {
         let done = net::spawn(cx, async move {
             client.request::<MarkChannelRead>(params).await
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Err(error) = done.await {
                 tracing::warn!(%error, "marking a channel read");
             }
-            this.update(cx, |this, _| this.marking_read = false).ok();
+            // Messages that arrived while it was in flight count again.
+            this.update_in(cx, |this, window, cx| {
+                this.marking_read = false;
+                this.mark_read(window, cx);
+            })
+            .ok();
         })
         .detach();
     }
@@ -409,18 +470,76 @@ impl ChatView {
         if content.is_empty() && self.pending.is_empty() {
             return;
         }
+        // Every early return keeps the draft and the attachments.
+        if self.sending {
+            return;
+        }
         if self.uploading > 0 {
             window.push_notification(Notification::info("Wait for the uploads to finish."), cx);
             return;
         }
-        let files = self.pending.drain(..).map(|f| f.id).collect();
+        if self.status != Status::Connected {
+            window.push_notification(
+                Notification::info("Not connected. Your message is kept; send it again soon."),
+                cx,
+            );
+            return;
+        }
+        self.sending = true;
+        let files: Vec<String> = self.pending.iter().map(|f| f.id.clone()).collect();
         let params = SendMessageParams {
             channel_id,
-            content,
-            files,
+            content: content.clone(),
+            files: files.clone(),
         };
-        call::<SendMessage, _>(&self.client, params, window, cx, |_, _, _, _| {});
-        cx.notify();
+        let client = self.client.clone();
+        let sent = net::spawn(
+            cx,
+            async move { client.request::<SendMessage>(params).await },
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let sent = sent.await;
+            this.update_in(cx, |this, window, cx| {
+                this.sending = false;
+                match sent {
+                    Ok(_) => {
+                        this.pending.retain(|f| !files.contains(&f.id));
+                        // Leave anything typed while the send was in flight.
+                        if this.composer.read(cx).wire(cx) == content {
+                            this.composer.update(cx, |c, cx| c.clear(window, cx));
+                        }
+                    }
+                    Err(error) => {
+                        window.push_notification(Notification::error(describe(&error)), cx)
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Tells the channel the user is typing, at most every 3 seconds.
+    fn signal_typing(&mut self, cx: &mut Context<Self>) {
+        let Some(channel_id) = self.selected else {
+            return;
+        };
+        if self
+            .typed_at
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(3))
+        {
+            return;
+        }
+        self.typed_at = Some(std::time::Instant::now());
+        let client = self.client.clone();
+        let params = TypingParams { channel_id };
+        // Fire and forget: dropping the handle leaves the request running.
+        drop(net::spawn(cx, async move {
+            if let Err(error) = client.request::<SignalTyping>(params).await {
+                tracing::debug!(%error, "signalling typing");
+            }
+        }));
     }
 
     /// Asks for files to attach to the next message.
@@ -448,40 +567,23 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         for path in paths {
-            let name = path
-                .file_name()
-                .map_or("file".into(), |n| n.to_string_lossy().into_owned());
-            match std::fs::read(&path) {
-                Ok(bytes) => self.attach(name, bytes, window, cx),
-                Err(error) => window.push_notification(
-                    Notification::error(format!("Could not read {name}: {error}")),
-                    cx,
-                ),
-            }
+            self.attach(path, window, cx);
         }
     }
 
-    /// Uploads `bytes` as a temporary file for the next message.
-    pub fn attach(
-        &mut self,
-        name: String,
-        bytes: Vec<u8>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Uploads the file at `path` as a temporary file for the next message.
+    pub fn attach(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.uploading += 1;
-        let auth = Auth::new(&self.server_url);
-        let token = self.client.tokens().token;
-        let upload = net::spawn(cx, async move { auth.upload(&token, &name, bytes).await });
+        let client = self.client.clone();
+        let origin = self.server_url.clone();
+        let upload = net::spawn(cx, async move { upload_file(&client, &origin, path).await });
         cx.spawn_in(window, async move |this, cx| {
             let upload = upload.await;
             this.update_in(cx, |this, window, cx| {
                 this.uploading -= 1;
                 match upload {
                     Ok(file) => this.pending.push(file),
-                    Err(error) => {
-                        window.push_notification(Notification::error(describe(&error)), cx)
-                    }
+                    Err(message) => window.push_notification(Notification::error(message), cx),
                 }
                 cx.notify();
             })
@@ -494,13 +596,16 @@ impl ChatView {
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let client = self.client.clone();
         let state = self.state.clone();
+        let origin = self.server_url.clone();
         let chat = cx.entity().downgrade();
-        self.settings = Some(cx.new(|cx| SettingsView::new(client, state, chat, window, cx)));
+        self.settings =
+            Some(cx.new(|cx| SettingsView::new(client, origin, state, chat, window, cx)));
         cx.notify();
     }
 
-    pub fn close_settings(&mut self, cx: &mut Context<Self>) {
+    pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings = None;
+        self.mark_read(window, cx);
         cx.notify();
     }
 
@@ -528,6 +633,7 @@ impl ChatView {
     /// take on them.
     pub fn open_profile(&mut self, user_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let chat = cx.entity().downgrade();
+        let thumbnails = self.thumbnails.clone();
         let reason = cx.new(|cx| InputState::new(window, cx).placeholder("Reason (optional)"));
         let new_password = cx.new(|cx| {
             InputState::new(window, cx)
@@ -539,7 +645,10 @@ impl ChatView {
                 view.read(cx)
                     .render_profile(user_id, &chat, &reason, &new_password, cx)
             });
-            dialog.w(px(440.)).children(content)
+            dialog.w(px(440.)).children(content.map(|content| {
+                // Dialogs render outside the window's image cache.
+                div().image_cache(thumbnails.clone()).child(content)
+            }))
         });
     }
 
@@ -589,16 +698,33 @@ impl ChatView {
         v_flex()
             .gap_3()
             .child(
-                div().h(px(56.)).rounded_md().bg(member
-                    .banner_color
-                    .as_deref()
-                    .and_then(parse_color)
-                    .unwrap_or(theme.accent)),
+                div()
+                    .h(px(96.))
+                    .rounded_md()
+                    .overflow_hidden()
+                    .bg(member
+                        .banner_color
+                        .as_deref()
+                        .and_then(parse_color)
+                        .unwrap_or(theme.accent))
+                    .when_some(member.banner.as_ref(), |el, banner| {
+                        el.child(
+                            img(format!("{}{}", self.server_url, banner.path()))
+                                .size_full()
+                                .object_fit(gpui::ObjectFit::Cover),
+                        )
+                    }),
             )
             .child(
                 h_flex()
                     .gap_3()
-                    .child(avatar(&member.name, member.id, 48.))
+                    .child(member_avatar(
+                        Some(member),
+                        &member.name,
+                        member.id,
+                        &self.server_url,
+                        48.,
+                    ))
                     .child(
                         v_flex()
                             .child(
@@ -647,22 +773,27 @@ impl ChatView {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Roles"),
                 )
-                .child(h_flex().flex_wrap().gap_3().children(
-                    roles.iter().filter(|r| can_grant(state, r)).map(|role| {
-                        let has = member.role_ids.contains(&role.id);
-                        let chat = chat.clone();
-                        let role_id = role.id;
-                        Checkbox::new(("role", role.id as u64))
-                            .label(role.name.clone())
-                            .checked(has)
-                            .on_click(move |checked, window, cx| {
-                                chat.update(cx, |this, cx| {
-                                    this.set_role(user_id, role_id, *checked, window, cx)
-                                })
-                                .ok();
-                            })
-                    }),
-                ))
+                .child(
+                    h_flex().flex_wrap().gap_3().children(
+                        roles
+                            .iter()
+                            .filter(|r| member.role_ids.contains(&r.id) || can_grant(state, r))
+                            .map(|role| {
+                                let has = member.role_ids.contains(&role.id);
+                                let chat = chat.clone();
+                                let role_id = role.id;
+                                Checkbox::new(("role", role.id as u64))
+                                    .label(role.name.clone())
+                                    .checked(has)
+                                    .on_click(move |checked, window, cx| {
+                                        chat.update(cx, |this, cx| {
+                                            this.set_role(user_id, role_id, *checked, window, cx)
+                                        })
+                                        .ok();
+                                    })
+                            }),
+                    ),
+                )
                 .child(
                     div()
                         .text_sm()
@@ -913,7 +1044,13 @@ impl ChatView {
                 .child(
                     div()
                         .relative()
-                        .child(avatar(&member.name, member.id, 28.))
+                        .child(member_avatar(
+                            Some(member),
+                            &member.name,
+                            member.id,
+                            &self.server_url,
+                            28.,
+                        ))
                         .child(
                             div()
                                 .absolute()
@@ -1000,12 +1137,10 @@ impl ChatView {
                     }),
             )
             .child(match channel {
-                // Every image in the list loads through the thumbnail cache.
                 Some(_) => div()
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .image_cache(self.thumbnails.clone())
                     .child(self.messages.clone())
                     .into_any_element(),
                 None => div()
@@ -1181,6 +1316,16 @@ impl Render for ChatView {
                     .border_b_1()
                     .border_color(theme.border)
                     .font_weight(FontWeight::BOLD)
+                    .gap_2()
+                    .when_some(self.state.server.logo.as_ref(), |el, logo| {
+                        el.child(
+                            img(format!("{}{}", self.server_url, logo.path()))
+                                .flex_none()
+                                .size(px(24.))
+                                .rounded_md()
+                                .object_fit(gpui::ObjectFit::Cover),
+                        )
+                    })
                     .child(div().truncate().child(self.state.server.name.clone())),
             )
             .child(
@@ -1197,7 +1342,13 @@ impl Render for ChatView {
                     .gap_2()
                     .border_t_1()
                     .border_color(theme.border)
-                    .child(avatar(&my_name, self.state.me.id, 32.))
+                    .child(member_avatar(
+                        me,
+                        &my_name,
+                        self.state.me.id,
+                        &self.server_url,
+                        32.,
+                    ))
                     .child(
                         v_flex()
                             .flex_1()
@@ -1229,6 +1380,8 @@ impl Render for ChatView {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
+            // Every image in the window loads through the thumbnail cache.
+            .image_cache(self.thumbnails.clone())
             .child(sidebar)
             .child(self.render_main(cx))
             .when(self.settings.is_none(), |el| {

@@ -371,7 +371,8 @@ fn an_owner_opens_every_admin_page() {
             Page::Server,
             Page::Channels,
             Page::Roles,
-            Page::Invites
+            Page::Invites,
+            Page::Emoji
         ]
     );
     for page in pages {
@@ -664,4 +665,188 @@ fn messages_arrive_send_and_survive_a_restart() {
         "sent during the gap",
         "the message sent during the gap",
     );
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn attach_edit_react_delete_page_back_and_read() {
+    let rt = tokio();
+    let auth = Auth::new(&url());
+    let mut h = open_app();
+    h.sign_in(&unique("mia"));
+    let chat = h.chat_view();
+    let list = h.cx.update(|_, cx| chat.read(cx).messages.clone());
+    let thumbnails = h.cx.update(|_, cx| chat.read(cx).thumbnails.clone());
+    let text_channels: Vec<i64> = h.cx.update(|_, cx| {
+        chat.read(cx)
+            .ordered_channels()
+            .into_iter()
+            .filter(|c| c.kind == ChannelKind::Text)
+            .map(|c| c.id)
+            .collect()
+    });
+    let (channel_id, other_id) = (text_channels[0], text_channels[1]);
+    // Draws a frame, so the visible rows load their images.
+    let draw = |h: &mut Harness| {
+        h.cx.update(|window, _| window.refresh());
+        h.cx.run_until_parked();
+    };
+
+    // Attach a small PNG and send it: the row has the file, and the image
+    // loads once, through the thumbnail cache.
+    let png = h._dir.0.join("dot.png");
+    std::fs::create_dir_all(&h._dir.0).unwrap();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))
+        .save(&png)
+        .unwrap();
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.attach(png, window, cx)));
+    let c = chat.clone();
+    h.wait_until("the upload", |cx| {
+        cx.update(|_, cx| c.read(cx).pending.len() == 1)
+    });
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.send("look".into(), window, cx)));
+    let l = list.clone();
+    h.wait_until("the attachment message", |cx| {
+        cx.update(|_, cx| {
+            l.read(cx)
+                .messages
+                .iter()
+                .any(|m| m.content == "look" && m.files.len() == 1)
+        })
+    });
+    assert!(h.cx.update(|_, cx| chat.read(cx).pending.is_empty()));
+    let t = thumbnails.clone();
+    h.wait_until("the thumbnail", |cx| {
+        cx.update(|window, cx| {
+            window.refresh();
+            t.read(cx).len() == 1
+        })
+    });
+    let id = h.cx.update(|_, cx| {
+        list.read(cx)
+            .messages
+            .iter()
+            .find(|m| m.content == "look")
+            .unwrap()
+            .id
+    });
+    let message = |h: &mut Harness| {
+        h.cx.update(|_, cx| list.read(cx).messages.iter().find(|m| m.id == id).cloned())
+    };
+
+    // Edit, react to, and delete it.
+    h.cx.update(|window, cx| list.update(cx, |l, cx| l.edit(id, "look again".into(), window, cx)));
+    h.wait_until("the edit", |cx| {
+        cx.update(|_, cx| {
+            l.read(cx)
+                .messages
+                .iter()
+                .any(|m| m.id == id && m.content == "look again" && m.updated_at.is_some())
+        })
+    });
+    h.cx.update(|window, cx| {
+        list.update(cx, |l, cx| l.toggle_reaction(id, "👍".into(), window, cx))
+    });
+    h.wait_until("the reaction", |cx| {
+        cx.update(|_, cx| {
+            l.read(cx)
+                .messages
+                .iter()
+                .any(|m| m.id == id && m.reactions.len() == 1)
+        })
+    });
+    h.cx.update(|window, cx| list.update(cx, |l, cx| l.delete(id, window, cx)));
+    h.wait_until("the delete", |cx| {
+        cx.update(|_, cx| l.read(cx).messages.iter().all(|m| m.id != id))
+    });
+    assert!(message(&mut h).is_none());
+
+    // A reference-style image names an outside URL: nothing loads from it.
+    h.cx.update(|window, cx| {
+        chat.update(cx, |c, cx| {
+            c.send(
+                "![tracker][r]\n\n[r]: http://127.0.0.1:9/x.png".into(),
+                window,
+                cx,
+            )
+        })
+    });
+    h.wait_until("the reference image message", |cx| {
+        cx.update(|_, cx| {
+            l.read(cx)
+                .messages
+                .iter()
+                .any(|m| m.content.contains("[r]:"))
+        })
+    });
+    for _ in 0..5 {
+        draw(&mut h);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(h.cx.update(|_, cx| thumbnails.read(cx).len()), 1);
+
+    // 60 messages from bob, more than a page: reopening the channel shows
+    // the newest page, and paging back adds the rest once each.
+    let mut bob_tokens = register(&auth, &rt, &unique("bob"));
+    let bob = rt
+        .block_on(Client::connect(auth.clone(), &mut bob_tokens))
+        .unwrap();
+    for i in 0..60 {
+        rt.block_on(bob.request::<SendMessage>(SendMessageParams {
+            channel_id,
+            content: format!("page {i}"),
+            files: vec![],
+        }))
+        .unwrap();
+    }
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.select(Some(other_id), window, cx)));
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.select(Some(channel_id), window, cx)));
+    h.wait_until("the newest page", |cx| {
+        cx.update(|_, cx| !l.read(cx).loading && l.read(cx).messages.len() == 50)
+    });
+    assert!(h.cx.update(|_, cx| list.read(cx).next_cursor.is_some()));
+    h.cx.update(|_, cx| list.update(cx, |l, cx| l.load_older(cx)));
+    h.wait_until("the older page", |cx| {
+        cx.update(|_, cx| !l.read(cx).loading && l.read(cx).messages.len() > 50)
+    });
+    let ids: Vec<i64> =
+        h.cx.update(|_, cx| list.read(cx).messages.iter().map(|m| m.id).collect());
+    let pages = h.cx.update(|_, cx| {
+        list.read(cx)
+            .messages
+            .iter()
+            .filter(|m| m.content.starts_with("page "))
+            .count()
+    });
+    assert_eq!(pages, 60);
+    let mut unique_ids = ids.clone();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+    assert_eq!(unique_ids.len(), ids.len(), "no message twice");
+
+    // A message in the other channel shows one unread; opening it reads it.
+    let mut carol_tokens = register(&auth, &rt, &unique("carol"));
+    let carol = rt
+        .block_on(Client::connect(auth, &mut carol_tokens))
+        .unwrap();
+    rt.block_on(carol.request::<SendMessage>(SendMessageParams {
+        channel_id: other_id,
+        content: "over here".into(),
+        files: vec![],
+    }))
+    .unwrap();
+    let unread = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            c.read(cx)
+                .state
+                .read_states
+                .get(&other_id)
+                .map_or(0, |r| r.unread_count)
+        })
+    };
+    h.wait_until("one unread", |cx| unread(cx) == 1);
+    // The app marks a channel read only while its window is active.
+    h.cx.update(|window, _| window.activate_window());
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.select(Some(other_id), window, cx)));
+    h.wait_until("read", |cx| unread(cx) == 0);
 }

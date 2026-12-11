@@ -9,7 +9,7 @@ use std::sync::Arc;
 use gpui::{
     AppContext as _, ClipboardItem, Context, Entity, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    Styled as _, StyledImage as _, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, WindowExt as _,
@@ -23,17 +23,19 @@ use gpui_component::{
 use ripcord_client::{
     Client, State,
     protocol::{
-        ChannelKind, ChannelOverride, ChannelPermission, Empty, Invite, OWNER_ROLE_ID, Permission,
-        PresenceStatus,
+        ChannelKind, ChannelOverride, ChannelPermission, Empty, FileRef, Invite, OWNER_ROLE_ID,
+        Permission, PresenceStatus, TempFile,
         methods::{
             CategoryIdParams, ChangePassword, ChangePasswordParams, ChannelIdParams,
             ChannelOverrideSubject, ClaimOwnership, ClaimOwnershipParams, CreateCategory,
-            CreateCategoryParams, CreateChannel, CreateChannelParams, CreateInvite,
-            CreateInviteParams, CreateRole, DeleteCategory, DeleteChannel, DeleteChannelOverride,
-            DeleteInvite, DeleteRole, GetChannelOverrides, InviteIdParams, ListInvites,
-            PasswordAndCodeParams, PasswordParams, ReorderCategories, ReorderCategoriesParams,
-            ReorderChannels, ReorderChannelsParams, RoleIdParams, SetChannelOverride,
-            SetChannelOverrideParams, SetDefaultRole, SetStatus, SetStatusParams, TotpConfirm,
+            CreateCategoryParams, CreateChannel, CreateChannelParams, CreateEmoji,
+            CreateEmojiParams, CreateInvite, CreateInviteParams, CreateRole, DeleteCategory,
+            DeleteChannel, DeleteChannelOverride, DeleteEmoji, DeleteInvite, DeleteRole,
+            EmojiIdParams, GetChannelOverrides, InviteIdParams, ListInvites, PasswordAndCodeParams,
+            PasswordParams, RenameEmoji, RenameEmojiParams, ReorderCategories,
+            ReorderCategoriesParams, ReorderChannels, ReorderChannelsParams, RoleIdParams,
+            SetAvatar, SetBanner, SetChannelOverride, SetChannelOverrideParams, SetDefaultRole,
+            SetImageParams, SetServerLogo, SetStatus, SetStatusParams, TotpConfirm,
             TotpConfirmParams, TotpDisable, TotpRegenerateRecoveryCodes, TotpSetup,
             TotpSetupOutput, UpdateCategory, UpdateCategoryParams, UpdateChannel,
             UpdateChannelParams, UpdateProfile, UpdateProfileParams, UpdateRole, UpdateRoleParams,
@@ -42,7 +44,10 @@ use ripcord_client::{
     },
 };
 
-use crate::chat::{ChatView, call, call_renewing, local_date, role_tag};
+use crate::{
+    chat::{ChatView, call, call_renewing, local_date, role_tag, upload_file},
+    net,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -51,6 +56,7 @@ pub enum Page {
     Channels,
     Roles,
     Invites,
+    Emoji,
 }
 
 impl Page {
@@ -61,6 +67,7 @@ impl Page {
             Page::Channels => "Channels",
             Page::Roles => "Roles",
             Page::Invites => "Invites",
+            Page::Emoji => "Emoji",
         }
     }
 }
@@ -85,6 +92,8 @@ pub struct Inputs {
     pub role_name: Entity<InputState>,
     pub role_color: Entity<InputState>,
     pub invite_uses: Entity<InputState>,
+    /// The name for a new custom emoji, or a rename.
+    pub emoji_name: Entity<InputState>,
 }
 
 fn input(
@@ -103,6 +112,8 @@ fn input(
 
 pub struct SettingsView {
     client: Arc<Client>,
+    /// The server's HTTP origin, for uploads and image URLs.
+    origin: String,
     state: Arc<State>,
     chat: WeakEntity<ChatView>,
     pub page: Page,
@@ -169,6 +180,7 @@ fn field(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
 impl SettingsView {
     pub fn new(
         client: Arc<Client>,
+        origin: String,
         state: Arc<State>,
         chat: WeakEntity<ChatView>,
         window: &mut Window,
@@ -193,6 +205,7 @@ impl SettingsView {
             role_name: input("Role name", false, window, cx),
             role_color: input("#99aab5", false, window, cx),
             invite_uses: input("Unlimited", false, window, cx),
+            emoji_name: input("party_parrot", false, window, cx),
         };
         if let Some(me) = state.my_member() {
             let (name, bio, banner) = (
@@ -221,6 +234,7 @@ impl SettingsView {
         Self {
             totp_enabled: state.me.totp_enabled,
             client,
+            origin,
             state,
             chat,
             page: Page::Account,
@@ -266,6 +280,9 @@ impl SettingsView {
         if s.has_permission(Permission::ManageInvites) {
             pages.push(Page::Invites);
         }
+        if s.has_permission(Permission::ManageEmojis) {
+            pages.push(Page::Emoji);
+        }
         pages
     }
 
@@ -286,13 +303,79 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn close(&mut self, cx: &mut Context<Self>) {
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chat
-            .update(cx, |chat, cx| chat.close_settings(cx))
+            .update(cx, |chat, cx| chat.close_settings(window, cx))
             .ok();
     }
 
+    /// Asks for one image, uploads it as a temporary file, and runs `then`
+    /// with it, such as to make it an avatar or a custom emoji.
+    pub fn pick_and_upload(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, TempFile, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let Ok(upload) = this.update(cx, |this, cx| {
+                let client = this.client.clone();
+                let origin = this.origin.clone();
+                net::spawn(cx, async move { upload_file(&client, &origin, path).await })
+            }) else {
+                return;
+            };
+            let result = upload.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(file) => then(this, file, window, cx),
+                Err(message) => window.push_notification(Notification::error(message), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn file_url(&self, file: &FileRef) -> String {
+        format!("{}{}", self.origin, file.path())
+    }
+
     // Account.
+
+    fn set_image<M>(&mut self, file_id: Option<String>, window: &mut Window, cx: &mut Context<Self>)
+    where
+        M: ripcord_client::protocol::Method<Params = SetImageParams> + 'static,
+        M::Output: Send + 'static,
+    {
+        call::<M, _>(
+            &self.client,
+            SetImageParams { file_id },
+            window,
+            cx,
+            |_, _, _, _| {},
+        );
+    }
+
+    fn upload_image<M>(&mut self, window: &mut Window, cx: &mut Context<Self>)
+    where
+        M: ripcord_client::protocol::Method<Params = SetImageParams> + 'static,
+        M::Output: Send + 'static,
+    {
+        self.pick_and_upload(window, cx, |this, file, window, cx| {
+            this.set_image::<M>(Some(file.id), window, cx)
+        });
+    }
 
     fn save_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = value(&self.inputs.name, cx);
@@ -759,6 +842,42 @@ impl SettingsView {
         call::<DeleteRole, _>(&self.client, params, window, cx, |_, _, _, _| {});
     }
 
+    // Emoji.
+
+    fn create_emoji(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = value(&self.inputs.emoji_name, cx);
+        if name.is_empty() {
+            window.push_notification(Notification::error("Name the emoji first"), cx);
+            return;
+        }
+        self.pick_and_upload(window, cx, move |this, file, window, cx| {
+            let params = CreateEmojiParams {
+                file_id: file.id,
+                name,
+            };
+            call::<CreateEmoji, _>(&this.client, params, window, cx, |this, _, window, cx| {
+                this.inputs
+                    .emoji_name
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+            });
+        });
+    }
+
+    fn rename_emoji(&mut self, emoji_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let name = value(&self.inputs.emoji_name, cx);
+        if name.is_empty() {
+            window.push_notification(Notification::error("Type the new name first"), cx);
+            return;
+        }
+        let params = RenameEmojiParams { emoji_id, name };
+        call::<RenameEmoji, _>(&self.client, params, window, cx, |_, _, _, _| {});
+    }
+
+    fn delete_emoji(&mut self, emoji_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let params = EmojiIdParams { emoji_id };
+        call::<DeleteEmoji, _>(&self.client, params, window, cx, |_, _, _, _| {});
+    }
+
     // Invites.
 
     pub fn create_invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -897,6 +1016,23 @@ impl SettingsView {
                     .label("Save profile")
                     .on_click(cx.listener(|this, _, window, cx| this.save_profile(window, cx))),
             )
+            .child(heading("Pictures"))
+            .child(self.image_row(
+                "avatar",
+                "Avatar",
+                self.state.my_member().and_then(|m| m.avatar.as_ref()),
+                cx,
+                Self::upload_image::<SetAvatar>,
+                |this, window, cx| this.set_image::<SetAvatar>(None, window, cx),
+            ))
+            .child(self.image_row(
+                "banner",
+                "Banner",
+                self.state.my_member().and_then(|m| m.banner.as_ref()),
+                cx,
+                Self::upload_image::<SetBanner>,
+                |this, window, cx| this.set_image::<SetBanner>(None, window, cx),
+            ))
             .child(heading("Status"))
             .child(
                 h_flex()
@@ -961,6 +1097,14 @@ impl SettingsView {
             .child(div().text_sm().child(format!("Version {}", server.version)))
             .when(can_manage, |el| {
                 el.child(heading("Settings"))
+                    .child(self.image_row(
+                        "logo",
+                        "Logo",
+                        server.logo.as_ref(),
+                        cx,
+                        Self::upload_image::<SetServerLogo>,
+                        |this, window, cx| this.set_image::<SetServerLogo>(None, window, cx),
+                    ))
                     .child(field("Server name", &self.inputs.server_name))
                     .child(field("Description", &self.inputs.server_description))
                     .child(field(
@@ -1504,6 +1648,121 @@ impl SettingsView {
     }
 }
 
+impl SettingsView {
+    /// An image setting: its current picture, Upload, and Remove when set.
+    fn image_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        current: Option<&FileRef>,
+        cx: &Context<Self>,
+        upload: fn(&mut Self, &mut Window, &mut Context<Self>),
+        remove: fn(&mut Self, &mut Window, &mut Context<Self>),
+    ) -> impl IntoElement {
+        h_flex()
+            .gap_3()
+            .child(div().w(px(120.)).text_sm().child(label))
+            .child(match current {
+                Some(file) => img(self.file_url(file))
+                    .flex_none()
+                    .size(px(48.))
+                    .rounded_md()
+                    .object_fit(gpui::ObjectFit::Cover)
+                    .into_any_element(),
+                None => div()
+                    .flex_none()
+                    .size(px(48.))
+                    .rounded_md()
+                    .bg(cx.theme().muted)
+                    .into_any_element(),
+            })
+            .child(
+                Button::new(SharedString::from(format!("upload-{id}")))
+                    .outline()
+                    .label("Upload")
+                    .on_click(cx.listener(move |this, _, window, cx| upload(this, window, cx))),
+            )
+            .when(current.is_some(), |el| {
+                el.child(
+                    Button::new(SharedString::from(format!("remove-{id}")))
+                        .ghost()
+                        .label("Remove")
+                        .on_click(cx.listener(move |this, _, window, cx| remove(this, window, cx))),
+                )
+            })
+    }
+
+    fn render_emoji(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let mut emojis: Vec<_> = self.state.emojis.values().collect();
+        emojis.sort_by(|a, b| a.name.cmp(&b.name));
+        let rows = emojis.into_iter().map(|emoji| {
+            let id = emoji.id;
+            let creator = self
+                .state
+                .members
+                .get(&emoji.user_id)
+                .map_or_else(String::new, |m| m.name.clone());
+            h_flex()
+                .id(("emoji", id as u64))
+                .role(gpui::Role::ListItem)
+                .aria_label(SharedString::from(format!(":{}:", emoji.name)))
+                .gap_3()
+                .child(img(self.file_url(&emoji.file)).flex_none().size(px(32.)))
+                .child(
+                    div()
+                        .w(px(240.))
+                        .font_family("Menlo")
+                        .child(format!(":{}:", emoji.name)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("by {creator}, {}", local_date(emoji.created_at))),
+                )
+                .child(small_button(
+                    ("emoji-rename", id),
+                    "Rename",
+                    cx,
+                    move |this, window, cx| this.rename_emoji(id, window, cx),
+                ))
+                .child(small_button(
+                    ("emoji-delete", id),
+                    "Delete",
+                    cx,
+                    move |this, window, cx| this.delete_emoji(id, window, cx),
+                ))
+        });
+        v_flex()
+            .gap_2()
+            .child(heading("Custom emoji"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("Type a name, then upload an image to add it. Rename gives an emoji the name typed here."),
+            )
+            .child(field("Name: 2 to 32 of a-z, 0-9 and _", &self.inputs.emoji_name))
+            .child(
+                Button::new("create-emoji")
+                    .primary()
+                    .label("Upload emoji")
+                    .on_click(cx.listener(|this, _, window, cx| this.create_emoji(window, cx))),
+            )
+            .child(
+                v_flex()
+                    .id("emoji-list")
+                    .role(gpui::Role::List)
+                    .aria_label("Custom emoji")
+                    .gap_2()
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+}
+
 fn small_button(
     id: (&'static str, i64),
     label: &str,
@@ -1534,6 +1793,7 @@ impl Render for SettingsView {
             Page::Channels => self.render_channels(cx),
             Page::Roles => self.render_roles(cx),
             Page::Invites => self.render_invites(cx),
+            Page::Emoji => self.render_emoji(cx),
         };
         v_flex()
             .flex_1()
@@ -1553,7 +1813,7 @@ impl Render for SettingsView {
                         Button::new("close-settings")
                             .ghost()
                             .label("Close")
-                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                     ),
             )
             .child(

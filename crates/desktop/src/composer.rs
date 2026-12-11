@@ -11,10 +11,10 @@ use std::{ops::Range, sync::Arc};
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    Styled as _, Subscription, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _,
+    ActiveTheme as _, h_flex,
     input::{
         Escape, IndentInline, InlineToken, InputContent, InputEvent, MoveDown, MoveUp, Textarea,
         TextareaState,
@@ -33,21 +33,34 @@ pub struct Candidate {
     pub label: String,
     /// The wire token, such as `<@12>`.
     pub token: String,
+    /// The custom emoji's image URL, shown beside its name.
+    pub image: Option<String>,
 }
 
 pub struct Composer {
     pub input: Entity<TextareaState>,
     state: Arc<State>,
+    /// The server's HTTP origin, for custom emoji images.
+    origin: String,
     /// The typed trigger's byte range and the matches, while the menu shows.
     completion: Option<(Range<usize>, Vec<Candidate>)>,
     selected: usize,
     _subscription: Subscription,
 }
 
+/// The text changed and is not empty: the user is typing.
+pub struct Typed;
+
 impl EventEmitter<Submit> for Composer {}
+impl EventEmitter<Typed> for Composer {}
 
 impl Composer {
-    pub fn new(state: Arc<State>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        state: Arc<State>,
+        origin: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
@@ -55,7 +68,12 @@ impl Composer {
         });
         let _subscription =
             cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
-                InputEvent::Change => this.update_completion(cx),
+                InputEvent::Change => {
+                    this.update_completion(cx);
+                    if !this.input.read(cx).value().is_empty() {
+                        cx.emit(Typed);
+                    }
+                }
                 InputEvent::PressEnter { shift: false, .. } => {
                     if this.completion.is_some() {
                         this.accept(window, cx);
@@ -68,6 +86,7 @@ impl Composer {
         Self {
             input,
             state,
+            origin,
             completion: None,
             selected: 0,
             _subscription,
@@ -101,7 +120,7 @@ impl Composer {
         let text = input.value();
         let cursor = input.cursor();
         let next = completion_query(&text, cursor).and_then(|(start, trigger, query)| {
-            let candidates = candidates(&self.state, trigger, query);
+            let candidates = candidates(&self.state, &self.origin, trigger, query);
             (!candidates.is_empty()).then_some((start..cursor, candidates))
         });
         if next.as_ref().map(|(range, _)| range.start)
@@ -134,12 +153,23 @@ impl Composer {
         cx.notify();
     }
 
-    pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let wire = to_wire(&self.input.read(cx).content());
+    /// Emits the text in wire form. The text stays until the listener
+    /// calls [`Composer::clear`], so a send that fails keeps the draft.
+    pub fn submit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.completion = None;
+        cx.emit(Submit(self.wire(cx)));
+    }
+
+    /// The text in wire form, trimmed.
+    pub fn wire(&self, cx: &gpui::App) -> String {
+        to_wire(&self.input.read(cx).content()).trim().to_string()
+    }
+
+    pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.completion = None;
-        cx.emit(Submit(wire.trim().to_string()));
+        cx.notify();
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
@@ -178,7 +208,7 @@ pub fn completion_query(text: &str, cursor: usize) -> Option<(usize, char, &str)
 
 /// Up to eight members or custom emoji whose name starts with `query`,
 /// ignoring case.
-fn candidates(state: &State, trigger: char, query: &str) -> Vec<Candidate> {
+fn candidates(state: &State, origin: &str, trigger: char, query: &str) -> Vec<Candidate> {
     let query = query.to_lowercase();
     let mut found: Vec<Candidate> = match trigger {
         '@' => state
@@ -188,6 +218,7 @@ fn candidates(state: &State, trigger: char, query: &str) -> Vec<Candidate> {
             .map(|m| Candidate {
                 label: format!("@{}", m.name),
                 token: format!("<@{}>", m.id),
+                image: None,
             })
             .collect(),
         _ => state
@@ -197,6 +228,7 @@ fn candidates(state: &State, trigger: char, query: &str) -> Vec<Candidate> {
             .map(|e| Candidate {
                 label: format!(":{}:", e.name),
                 token: format!("<:{}:{}>", e.name, e.id),
+                image: Some(format!("{origin}{}", e.file.path())),
             })
             .collect(),
     };
@@ -287,9 +319,10 @@ impl Render for Composer {
                 .bg(theme.popover)
                 .children(candidates.iter().enumerate().map(|(ix, candidate)| {
                     let selected = ix == self.selected;
-                    div()
+                    h_flex()
                         .id(("completion", ix))
                         .role(gpui::Role::ListBoxOption)
+                        .gap_2()
                         .aria_label(SharedString::from(candidate.label.clone()))
                         .aria_selected(selected)
                         .px_2()
@@ -303,6 +336,12 @@ impl Render for Composer {
                             this.selected = ix;
                             this.accept(window, cx);
                         }))
+                        .children(
+                            candidate
+                                .image
+                                .clone()
+                                .map(|url| img(url).size(px(20.)).flex_none()),
+                        )
                         .child(candidate.label.clone())
                 }))
         });
