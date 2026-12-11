@@ -294,7 +294,10 @@ logging:
         }
     }
 
-    /// Removes a participant and revokes the tokens issued to them so far.
+    /// Removes a participant. A rejoin with a token issued earlier is not
+    /// refused by LiveKit: 1.14.0 does not enforce `revoke_token_ts`. What
+    /// keeps a removed user out is [`super::webhook`], which removes any
+    /// participant that joins without a seat.
     pub async fn remove(&self, room: &str, identity: &str) {
         // livekit-server 1.14.0 takes Unix seconds here, though the crate's
         // docs say milliseconds; it refuses times more than 60 s off.
