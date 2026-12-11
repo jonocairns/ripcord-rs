@@ -102,8 +102,11 @@ impl Events {
 
     /// Why the stream ended, once [`Events::next`] has returned `None`:
     /// [`Error::Closed`] with the server's close frame, or [`Error::Protocol`]
-    /// when the server sent a frame this client could not decode. Either way,
-    /// reconnect for a fresh `ready`, unless the code is `close::BANNED`.
+    /// when the server sent a frame this client could not decode. [`Client`]
+    /// reconnects for a fresh `ready` unless the code is `close::KICKED` or
+    /// `close::BANNED`.
+    ///
+    /// [`Client`]: crate::Client
     pub fn ended(&self) -> Option<Error> {
         ended_error(&self.ended)
     }
