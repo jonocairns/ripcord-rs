@@ -79,10 +79,12 @@ final class ChatExtrasFlowTests: RipcordUITestCase {
     }
 
     /// Picks a photo from the simulator's library, removes it, picks one
-    /// again, and sends it without text.
+    /// again, and sends it without text. Each upload starts with an access
+    /// token the server refuses, so it succeeds only by refreshing the
+    /// tokens and retrying.
     @MainActor
     func testPickedPhotoIsSentAsAnAttachment() async throws {
-        try launchFresh()
+        try launchFresh(environment: ["RIPCORD_REFUSE_UPLOAD_TOKEN": "1"])
         signIn()
         openChannel("General Text")
         let pending = element("pendingFile")
@@ -100,6 +102,16 @@ final class ChatExtrasFlowTests: RipcordUITestCase {
         XCTAssertTrue(pending.waitForNonExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(
             app.buttons["attachment-photo.jpg"].waitForExistence(timeout: 10), app.debugDescription)
+
+        // Refresh tokens work once, so the saved session resumes only if the
+        // Keychain holds the pair the upload refreshed.
+        app.terminate()
+        app.launchEnvironment["RIPCORD_RESET_SESSION"] = nil
+        app.launchEnvironment["RIPCORD_REFUSE_UPLOAD_TOKEN"] = nil
+        app.launch()
+        XCTAssertTrue(
+            app.buttons["channel-General Text"].waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertFalse(app.textFields["identity"].exists)
     }
 
     @MainActor

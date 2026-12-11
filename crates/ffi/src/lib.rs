@@ -177,7 +177,7 @@ impl Auth {
                 });
                 ConnectOutcome::Connected {
                     client: Arc::new(Client {
-                        auth: self.0.clone(),
+                        base_url: self.0.base_url().to_string(),
                         session: Mutex::new(Session::Open(Arc::new(client))),
                         tasks: [notify, messages],
                     }),
@@ -258,8 +258,8 @@ pub enum ConnectOutcome {
 /// Closing or dropping it closes the connection and stops the listener.
 #[derive(uniffi::Object)]
 pub struct Client {
-    /// For uploads, which go over HTTP.
-    auth: ripcord_client::Auth,
+    /// The server's HTTP origin, for uploads.
+    base_url: String,
     session: Mutex<Session>,
     /// Forward changes and message events to the listener.
     tasks: [JoinHandle<()>; 2],
@@ -395,6 +395,19 @@ impl Client {
         }
     }
 
+    /// For tests: swaps the access token for one the server refuses, as
+    /// after it expires, so the next upload or reconnect refreshes the
+    /// tokens. The app calls it only in DEBUG builds; it grants nothing an
+    /// expired token would not.
+    pub fn expire_access_token_for_testing(&self) {
+        if let Session::Open(client) = &*self.session() {
+            client.set_tokens(Tokens {
+                token: "expired-for-testing".into(),
+                ..client.tokens()
+            });
+        }
+    }
+
     pub fn is_owner(&self) -> bool {
         self.snapshot().is_owner()
     }
@@ -502,7 +515,11 @@ impl Client {
     ) -> Result<TempFile, RipcordError> {
         let client = self.open()?;
         let token = client.tokens().token;
-        match self.auth.upload(&token, &file_name, bytes.clone()).await {
+        // Each attempt gets its own connection. The server answers a refused
+        // upload without reading the body, and the connection that leaves
+        // made the token refresh after it fail when they shared a pool.
+        let auth = || ripcord_client::Auth::new(&self.base_url);
+        match auth().upload(&token, &file_name, bytes.clone()).await {
             Err(ripcord_client::Error::Api(body)) if body.code == ErrorCode::Unauthorized => {
                 // A reconnect may have refreshed them meanwhile; refresh
                 // tokens work once, so spend one only if not.
@@ -512,7 +529,7 @@ impl Client {
                 } else {
                     current
                 };
-                Ok(self.auth.upload(&fresh.token, &file_name, bytes).await?)
+                Ok(auth().upload(&fresh.token, &file_name, bytes).await?)
             }
             result => Ok(result?),
         }

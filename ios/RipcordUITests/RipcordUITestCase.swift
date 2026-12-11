@@ -19,10 +19,11 @@ class RipcordUITestCase: XCTestCase {
     }
 
     /// Launches the app against the test server, or `serverURL`, with no
-    /// saved session.
+    /// saved session, and with `environment` for DEBUG test hooks.
     @MainActor
-    func launchFresh(serverURL: String? = nil) throws {
+    func launchFresh(serverURL: String? = nil, environment: [String: String] = [:]) throws {
         app = XCUIApplication()
+        app.launchEnvironment.merge(environment) { _, new in new }
         app.launchEnvironment["RIPCORD_SERVER_URL"] = try serverURL ?? fixture("RIPCORD_SERVER_URL")
         app.launchEnvironment["RIPCORD_RESET_SESSION"] = "1"
         // The simulator's audio I/O can time out on start; voice uses a tone

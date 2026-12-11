@@ -213,6 +213,13 @@ final class ChatModel {
     func attach(name: String, data: Data, preview: UIImage?) async {
         uploading += 1
         defer { uploading -= 1 }
+        #if DEBUG
+            // Makes the upload refresh the tokens, as after the access token
+            // expires.
+            if ProcessInfo.processInfo.environment["RIPCORD_REFUSE_UPLOAD_TOKEN"] == "1" {
+                client.expireAccessTokenForTesting()
+            }
+        #endif
         do {
             let file = try await client.upload(fileName: name, bytes: data)
             pending.append(PendingFile(file: file, preview: preview, uploadedAt: .now))
