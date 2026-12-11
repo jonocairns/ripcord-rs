@@ -286,15 +286,17 @@ logging:
 
     /// Removes a participant and revokes the tokens issued to them so far.
     pub async fn remove(&self, room: &str, identity: &str) {
+        // livekit-server 1.14.0 takes Unix seconds here, though the crate's
+        // docs say milliseconds; it refuses times more than 60 s off.
         let options = RemoveParticipantOptions {
-            revoke_token_ts: crate::db::now_ms(),
+            revoke_token_ts: crate::db::now_ms() / 1000,
         };
         if let Err(error) = self
             .rooms
             .remove_participant_with_options(room, identity, options)
             .await
         {
-            tracing::debug!(%error, room, identity, "removing a participant");
+            tracing::warn!(%error, room, identity, "removing a participant");
         }
     }
 
