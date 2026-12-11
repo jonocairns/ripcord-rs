@@ -22,7 +22,7 @@ use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
 
 use crate::audio::{CHUNK, RATE};
-use crate::{Args, token};
+use crate::{Args, room_options, token};
 
 const SILENT_S: u64 = 15;
 const PLAY_S: u64 = 45;
@@ -34,7 +34,7 @@ pub async fn run(args: Args) -> Result<()> {
     let (room, mut events) = Room::connect(
         &args.url,
         &token(&args.identity, &args.room),
-        RoomOptions::default(),
+        room_options(),
     )
     .await?;
     let source = NativeAudioSource::new(AudioSourceOptions::default(), RATE, 1, 50);

@@ -24,7 +24,7 @@ use objc2_core_video::CVPixelBuffer;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::audio::{self, Audio};
-use crate::{Args, token};
+use crate::{Args, room_options, token};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Preset {
@@ -231,8 +231,9 @@ impl Share {
         .await?;
         drop(self.ctx);
         let participant = room.local_participant();
-        participant.unpublish_track(&self.video.sid()).await?;
-        participant.unpublish_track(&self.audio_sid).await?;
+        // Either track may already be gone if the server revoked screen sharing.
+        let _ = participant.unpublish_track(&self.video.sid()).await;
+        let _ = participant.unpublish_track(&self.audio_sid).await;
         Ok(())
     }
 }
@@ -241,7 +242,7 @@ pub async fn run(args: Args, ui: Arc<Ui>, mut cmds: UnboundedReceiver<Cmd>) -> R
     let (room, mut events) = Room::connect(
         &args.url,
         &token(&args.identity, &args.room),
-        RoomOptions::default(),
+        room_options(),
     )
     .await?;
     let room = Arc::new(room);
@@ -283,6 +284,29 @@ pub async fn run(args: Args, ui: Arc<Ui>, mut cmds: UnboundedReceiver<Cmd>) -> R
                     );
                     ev_watched.lock().unwrap().push(track.clone());
                     render_video(track, ev_ui.clone());
+                }
+                RoomEvent::ParticipantPermissionChanged {
+                    participant: Participant::Local(local),
+                    permission,
+                } => {
+                    // LiveKit stops forwarding a revoked source, but the SDK keeps the
+                    // publication and republishes it on its next full reconnect.
+                    let allowed = permission
+                        .map(|p| p.can_publish_sources)
+                        .unwrap_or_default();
+                    for (sid, publication) in local.track_publications() {
+                        let source = match publication.source() {
+                            TrackSource::Camera => 1,
+                            TrackSource::Microphone => 2,
+                            TrackSource::Screenshare => 3,
+                            TrackSource::ScreenshareAudio => 4,
+                            TrackSource::Unknown => 0,
+                        };
+                        if !allowed.contains(&source) {
+                            println!("REVOKED {:?}; unpublishing", publication.source());
+                            let _ = local.unpublish_track(&sid).await;
+                        }
+                    }
                 }
                 RoomEvent::TrackUnsubscribed {
                     track: RemoteTrack::Video(track),

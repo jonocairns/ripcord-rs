@@ -2,7 +2,7 @@
 //!
 //! desktop-media-spike [--identity ID] [--room R] [--url U] [--share 1440p30|1080p60]
 //!   [--synthetic] [--no-mic] [--no-apm] [--no-agc] [--cycles N] [--headless] [--duration S] [--publish-raw] [--echo-bot [--echo-file WAV]]
-//!   [--screenshot PNG AFTER_S] (needs --features screenshot) [--at X,Y]
+//!   [--screenshot PNG AFTER_S] (needs --features screenshot) [--at X,Y] [--animate]
 
 mod audio;
 mod echo;
@@ -38,6 +38,7 @@ pub struct Args {
     pub agc: bool,
     pub screenshot: Option<(String, u64)>,
     pub at: Option<(f32, f32)>,
+    pub animate: bool,
 }
 
 fn parse_args() -> Args {
@@ -58,6 +59,7 @@ fn parse_args() -> Args {
         agc: true,
         screenshot: None,
         at: None,
+        animate: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -83,6 +85,7 @@ fn parse_args() -> Args {
             "--echo-file" => args.echo_file = Some(value()),
             "--publish-raw" => args.publish_raw = true,
             "--no-agc" => args.agc = false,
+            "--animate" => args.animate = true,
             "--at" => {
                 let v = value();
                 let (x, y) = v.split_once(',').expect("--at X,Y");
@@ -93,6 +96,15 @@ fn parse_args() -> Args {
         }
     }
     args
+}
+
+/// Room options for every connection. livekit-server 1.14.0 rejects offers with more
+/// than 256 ICE candidates, and the SDK's default single peer connection can exceed
+/// that on hosts with several interfaces (see rust/spikes/livekit/RESULTS.md).
+pub fn room_options() -> livekit::RoomOptions {
+    let mut options = livekit::RoomOptions::default();
+    options.single_peer_connection = false;
+    options
 }
 
 /// A token for `livekit-server --dev` (key `devkey`, secret `secret`).
@@ -114,6 +126,8 @@ struct MediaView {
     ui: Arc<Ui>,
     cmds: UnboundedSender<Cmd>,
     title: SharedString,
+    /// Redraw a moving box on every display refresh, as screen content for capture tests.
+    animate: Option<Instant>,
 }
 
 impl MediaView {
@@ -139,7 +153,7 @@ impl MediaView {
 }
 
 impl Render for MediaView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (frame, status, sharing) = {
             let state = self.ui.state.lock().unwrap();
             (
@@ -152,9 +166,25 @@ impl Render for MediaView {
             Some(preset) => format!("Sharing {}", preset.name),
             None => "Not sharing".into(),
         };
-        let stage = match frame {
-            Some(frame) => surface(frame).size_full().into_any_element(),
-            None => div()
+        let stage = match (frame, self.animate) {
+            (Some(frame), _) => surface(frame).size_full().into_any_element(),
+            (None, Some(started)) => {
+                window.request_animation_frame();
+                let x = (started.elapsed().as_secs_f32() * 700.0) % 1100.0;
+                div()
+                    .relative()
+                    .size_full()
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(x))
+                            .top(px(200.))
+                            .size(px(160.))
+                            .bg(rgb(0xffffff)),
+                    )
+                    .into_any_element()
+            }
+            (None, None) => div()
                 .m_auto()
                 .child("No remote screen share")
                 .into_any_element(),
@@ -277,7 +307,12 @@ fn main() -> anyhow::Result<()> {
                         }
                     })
                     .detach();
-                    MediaView { ui, cmds, title }
+                    MediaView {
+                        ui,
+                        cmds,
+                        title,
+                        animate: args.animate.then(Instant::now),
+                    }
                 })
             },
         )

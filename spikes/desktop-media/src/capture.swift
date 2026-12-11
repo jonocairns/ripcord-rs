@@ -33,6 +33,8 @@ private final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     var timer: DispatchSourceTimer?
     var pool: CVPixelBufferPool?
     var tick = 0
+    var frames = 0
+    var countStart = 0.0
     var frameInterval = 0.0
     var nextFrameDue = 0.0
 
@@ -51,10 +53,11 @@ private final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let configuration = SCStreamConfiguration()
         configuration.width = width
         configuration.height = height
-        // ScreenCaptureKit hands frames over on display refreshes. With a minimum
-        // interval of exactly 1/fps, a 95 Hz display only meets it every second
-        // refresh (60p arrives at about 53 fps, 30p at about 28). Take every changed
-        // refresh up to 120 Hz and pace to the target rate in `stream(_:didOutput...)`.
+        // ScreenCaptureKit hands frames over on display refreshes, so a minimum
+        // interval of exactly 1/fps loses refreshes that land just short of it (30p
+        // arrived at 28.7 fps on a 95 Hz display). Take changed frames up to 120 Hz
+        // and pace to the target in `stream(_:didOutputSampleBuffer:of:)`. 60p lands at
+        // 51 to 54 fps on that display whatever this is set to; see the spike doc.
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: 120)
         frameInterval = 1.0 / Double(fps)
         configuration.pixelFormat = pixelFormat
@@ -137,10 +140,18 @@ private final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 SCFrameStatus(rawValue: rawStatus) == .complete,
                 let image = CMSampleBufferGetImageBuffer(sampleBuffer)
             else { return }
-            // Forward a frame once it is due, allowing a quarter interval of slack so
-            // refresh-aligned frames are not pushed to the next refresh.
+            // Log the delivered frame rate, which bounds what the receiver can see.
             let now = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
-            guard now >= nextFrameDue - frameInterval / 4 else { return }
+            frames += 1
+            if now - countStart >= 2 {
+                print(String(format: "SCK fps=%.1f", Double(frames) / (now - countStart)))
+                fflush(stdout)
+                (frames, countStart) = (0, now)
+            }
+            // Forward a frame once it is due, with half an interval of slack: the
+            // due time keeps the average at or under the target, and the slack keeps
+            // refresh-aligned frames from slipping to the next refresh.
+            guard now >= nextFrameDue - frameInterval / 2 else { return }
             nextFrameDue = max(nextFrameDue, now - frameInterval) + frameInterval
             onVideo(ctx, Unmanaged.passRetained(image).toOpaque())
         case .audio:
