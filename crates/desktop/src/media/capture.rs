@@ -1,24 +1,31 @@
 //! Screen, window and camera capture on macOS, from `capture.swift` over its
 //! C ABI. Captured frames go straight into a [`NativeVideoSource`] with no
 //! copy; screen-share audio goes to an audio track's sender as 10 ms chunks.
+//!
+//! Other platforms have no capture yet: [`SUPPORTED`] is false, nothing is
+//! listed, and starting a capture fails. See docs/c4-desktop-packaging.md.
 
+use std::sync::{Mutex, atomic::AtomicU64};
+#[cfg(target_os = "macos")]
 use std::{
     ffi::{CStr, CString, c_char, c_void},
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::Ordering,
 };
 
 use anyhow::{Result, anyhow};
-use livekit::webrtc::{
-    video_frame::{VideoFrame, VideoRotation, native::NativeBuffer},
-    video_source::native::NativeVideoSource,
-};
+#[cfg(target_os = "macos")]
+use livekit::webrtc::video_frame::{VideoFrame, VideoRotation, native::NativeBuffer};
+use livekit::webrtc::video_source::native::NativeVideoSource;
 
-use super::audio::{CHUNK, PcmSender};
+#[cfg(target_os = "macos")]
+use super::audio::CHUNK;
+use super::audio::PcmSender;
 use super::{Preset, ShareSource};
 
+/// Whether this platform can share a screen or window or send a camera.
+pub const SUPPORTED: bool = cfg!(target_os = "macos");
+
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn rc_list_sources(
         ctx: *mut c_void,
@@ -74,6 +81,7 @@ pub struct Camera {
 /// The displays, then the windows, that can be shared. `None` means
 /// ScreenCaptureKit refused, usually for want of Screen Recording permission.
 /// Blocks, so call it off the main thread.
+#[cfg(target_os = "macos")]
 pub fn list_sources() -> Option<Vec<Source>> {
     extern "C" fn on_source(ctx: *mut c_void, kind: i32, id: u32, name: *const c_char) {
         // SAFETY: ctx is the Vec below, alive for the call; name is a C string.
@@ -93,6 +101,12 @@ pub fn list_sources() -> Option<Vec<Source>> {
     ok.then_some(sources)
 }
 
+#[cfg(not(target_os = "macos"))]
+pub fn list_sources() -> Option<Vec<Source>> {
+    None
+}
+
+#[cfg(target_os = "macos")]
 pub fn list_cameras() -> Vec<Camera> {
     extern "C" fn on_camera(ctx: *mut c_void, id: *const c_char, name: *const c_char) {
         // SAFETY: as in list_sources.
@@ -109,7 +123,13 @@ pub fn list_cameras() -> Vec<Camera> {
     cameras
 }
 
+#[cfg(not(target_os = "macos"))]
+pub fn list_cameras() -> Vec<Camera> {
+    Vec::new()
+}
+
 /// Where a capture's output goes.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct Sink {
     pub video: NativeVideoSource,
     /// Screen-share audio, as 10 ms chunks of 48 kHz mono.
@@ -141,6 +161,7 @@ impl Sink {
     }
 }
 
+#[cfg(target_os = "macos")]
 extern "C" fn on_video(ctx: *mut c_void, pixel_buffer: *mut c_void) {
     // SAFETY: ctx is the Sink a Capture keeps alive until capture stops, and
     // Swift passed a +1 retained CVPixelBuffer, which from_cv_pixel_buffer
@@ -156,6 +177,7 @@ extern "C" fn on_video(ctx: *mut c_void, pixel_buffer: *mut c_void) {
     }
 }
 
+#[cfg(target_os = "macos")]
 extern "C" fn on_audio(ctx: *mut c_void, samples: *const f32, len: usize) {
     // SAFETY: as in on_video; Swift passes `len` valid mono float samples.
     let sink = unsafe { &*(ctx as *const Sink) };
@@ -172,6 +194,7 @@ extern "C" fn on_audio(ctx: *mut c_void, samples: *const f32, len: usize) {
     }
 }
 
+#[cfg(target_os = "macos")]
 extern "C" fn on_ended(ctx: *mut c_void) {
     // SAFETY: as in on_video.
     let sink = unsafe { &*(ctx as *const Sink) };
@@ -181,6 +204,7 @@ extern "C" fn on_ended(ctx: *mut c_void) {
 /// A running capture. Dropping it stops capture, blocking until no callback
 /// can run, so drop it with [`Capture::stop`] in async code.
 pub struct Capture {
+    #[cfg(target_os = "macos")]
     handle: *mut c_void,
     pub sink: Box<Sink>,
 }
@@ -191,8 +215,10 @@ pub struct Capture {
 unsafe impl Send for Capture {}
 unsafe impl Sync for Capture {}
 
+#[cfg(target_os = "macos")]
 const ERROR_LEN: usize = 512;
 
+#[cfg(target_os = "macos")]
 impl Capture {
     /// Starts sharing `source`, scaled to fit the preset.
     pub async fn screen(
@@ -270,13 +296,27 @@ impl Capture {
             sink,
         })
     }
+}
 
+#[cfg(not(target_os = "macos"))]
+impl Capture {
+    pub async fn screen(_: ShareSource, _: Preset, _: bool, _: Sink) -> Result<Capture> {
+        Err(anyhow!("Screen sharing works only on macOS for now."))
+    }
+
+    pub async fn camera(_: String, _: Preset, _: Sink) -> Result<Capture> {
+        Err(anyhow!("The camera works only on macOS for now."))
+    }
+}
+
+impl Capture {
     /// Stops capture off the async runtime's threads.
     pub async fn stop(self) {
         let _ = tokio::task::spawn_blocking(move || drop(self)).await;
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for Capture {
     fn drop(&mut self) {
         // SAFETY: the handle came from a start function and is stopped once;
@@ -285,6 +325,8 @@ impl Drop for Capture {
     }
 }
 
+#[cfg(target_os = "macos")]
 struct SendPtr(*mut c_void);
 // SAFETY: only moved to the blocking thread that uses it.
+#[cfg(target_os = "macos")]
 unsafe impl Send for SendPtr {}

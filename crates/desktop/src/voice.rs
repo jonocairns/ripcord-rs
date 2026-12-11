@@ -11,7 +11,7 @@ use std::{path::PathBuf, sync::Arc};
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Task,
-    Window, div, prelude::FluentBuilder as _, px, surface,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, WindowExt as _,
@@ -493,7 +493,9 @@ impl Voice {
         self.seated = false;
         self.sent = None;
         self.stage.update(cx, |stage, cx| {
-            *stage = Stage::default();
+            stage.frame = None;
+            stage.fps = 0.0;
+            stage.watching = false;
             cx.notify();
         });
         if let Some(session) = self.session.take() {
@@ -735,12 +737,31 @@ pub struct Stage {
     pub frame: Option<Frame>,
     pub fps: f64,
     pub watching: bool,
+    /// The image drawn last, dropped from the sprite atlas once a newer frame
+    /// replaces it on screen. Frames are images outside macOS.
+    #[cfg(not(target_os = "macos"))]
+    drawn: Option<Frame>,
 }
 
 impl Render for Stage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let current = self.frame.as_ref().map(|f| f.0.id);
+            if let Some(drawn) = self.drawn.take()
+                && Some(drawn.0.id) != current
+            {
+                cx.drop_image(drawn.0, Some(_window));
+            }
+            self.drawn = self.frame.clone();
+        }
         let content = match &self.frame {
-            Some(frame) => surface(frame.0.clone()).size_full().into_any_element(),
+            #[cfg(target_os = "macos")]
+            Some(frame) => gpui::surface(frame.0.clone())
+                .size_full()
+                .into_any_element(),
+            #[cfg(not(target_os = "macos"))]
+            Some(frame) => gpui::img(frame.0.clone()).size_full().into_any_element(),
             None => div()
                 .m_auto()
                 .text_color(cx.theme().muted_foreground)

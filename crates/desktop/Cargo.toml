@@ -27,6 +27,10 @@ livekit = { version = "0.13.0", features = ["rustls-tls-native-roots"] }
 cpal = "0.16"
 futures-util.workspace = true
 
+# gpui-pre-platform turns on no Linux window system by default.
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["wayland", "x11"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 objc2 = "0.6"
