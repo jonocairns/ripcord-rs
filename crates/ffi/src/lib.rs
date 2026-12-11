@@ -12,8 +12,8 @@
 use std::sync::Arc;
 
 use ripcord_client::protocol::{
-    Category, Channel, ChannelKind, ErrorCode, Me, Member, Permission, PresenceStatus, Role,
-    ServerInfo, Tokens,
+    Category, Channel, ChannelAccess, ChannelKind, ChannelPermission, ErrorCode, Me, Member,
+    Permission, PresenceStatus, Role, ServerInfo, Tokens,
     http::{LoginRequest, LoginResponse, Verify2faRequest},
 };
 use tokio::task::JoinHandle;
@@ -183,6 +183,7 @@ impl Client {
             members: state.members.values().cloned().collect(),
             categories,
             channels: state.visible_channels().into_iter().cloned().collect(),
+            channel_permissions: state.channel_permissions.clone(),
         }
     }
 
@@ -217,7 +218,9 @@ impl Client {
         self.client.state().has_permission(permission)
     }
 
-    /// Whether the signed-in user has `permission` in a channel they can see.
+    /// Whether the signed-in user has `permission` in a channel they can see,
+    /// as the server checks it: the global permission, plus the matching
+    /// channel permission in a private channel.
     pub fn has_channel_permission(&self, channel_id: i64, permission: Permission) -> bool {
         self.client
             .state()
@@ -238,6 +241,9 @@ pub struct ClientState {
     pub categories: Vec<Category>,
     /// The channels the signed-in user can see, by position.
     pub channels: Vec<Channel>,
+    /// The signed-in user's permissions in each private channel in
+    /// `channels`. Public channels grant every channel permission.
+    pub channel_permissions: Vec<ChannelAccess>,
 }
 
 /// Where the client's connection stands.
@@ -292,7 +298,9 @@ pub struct Member {
 pub enum PresenceStatus {
     Online,
     Away,
+    Idle,
     Offline,
+    Unknown,
 }
 
 #[uniffi::remote(Record)]
@@ -345,12 +353,31 @@ pub struct Channel {
     pub private: bool,
     pub position: i64,
     pub category_id: Option<i64>,
+    pub voice_bitrate: i64,
+    pub voice_dtx: bool,
 }
 
 #[uniffi::remote(Enum)]
 pub enum ChannelKind {
     Text,
     Voice,
+    Unknown,
+}
+
+#[uniffi::remote(Record)]
+pub struct ChannelAccess {
+    pub channel_id: i64,
+    pub permissions: Vec<ChannelPermission>,
+}
+
+#[uniffi::remote(Enum)]
+pub enum ChannelPermission {
+    ViewChannel,
+    SendMessages,
+    Join,
+    Speak,
+    ShareScreen,
+    Webcam,
     Unknown,
 }
 
