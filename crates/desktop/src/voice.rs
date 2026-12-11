@@ -539,6 +539,9 @@ impl Voice {
                     }
                     Ok(output) if output.restored && this.session.is_some() => {
                         this.joining = false;
+                        // The kept session belongs to this connection now, so
+                        // a later LiveKit end while connected leaves.
+                        this.generation = this.client.generation();
                         this.sent = None;
                         this.apply_audio(cx);
                         let state = this.client.state();
