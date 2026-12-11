@@ -52,7 +52,7 @@ struct ChangePasswordView: View {
                 .foregroundStyle(canSubmit ? RipcordTheme.onAccent : RipcordTheme.muted)
                 .disabled(!canSubmit)
                 .accessibilityIdentifier("changePassword")
-                Button("Sign out", role: .destructive) { Task { await session.signOut() } }
+                Button("Sign out", role: .destructive) { session.signOut() }
                     .disabled(session.busy)
             }
             .padding(24)

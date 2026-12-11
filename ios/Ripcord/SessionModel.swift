@@ -63,6 +63,11 @@ final class SessionModel {
             // The UI tests start from a known server and no saved session.
             if let url = environment["RIPCORD_SERVER_URL"] { serverURL = url }
             if environment["RIPCORD_RESET_SESSION"] == "1" { try? store.clear() }
+            // Makes the next resume refresh, as after the access token expires.
+            if environment["RIPCORD_STALE_ACCESS_TOKEN"] == "1", var stale = try? store.load() {
+                stale.token = "refused-access-token"
+                try? store.save(stale)
+            }
         #endif
     }
 
@@ -91,13 +96,20 @@ final class SessionModel {
         await connect(Auth(baseUrl: saved.serverURL), tokens: saved.tokens)
     }
 
-    /// Tries the saved session again after it could not connect.
+    /// Tries the saved session again after it could not connect: when the
+    /// user asks, when the app becomes active, and once by itself shortly
+    /// after the server could not be reached.
     func retry() async {
+        await retry(followingUp: true)
+    }
+
+    private func retry(followingUp: Bool) async {
         guard case .offline = phase, !busy, let saved else { return }
         busy = true
         defer { busy = false }
         phase = .resuming
-        await connect(Auth(baseUrl: saved.serverURL), tokens: saved.tokens)
+        await connect(
+            Auth(baseUrl: saved.serverURL), tokens: saved.tokens, followingUp: followingUp)
     }
 
     /// Logs in, or verifies the 2FA code once the server asked for one, then
@@ -177,20 +189,28 @@ final class SessionModel {
         }
     }
 
-    /// Revokes the session on the server, closes the client, and forgets the
-    /// saved session. Revoking is best effort: signing out works offline.
-    func signOut() async {
+    /// Closes the client, forgets the saved session, and shows sign-in at
+    /// once, then revokes the session on the server in the background. The
+    /// revocation is best effort, so an unreachable server cannot hold up
+    /// signing out.
+    func signOut() {
         guard !busy else { return }
-        busy = true
-        defer { busy = false }
+        // Closing freezes the client's tokens, so a refresh cannot replace
+        // the pair this revokes.
+        client?.close()
+        let url = client == nil ? saved?.serverURL : Optional(clientURL)
         let tokens = client?.tokens() ?? saved?.tokens
-        if let url = saved?.serverURL, let tokens {
-            try? await Auth(baseUrl: url).logout(refreshToken: tokens.refreshToken)
-        }
         end(reason: nil)
+        if let url, let tokens {
+            Task.detached {
+                try? await Auth(baseUrl: url).logout(refreshToken: tokens.refreshToken)
+            }
+        }
     }
 
-    private func connect(_ auth: Auth, tokens: Tokens) async {
+    /// Connects, and when the server cannot be reached, retries once after a
+    /// short wait if `followingUp`.
+    private func connect(_ auth: Auth, tokens: Tokens, followingUp: Bool = true) async {
         switch await auth.connect(tokens: tokens, listener: ChangeForwarder(self)) {
         case .connected(let client):
             self.client = client
@@ -203,6 +223,12 @@ final class SessionModel {
             } else {
                 save(SavedSession(serverURL: auth.baseUrl(), tokens: tokens))
                 phase = .offline(Self.message(for: error))
+                if case .Network = error, followingUp {
+                    Task { [weak self] in
+                        try? await Task.sleep(for: .seconds(3))
+                        await self?.retry(followingUp: false)
+                    }
+                }
             }
         }
     }

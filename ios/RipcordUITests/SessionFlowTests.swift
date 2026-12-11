@@ -48,12 +48,25 @@ final class SessionFlowTests: XCTestCase {
     }
 
     @MainActor
-    func testRelaunchResumesWithoutSigningIn() throws {
+    func testRelaunchRefreshesAndSavesTheSession() throws {
         try launchFresh()
         signIn()
 
+        // Each relaunch swaps the saved access token for a refused one, so
+        // resuming must refresh and save the new pair, as after a day away.
         app.terminate()
         app.launchEnvironment["RIPCORD_RESET_SESSION"] = nil
+        app.launchEnvironment["RIPCORD_STALE_ACCESS_TOKEN"] = "1"
+        app.launch()
+        XCTAssertTrue(
+            app.buttons["channel-General Text"].waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertFalse(app.textFields["identity"].exists)
+
+        // Past the server's 10 s grace window, reusing a spent refresh token
+        // revokes the session, so this resume works only if the app saved
+        // the refreshed pair.
+        app.terminate()
+        Thread.sleep(forTimeInterval: 11)
         app.launch()
         XCTAssertTrue(
             app.buttons["channel-General Text"].waitForExistence(timeout: 20), app.debugDescription)
