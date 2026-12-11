@@ -10,6 +10,9 @@
 //
 // `synthetic` replaces ScreenCaptureKit with a timer that draws a moving box
 // into pooled NV12 buffers, for runs where Screen Recording is unavailable.
+// `noisePct` fills that share of each synthetic frame's rows with noise, to load
+// the encoder. `windowPID` > 0 shares that process's largest window instead of
+// the display.
 
 import AVFoundation
 import CoreMedia
@@ -37,6 +40,8 @@ private final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     var countStart = 0.0
     var frameInterval = 0.0
     var nextFrameDue = 0.0
+    var noisePct = 0
+    var rng: UInt64 = 0x9E37_79B9_7F4A_7C15
 
     init(ctx: UnsafeMutableRawPointer?, onVideo: RcVideoCallback, onAudio: RcAudioCallback) {
         self.ctx = ctx
@@ -44,20 +49,32 @@ private final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         self.onAudio = onAudio
     }
 
-    func startScreen(width: Int, height: Int, fps: Int) async throws {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        guard let display = content.displays.first else {
-            throw NSError(domain: "rccapture", code: 1, userInfo: [NSLocalizedDescriptionKey: "no shareable display"])
+    func startScreen(width: Int, height: Int, fps: Int, windowPID: Int32) async throws {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let filter: SCContentFilter
+        if windowPID > 0 {
+            let windows = content.windows.filter { $0.owningApplication?.processID == windowPID }
+            guard let window = windows.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) else {
+                throw NSError(domain: "rccapture", code: 1, userInfo: [NSLocalizedDescriptionKey: "no window for pid \(windowPID)"])
+            }
+            // Only this window: nothing else on the desktop reaches the share. Audio
+            // is then that window's app's audio, not the system mix.
+            filter = SCContentFilter(desktopIndependentWindow: window)
+        } else {
+            // c3 needs a display picker: the first display is not necessarily the main one.
+            guard let display = content.displays.first else {
+                throw NSError(domain: "rccapture", code: 1, userInfo: [NSLocalizedDescriptionKey: "no shareable display"])
+            }
+            filter = SCContentFilter(display: display, excludingWindows: [])
         }
-        let filter = SCContentFilter(display: display, excludingWindows: [])
         let configuration = SCStreamConfiguration()
         configuration.width = width
         configuration.height = height
+        configuration.scalesToFit = true
         // ScreenCaptureKit hands frames over on display refreshes, so a minimum
         // interval of exactly 1/fps loses refreshes that land just short of it (30p
         // arrived at 28.7 fps on a 95 Hz display). Take changed frames up to 120 Hz
-        // and pace to the target in `stream(_:didOutputSampleBuffer:of:)`. 60p lands at
-        // 51 to 54 fps on that display whatever this is set to; see the spike doc.
+        // and pace to the target in `stream(_:didOutputSampleBuffer:of:)`.
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: 120)
         frameInterval = 1.0 / Double(fps)
         configuration.pixelFormat = pixelFormat
@@ -111,6 +128,15 @@ private final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             if row >= boxY && row < boxY + box { memset(line + boxX, 235, box) }
             if row < 48 { memset(line + (tick * 31) % (width - 200), 16, 200) }
         }
+        for row in 0..<(height * noisePct / 100) {
+            let words = UnsafeMutableRawPointer(luma + row * lumaStride).assumingMemoryBound(to: UInt64.self)
+            for i in 0..<(width / 8) {
+                rng ^= rng << 13
+                rng ^= rng >> 7
+                rng ^= rng << 17
+                words[i] = rng
+            }
+        }
         memset(chroma, 128, chromaStride * height / 2)
         CVPixelBufferUnlockBaseAddress(buffer, [])
         onVideo(ctx, Unmanaged.passRetained(buffer).toOpaque())
@@ -119,6 +145,9 @@ private final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     func stop() async {
         if let stream {
             try? await stream.stopCapture()
+            try? stream.removeStreamOutput(self, type: .screen)
+            try? stream.removeStreamOutput(self, type: .audio)
+            self.stream = nil
         }
         timer?.cancel()
         // Drain both queues so no callback runs after Rust frees `ctx`.
@@ -232,10 +261,11 @@ private final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 /// Blocks until ScreenCaptureKit has started, so call it off the main thread.
 @_cdecl("rc_capture_start")
 public func rcCaptureStart(
-    _ width: Int32, _ height: Int32, _ fps: Int32, _ synthetic: Bool,
+    _ width: Int32, _ height: Int32, _ fps: Int32, _ synthetic: Bool, _ noisePct: Int32, _ windowPID: Int32,
     _ ctx: UnsafeMutableRawPointer?, _ onVideo: RcVideoCallback, _ onAudio: RcAudioCallback
 ) -> UnsafeMutableRawPointer? {
     let capture = Capture(ctx: ctx, onVideo: onVideo, onAudio: onAudio)
+    capture.noisePct = Int(noisePct)
     if synthetic {
         capture.startSynthetic(width: Int(width), height: Int(height), fps: Int(fps))
         return Unmanaged.passRetained(capture).toOpaque()
@@ -243,7 +273,7 @@ public func rcCaptureStart(
     let done = DispatchSemaphore(value: 0)
     var failure: Error?
     Task {
-        do { try await capture.startScreen(width: Int(width), height: Int(height), fps: Int(fps)) } catch { failure = error }
+        do { try await capture.startScreen(width: Int(width), height: Int(height), fps: Int(fps), windowPID: windowPID) } catch { failure = error }
         done.signal()
     }
     done.wait()

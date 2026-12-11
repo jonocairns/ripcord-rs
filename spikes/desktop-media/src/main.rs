@@ -2,7 +2,8 @@
 //!
 //! desktop-media-spike [--identity ID] [--room R] [--url U] [--share 1440p30|1080p60]
 //!   [--synthetic] [--no-mic] [--no-apm] [--no-agc] [--cycles N] [--headless] [--duration S] [--publish-raw] [--echo-bot [--echo-file WAV]]
-//!   [--screenshot PNG AFTER_S] (needs --features screenshot) [--at X,Y] [--animate]
+//!   [--screenshot PNG AFTER_S] (needs --features screenshot) [--at X,Y] [--size W,H] [--float]
+//!   [--animate] [--noise PCT] [--capture-window PID] [--bitrate BPS]
 
 mod audio;
 mod echo;
@@ -13,8 +14,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, Context, SharedString, Window, WindowBounds, WindowOptions, div, point,
-    prelude::*, px, rgb, size, surface,
+    App, Bounds, Context, SharedString, Window, WindowBounds, WindowKind, WindowOptions, div,
+    point, prelude::*, px, rgb, size, surface,
 };
 use livekit_api::access_token::{AccessToken, VideoGrants};
 use media::{Cmd, P1080_60, P1440_30, Preset, Ui};
@@ -39,6 +40,13 @@ pub struct Args {
     pub screenshot: Option<(String, u64)>,
     pub at: Option<(f32, f32)>,
     pub animate: bool,
+    pub size: (f32, f32),
+    pub float: bool,
+    /// Percent of rows of each synthetic frame filled with noise, to load the encoder.
+    pub noise: i32,
+    /// Share the largest window of this process instead of the display.
+    pub window_pid: i32,
+    pub bitrate: Option<u64>,
 }
 
 fn parse_args() -> Args {
@@ -60,6 +68,11 @@ fn parse_args() -> Args {
         screenshot: None,
         at: None,
         animate: false,
+        size: (1280., 820.),
+        float: false,
+        noise: 0,
+        window_pid: 0,
+        bitrate: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -86,6 +99,15 @@ fn parse_args() -> Args {
             "--publish-raw" => args.publish_raw = true,
             "--no-agc" => args.agc = false,
             "--animate" => args.animate = true,
+            "--float" => args.float = true,
+            "--noise" => args.noise = value().parse().unwrap(),
+            "--capture-window" => args.window_pid = value().parse().unwrap(),
+            "--bitrate" => args.bitrate = Some(value().parse().unwrap()),
+            "--size" => {
+                let v = value();
+                let (w, h) = v.split_once(',').expect("--size W,H");
+                args.size = (w.parse().unwrap(), h.parse().unwrap());
+            }
             "--at" => {
                 let v = value();
                 let (x, y) = v.split_once(',').expect("--at X,Y");
@@ -261,8 +283,9 @@ fn main() -> anyhow::Result<()> {
     let (cmds, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     let media_ui = ui.clone();
     let media_args = args.clone();
+    let media_cmds = cmds.clone();
     let media = runtime.spawn(async move {
-        if let Err(error) = media::run(media_args, media_ui, cmd_rx).await {
+        if let Err(error) = media::run(media_args, media_ui, media_cmds, cmd_rx).await {
             eprintln!("media: {error:#}");
             std::process::exit(1);
         }
@@ -273,14 +296,22 @@ fn main() -> anyhow::Result<()> {
     }
 
     gpui_platform::application().run(move |cx: &mut App| {
+        let window_size = size(px(args.size.0), px(args.size.1));
         let bounds = match args.at {
-            Some((x, y)) => Bounds::new(point(px(x), px(y)), size(px(1280.), px(820.))),
-            None => Bounds::centered(None, size(px(1280.), px(820.)), cx),
+            Some((x, y)) => Bounds::new(point(px(x), px(y)), window_size),
+            None => Bounds::centered(None, window_size, cx),
         };
         let title: SharedString = format!("{} in {}", args.identity, args.room).into();
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // Keeps a capture-test window on top, so it keeps drawing while other
+                // windows sit over its position.
+                kind: if args.float {
+                    WindowKind::PopUp
+                } else {
+                    WindowKind::Normal
+                },
                 ..Default::default()
             },
             move |window, cx| {

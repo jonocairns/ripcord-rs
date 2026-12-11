@@ -1,9 +1,10 @@
 //! Joins the room, publishes the mic and the screen share, renders remote shares,
 //! and logs the numbers the spike measures (receiver fps, encoder fps, RSS).
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,7 @@ use livekit::webrtc::video_stream::native::NativeVideoStream;
 use objc2::rc::autoreleasepool;
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::CVPixelBuffer;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::audio::{self, Audio};
 use crate::{Args, room_options, token};
@@ -42,12 +43,15 @@ pub const P1440_30: Preset = Preset {
     fps: 30,
     bitrate: 8_000_000,
 };
+// Each preset needs its own bitrate cap. At 8 Mbps, VideoToolbox's frame dropper threw
+// away frames of busy 1080p60 content while quality_limitation_reason stayed None, and
+// MaintainFramerateAndResolution does not stop it. See rust/docs/spike-desktop-media.md.
 pub const P1080_60: Preset = Preset {
     name: "1080p60",
     width: 1920,
     height: 1080,
     fps: 60,
-    bitrate: 8_000_000,
+    bitrate: 16_000_000,
 };
 
 pub enum Cmd {
@@ -100,6 +104,8 @@ unsafe extern "C" {
         height: i32,
         fps: i32,
         synthetic: bool,
+        noise_pct: i32,
+        window_pid: i32,
         ctx: *mut c_void,
         on_video: extern "C" fn(*mut c_void, *mut c_void),
         on_audio: extern "C" fn(*mut c_void, *const f32, usize),
@@ -113,13 +119,20 @@ struct ShareCtx {
     pending: Mutex<Vec<i16>>,
 }
 
+/// Frames libwebrtc's video adapter refused, across all shares (logged by stats_loop).
+static ADAPTER_DROPS: AtomicU32 = AtomicU32::new(0);
+
 extern "C" fn on_video(ctx: *mut c_void, pixel_buffer: *mut c_void) {
     // SAFETY: ctx is the ShareCtx that outlives the capture, and Swift passed us a +1
     // retained CVPixelBuffer, which from_cv_pixel_buffer takes over.
     let ctx = unsafe { &*(ctx as *const ShareCtx) };
     let buffer = unsafe { NativeBuffer::from_cv_pixel_buffer(pixel_buffer) };
-    ctx.video
-        .capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buffer));
+    if !ctx
+        .video
+        .capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buffer))
+    {
+        ADAPTER_DROPS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 extern "C" fn on_audio(ctx: *mut c_void, samples: *const f32, len: usize) {
@@ -150,7 +163,8 @@ struct Share {
 }
 
 impl Share {
-    async fn start(room: &Room, preset: Preset, synthetic: bool) -> Result<Self> {
+    async fn start(room: &Room, preset: Preset, args: &Args) -> Result<Self> {
+        let (synthetic, noise, window_pid) = (args.synthetic, args.noise, args.window_pid);
         let video = NativeVideoSource::new(
             VideoResolution {
                 width: preset.width,
@@ -175,6 +189,8 @@ impl Share {
                     preset.height as i32,
                     preset.fps as i32,
                     synthetic,
+                    noise,
+                    window_pid,
                     ctx_ptr.0,
                     on_video,
                     on_audio,
@@ -199,7 +215,7 @@ impl Share {
                     video_codec: VideoCodec::H264,
                     simulcast: false,
                     video_encoding: Some(VideoEncoding {
-                        max_bitrate: preset.bitrate,
+                        max_bitrate: args.bitrate.unwrap_or(preset.bitrate),
                         max_framerate: preset.fps as f64,
                     }),
                     // The default for screen shares (MaintainResolution) lets libwebrtc's
@@ -238,7 +254,12 @@ impl Share {
     }
 }
 
-pub async fn run(args: Args, ui: Arc<Ui>, mut cmds: UnboundedReceiver<Cmd>) -> Result<()> {
+pub async fn run(
+    args: Args,
+    ui: Arc<Ui>,
+    cmd_tx: UnboundedSender<Cmd>,
+    mut cmds: UnboundedReceiver<Cmd>,
+) -> Result<()> {
     let (room, mut events) = Room::connect(
         &args.url,
         &token(&args.identity, &args.room),
@@ -257,6 +278,7 @@ pub async fn run(args: Args, ui: Arc<Ui>, mut cmds: UnboundedReceiver<Cmd>) -> R
 
     // Room events: play remote audio, render remote screen shares.
     let (ev_watched, ev_ui, ev_audio) = (watched.clone(), ui.clone(), audio.clone());
+    let ev_cmd_tx = cmd_tx;
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
             match event {
@@ -290,10 +312,9 @@ pub async fn run(args: Args, ui: Arc<Ui>, mut cmds: UnboundedReceiver<Cmd>) -> R
                     permission,
                 } => {
                     // LiveKit stops forwarding a revoked source, but the SDK keeps the
-                    // publication and republishes it on its next full reconnect.
-                    let allowed = permission
-                        .map(|p| p.can_publish_sources)
-                        .unwrap_or_default();
+                    // publication and republishes it on its next full reconnect. Written
+                    // but not exercised: the dev tokens never change permissions.
+                    let Some(p) = permission else { continue };
                     for (sid, publication) in local.track_publications() {
                         let source = match publication.source() {
                             TrackSource::Camera => 1,
@@ -302,9 +323,22 @@ pub async fn run(args: Args, ui: Arc<Ui>, mut cmds: UnboundedReceiver<Cmd>) -> R
                             TrackSource::ScreenshareAudio => 4,
                             TrackSource::Unknown => 0,
                         };
-                        if !allowed.contains(&source) {
-                            println!("REVOKED {:?}; unpublishing", publication.source());
-                            let _ = local.unpublish_track(&sid).await;
+                        // An empty list allows every source when can_publish is set.
+                        let allowed = p.can_publish
+                            && (p.can_publish_sources.is_empty()
+                                || p.can_publish_sources.contains(&source));
+                        if allowed {
+                            continue;
+                        }
+                        println!("REVOKED {:?}", publication.source());
+                        match publication.source() {
+                            // Stop capture and clear the UI through the normal stop path.
+                            TrackSource::Screenshare | TrackSource::ScreenshareAudio => {
+                                let _ = ev_cmd_tx.send(Cmd::Stop);
+                            }
+                            _ => {
+                                let _ = local.unpublish_track(&sid).await;
+                            }
                         }
                     }
                 }
@@ -331,7 +365,7 @@ pub async fn run(args: Args, ui: Arc<Ui>, mut cmds: UnboundedReceiver<Cmd>) -> R
         let (rss0, fp0) = rss_mb();
         println!("CYCLE 0 rss_mb={rss0:.1} footprint_mb={fp0:.1}");
         for cycle in 1..=args.cycles {
-            let started = Share::start(&room, preset, args.synthetic).await?;
+            let started = Share::start(&room, preset, &args).await?;
             ui.update(|s| s.sharing = Some(preset));
             tokio::time::sleep(Duration::from_secs(5)).await;
             started.stop(&room).await?;
@@ -345,7 +379,7 @@ pub async fn run(args: Args, ui: Arc<Ui>, mut cmds: UnboundedReceiver<Cmd>) -> R
             );
         }
     } else if let Some(preset) = args.share {
-        share = Some(Share::start(&room, preset, args.synthetic).await?);
+        share = Some(Share::start(&room, preset, &args).await?);
         ui.update(|s| s.sharing = Some(preset));
     }
 
@@ -355,7 +389,7 @@ pub async fn run(args: Args, ui: Arc<Ui>, mut cmds: UnboundedReceiver<Cmd>) -> R
             ui.update(|s| s.sharing = None);
         }
         if let Cmd::Share(preset) = cmd {
-            match Share::start(&room, preset, args.synthetic).await {
+            match Share::start(&room, preset, &args).await {
                 Ok(started) => {
                     share = Some(started);
                     ui.update(|s| s.sharing = Some(preset));
@@ -423,13 +457,16 @@ fn render_video(track: RemoteVideoTrack, ui: Arc<Ui>) {
 
 /// Every 2 s: receiver fps for watched shares, encoder fps for our own, and RSS.
 async fn stats_loop(room: Arc<Room>, watched: Arc<Mutex<Vec<RemoteVideoTrack>>>, ui: Arc<Ui>) {
-    let mut last: Option<(Instant, u32)> = None;
+    // Previous counter readings per track sid, for per-window deltas.
+    let mut last_recv: HashMap<TrackSid, (Instant, u32)> = HashMap::new();
+    let mut last_send: HashMap<TrackSid, (u32, u32, u32)> = HashMap::new();
     let started = Instant::now();
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let mut lines = Vec::new();
         let tracks = watched.lock().unwrap().clone();
         for track in tracks {
+            let sid = track.sid();
             let Ok(stats) = track.get_stats().await else {
                 continue;
             };
@@ -442,12 +479,12 @@ async fn stats_loop(room: Arc<Room>, watched: Arc<Mutex<Vec<RemoteVideoTrack>>>,
                 }
                 let now = Instant::now();
                 let decoded = s.inbound.frames_decoded;
-                let fps = last
+                let fps = last_recv
+                    .insert(sid.clone(), (now, decoded))
                     .map(|(t, f)| {
                         decoded.saturating_sub(f) as f64 / now.duration_since(t).as_secs_f64()
                     })
                     .unwrap_or(0.0);
-                last = Some((now, decoded));
                 lines.push(format!(
                     "STATS recv t={:.0}s fps={fps:.1} stats_fps={:.1} {}x{} decoder={} freezes={} dropped={} lost={}",
                     started.elapsed().as_secs_f64(),
@@ -468,18 +505,37 @@ async fn stats_loop(room: Arc<Room>, watched: Arc<Mutex<Vec<RemoteVideoTrack>>>,
             let Ok(stats) = track.get_stats().await else {
                 continue;
             };
+            // Frames into the source, out of the encoder, and onto the wire. The encoder's
+            // frame dropper shows up as src_d > encoded_d with limit=None.
+            let source_frames = stats
+                .iter()
+                .find_map(|stat| match stat {
+                    RtcStats::MediaSource(m) if m.video.frames > 0 => Some(m.video.frames),
+                    _ => None,
+                })
+                .unwrap_or(0);
             for stat in stats {
                 let RtcStats::OutboundRtp(s) = stat else {
                     continue;
                 };
+                let now = (
+                    source_frames,
+                    s.outbound.frames_encoded,
+                    s.outbound.frames_sent,
+                );
+                let before = last_send.insert(track.sid(), now).unwrap_or(now);
                 lines.push(format!(
-                    "STATS send fps={:.1} {}x{} encoder={} limit={:?} kbps_target={:.0}",
+                    "STATS send fps={:.1} {}x{} encoder={} limit={:?} kbps_target={:.0} src_d={} encoded_d={} sent_d={} adapter_drops={}",
                     s.outbound.frames_per_second,
                     s.outbound.frame_width,
                     s.outbound.frame_height,
                     s.outbound.encoder_implementation,
                     s.outbound.quality_limitation_reason,
                     s.outbound.target_bitrate / 1000.0,
+                    now.0.saturating_sub(before.0),
+                    now.1.saturating_sub(before.1),
+                    now.2.saturating_sub(before.2),
+                    ADAPTER_DROPS.swap(0, Ordering::Relaxed),
                 ));
             }
         }
