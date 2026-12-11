@@ -11,6 +11,7 @@ use std::{
 
 use gpui::{AppContext as _, Entity, TestAppContext, TestDispatcher, VisualTestContext};
 use gpui_component::Root;
+use livekit::prelude::TrackSource;
 use ripcord_client::{
     Auth, Client, Status,
     protocol::{
@@ -26,8 +27,10 @@ use ripcord_desktop::{
     app::{RipcordApp, Screen},
     chat::{Action, ChatView},
     connect::ConnectView,
+    media::ShareSource,
     settings::Page,
 };
+use ripcord_e2e::peer::{Media, Peer};
 
 const WAIT: Duration = Duration::from_secs(15);
 const PASSWORD: &str = "desktop-flows-1";
@@ -867,4 +870,174 @@ fn attach_edit_react_delete_page_back_and_read() {
     h.cx.update(|window, _| window.activate_window());
     h.cx.update(|window, cx| chat.update(cx, |c, cx| c.select(Some(other_id), window, cx)));
     h.wait_until("read", |cx| unread(cx) == 0);
+}
+
+/// The seat `user_id` holds in the desktop's view of the server, if any.
+fn seat(
+    h: &mut Harness,
+    chat: &Entity<ChatView>,
+    user_id: i64,
+) -> Option<ripcord_client::protocol::voice::VoiceMember> {
+    h.cx.update(|_, cx| chat.read(cx).state.voice.get(&user_id).copied())
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn join_voice_talk_mute_deafen_share_and_watch() {
+    // The mic is a tone (`RIPCORD_FAKE_AUDIO=1`, set by e2e.sh) and the share
+    // the synthetic source, so this runs headless.
+    assert_eq!(
+        std::env::var("RIPCORD_FAKE_AUDIO").as_deref(),
+        Ok("1"),
+        "run with RIPCORD_FAKE_AUDIO=1"
+    );
+    let mut h = open_app();
+    h.sign_in(&unique("vera"));
+    let chat = h.chat_view();
+    let (me, channel_id) = h.cx.update(|_, cx| {
+        let chat = chat.read(cx);
+        let channel = chat
+            .ordered_channels()
+            .into_iter()
+            .find(|c| c.kind == ChannelKind::Voice)
+            .map(|c| c.id)
+            .expect("the seed has voice channels");
+        (chat.state.me.id, channel)
+    });
+    let voice = h.cx.update(|_, cx| chat.read(cx).voice.clone());
+
+    // Joining takes a seat and connects media.
+    h.cx.update(|window, cx| voice.update(cx, |v, cx| v.join(channel_id, window, cx)));
+    h.wait_until("the desktop in voice", |cx| {
+        cx.update(|_, cx| voice.read(cx).session.is_some())
+    });
+    h.wait_until("the desktop's seat", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.my_voice().map(|v| v.channel_id)) == Some(channel_id)
+    });
+
+    // Another participant hears the desktop, and the desktop sees them speak.
+    let rt = tokio();
+    let auth = Auth::new(&url());
+    let tokens = register(&auth, &rt, &unique("walt"));
+    let (walt_conn, _, _events) = rt.block_on(auth.connect(&tokens.token)).unwrap();
+    let (walt, _) = rt
+        .block_on(Peer::join(
+            &walt_conn,
+            &url(),
+            channel_id,
+            Media {
+                mic: Some(440.0),
+                screen: Some((640, 360)),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let walt_id = walt.user_id;
+    rt.block_on(walt.wait_received(
+        me,
+        TrackSource::Microphone,
+        WAIT,
+        "the desktop's tone",
+        |r| r.peak > 1000,
+    ))
+    .unwrap();
+    h.wait_until("walt speaking", |cx| {
+        cx.update(|_, cx| voice.read(cx).speaking(walt_id))
+    });
+    assert!(seat(&mut h, &chat, walt_id).is_some_and(|s| s.channel_id == channel_id));
+
+    // Mute and deafen reach the server; undeafening restores the mic.
+    let my_state = |h: &mut Harness| seat(h, &chat, me).map(|s| s.state).unwrap_or_default();
+    h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_muted(true, cx)));
+    let c = chat.clone();
+    h.wait_until("muted on the server", |cx| {
+        cx.update(|_, cx| {
+            c.read(cx)
+                .state
+                .my_voice()
+                .is_some_and(|v| v.state.mic_muted)
+        })
+    });
+    h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_muted(false, cx)));
+    h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_deafened(true, cx)));
+    h.wait_until("deafened on the server", |cx| {
+        cx.update(|_, cx| {
+            c.read(cx)
+                .state
+                .my_voice()
+                .is_some_and(|v| v.state.sound_muted && v.state.mic_muted)
+        })
+    });
+    h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_deafened(false, cx)));
+    h.wait_until("undeafened on the server", |cx| {
+        cx.update(|_, cx| {
+            c.read(cx)
+                .state
+                .my_voice()
+                .is_some_and(|v| !v.state.sound_muted && !v.state.mic_muted)
+        })
+    });
+    assert!(!my_state(&mut h).sharing_screen);
+
+    // A share reaches walt and shows as sharing; stopping and starting again
+    // keeps the one published track, so walt never unsubscribes from it.
+    for round in 0..2 {
+        h.cx.update(|_, cx| voice.update(cx, |v, cx| v.share(ShareSource::Synthetic, cx)));
+        rt.block_on(walt.wait_more_frames(me, TrackSource::Screenshare, 30, WAIT))
+            .unwrap_or_else(|e| panic!("share round {round}: {e:#}"));
+        h.wait_until("sharing on the server", |cx| {
+            cx.update(|_, cx| {
+                c.read(cx)
+                    .state
+                    .my_voice()
+                    .is_some_and(|v| v.state.sharing_screen)
+            })
+        });
+        h.cx.update(|_, cx| voice.update(cx, |v, cx| v.stop_sharing(cx)));
+        h.wait_until("not sharing on the server", |cx| {
+            cx.update(|_, cx| {
+                c.read(cx)
+                    .state
+                    .my_voice()
+                    .is_some_and(|v| !v.state.sharing_screen)
+            })
+        });
+    }
+    assert!(walt.received(me, TrackSource::Screenshare).live);
+    let unsubscribed = format!("unsubscribed ({me}, 3)");
+    assert!(
+        !walt.log().contains(&unsubscribed),
+        "the share stays one published track: {:?}",
+        walt.log()
+    );
+
+    // Watching walt's share draws its frames on the stage.
+    h.wait_until("walt sharing", |cx| {
+        cx.update(|_, cx| {
+            c.read(cx)
+                .state
+                .voice
+                .get(&walt_id)
+                .is_some_and(|s| s.state.sharing_screen)
+        })
+    });
+    let sid =
+        h.cx.update(|_, cx| voice.read(cx).video_of(walt_id, TrackSource::Screenshare));
+    assert!(sid.is_some(), "walt's share is listed");
+    h.cx.update(|_, cx| voice.update(cx, |v, cx| v.watch(sid, cx)));
+    let stage = h.cx.update(|_, cx| voice.read(cx).stage.clone());
+    h.wait_until("walt's share on the stage", |cx| {
+        cx.update(|_, cx| stage.read(cx).frame.is_some())
+    });
+    h.cx.update(|_, cx| voice.update(cx, |v, cx| v.watch(None, cx)));
+    h.wait_until("the stage cleared", |cx| {
+        cx.update(|_, cx| stage.read(cx).frame.is_none())
+    });
+
+    // Leaving frees the seat.
+    h.cx.update(|window, cx| voice.update(cx, |v, cx| v.leave(window, cx)));
+    h.wait_until("the desktop out of voice", |cx| {
+        cx.update(|_, cx| c.read(cx).state.my_voice().is_none())
+    });
+    rt.block_on(walt.close());
 }

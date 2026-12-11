@@ -39,3 +39,5 @@ totp-rs = "6"
 # Tokens and permission changes for the livekit-server in tests/media.rs.
 livekit-api = { version = "0.12.1", default-features = false, features = ["services", "access-token"] }
 livekit-protocol = "0.11"
+# The synthetic voice participant the flows talk to.
+ripcord-e2e = { path = "../e2e" }

@@ -7270,6 +7270,7 @@ dependencies = [
  "objc2-core-video",
  "reqwest 0.13.5",
  "ripcord-client",
+ "ripcord-e2e",
  "serde",
  "serde_json",
  "tokio",
