@@ -1,7 +1,10 @@
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::Value;
 
-use crate::{Category, Channel, ChannelAccess, Member, PresenceStatus, Ready, Role, ServerInfo};
+use crate::{
+    Category, Channel, ChannelAccess, Member, PresenceStatus, Ready, Role, ServerInfo, VoiceLeft,
+    VoiceMember,
+};
 
 /// A server event. On the wire `e` holds the name and `d` the payload.
 ///
@@ -63,6 +66,17 @@ pub enum Event {
     /// or `channel.deleted` events of the same change.
     #[serde(rename = "channel.permissions")]
     ChannelPermissions(ChannelPermissionsUpdate),
+    /// A user took a seat in a voice channel the receiver can see. Also sent
+    /// for each member when a voice channel becomes visible.
+    #[serde(rename = "voice.joined")]
+    VoiceJoined(VoiceMember),
+    /// A user left a voice channel, or was removed from it. The removed user
+    /// gets it too, even after losing sight of the channel.
+    #[serde(rename = "voice.left")]
+    VoiceLeft(VoiceLeft),
+    /// A voice member's mute, deafen, webcam, or screen-share state changed.
+    #[serde(rename = "voice.state")]
+    VoiceStateUpdated(VoiceMember),
     /// An event this client version does not know. Servers never send it.
     #[serde(skip)]
     Unknown,
@@ -88,6 +102,9 @@ impl Event {
             "channel.updated" => Event::ChannelUpdated(serde_json::from_value(data)?),
             "channel.deleted" => Event::ChannelDeleted(serde_json::from_value(data)?),
             "channel.permissions" => Event::ChannelPermissions(serde_json::from_value(data)?),
+            "voice.joined" => Event::VoiceJoined(serde_json::from_value(data)?),
+            "voice.left" => Event::VoiceLeft(serde_json::from_value(data)?),
+            "voice.state" => Event::VoiceStateUpdated(serde_json::from_value(data)?),
             _ => Event::Unknown,
         })
     }
@@ -174,6 +191,14 @@ mod tests {
             voice_bitrate: 96_000,
             voice_dtx: false,
         };
+        let voice = VoiceMember {
+            channel_id: 2,
+            user_id: 2,
+            state: crate::VoiceState {
+                mic_muted: true,
+                ..Default::default()
+            },
+        };
         let events = [
             Event::Ready(Box::new(Ready {
                 protocol_version: PROTOCOL_VERSION,
@@ -189,6 +214,7 @@ mod tests {
                 categories: vec![],
                 channels: vec![],
                 channel_permissions: vec![],
+                voice: vec![],
             })),
             Event::UserCreated(member.clone()),
             Event::UserUpdated(member),
@@ -213,6 +239,12 @@ mod tests {
                     permissions: vec![ChannelPermission::ViewChannel],
                 }],
             }),
+            Event::VoiceJoined(voice),
+            Event::VoiceLeft(VoiceLeft {
+                channel_id: 2,
+                user_id: 2,
+            }),
+            Event::VoiceStateUpdated(voice),
         ];
         for event in events {
             let wire = serde_json::to_value(&event).unwrap();

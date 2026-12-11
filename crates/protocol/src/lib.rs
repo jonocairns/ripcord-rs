@@ -18,6 +18,7 @@ mod method;
 pub mod methods;
 mod model;
 mod permission;
+pub mod voice;
 
 pub use access::{MemberGrants, can_use_channel};
 pub use error::{ErrorBody, ErrorCode};
@@ -28,6 +29,7 @@ pub use model::{
     PresenceStatus, Ready, Role, ServerInfo, Tokens,
 };
 pub use permission::{ChannelPermission, Permission};
+pub use voice::{VoiceLeft, VoiceMember, VoiceSource, VoiceState};
 
 /// The Owner role. Its members hold every permission and see every channel,
 /// whatever rows `role_permissions` and the channel overrides have for it.

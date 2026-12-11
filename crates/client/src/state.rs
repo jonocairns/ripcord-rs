@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use ripcord_protocol::{
     Category, Channel, ChannelAccess, ChannelPermission, Event, Me, Member, MemberGrants,
-    OWNER_ROLE_ID, Permission, Ready, Role, ServerInfo, can_use_channel,
+    OWNER_ROLE_ID, Permission, Ready, Role, ServerInfo, VoiceMember, can_use_channel,
 };
 
 /// What the client knows about the server: the `ready` snapshot with every
@@ -23,6 +23,9 @@ pub struct State {
     /// The caller's permissions in each private channel they can see. Public
     /// channels grant every channel permission, so they are not listed.
     pub channel_permissions: Vec<ChannelAccess>,
+    /// Voice seats in the channels the caller can see, keyed by user id. A
+    /// user holds at most one seat.
+    pub voice: BTreeMap<i64, VoiceMember>,
 }
 
 fn by_id<T>(items: Vec<T>, id: impl Fn(&T) -> i64) -> BTreeMap<i64, T> {
@@ -39,6 +42,7 @@ impl State {
             categories: by_id(ready.categories, |c| c.id),
             channels: by_id(ready.channels, |c| c.id),
             channel_permissions: ready.channel_permissions,
+            voice: by_id(ready.voice, |v| v.user_id),
         }
     }
 
@@ -54,7 +58,10 @@ impl State {
                 Some(member) => member.status = update.status,
                 None => return false,
             },
-            Event::UserDeleted(deleted) => return self.members.remove(&deleted.id).is_some(),
+            Event::UserDeleted(deleted) => {
+                self.voice.remove(&deleted.id);
+                return self.members.remove(&deleted.id).is_some();
+            }
             Event::ServerUpdated(server) => self.server = server,
             Event::RoleCreated(role) | Event::RoleUpdated(role) => {
                 self.roles.insert(role.id, role);
@@ -74,9 +81,23 @@ impl State {
             Event::ChannelDeleted(deleted) => {
                 self.channel_permissions
                     .retain(|access| access.channel_id != deleted.id);
+                self.voice.retain(|_, seat| seat.channel_id != deleted.id);
                 return self.channels.remove(&deleted.id).is_some();
             }
             Event::ChannelPermissions(update) => self.channel_permissions = update.channels,
+            Event::VoiceJoined(seat) | Event::VoiceStateUpdated(seat) => {
+                self.voice.insert(seat.user_id, seat);
+            }
+            Event::VoiceLeft(left) => {
+                let seated = self
+                    .voice
+                    .get(&left.user_id)
+                    .is_some_and(|seat| seat.channel_id == left.channel_id);
+                if !seated {
+                    return false;
+                }
+                self.voice.remove(&left.user_id);
+            }
             Event::Unknown => return false,
         }
         true
@@ -125,6 +146,19 @@ impl State {
                 &self.channel_permissions,
                 channel_permission,
             )
+    }
+
+    /// The caller's voice seat.
+    pub fn my_voice(&self) -> Option<&VoiceMember> {
+        self.voice.get(&self.me.id)
+    }
+
+    /// The members of one voice channel, by user id.
+    pub fn voice_members(&self, channel_id: i64) -> Vec<&VoiceMember> {
+        self.voice
+            .values()
+            .filter(|seat| seat.channel_id == channel_id)
+            .collect()
     }
 
     /// The channels the caller can see, by position.
@@ -217,6 +251,7 @@ mod tests {
             categories: vec![],
             channels: vec![channel(10, false, 2), channel(11, true, 1)],
             channel_permissions: vec![],
+            voice: vec![],
         })
     }
 
@@ -323,6 +358,35 @@ mod tests {
         assert!(!state.apply(Event::UserDeleted(Deleted { id: 8 })));
         assert!(!state.roles.contains_key(&5) && !state.categories.contains_key(&4));
         assert!(!state.members.contains_key(&8));
+    }
+
+    #[test]
+    fn voice_seats_follow_joins_moves_and_lost_channels() {
+        use ripcord_protocol::{VoiceLeft, VoiceState};
+        let mut state = state(vec![MEMBER_ROLE]);
+        let seat = |channel_id, user_id, mic_muted| VoiceMember {
+            channel_id,
+            user_id,
+            state: VoiceState {
+                mic_muted,
+                ..Default::default()
+            },
+        };
+        assert!(state.apply(Event::VoiceJoined(seat(10, ME, false))));
+        assert!(state.apply(Event::VoiceJoined(seat(11, 8, false))));
+        assert!(state.apply(Event::VoiceStateUpdated(seat(10, ME, true))));
+        assert!(state.my_voice().unwrap().state.mic_muted);
+        // A move arrives as a leave of the old channel and a join of the new
+        // one; a late leave of the old channel must not drop the new seat.
+        assert!(state.apply(Event::VoiceJoined(seat(11, ME, true))));
+        assert!(!state.apply(Event::VoiceLeft(VoiceLeft {
+            channel_id: 10,
+            user_id: ME,
+        })));
+        assert_eq!(state.voice_members(11).len(), 2);
+        // Losing sight of a channel drops everyone in it.
+        assert!(state.apply(Event::ChannelDeleted(Deleted { id: 11 })));
+        assert!(state.voice.is_empty());
     }
 
     #[test]

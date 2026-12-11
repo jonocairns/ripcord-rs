@@ -1,13 +1,13 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{ChannelPermission, Permission};
+use crate::{ChannelPermission, Permission, VoiceMember};
 
 /// The starting snapshot sent as the `ready` event.
 ///
 /// It holds the server, the caller, roles, members with presence, categories,
 /// and the channels the caller can see: every public channel, plus the
 /// private channels a role or user override opens to them (all of them for
-/// Owners). Later chunks add emojis, voice states, and read states as new
+/// Owners). Later chunks add emojis and read states as new
 /// `#[serde(default)]` fields.
 ///
 /// While `me.must_change_password` is set, every list is empty and only
@@ -31,6 +31,9 @@ pub struct Ready {
     /// Public channels grant every channel permission, so they are left out.
     #[serde(default)]
     pub channel_permissions: Vec<ChannelAccess>,
+    /// Everyone in the voice channels in `channels`.
+    #[serde(default)]
+    pub voice: Vec<VoiceMember>,
 }
 
 /// Public server details, also served by `GET /info`.
