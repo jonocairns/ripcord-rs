@@ -124,9 +124,16 @@ pub async fn wait_until(
     })?
 }
 
-/// Starts the server binary on `port` with `data_dir`, appending its log to
-/// `log`, and waits until it answers. The server dies with the handle.
-pub async fn start_server(bin: &str, data_dir: &Path, port: u16, log: &Path) -> Result<Child> {
+/// Starts the server binary on `port` with `data_dir` and the extra
+/// environment `env`, appending its log to `log`, and waits until it answers
+/// on 127.0.0.1. The server dies with the handle.
+pub async fn start_server(
+    bin: &str,
+    data_dir: &Path,
+    port: u16,
+    log: &Path,
+    env: &[(&str, &str)],
+) -> Result<Child> {
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -137,6 +144,7 @@ pub async fn start_server(bin: &str, data_dir: &Path, port: u16, log: &Path) -> 
         .env("RIPCORD_PORT", port.to_string())
         .env("RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE", "1000")
         .env("RUST_LOG", "info")
+        .envs(env.iter().copied())
         .stdout(Stdio::null())
         .stderr(log)
         .kill_on_drop(true)

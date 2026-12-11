@@ -17,10 +17,16 @@
 //! `--channel` it joins the first voice channel it can see. It prints one JSON
 //! line when it joins, `{"event":"joined",...}`, then a `"stats"` line every
 //! 5 s with what it decoded from each publisher.
+//!
+//! It reads commands from stdin, one per line, and answers each with a
+//! `"command"` line: `mute screen|camera`, `unmute screen|camera` (the track
+//! stays published, as the clients do), and `publish screen|camera` (after a
+//! revoke and a regrant).
 
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use livekit::prelude::TrackSource;
 use ripcord_client::{
     Auth, Client, Status,
     protocol::{
@@ -123,6 +129,25 @@ async fn join(
     })
 }
 
+async fn command(peer: &Peer, line: &str) -> Result<()> {
+    let (verb, source) = line
+        .split_once(' ')
+        .context("expected a verb and a source")?;
+    let source = match source {
+        "screen" => TrackSource::Screenshare,
+        "camera" => TrackSource::Camera,
+        other => bail!("unknown source {other}"),
+    };
+    match verb {
+        "mute" => peer.set_muted(source, true),
+        "unmute" => peer.set_muted(source, false),
+        "publish" if source == TrackSource::Screenshare => peer.publish_screen().await?,
+        "publish" => peer.publish_camera().await?,
+        other => bail!("unknown command {other}"),
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = parse()?;
@@ -158,10 +183,29 @@ async fn main() -> Result<()> {
     let mut was_connected = true;
     let mut stats = tokio::time::interval(Duration::from_secs(5));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    // A plain thread, since tokio's stdin read would hold up exit until the
+    // next line arrives.
+    let (command_tx, mut commands) = tokio::sync::mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines().map_while(Result::ok) {
+            if command_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = term.recv() => break,
+            Some(line) = commands.recv() => {
+                let result = command(&peer, line.trim()).await;
+                println!("{}", json!({
+                    "event": "command",
+                    "command": line.trim(),
+                    "ok": result.is_ok(),
+                    "error": result.err().map(|e| format!("{e:#}")),
+                }));
+            }
             _ = stats.tick() => {
                 let received: Vec<_> = peer
                     .all_received()

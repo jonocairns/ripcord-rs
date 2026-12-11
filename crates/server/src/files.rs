@@ -599,6 +599,7 @@ mod tests {
             listen: "127.0.0.1:0".parse().unwrap(),
             login_attempts_per_minute: 5,
             idle_timeout: Duration::from_secs(60),
+            trusted_proxies: Vec::new(),
         };
         let state = AppState::new(&config, db.clone()).await.unwrap();
         let old = now_ms() - ORPHAN_MIN_AGE_MS - 1000;

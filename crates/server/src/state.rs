@@ -21,6 +21,8 @@ pub struct AppState {
     pub limits: Limits,
     /// See [`Config::idle_timeout`].
     pub idle_timeout: Duration,
+    /// See [`Config::trusted_proxies`].
+    pub trusted_proxies: Vec<ipnet::IpNet>,
     pub files: FileStore,
     /// Voice seats and the LiveKit child. See `voice`.
     pub voice: Voice,
@@ -80,6 +82,7 @@ impl AppState {
             totp_replay: ReplayGuard::default(),
             limits,
             idle_timeout: config.idle_timeout,
+            trusted_proxies: config.trusted_proxies.clone(),
             files: FileStore::open(&config.data_dir)?,
             voice: Voice::new(&config.data_dir)?,
         }))
