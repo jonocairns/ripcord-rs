@@ -251,6 +251,12 @@ impl Voice {
                 }
             }
             old => {
+                // A rejoin of the same channel keeps the LiveKit identity
+                // and so its live tracks.
+                let (video, video_at) = match &old {
+                    Some(old) if old.channel_id == channel_id => (old.video.clone(), old.video_at),
+                    _ => (Video::new(), Instant::now()),
+                };
                 if let Some(old) = old
                     && old.channel_id != channel_id
                 {
@@ -263,7 +269,7 @@ impl Voice {
                         }),
                     ));
                 }
-                let seat = Seat {
+                let mut seat = Seat {
                     channel_id,
                     state: VoiceState {
                         mic_muted,
@@ -274,9 +280,10 @@ impl Voice {
                     conn: Some(conn),
                     instance: instance.map(str::to_string),
                     incarnation: self.next_incarnation.fetch_add(1, Ordering::Relaxed),
-                    video: Video::new(),
-                    video_at: Instant::now(),
+                    video,
+                    video_at,
                 };
+                seat.sync_video();
                 events.push((channel_id, Event::VoiceJoined(member(user_id, &seat))));
                 seats.insert(user_id, seat);
             }
