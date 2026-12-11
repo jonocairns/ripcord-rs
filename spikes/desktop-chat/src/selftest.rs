@@ -9,6 +9,11 @@
 //! `RIPCORD_SELFTEST_BENCH=1` instead scrolls the whole channel up and down,
 //! forcing one frame per step through the view's `displayLayer:`, which works
 //! while the window is occluded and GPUI's display link is stopped.
+//!
+//! The real-input-method part fails (exit 1) when Enter or Space while
+//! composing sends the message instead of committing it, or when the composer
+//! holds no CJK text after the commit. Behind a locked screen the input method
+//! never engages, so that part fails there.
 
 use std::{
     fmt::Write as _,
@@ -109,8 +114,10 @@ pub fn start(dir: PathBuf, window: &mut Window, cx: &mut Context<ChatApp>) {
         wait(cx, 800).await;
         shot(cx, &dir, "sent");
 
+        let mut failures = Vec::new();
         log(&format!("select japanese: {}", tis(&["select", JAPANESE])));
         wait(cx, 800).await;
+        let sent_before = message_count(&this, cx);
         type_text("nihongo");
         wait(cx, 800).await;
         shot(cx, &dir, "ime-ja-composing");
@@ -119,18 +126,28 @@ pub fn start(dir: PathBuf, window: &mut Window, cx: &mut Context<ChatApp>) {
         shot(cx, &dir, "ime-ja-converted");
         key(36, "\r", false);
         wait(cx, 800).await;
-        log_composer(&this, cx, "after japanese commit");
+        let committed = log_composer(&this, cx, "after japanese commit");
+        check_commit(
+            "japanese",
+            sent_before,
+            &committed,
+            &this,
+            cx,
+            &mut failures,
+        );
         key(36, "\r", false);
         wait(cx, 800).await;
 
         log(&format!("select pinyin: {}", tis(&["select", PINYIN])));
         wait(cx, 800).await;
+        let sent_before = message_count(&this, cx);
         type_text("zhongwen");
         wait(cx, 800).await;
         shot(cx, &dir, "ime-pinyin-composing");
         key(49, " ", false);
         wait(cx, 1000).await;
-        log_composer(&this, cx, "after pinyin commit");
+        let committed = log_composer(&this, cx, "after pinyin commit");
+        check_commit("pinyin", sent_before, &committed, &this, cx, &mut failures);
         key(36, "\r", false);
         wait(cx, 800).await;
         shot(cx, &dir, "ime-sent");
@@ -208,7 +225,13 @@ pub fn start(dir: PathBuf, window: &mut Window, cx: &mut Context<ChatApp>) {
         .unwrap();
         wait(cx, 500).await;
         shot(cx, &dir, "random");
+        for failure in &failures {
+            log(&format!("FAIL {failure}"));
+        }
         log("done");
+        if !failures.is_empty() {
+            std::process::exit(1);
+        }
         cx.update(|_, cx| cx.quit()).ok();
     })
     .detach();
@@ -221,6 +244,7 @@ pub fn bench(window: &mut Window, cx: &mut Context<ChatApp>) {
             .await;
         println!("BENCH idle mark");
         println!("BENCH memory idle: {}", memory());
+        let stop_sampler = crate::sample_memory("forced scroll");
         for (label, dy) in [("up", 60.), ("down", -60.), ("up 2", 60.), ("down 2", -60.)] {
             let start = Instant::now();
             let mut samples = Vec::new();
@@ -258,6 +282,7 @@ pub fn bench(window: &mut Window, cx: &mut Context<ChatApp>) {
             );
             println!("BENCH memory after {label}: {}", memory());
         }
+        stop_sampler();
         println!("BENCH DONE");
     })
     .detach();
@@ -330,7 +355,7 @@ fn focus_composer(this: &WeakEntity<ChatApp>, cx: &mut AsyncWindowContext) {
     .unwrap();
 }
 
-fn log_composer(this: &WeakEntity<ChatApp>, cx: &mut AsyncWindowContext, label: &str) {
+fn log_composer(this: &WeakEntity<ChatApp>, cx: &mut AsyncWindowContext, label: &str) -> String {
     let value = cx
         .update(|_, cx| {
             this.read_with(cx, |this, cx| this.composer.read(cx).value())
@@ -338,6 +363,33 @@ fn log_composer(this: &WeakEntity<ChatApp>, cx: &mut AsyncWindowContext, label: 
         })
         .unwrap();
     log(&format!("{label}: composer = {:?}", value.as_str()));
+    value.to_string()
+}
+
+fn message_count(this: &WeakEntity<ChatApp>, cx: &mut AsyncWindowContext) -> usize {
+    this.read_with(cx, |this, _| this.channels[this.active].len())
+        .unwrap()
+}
+
+/// A commit keeps the text in the composer; a send empties it into a message.
+fn check_commit(
+    name: &str,
+    sent_before: usize,
+    composer: &str,
+    this: &WeakEntity<ChatApp>,
+    cx: &mut AsyncWindowContext,
+    failures: &mut Vec<String>,
+) {
+    if message_count(this, cx) != sent_before {
+        failures.push(format!(
+            "{name}: a key while composing sent the message before the commit"
+        ));
+    }
+    if composer.is_ascii() {
+        failures.push(format!(
+            "{name}: no CJK text in the composer after the commit"
+        ));
+    }
 }
 
 fn ns_window() -> Retained<NSWindow> {

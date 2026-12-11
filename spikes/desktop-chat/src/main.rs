@@ -3,7 +3,8 @@
 //! with @mention and :emoji: completion. Fake data, no server.
 //!
 //! `RIPCORD_BENCH_SCROLL=<seconds>` waits that long, then scrolls the whole
-//! channel up and back down one step per frame and prints frame timing.
+//! channel up and back down one step per frame and prints frame timing, plus
+//! RSS and footprint sampled every second while it scrolls.
 
 #[cfg(feature = "selftest")]
 mod selftest;
@@ -11,7 +12,9 @@ mod selftest;
 use std::{
     cell::RefCell,
     path::PathBuf,
+    process::Command,
     rc::Rc,
+    sync::mpsc::{RecvTimeoutError, channel},
     time::{Duration, Instant},
 };
 
@@ -249,6 +252,7 @@ struct ScrollBench {
     work_ms: Rc<RefCell<Vec<f64>>>,
     last_top: Option<ListOffset>,
     still_frames: usize,
+    stop_sampler: Option<Box<dyn FnOnce()>>,
 }
 
 impl ScrollBench {
@@ -272,14 +276,70 @@ fn stats(samples: &[f64]) -> String {
     };
     let pct = |p: f64| sorted[((sorted.len() - 1) as f64 * p) as usize];
     format!(
-        "n={} p50={:.2}ms p95={:.2}ms p99={:.2}ms max={max:.2}ms over16.7ms={} over33.4ms={}",
+        "n={} p50={:.2}ms p95={:.2}ms p99={:.2}ms max={max:.2}ms over16.7ms={} over33.4ms={} over50ms={}",
         sorted.len(),
         pct(0.5),
         pct(0.95),
         pct(0.99),
         sorted.iter().filter(|ms| **ms > 16.7).count(),
         sorted.iter().filter(|ms| **ms > 33.4).count(),
+        sorted.iter().filter(|ms| **ms > 50.).count(),
     )
+}
+
+/// RSS from `ps` and phys_footprint (what Activity Monitor shows) from
+/// `footprint`, in MB.
+fn rss_and_footprint_mb() -> (f64, f64) {
+    let pid = std::process::id().to_string();
+    let run = |cmd: &str, args: &[&str]| {
+        let out = Command::new(cmd).args(args).output();
+        String::from_utf8_lossy(&out.map(|o| o.stdout).unwrap_or_default()).into_owned()
+    };
+    let rss_kb: f64 = run("ps", &["-o", "rss=", "-p", &pid])
+        .trim()
+        .parse()
+        .unwrap_or(0.);
+    let footprint = run("footprint", &["-p", &pid])
+        .split("Footprint: ")
+        .nth(1)
+        .and_then(|rest| {
+            let mut words = rest.split_whitespace();
+            let n: f64 = words.next()?.parse().ok()?;
+            Some(match words.next()? {
+                "KB" => n / 1024.,
+                "GB" => n * 1024.,
+                _ => n,
+            })
+        })
+        .unwrap_or(0.);
+    (rss_kb / 1024., footprint)
+}
+
+/// Prints RSS and footprint about once a second from a background thread
+/// until the returned function runs, which then prints the peaks.
+fn sample_memory(label: &'static str) -> Box<dyn FnOnce()> {
+    let (stop, stopped) = channel::<()>();
+    let start = Instant::now();
+    let thread = std::thread::spawn(move || {
+        let (mut peak_rss, mut peak_footprint) = (0f64, 0f64);
+        loop {
+            let (rss, footprint) = rss_and_footprint_mb();
+            peak_rss = peak_rss.max(rss);
+            peak_footprint = peak_footprint.max(footprint);
+            println!(
+                "MEM {label} t={:.0}s rss={rss:.0}MB footprint={footprint:.0}MB",
+                start.elapsed().as_secs_f64()
+            );
+            if stopped.recv_timeout(Duration::from_secs(1)) != Err(RecvTimeoutError::Timeout) {
+                break;
+            }
+        }
+        println!("MEM {label} peak rss={peak_rss:.0}MB footprint={peak_footprint:.0}MB");
+    });
+    Box::new(move || {
+        drop(stop);
+        thread.join().expect("memory sampler");
+    })
 }
 
 struct ChatApp {
@@ -333,6 +393,7 @@ impl ChatApp {
                     if let Some(bench) = &mut this.bench {
                         bench.phase = BenchPhase::Up;
                         bench.phase_start = Instant::now();
+                        bench.stop_sampler = Some(sample_memory("scroll"));
                     }
                     cx.notify();
                 })
@@ -346,6 +407,7 @@ impl ChatApp {
                 work_ms: Rc::default(),
                 last_top: None,
                 still_frames: 0,
+                stop_sampler: None,
             }
         });
         #[cfg(feature = "selftest")]
@@ -436,6 +498,9 @@ impl ChatApp {
             bench.work_ms.borrow_mut().clear();
             bench.still_frames = 0;
             if bench.phase == BenchPhase::Done {
+                if let Some(stop) = bench.stop_sampler.take() {
+                    stop();
+                }
                 println!("BENCH DONE");
                 return None;
             }
