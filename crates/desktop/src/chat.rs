@@ -622,7 +622,7 @@ impl ChatView {
                                 },
                             ))
                     })
-                    .child(div().w(px(16.)).child(sigil))
+                    .child(div().w(px(22.)).flex_none().child(sigil))
                     .child(div().flex_1().truncate().child(channel.name.clone()))
                     .when(channel.private, |el| el.child(div().text_xs().child("🔒")))
                     .into_any_element(),

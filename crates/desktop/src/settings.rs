@@ -1484,7 +1484,8 @@ impl SettingsView {
                 .gap_3()
                 .child(
                     div()
-                        .w(px(160.))
+                        .w(px(240.))
+                        .whitespace_nowrap()
                         .font_family("Menlo")
                         .child(invite.code.clone()),
                 )
