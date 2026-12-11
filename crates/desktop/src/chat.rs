@@ -861,7 +861,7 @@ impl ChatView {
 
     /// Asks before deleting a user or turning off their 2FA. The question
     /// opens over the profile; a deletion closes both once it succeeds.
-    fn confirm_moderation(
+    pub fn confirm_moderation(
         &mut self,
         user_id: i64,
         action: Action,

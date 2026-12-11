@@ -1,0 +1,249 @@
+//! Drives the real app for the c3 measurements and screenshots: signs in
+//! with a password, opens the chat window at a given size, joins a voice
+//! channel, and then shares a window, watches someone, or opens a screen to
+//! capture. The session logs fps and memory every 2 s (`ripcord_desktop::stats`).
+//! Not part of the app.
+//!
+//! ```text
+//! voice_bench --url http://127.0.0.1:4000 --identity vera --password pw [--name Vera] \
+//!   [--channel "General Voice"] [--size 1280x820] [--share-window ID] \
+//!   [--preset 1080p60|1440p30] [--camera] [--watch [camera]] \
+//!   [--output DEVICE] [--settings voice] [--picker] \
+//!   [--claim SECRET] [--confirm-delete NAME] [--no-voice]
+//! ```
+
+use std::{collections::HashMap, time::Duration};
+
+use gpui::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui_component::Root;
+use livekit::prelude::TrackSource;
+use ripcord_client::{
+    Auth,
+    protocol::{
+        http::{LoginRequest, LoginResponse},
+        methods::{ClaimOwnership, ClaimOwnershipParams, UpdateProfile, UpdateProfileParams},
+    },
+};
+use ripcord_desktop::{
+    app::{RipcordApp, Screen},
+    chat::Action,
+    media::{self, ShareSource},
+    net,
+    settings::Page,
+    store,
+};
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let mut args: HashMap<String, String> = HashMap::new();
+    let mut argv = std::env::args().skip(1).peekable();
+    while let Some(key) = argv.next() {
+        let key = key.trim_start_matches("--").to_string();
+        let value = match argv.peek() {
+            Some(next) if !next.starts_with("--") => argv.next().unwrap(),
+            _ => String::new(),
+        };
+        args.insert(key, value);
+    }
+    let get = |k: &str| args.get(k).cloned();
+    let url = get("url").expect("--url");
+    let identity = get("identity").expect("--identity");
+    let password = get("password").expect("--password");
+    let channel = (!args.contains_key("no-voice"))
+        .then(|| get("channel").unwrap_or_else(|| "General Voice".into()));
+    let (width, height) = get("size")
+        .and_then(|s| {
+            let (w, h) = s.split_once('x')?;
+            Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))
+        })
+        .unwrap_or((1280., 820.));
+    let share = get("share-window").map(|id| ShareSource::Window(id.parse().expect("a window id")));
+    let preset = match get("preset").as_deref() {
+        Some("1440p30") => media::P1440_30,
+        _ => media::P1080_60,
+    };
+    let camera = args.contains_key("camera");
+    // Watches the first remote screen share, or with `camera` the first camera.
+    let watch = get("watch").map(|w| match w.as_str() {
+        "camera" => TrackSource::Camera,
+        _ => TrackSource::Screenshare,
+    });
+    let name = get("name");
+    let page = get("settings").map(|p| match p.as_str() {
+        "voice" => Page::Voice,
+        _ => Page::Account,
+    });
+    let picker = args.contains_key("picker");
+    let claim = get("claim");
+    let confirm_delete = get("confirm-delete");
+
+    // Sign in before the window opens, so the app resumes the session.
+    let dir = std::env::temp_dir().join(format!("ripcord-voice-bench-{identity}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let auth = Auth::new(&url);
+    let tokens = rt
+        .block_on(auth.login(&LoginRequest {
+            identity: identity.clone(),
+            password,
+            ..Default::default()
+        }))
+        .expect("signing in");
+    let LoginResponse::Ok(tokens) = tokens else {
+        panic!("signing in needs no second factor");
+    };
+    if let Some(name) = name {
+        rt.block_on(async {
+            let (conn, _, _) = auth.connect(&tokens.token).await?;
+            conn.request::<UpdateProfile>(UpdateProfileParams {
+                name: Some(name),
+                ..Default::default()
+            })
+            .await
+        })
+        .expect("setting the name");
+    }
+    drop(rt);
+    if let Some(output) = get("output") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("voice.json"),
+            serde_json::json!({ "output": output }).to_string(),
+        )
+        .unwrap();
+    }
+    store::save(
+        &dir,
+        &store::Saved {
+            server_url: Some(url),
+            tokens: Some(tokens),
+        },
+    );
+
+    gpui_platform::application()
+        .with_assets(gpui_kit_assets::Assets)
+        .run(move |cx| {
+            ripcord_desktop::init(cx);
+            let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
+            let opened = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    window.set_window_title(&format!("Ripcord bench {identity}"));
+                    let view = cx.new(|cx| RipcordApp::new(dir.clone(), window, cx));
+                    cx.new(|cx| Root::new(view, window, cx))
+                },
+            );
+            cx.activate(true);
+            // Each step runs once, when what it needs is there.
+            let mut done = [false; 7];
+            cx.spawn(async move |cx| {
+                let handle = opened.await.expect("opening the window");
+                let app = handle
+                    .update(cx, |root, _, _| {
+                        root.view().clone().downcast::<RipcordApp>().unwrap()
+                    })
+                    .unwrap();
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    // Not `handle.update`, which would lease the root that
+                    // dialogs open on.
+                    let alive = cx.update_window(handle.into(), |_, window, cx| {
+                        let Screen::Chat(chat) = &app.read(cx).screen else {
+                            return;
+                        };
+                        let chat = chat.clone();
+                        let voice = chat.read(cx).voice.clone();
+                        let state = chat.read(cx).state.clone();
+                        let user = |name: &str| {
+                            state
+                                .members
+                                .values()
+                                .find(|m| m.name == name)
+                                .map(|m| m.id)
+                        };
+                        if let (Some(token), false) = (&claim, done[0]) {
+                            done[0] = true;
+                            let client = chat.read(cx).client.clone();
+                            let token = token.clone();
+                            drop(net::spawn(cx, async move {
+                                client
+                                    .request::<ClaimOwnership>(ClaimOwnershipParams { token })
+                                    .await
+                            }));
+                        }
+                        if let (Some(name), false) = (&channel, done[1]) {
+                            let id = state
+                                .visible_channels()
+                                .into_iter()
+                                .find(|c| &c.name == name)
+                                .map(|c| c.id);
+                            if let Some(id) = id {
+                                done[1] = true;
+                                voice.update(cx, |v, cx| v.join(id, window, cx));
+                            }
+                        }
+                        let in_voice = voice.read(cx).session.is_some();
+                        if let (Some(source), true, false) = (share, in_voice, done[2]) {
+                            done[2] = true;
+                            voice.update(cx, |v, cx| {
+                                v.share_preset = preset;
+                                v.share(source, cx)
+                            });
+                        }
+                        if camera && in_voice && !done[6] {
+                            done[6] = true;
+                            voice.update(cx, |v, cx| v.set_camera(true, cx));
+                        }
+                        if let (Some(source), true) = (watch, in_voice) {
+                            let sid = voice
+                                .read(cx)
+                                .read(|s| {
+                                    s.videos
+                                        .iter()
+                                        .find(|v| v.source == source)
+                                        .map(|v| v.sid.clone())
+                                })
+                                .flatten();
+                            if sid.is_some() && sid != voice.read(cx).watching() {
+                                voice.update(cx, |v, cx| v.watch(sid, cx));
+                            }
+                        }
+                        if let (Some(page), false) = (page, done[3]) {
+                            done[3] = true;
+                            chat.update(cx, |c, cx| c.open_settings(window, cx));
+                            if let Some(settings) = chat.read(cx).settings.clone() {
+                                settings.update(cx, |s, cx| s.open(page, window, cx));
+                            }
+                        }
+                        if picker && in_voice && !done[4] {
+                            done[4] = true;
+                            voice.update(cx, |v, cx| v.open_share_picker(window, cx));
+                        }
+                        if let (Some(name), true, false) =
+                            (&confirm_delete, state.is_owner(), done[5])
+                            && let Some(id) = user(name)
+                        {
+                            done[5] = true;
+                            chat.update(cx, |c, cx| {
+                                c.open_profile(id, window, cx);
+                                c.confirm_moderation(id, Action::Delete, window, cx)
+                            });
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        });
+}
