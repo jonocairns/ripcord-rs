@@ -40,6 +40,8 @@ pub struct Limits {
     pub upload: RateLimiter,
     pub send_message: RateLimiter,
     pub reaction: RateLimiter,
+    /// Per user: `voice.join` and `voice.restoreOrJoin` together, as v2.8.
+    pub voice_join: RateLimiter,
 }
 
 impl AppState {
@@ -68,6 +70,7 @@ impl AppState {
             upload: RateLimiter::new(60, minute),
             send_message: RateLimiter::new(60, minute),
             reaction: RateLimiter::new(120, minute),
+            voice_join: RateLimiter::new(60, minute),
         };
         Ok(Arc::new(AppState {
             db,

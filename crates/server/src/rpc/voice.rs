@@ -25,6 +25,10 @@ async fn take(
     p: VoiceJoinParams,
     restore: bool,
 ) -> ApiResult<VoiceJoinOutput> {
+    state.limits.voice_join.check(
+        &format!("user:{}", session.user_id),
+        "Too many voice joins. Please slow down.",
+    )?;
     access::require(
         &state.db.read,
         session.user_id,
