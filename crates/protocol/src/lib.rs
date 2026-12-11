@@ -27,5 +27,10 @@ pub use model::{
 };
 pub use permission::Permission;
 
+/// The Owner role. Its members hold every permission and see every channel,
+/// whatever rows `role_permissions` and the channel overrides have for it.
+/// Only Owners can act on Owners.
+pub const OWNER_ROLE_ID: i64 = 1;
+
 /// Bumped only for a change that older clients cannot decode.
 pub const PROTOCOL_VERSION: u32 = 1;

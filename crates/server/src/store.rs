@@ -4,13 +4,13 @@
 use std::collections::{HashMap, HashSet};
 
 use ripcord_protocol::{
-    Category, Channel, ChannelKind, ErrorCode, Member, Permission, PresenceStatus, Role, ServerInfo,
+    Category, Channel, ChannelKind, ErrorCode, Member, OWNER_ROLE_ID, Permission, PresenceStatus,
+    Role, ServerInfo,
 };
 use sqlx::SqlitePool;
 
 use crate::{
     error::{ApiError, ApiResult},
-    seed::OWNER_ROLE_ID,
     state::AppState,
 };
 

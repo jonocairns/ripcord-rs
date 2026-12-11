@@ -3,7 +3,7 @@
 //! the full admin and moderation surface.
 
 use ripcord_protocol::{
-    Empty, ErrorCode, Event, Invite, Permission, ServerInfo, close, methods::*,
+    Empty, ErrorCode, Event, Invite, OWNER_ROLE_ID, Permission, ServerInfo, close, methods::*,
 };
 use serde_json::json;
 
@@ -12,7 +12,6 @@ use crate::{
     auth::password,
     db::{activity, now_ms, sha256_hex},
     error::{ApiError, ApiResult},
-    seed::OWNER_ROLE_ID,
     store,
 };
 

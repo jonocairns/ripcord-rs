@@ -19,9 +19,12 @@ macro_rules! method {
 }
 
 method!(
-    /// Changes the caller's password. The caller gets fresh tokens and its
-    /// other connections close with `KICKED`. This is the only method allowed
-    /// while `Me::must_change_password` is set.
+    /// Changes the caller's password. Every earlier token stops working, so
+    /// store the returned tokens: this connection stays open, but the client
+    /// must reconnect with the new access token for a fresh `ready` and use
+    /// the new refresh token from now on. The caller's other connections close
+    /// with `KICKED`. This is the only method allowed while
+    /// `Me::must_change_password` is set.
     ChangePassword, "auth.changePassword", ChangePasswordParams => Tokens
 );
 method!(TotpStatus, "auth.totp.status", Empty => TotpStatusOutput);
@@ -30,8 +33,8 @@ method!(
     TotpSetup, "auth.totp.setup", PasswordParams => TotpSetupOutput
 );
 method!(
-    /// Enables 2FA. The caller gets fresh tokens and its other connections
-    /// close with `KICKED`.
+    /// Enables 2FA. The caller gets fresh tokens to reconnect with, as for
+    /// `auth.changePassword`, and its other connections close with `KICKED`.
     TotpConfirm, "auth.totp.confirm", TotpConfirmParams => Tokens
 );
 method!(
@@ -135,7 +138,9 @@ pub struct UpdateServerSettingsParams {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// The join password asked for at login. An empty string removes it.
+    /// The join password asked for at login. It gates new sign-ins only:
+    /// existing sessions and refresh tokens keep working when it is set or
+    /// changed. An empty string removes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

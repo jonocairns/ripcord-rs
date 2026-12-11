@@ -3,14 +3,12 @@
 
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use ripcord_protocol::Permission;
+use ripcord_protocol::{OWNER_ROLE_ID, Permission};
 
 use crate::{
     auth::password,
     db::{Db, now_ms, sha256_hex},
 };
-
-pub const OWNER_ROLE_ID: i64 = 1;
 
 /// Seeds a new database: settings, the default categories and channels, the
 /// Owner and Member roles, and user 1 with random credentials. Returns the
