@@ -695,8 +695,11 @@ impl ChatView {
                     let reason =
                         Some(reason.read(cx).value().trim().to_string()).filter(|r| !r.is_empty());
                     let password = new_password.read(cx).value().to_string();
-                    chat.update(cx, |this, cx| {
-                        this.moderate(user_id, run, reason, password, window, cx)
+                    chat.update(cx, |this, cx| match run {
+                        Action::Delete | Action::ResetTotp => {
+                            this.confirm_moderation(user_id, run, window, cx)
+                        }
+                        _ => this.moderate(user_id, run, reason, password, window, cx),
                     })
                     .ok();
                 })
@@ -837,6 +840,78 @@ impl ChatView {
                     )
             })
             .into_any_element()
+    }
+
+    /// Asks before deleting a user or turning off their 2FA. The question
+    /// opens over the profile; a deletion closes both once it succeeds.
+    fn confirm_moderation(
+        &mut self,
+        user_id: i64,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self
+            .state
+            .members
+            .get(&user_id)
+            .map_or_else(|| "this user".to_string(), |m| m.name.clone());
+        let (title, detail, confirm) = match action {
+            Action::Delete => (
+                format!("Delete {name}?"),
+                "This removes the account and all its messages.",
+                "Delete",
+            ),
+            _ => (
+                format!("Reset 2FA for {name}?"),
+                "They can sign in with their password alone until they set it up again.",
+                "Reset 2FA",
+            ),
+        };
+        let chat = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let chat = chat.clone();
+            dialog.title(title.clone()).w(px(400.)).child(
+                v_flex()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(detail),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(
+                                Button::new("cancel-moderation")
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("confirm-moderation")
+                                    .danger()
+                                    .label(confirm)
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        chat.update(cx, |this, cx| {
+                                            this.moderate(
+                                                user_id,
+                                                action,
+                                                None,
+                                                String::new(),
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                        .ok();
+                                    }),
+                            ),
+                    ),
+            )
+        });
     }
 
     fn set_role(
