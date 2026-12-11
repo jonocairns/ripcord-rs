@@ -54,6 +54,8 @@ pub struct ChatView {
     dir: PathBuf,
     pub state: Arc<ripcord_client::State>,
     status: Status,
+    /// The client's generation the open channel's history was loaded at.
+    generation: u64,
     saved_tokens: Tokens,
     pub selected: Option<i64>,
     pub composer: Entity<Composer>,
@@ -297,6 +299,7 @@ impl ChatView {
         let mut this = Self {
             saved_tokens: client.tokens(),
             status: client.status(),
+            generation: client.generation(),
             client,
             server_url,
             dir,
@@ -326,8 +329,12 @@ impl ChatView {
     /// Reads the client after a change: saves new tokens, follows the
     /// status, and keeps the selection on a channel that still exists.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Read before the state, so a reconnect landing in between is seen
+        // on the next wake rather than missed.
+        let generation = self.client.generation();
+        let reconnected = std::mem::replace(&mut self.generation, generation) != generation;
         self.state = self.client.state();
-        let was = std::mem::replace(&mut self.status, self.client.status());
+        self.status = self.client.status();
         let tokens = self.client.tokens();
         if let Status::Stopped(close) = &self.status {
             store::save(&self.dir, &self.saved(None));
@@ -356,13 +363,13 @@ impl ChatView {
         let state = self.state.clone();
         self.composer
             .update(cx, |composer, _| composer.set_state(state.clone()));
-        if was == Status::Reconnecting && self.status == Status::Connected {
+        if reconnected {
             self.thumbnails.update(cx, |t, _| t.forget_failures());
         }
         self.messages.update(cx, |messages, cx| {
             messages.set_state(state, cx);
             // The server does not replay what was sent while disconnected.
-            if was == Status::Reconnecting && self.status == Status::Connected {
+            if reconnected {
                 messages.reload(cx);
             }
         });
