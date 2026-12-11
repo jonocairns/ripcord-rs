@@ -22,7 +22,7 @@ use gpui_component::{
 };
 use livekit::prelude::{TrackSid, TrackSource};
 use ripcord_client::{
-    Client, Error,
+    Client, Error, Status,
     protocol::{
         Empty, ErrorCode,
         voice::{
@@ -122,6 +122,8 @@ pub struct Voice {
     sent: Option<(bool, bool)>,
     /// What the session last allowed, to notice a revoke.
     allowed: Allowed,
+    /// The client's generation when the session connected.
+    generation: u64,
     pub share_preset: Preset,
     pub stage: Entity<Stage>,
     ptt: Option<PushToTalk>,
@@ -148,6 +150,7 @@ impl Voice {
             seated: false,
             sent: None,
             allowed: Allowed::default(),
+            generation: 0,
             share_preset: media::P1080_60,
             stage: cx.new(|_| Stage::default()),
             ptt: None,
@@ -306,6 +309,7 @@ impl Voice {
         let mut changes = session.subscribe();
         let mut frames = session.subscribe_frames();
         self.allowed = session.read(|s| s.allowed);
+        self.generation = self.client.generation();
         self.session = Some(session);
         self.apply_audio(cx);
         self.start_ptt(window, cx);
@@ -352,9 +356,21 @@ impl Voice {
         if let Some(problem) = session.take_problem() {
             self.problem(problem, cx);
         }
-        if let Some(reason) = session.read(|s| s.ended.clone()) {
-            self.problem(format!("Voice disconnected ({reason})."), cx);
-            self.leave(cx);
+        if session.read(|s| s.ended.is_some()) {
+            // A server restart ends LiveKit too, often before the client has
+            // reconnected and called `reconnected`. Keep the channel so that
+            // rejoins; only an end while connected leaves.
+            let rejoining = self.joining
+                || self.client.status() != Status::Connected
+                || self.client.generation() != self.generation;
+            if rejoining {
+                self.drop_session(cx);
+            } else {
+                let reason = session.read(|s| s.ended.clone()).unwrap_or_default();
+                self.problem(format!("Voice disconnected ({reason})."), cx);
+                self.leave(cx);
+            }
+            cx.notify();
             return;
         }
         let (watching, fps) = session.read(|s| (s.watching.clone(), s.watched_fps));
