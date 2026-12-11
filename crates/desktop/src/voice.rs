@@ -368,7 +368,7 @@ impl Voice {
             } else {
                 let reason = session.read(|s| s.ended.clone()).unwrap_or_default();
                 self.problem(format!("Voice disconnected ({reason})."), cx);
-                self.leave(cx);
+                drop(self.leave(cx));
             }
             cx.notify();
             return;
@@ -461,18 +461,27 @@ impl Voice {
     }
 
     /// Leaves voice on the server and locally.
-    pub fn leave(&mut self, cx: &mut Context<Self>) {
-        if self.channel_id.is_none() {
-            return;
+    /// The returned future resolves once the server has answered; the
+    /// request goes out whether or not it is awaited.
+    pub fn leave(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> impl std::future::Future<Output = ()> + Send + use<> {
+        let left = self.channel_id.is_some().then(|| {
+            self.drop_session(cx);
+            self.channel_id = None;
+            self.joining = false;
+            cx.notify();
+            let client = self.client.clone();
+            net::spawn(cx, async move {
+                client.request::<VoiceLeave>(Empty {}).await.ok();
+            })
+        });
+        async move {
+            if let Some(left) = left {
+                left.await;
+            }
         }
-        self.drop_session(cx);
-        self.channel_id = None;
-        self.joining = false;
-        let client = self.client.clone();
-        drop(net::spawn(cx, async move {
-            client.request::<VoiceLeave>(Empty {}).await.ok();
-        }));
-        cx.notify();
     }
 
     /// Stops the media session without telling the server.

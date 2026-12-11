@@ -1072,7 +1072,7 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     });
 
     // Leaving frees the seat.
-    h.cx.update(|_, cx| voice.update(cx, |v, cx| v.leave(cx)));
+    h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
     h.wait_until("the desktop out of voice", |cx| {
         cx.update(|_, cx| c.read(cx).state.my_voice().is_none())
     });

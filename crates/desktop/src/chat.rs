@@ -637,11 +637,13 @@ impl ChatView {
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
         let refresh_token = self.client.tokens().refresh_token;
         let auth = Auth::new(&self.server_url);
-        drop(net::spawn(
-            cx,
-            async move { auth.logout(&refresh_token).await },
-        ));
-        self.voice.update(cx, |voice, cx| voice.leave(cx));
+        // Leaves voice first: logout could close the socket before
+        // voice.leave reaches the server, leaving a ghost seat for 60 s.
+        let left = self.voice.update(cx, |voice, cx| voice.leave(cx));
+        drop(net::spawn(cx, async move {
+            left.await;
+            auth.logout(&refresh_token).await
+        }));
         store::save(&self.dir, &self.saved(None));
         cx.emit(SignedOut(None));
     }
@@ -1331,7 +1333,7 @@ impl ChatView {
                                 .danger()
                                 .label("Leave")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.voice.update(cx, |voice, cx| voice.leave(cx))
+                                    this.voice.update(cx, |voice, cx| drop(voice.leave(cx)))
                                 })),
                         ),
                 ),
