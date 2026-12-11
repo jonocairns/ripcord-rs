@@ -35,6 +35,7 @@ async fn take(
         state,
         session.user_id,
         session.conn_id,
+        session.client_instance_id.as_deref(),
         p.channel_id,
         p.mic_muted,
         p.sound_muted,

@@ -56,6 +56,10 @@ struct Seat {
     sources: Vec<VoiceSource>,
     /// `None` while the seat waits out its grace period.
     conn: Option<ConnId>,
+    /// The `clientInstanceId` of the connection that took the seat. Another
+    /// connection with the same id may restore it while `conn` is still
+    /// open, as after a network drop the server has not noticed yet.
+    instance: Option<String>,
     /// Changes whenever the seat is taken anew, so a stale grace timer or
     /// LiveKit call leaves a newer seat alone.
     incarnation: u64,
@@ -195,12 +199,14 @@ impl Voice {
     ///
     /// With `restore`, it takes back the user's seat in that channel if no
     /// open connection holds it, and refuses to move channels or take a seat
-    /// from another open connection. Without, it moves the user's seat here.
+    /// from another open connection unless that connection has the same
+    /// `instance`. Without, it moves the user's seat here.
     #[allow(clippy::too_many_arguments)]
     fn take(
         &self,
         user_id: i64,
         conn: ConnId,
+        instance: Option<&str>,
         channel_id: i64,
         sources: Vec<VoiceSource>,
         mic_muted: bool,
@@ -225,12 +231,17 @@ impl Voice {
             Some(seat) if restore && seat.channel_id != channel_id => {
                 return Err(TakeError::WrongChannel);
             }
-            Some(seat) if restore && seat.conn.is_some_and(|c| c != conn) => {
+            Some(seat)
+                if restore
+                    && seat.conn.is_some_and(|c| c != conn)
+                    && (instance.is_none() || seat.instance.as_deref() != instance) =>
+            {
                 return Err(TakeError::HeldElsewhere);
             }
             Some(seat) if restore => {
                 restored = true;
                 seat.conn = Some(conn);
+                seat.instance = instance.map(str::to_string);
                 seat.sources = sources.clone();
                 let before = seat.state;
                 seat.state.mic_muted = mic_muted;
@@ -261,6 +272,7 @@ impl Voice {
                     },
                     sources: sources.clone(),
                     conn: Some(conn),
+                    instance: instance.map(str::to_string),
                     incarnation: self.next_incarnation.fetch_add(1, Ordering::Relaxed),
                     video: Video::new(),
                     video_at: Instant::now(),
@@ -341,10 +353,12 @@ async fn send_left(state: &AppState, channel_id: i64, user_id: i64) {
 
 /// `voice.join` and `voice.restoreOrJoin`. Checks access with fresh grants;
 /// `Ok(None)` means the user may not join this channel.
+#[allow(clippy::too_many_arguments)]
 pub async fn take_seat(
     state: &AppState,
     user_id: i64,
     conn: ConnId,
+    instance: Option<&str>,
     channel_id: i64,
     mic_muted: bool,
     sound_muted: bool,
@@ -368,6 +382,7 @@ pub async fn take_seat(
     let mut taken = match state.voice.take(
         user_id,
         conn,
+        instance,
         channel_id,
         sources,
         mic_muted,
@@ -846,6 +861,7 @@ mod tests {
             state: VoiceState::default(),
             sources: vec![],
             conn: None,
+            instance: None,
             incarnation: 1,
             video: Video::new(),
             video_at: Instant::now(),

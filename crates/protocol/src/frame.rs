@@ -21,6 +21,15 @@ use crate::{ErrorBody, Event};
 pub enum ClientFrame {
     Auth {
         token: String,
+        /// Identifies one client instance across its reconnects, so a
+        /// reconnect can take back the voice seat its earlier socket still
+        /// holds (`voice.restoreOrJoin`). Optional; older clients omit it.
+        #[serde(
+            rename = "clientInstanceId",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        client_instance_id: Option<String>,
     },
     Req {
         id: u64,

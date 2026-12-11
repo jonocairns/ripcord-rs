@@ -207,6 +207,8 @@ pub struct Session {
     /// The access token version this connection is valid for. Credential
     /// changes made on this connection move it forward.
     pub token_version: AtomicI64,
+    /// The `clientInstanceId` the client sent, if any.
+    pub client_instance_id: Option<String>,
 }
 
 pub async fn upgrade(State(state): State<SharedState>, ws: WebSocketUpgrade) -> Response {
@@ -268,7 +270,11 @@ async fn authenticate(state: &AppState, socket: &mut WebSocket) -> Result<Sessio
         Ok(_) => None,
         Err(_) => return Err(unauthorized("Authentication timed out")),
     };
-    let Some(ClientFrame::Auth { token }) = frame else {
+    let Some(ClientFrame::Auth {
+        token,
+        client_instance_id,
+    }) = frame
+    else {
         return Err(unauthorized("The first frame must be auth"));
     };
     let Some(claims) = tokens::verify_access(state, &token) else {
@@ -285,6 +291,7 @@ async fn authenticate(state: &AppState, socket: &mut WebSocket) -> Result<Sessio
         conn_id: 0,
         user_id: claims.user_id,
         token_version: AtomicI64::new(claims.token_version),
+        client_instance_id,
     })
 }
 

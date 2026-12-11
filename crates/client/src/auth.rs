@@ -97,7 +97,19 @@ impl Auth {
     /// Opens the WebSocket and waits for the `ready` snapshot. Fails with
     /// [`Error::Closed`] when the server refuses the token or the account.
     pub async fn connect(&self, access_token: &str) -> Result<(Connection, Ready, Events), Error> {
-        connection::connect(&self.base_url, access_token).await
+        connection::connect(&self.base_url, access_token, None).await
+    }
+
+    /// [`Auth::connect`] as one client instance. Every connection with the
+    /// same `instance_id` may take back the voice seat an earlier one holds,
+    /// even while that socket has not closed yet. [`crate::Client`] uses one
+    /// id for all its reconnects.
+    pub async fn connect_as(
+        &self,
+        access_token: &str,
+        instance_id: &str,
+    ) -> Result<(Connection, Ready, Events), Error> {
+        connection::connect(&self.base_url, access_token, Some(instance_id)).await
     }
 
     fn url(&self, path: &str) -> String {
