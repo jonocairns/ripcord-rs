@@ -281,7 +281,7 @@ fn sign_in_pick_a_channel_and_see_presence() {
     let settings = h.cx.update(|_, cx| chat.read(cx).settings.clone()).unwrap();
     assert_eq!(
         h.cx.update(|_, cx| settings.read(cx).pages()),
-        [Page::Account, Page::Server]
+        [Page::Account, Page::Voice, Page::Server]
     );
 
     // Signing out forgets the session and returns to sign-in.
@@ -368,6 +368,7 @@ fn an_owner_opens_every_admin_page() {
         pages,
         [
             Page::Account,
+            Page::Voice,
             Page::Server,
             Page::Channels,
             Page::Roles,

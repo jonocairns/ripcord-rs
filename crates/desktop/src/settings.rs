@@ -1,5 +1,6 @@
 //! Settings and the owner's administration, shown in place of the channel:
-//! the account (profile, presence, password, 2FA), server settings and the
+//! the account (profile, presence, password, 2FA), voice and video devices
+//! with the push-to-talk key, server settings and the
 //! ownership claim, channels and categories with private channels and
 //! overrides, roles, and invites. Each page shows only to members holding its
 //! permission. Moderation lives on member profiles in `chat.rs`.
@@ -46,12 +47,15 @@ use ripcord_client::{
 
 use crate::{
     chat::{ChatView, call, call_renewing, local_date, role_tag, upload_file},
+    media::{audio, capture},
     net,
+    voice::{Prefs, Voice},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Account,
+    Voice,
     Server,
     Channels,
     Roles,
@@ -63,6 +67,7 @@ impl Page {
     fn label(self) -> &'static str {
         match self {
             Page::Account => "My account",
+            Page::Voice => "Voice & video",
             Page::Server => "Server",
             Page::Channels => "Channels",
             Page::Roles => "Roles",
@@ -94,6 +99,8 @@ pub struct Inputs {
     pub invite_uses: Entity<InputState>,
     /// The name for a new custom emoji, or a rename.
     pub emoji_name: Entity<InputState>,
+    /// A push-to-talk keybind, such as `Control+Space`.
+    pub push_to_talk: Entity<InputState>,
 }
 
 fn input(
@@ -128,6 +135,9 @@ pub struct SettingsView {
     pub role: Option<i64>,
     role_permissions: Vec<Permission>,
     pub invites: Vec<Invite>,
+    /// Input and output device names and cameras, listed when the voice page
+    /// opens.
+    pub devices: Option<(Vec<String>, Vec<String>, Vec<capture::Camera>)>,
 }
 
 /// `SEND_MESSAGES` as "Send messages".
@@ -206,6 +216,7 @@ impl SettingsView {
             role_color: input("#99aab5", false, window, cx),
             invite_uses: input("Unlimited", false, window, cx),
             emoji_name: input("party_parrot", false, window, cx),
+            push_to_talk: input("Control+Space", false, window, cx),
         };
         if let Some(me) = state.my_member() {
             let (name, bio, banner) = (
@@ -246,6 +257,7 @@ impl SettingsView {
             role: None,
             role_permissions: Vec::new(),
             invites: Vec::new(),
+            devices: None,
         }
     }
 
@@ -267,7 +279,7 @@ impl SettingsView {
     /// The pages the caller may open.
     pub fn pages(&self) -> Vec<Page> {
         let s = &self.state;
-        let mut pages = vec![Page::Account, Page::Server];
+        let mut pages = vec![Page::Account, Page::Voice, Page::Server];
         if s.has_permission(Permission::ManageChannels)
             || s.has_permission(Permission::ManageCategories)
             || s.has_permission(Permission::ManageChannelPermissions)
@@ -300,7 +312,142 @@ impl SettingsView {
                 },
             );
         }
+        if page == Page::Voice {
+            let keybind = self
+                .voice(cx)
+                .and_then(|v| v.read(cx).prefs.push_to_talk.clone())
+                .unwrap_or_default();
+            self.inputs
+                .push_to_talk
+                .update(cx, |i, cx| i.set_value(keybind, window, cx));
+            let listed = cx.background_spawn(async {
+                let (inputs, outputs) = audio::list_devices();
+                (inputs, outputs, capture::list_cameras())
+            });
+            cx.spawn(async move |this, cx| {
+                let devices = listed.await;
+                this.update(cx, |this, cx| {
+                    this.devices = Some(devices);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
         cx.notify();
+    }
+
+    fn voice(&self, cx: &gpui::App) -> Option<Entity<Voice>> {
+        self.chat.upgrade().map(|chat| chat.read(cx).voice.clone())
+    }
+
+    /// Changes the voice settings, which apply to the call at once.
+    pub fn set_voice_prefs(
+        &mut self,
+        change: impl FnOnce(&mut Prefs),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(voice) = self.voice(cx) else {
+            return;
+        };
+        voice.update(cx, |voice, cx| {
+            let mut prefs = voice.prefs.clone();
+            change(&mut prefs);
+            voice.set_prefs(prefs, window, cx)
+        });
+        cx.notify();
+    }
+
+    fn save_push_to_talk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let keybind = self.inputs.push_to_talk.read(cx).value().trim().to_string();
+        if keybind.is_empty() {
+            return self.set_voice_prefs(|p| p.push_to_talk = None, window, cx);
+        }
+        match crate::media::ptt::Keybind::parse(&keybind) {
+            Ok(_) => self.set_voice_prefs(|p| p.push_to_talk = Some(keybind), window, cx),
+            Err(message) => window.push_notification(Notification::error(message), cx),
+        }
+    }
+
+    fn render_voice(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let prefs = self
+            .voice(cx)
+            .map(|v| v.read(cx).prefs.clone())
+            .unwrap_or_default();
+        let Some((inputs, outputs, cameras)) = &self.devices else {
+            return div()
+                .text_color(theme.muted_foreground)
+                .child("Listing devices…")
+                .into_any_element();
+        };
+        /// One choice per device, with the system default first.
+        fn choices(
+            id: &'static str,
+            current: &Option<String>,
+            devices: impl Iterator<Item = (String, String)>,
+            cx: &Context<SettingsView>,
+            set: fn(&mut Prefs, Option<String>),
+        ) -> impl IntoElement {
+            let options = std::iter::once((None, "System default".to_string()))
+                .chain(devices.map(|(value, name)| (Some(value), name)));
+            v_flex()
+                .id(id)
+                .role(gpui::Role::List)
+                .aria_label(id)
+                .gap_1()
+                .children(options.enumerate().map(|(ix, (value, name))| {
+                    let picked = &value == current;
+                    Button::new((id, ix))
+                        .label(name)
+                        .when(picked, |b| b.primary())
+                        .when(!picked, |b| b.ghost())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let value = value.clone();
+                            this.set_voice_prefs(|p| set(p, value), window, cx)
+                        }))
+                }))
+        }
+        let names = |list: &Vec<String>| {
+            list.iter()
+                .map(|n| (n.clone(), n.clone()))
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        v_flex()
+            .gap_3()
+            .child(heading("Microphone"))
+            .child(choices("voice-input", &prefs.input, names(inputs), cx, |p, v| {
+                p.input = v
+            }))
+            .child(heading("Speakers"))
+            .child(choices("voice-output", &prefs.output, names(outputs), cx, |p, v| {
+                p.output = v
+            }))
+            .child(heading("Camera"))
+            .child(choices(
+                "voice-camera",
+                &prefs.camera,
+                cameras.iter().map(|c| (c.id.clone(), c.name.clone())),
+                cx,
+                |p, v| p.camera = v,
+            ))
+            .child(heading("Push to talk"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("While muted, holding this key sends your voice, even when Ripcord is in the background. Leave it empty to turn push to talk off."),
+            )
+            .child(field("Key, such as Control+Space or F13", &self.inputs.push_to_talk))
+            .child(
+                Button::new("save-push-to-talk")
+                    .primary()
+                    .label("Save key")
+                    .on_click(cx.listener(|this, _, window, cx| this.save_push_to_talk(window, cx))),
+            )
+            .into_any_element()
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1789,6 +1936,7 @@ impl Render for SettingsView {
         });
         let content = match page {
             Page::Account => self.render_account(cx),
+            Page::Voice => self.render_voice(cx),
             Page::Server => self.render_server(cx),
             Page::Channels => self.render_channels(cx),
             Page::Roles => self.render_roles(cx),
