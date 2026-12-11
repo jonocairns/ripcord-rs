@@ -1,0 +1,65 @@
+# c3: voice in the desktop app
+
+Voice runs in the GPUI desktop app on macOS. Clicking a voice channel joins it with `voice.join`. The app then connects LiveKit through the server's own origin, where `/rtc` proxies signalling. Mic processing runs through libwebrtc's APM. The app also covers mute, deafen, global push-to-talk, speaking rings, device choice, the camera, screen and window share with audio, and watching one share or camera at a time. Each voice channel lists its members with their state. The code is in `crates/desktop/src/voice.rs` (UI and server calls) and `crates/desktop/src/media/` (the LiveKit session, capture, audio and push-to-talk). The rules it follows come from [spike-desktop-media.md](spike-desktop-media.md#what-c3-should-know).
+
+## Bitrates follow v2.8, except the screen-share start cap
+
+The tables are v2.8's `screen` and `camera` tables from `apps/client/src/components/voice-provider/video/video-bitrate-policy.ts`, unchanged. A preset picks the first row whose pixel count is at least its own, then the first column whose frame rate is at least its own. Video is H.264, one layer without simulcast, with `MaintainFramerateAndResolution`.
+
+Screen share, start / max kbps:
+
+| Max pixels | ≤15 fps | ≤30 fps | ≤60 fps | ≤120 fps |
+|---|---|---|---|---|
+| 1280×720 | 800 / 2,500 | 1,500 / 4,000 | 2,500 / 7,000 | 4,000 / 11,000 |
+| 1920×1080 | 1,200 / 4,000 | 2,800 / 8,500 | 4,500 / 14,000 | 7,000 / 22,000 |
+| 2560×1440 | 2,000 / 6,500 | 4,500 / 14,000 | 7,000 / 24,000 | 11,000 / 34,000 |
+| 3440×1440 | 2,800 / 8,500 | 5,500 / 17,000 | 8,500 / 26,000 | 13,000 / 40,000 |
+| 3840×2160 | 3,500 / 11,000 | 7,000 / 28,000 | 9,000 / 35,000 | 16,000 / 52,000 |
+
+Every screen-share start is capped at 4,000 kbps (`SCREEN_START_KBPS_CAP`).
+
+Camera, start / max kbps:
+
+| Max pixels | ≤15 fps | ≤30 fps | ≤60 fps | ≤120 fps |
+|---|---|---|---|---|
+| 640×360 | 600 / 900 | 900 / 1,400 | 1,400 / 2,200 | 2,200 / 3,500 |
+| 1280×720 | 900 / 1,600 | 1,400 / 2,500 | 2,200 / 4,000 | 3,500 / 6,500 |
+| 1920×1080 | 1,400 / 2,600 | 2,200 / 4,500 | 3,500 / 7,000 | 5,200 / 10,000 |
+| 2560×1440 | 2,200 / 4,500 | 3,200 / 7,000 | 5,000 / 10,000 | 7,500 / 15,000 |
+
+The share picker offers two presets, 1080p60 and 1440p30. Both start at 4,000 kbps and peak at 14,000 kbps. The camera is 720p30, at 1,400 and 2,500 kbps. There is no high-quality option.
+
+**The 4 Mbps start cap is not applied.** livekit 0.13 does not let the app set a start bitrate. It writes `x-google-start-bitrate` itself, in `compute_start_bitrate_kbps` in `livekit/src/rtc_engine/peer_transport.rs`. A screen share starts at 90% of the max, so both presets start at about 12,600 kbps. A camera starts at 90% of the max but no higher than 1,000 kbps, which is below v2.8's 1,400. Send-side bandwidth estimation backs a high start off within a few seconds, so on a weak uplink a share opens with a short burst of loss rather than failing. This should be filed upstream as a way to cap or set the start. If users on weak uplinks report choppy share starts, that one line is the place to patch. The app logs the v2.8 start next to the max when it publishes.
+
+## Measured on this Mac
+
+These runs used release builds of the app, driven by `examples/voice_bench.rs` against a local server, with the window at 1280×820 points. The shared content was one window of busy test content: a gradient, a moving 240-pixel box, and 2% of rows refilled with noise every frame. Only that window was captured. The receiver's fps is frames decoded per 2-second window, skipping the first 10 seconds. The sharer logs source frames against encoded frames.
+
+| Run | Receiver | Sharer source → encoded |
+|---|---|---|
+| 1080p60 share, 3 min | mean 59.97 fps, min 56.5, 0 of 88 windows under 54, 0 freezes, 0 lost | 59.98 → 59.97 fps, 2 adapter drops, limit None, target 11.5 Mbps |
+| 1440p30 share, 3 min | mean 30.00 fps, min 29.5, 0 of 83 windows under 27, 0 freezes, 0 lost | 30.00 → 30.00 fps, 0 drops, limit None, target 11.5 Mbps |
+| Camera, 720p30 from a Logitech StreamCam | mean 29.81 fps, min 29.0 | 29.93 → 29.80 fps |
+
+The footprint figures come from `footprint -p`, the app plus its own `VTDecoderXPCService`:
+
+| State | App | With decoder service | Budget |
+|---|---|---|---|
+| Idle in a text channel, 1 min | 74 MB | none | 150 MB |
+| Two-person call watching 1440p30 | 182 MB | 215 MB | none |
+| Five-person call watching a 1080p60 share, 2 min | 184.6 MB mean, 185 peak | 215 MB mean, 218 peak | 250 MB |
+
+In the five-person call, three synthetic peers sent tones, the app used the real microphone with its output on the monitor, and the share kept a 59.97 fps mean.
+
+The test content matters. A first version never restored its noise rows, so after a few seconds the whole window was random noise. At the 14 Mbps ceiling, VideoToolbox's frame dropper then encoded only 16 of 60 source frames a second with `limit=None`. Content that noisy is not what screens show, but the stats log will show the same pattern if it happens to users.
+
+## Other known gaps
+
+- Each unpublish leaves a transceiver in the publisher's peer connection until the room closes (livekit 0.13). The app unpublishes only on a revoke or a preset change, so this rarely grows.
+- Capture, the video stage and push-to-talk are macOS-only. See the spike doc's "Unproven on Windows and Linux".
+
+## Tests
+
+`scripts/e2e.sh` runs two desktop voice tests. `tests/flows.rs::join_voice_talk_mute_deafen_share_and_watch` drives the real app against the real server and a `ripcord_e2e::peer::Peer`. `tests/media.rs` drives the media session against a bare livekit-server and covers a revoke. Both use a tone for the mic (`RIPCORD_FAKE_AUDIO=1`) and the synthetic share source, so they run headless.
+
+To repeat a run, start a server, then run `cargo run --release -p ripcord-desktop --example voice_bench -- <flags>`. The flags are listed in the doc comment of `crates/desktop/examples/voice_bench.rs`. Run it once as the sharer with `--share-window <window id>` and once as the viewer with `--watch`, both with `RUST_LOG=info,ripcord_desktop::stats=debug` to get the 2-second stats lines.
