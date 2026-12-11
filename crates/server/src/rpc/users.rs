@@ -142,12 +142,6 @@ async fn owner_acting_on_other(
 pub async fn delete(ctx: Ctx<'_>, p: UserIdParams) -> ApiResult<Empty> {
     let (state, session) = ctx;
     owner_acting_on_other(ctx, p.user_id, "You cannot delete your own account").await?;
-    state.hub.close_user(
-        p.user_id,
-        close::KICKED,
-        "Your account was deleted by a server owner.",
-        None,
-    );
     // The account's roles, overrides, tokens, messages, and invites go with
     // it through the foreign keys.
     let mut tx = state.db.write.begin().await?;
@@ -164,6 +158,13 @@ pub async fn delete(ctx: Ctx<'_>, p: UserIdParams) -> ApiResult<Empty> {
     )
     .await?;
     tx.commit().await?;
+    // Closed after the commit, so a reconnect in between finds no account.
+    state.hub.close_user(
+        p.user_id,
+        close::KICKED,
+        "Your account was deleted by a server owner.",
+        None,
+    );
     state
         .hub
         .broadcast(Event::UserDeleted(Deleted { id: p.user_id }));
