@@ -1,15 +1,17 @@
 use std::{
-    sync::{Arc, Mutex, RwLock, RwLockReadGuard},
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use ripcord_protocol::{ErrorCode, Method, Ready, Tokens, close};
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::{sync::watch, task::JoinHandle, time::Instant};
 
 use crate::{Auth, CloseInfo, Connection, Error, Events, State};
 
 const FIRST_RETRY: Duration = Duration::from_millis(500);
 const MAX_RETRY: Duration = Duration::from_secs(30);
+/// A connection that lasted this long resets the backoff.
+const STABLE: Duration = Duration::from_secs(30);
 
 /// Where the client's connection stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +44,8 @@ pub struct Client {
 struct Shared {
     auth: Auth,
     tokens: Mutex<Tokens>,
-    state: RwLock<State>,
+    /// Readers take a snapshot; events apply through `Arc::make_mut`.
+    state: Mutex<Arc<State>>,
     status: Mutex<Status>,
     /// `None` while reconnecting or stopped.
     connection: Mutex<Option<Connection>>,
@@ -50,16 +53,18 @@ struct Shared {
 }
 
 impl Client {
-    /// Connects and waits for the first `ready`, refreshing the access token
-    /// if the server refuses it, so read [`Client::tokens`] afterwards. Call
-    /// it inside a tokio runtime; the client runs its connection there.
-    pub async fn connect(auth: Auth, tokens: Tokens) -> Result<Client, Error> {
-        let mut tokens = tokens;
-        let (connection, ready, events) = open(&auth, &mut tokens).await?;
+    /// Connects and waits for the first `ready`. If the server refuses the
+    /// access token, this refreshes `tokens` in place before retrying, so
+    /// save them afterwards even when it fails: the old refresh token no
+    /// longer works. Call it inside a tokio runtime; the client runs its
+    /// connection there.
+    pub async fn connect(auth: Auth, tokens: &mut Tokens) -> Result<Client, Error> {
+        let (connection, ready, events) =
+            open(&auth, tokens.clone(), |fresh| *tokens = fresh).await?;
         let shared = Arc::new(Shared {
             auth,
-            tokens: Mutex::new(tokens),
-            state: RwLock::new(State::new(ready)),
+            tokens: Mutex::new(tokens.clone()),
+            state: Mutex::new(Arc::new(State::new(ready))),
             status: Mutex::new(Status::Connected),
             connection: Mutex::new(Some(connection)),
             changed: watch::Sender::new(()),
@@ -68,9 +73,10 @@ impl Client {
         Ok(Client { shared, task })
     }
 
-    /// The current state. Hold the guard briefly: events wait for it.
-    pub fn state(&self) -> RwLockReadGuard<'_, State> {
-        self.shared.state.read().expect("state lock")
+    /// A snapshot of the current state. It does not change once taken; read
+    /// again after a change notification.
+    pub fn state(&self) -> Arc<State> {
+        self.shared.state.lock().expect("state lock").clone()
     }
 
     pub fn status(&self) -> Status {
@@ -105,16 +111,20 @@ impl Client {
     }
 
     /// Adopts tokens returned by a request that renews them, such as
-    /// `auth.changePassword`, and reconnects with them for a fresh `ready`.
+    /// `auth.changePassword`. The server moves this connection to them, so it
+    /// stays open, except after a forced password change: that `ready` was
+    /// empty, so the client reconnects for a full one.
     pub fn set_tokens(&self, tokens: Tokens) {
         *self.shared.tokens.lock().expect("tokens lock") = tokens;
-        // Dropping the connection closes the socket once in-flight requests
-        // finish, which starts a reconnect.
-        self.shared
-            .connection
-            .lock()
-            .expect("connection lock")
-            .take();
+        if self.state().me.must_change_password {
+            // Dropping the connection closes the socket once in-flight
+            // requests finish, which starts a reconnect.
+            self.shared
+                .connection
+                .lock()
+                .expect("connection lock")
+                .take();
+        }
         self.shared.changed.send_replace(());
     }
 }
@@ -130,16 +140,33 @@ impl Shared {
         *self.status.lock().expect("status lock") = status;
         self.changed.send_replace(());
     }
+
+    /// Stores tokens refreshed from `used`, unless the app replaced `used`
+    /// meanwhile.
+    fn save_refreshed(&self, used: &Tokens, fresh: Tokens) {
+        let mut stored = self.tokens.lock().expect("tokens lock");
+        if *stored == *used {
+            *stored = fresh;
+            drop(stored);
+            self.changed.send_replace(());
+        }
+    }
 }
 
 /// Connects with `tokens`, refreshing them first if the server refuses the
-/// access token. A refused refresh becomes `close::UNAUTHORIZED`.
-async fn open(auth: &Auth, tokens: &mut Tokens) -> Result<(Connection, Ready, Events), Error> {
+/// access token. `save` gets the new pair as soon as the refresh succeeds,
+/// since the old refresh token is spent even if connecting then fails. A
+/// refused refresh becomes `close::UNAUTHORIZED`.
+async fn open(
+    auth: &Auth,
+    tokens: Tokens,
+    save: impl FnOnce(Tokens),
+) -> Result<(Connection, Ready, Events), Error> {
     match auth.connect(&tokens.token).await {
         Err(Error::Closed(Some(info))) if info.code == close::UNAUTHORIZED => {}
         other => return other,
     }
-    *tokens = match auth.refresh(&tokens.refresh_token).await {
+    let fresh = match auth.refresh(&tokens.refresh_token).await {
         Err(Error::Api(body))
             if matches!(body.code, ErrorCode::Unauthorized | ErrorCode::Forbidden) =>
         {
@@ -150,7 +177,9 @@ async fn open(auth: &Auth, tokens: &mut Tokens) -> Result<(Connection, Ready, Ev
         }
         other => other?,
     };
-    auth.connect(&tokens.token).await
+    let token = fresh.token.clone();
+    save(fresh);
+    auth.connect(&token).await
 }
 
 /// The close that ends the session, given the codes that do.
@@ -161,12 +190,27 @@ fn stopping(error: Option<Error>, codes: &[u16]) -> Option<CloseInfo> {
     }
 }
 
+/// `delay` give or take 20%, so clients dropped together do not retry
+/// together.
+fn jittered(delay: Duration) -> Duration {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    delay.mul_f64(0.8 + f64::from(nanos % 1000) / 2500.0)
+}
+
 /// Applies events until the connection ends, then reconnects, until the
 /// session stops.
 async fn run(shared: Arc<Shared>, mut events: Events) {
+    let mut delay = FIRST_RETRY;
+    let mut connected_at = Instant::now();
     loop {
         while let Some(frame) = events.next().await {
-            let changed = shared.state.write().expect("state lock").apply(frame.event);
+            let changed = {
+                let mut state = shared.state.lock().expect("state lock");
+                Arc::make_mut(&mut state).apply(frame.event)
+            };
             if changed {
                 shared.changed.send_replace(());
             }
@@ -180,18 +224,18 @@ async fn run(shared: Arc<Shared>, mut events: Events) {
             return shared.set_status(Status::Stopped(info));
         }
         shared.set_status(Status::Reconnecting);
+        if connected_at.elapsed() >= STABLE {
+            delay = FIRST_RETRY;
+        }
 
-        let mut delay = FIRST_RETRY;
         let (connection, ready, next) = loop {
-            tokio::time::sleep(delay).await;
+            tokio::time::sleep(jittered(delay)).await;
             delay = (delay * 2).min(MAX_RETRY);
             let used = shared.tokens.lock().expect("tokens lock").clone();
-            let mut tokens = used.clone();
-            let result = open(&shared.auth, &mut tokens).await;
-            if tokens != used {
-                *shared.tokens.lock().expect("tokens lock") = tokens;
-                shared.changed.send_replace(());
-            }
+            let result = open(&shared.auth, used.clone(), |fresh| {
+                shared.save_refreshed(&used, fresh)
+            })
+            .await;
             match result {
                 Ok(opened) => break opened,
                 Err(error) => {
@@ -203,9 +247,10 @@ async fn run(shared: Arc<Shared>, mut events: Events) {
                 }
             }
         };
-        *shared.state.write().expect("state lock") = State::new(ready);
+        *shared.state.lock().expect("state lock") = Arc::new(State::new(ready));
         *shared.connection.lock().expect("connection lock") = Some(connection);
         shared.set_status(Status::Connected);
+        connected_at = Instant::now();
         events = next;
     }
 }

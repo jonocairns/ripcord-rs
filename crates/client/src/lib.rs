@@ -5,10 +5,10 @@
 //! connected and keeps a [`State`] current for the UI to read:
 //!
 //! ```no_run
-//! # async fn demo(auth: ripcord_client::Auth, tokens: ripcord_client::protocol::Tokens) -> Result<(), ripcord_client::Error> {
+//! # async fn demo(auth: ripcord_client::Auth, mut tokens: ripcord_client::protocol::Tokens) -> Result<(), ripcord_client::Error> {
 //! use ripcord_client::{Client, Status, protocol::Permission};
 //!
-//! let client = Client::connect(auth, tokens).await?;
+//! let client = Client::connect(auth, &mut tokens).await?;
 //! let mut changes = client.subscribe();
 //! while changes.changed().await.is_ok() {
 //!     let state = client.state();

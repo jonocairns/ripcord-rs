@@ -32,13 +32,18 @@ fn with_expired_access(tokens: Tokens) -> Tokens {
 /// Runs after the owner claim, so `OWNER` is an Owner.
 pub async fn two_clients(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
-    let owner = Client::connect(auth.clone(), login(&auth, OWNER, OWNER_PASSWORD).await?).await?;
+    let owner = Client::connect(
+        auth.clone(),
+        &mut login(&auth, OWNER, OWNER_PASSWORD).await?,
+    )
+    .await?;
 
     // An expired access token is refreshed over HTTP.
     let tokens = login(&auth, "stu", "stu-password").await?;
-    let stu = Client::connect(auth.clone(), with_expired_access(tokens.clone())).await?;
+    let mut stu_tokens = with_expired_access(tokens.clone());
+    let stu = Client::connect(auth.clone(), &mut stu_tokens).await?;
     ensure(
-        stu.tokens().refresh_token != tokens.refresh_token,
+        stu_tokens.refresh_token != tokens.refresh_token && stu.tokens() == stu_tokens,
         "connecting refreshed stu's tokens",
     )?;
     let stu_id = stu.state().me.id;
@@ -108,7 +113,7 @@ pub async fn two_clients(env: &Env) -> Result<()> {
     // A refused refresh token stops with UNAUTHORIZED.
     let revoked = login(&auth, "stu", "stu-password").await?;
     auth.logout(&revoked.refresh_token).await?;
-    match Client::connect(auth.clone(), with_expired_access(revoked)).await {
+    match Client::connect(auth.clone(), &mut with_expired_access(revoked)).await {
         Err(Error::Closed(Some(info))) if info.code == close::UNAUTHORIZED => Ok(()),
         Err(error) => bail!("expected UNAUTHORIZED, got {error:?}"),
         Ok(_) => bail!("connected with a revoked refresh token"),
@@ -126,7 +131,11 @@ pub async fn reconnect(env: &Env) -> Result<()> {
     let mut server = start_server(&env.server_bin, &data_dir, port, &log).await?;
     let auth = Auth::new(&format!("http://127.0.0.1:{port}"));
 
-    let ray = Client::connect(auth.clone(), login(&auth, "ray", "ray-password").await?).await?;
+    let ray = Client::connect(
+        auth.clone(),
+        &mut login(&auth, "ray", "ray-password").await?,
+    )
+    .await?;
     let (_, _bo, bo_ready, _bo_events) = connect(&auth, "bo", "bo-password").await?;
     let bo_id = bo_ready.me.id;
     wait_until(&ray, "ray sees bo online", |state, _| {
@@ -155,7 +164,10 @@ pub async fn reconnect(env: &Env) -> Result<()> {
     .await?;
     ray.request::<TotpStatus>(Empty {}).await?;
 
-    // A restart: the server closes with SERVER_SHUTDOWN, which reconnects.
+    // A restart: the server closes with SERVER_SHUTDOWN, which reconnects,
+    // refreshing the access token the server now refuses.
+    let before = ray.tokens();
+    ray.set_tokens(with_expired_access(before.clone()));
     stop_server(server).await?;
     wait_until(&ray, "ray notices the shutdown", |_, status| {
         *status == Status::Reconnecting
@@ -166,6 +178,10 @@ pub async fn reconnect(env: &Env) -> Result<()> {
         *status == Status::Connected
     })
     .await?;
+    ensure(
+        ray.tokens().refresh_token != before.refresh_token,
+        "reconnecting refreshed ray's tokens",
+    )?;
     ray.request::<TotpStatus>(Empty {}).await?;
     Ok(())
 }

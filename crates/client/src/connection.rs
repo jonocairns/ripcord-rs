@@ -20,6 +20,11 @@ use crate::Error;
 
 /// The server closes idle connections after 60 s.
 const PING_INTERVAL: Duration = Duration::from_secs(20);
+/// The server answers every ping, so this much silence means the socket is
+/// dead, as after sleep and wake or a network change.
+const SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long connecting, authenticating, and waiting for `ready` may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 type Reply = oneshot::Sender<Result<Value, Error>>;
@@ -134,11 +139,34 @@ fn close_info(frame: CloseFrame) -> CloseInfo {
     }
 }
 
+/// Fails with [`Error::Closed`] without a close frame when the server takes
+/// longer than [`CONNECT_TIMEOUT`].
 pub(crate) async fn connect(
     base_url: &str,
     token: &str,
 ) -> Result<(Connection, Ready, Events), Error> {
-    let (mut socket, _) = tokio_tungstenite::connect_async(ws_url(base_url)?).await?;
+    let url = ws_url(base_url)?;
+    let (socket, ready) = tokio::time::timeout(CONNECT_TIMEOUT, handshake(&url, token))
+        .await
+        .map_err(|_| Error::Closed(None))??;
+
+    let (requests_tx, requests) = mpsc::unbounded_channel();
+    let (events_tx, events) = mpsc::unbounded_channel();
+    let ended: Shared = Arc::new(Mutex::new(None));
+    tokio::spawn(run(socket, requests, events_tx, ended.clone()));
+    Ok((
+        Connection {
+            requests: requests_tx,
+            ended: ended.clone(),
+        },
+        ready,
+        Events { events, ended },
+    ))
+}
+
+/// Opens the socket, authenticates, and waits for `ready`.
+async fn handshake(url: &str, token: &str) -> Result<(Socket, Ready), Error> {
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await?;
     socket
         .send(text(&ClientFrame::Auth {
             token: token.to_string(),
@@ -161,19 +189,7 @@ pub(crate) async fn connect(
             None => return Err(Error::Closed(None)),
         }
     };
-
-    let (requests_tx, requests) = mpsc::unbounded_channel();
-    let (events_tx, events) = mpsc::unbounded_channel();
-    let ended: Shared = Arc::new(Mutex::new(None));
-    tokio::spawn(run(socket, requests, events_tx, ended.clone()));
-    Ok((
-        Connection {
-            requests: requests_tx,
-            ended: ended.clone(),
-        },
-        ready,
-        Events { events, ended },
-    ))
+    Ok((socket, ready))
 }
 
 /// Owns the socket: writes requests and pings, routes responses to their
@@ -188,8 +204,12 @@ async fn run(
     let mut next_id = 1;
     let mut ping =
         tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
+    let silence = tokio::time::sleep(SILENCE_TIMEOUT);
+    tokio::pin!(silence);
     let ended = loop {
         tokio::select! {
+            // Closing would wait on the dead socket, so just drop it.
+            () = &mut silence => break Ended::Closed(None),
             request = requests.recv() => {
                 let Some(request) = request else {
                     let _ = socket.close(None).await;
@@ -209,31 +229,34 @@ async fn run(
                     break Ended::Closed(None);
                 }
             }
-            message = socket.next() => match message {
-                Some(Ok(Message::Text(message))) => match serde_json::from_str::<ServerFrame>(message.as_str()) {
-                    Ok(ServerFrame::Res(response)) => {
-                        if let Some(reply) = pending.remove(&response.id) {
-                            let _ = reply.send(match response.outcome {
-                                Outcome::Ok(value) => Ok(value),
-                                Outcome::Err(body) => Err(Error::Api(body)),
-                            });
+            message = socket.next() => {
+                silence.as_mut().reset(tokio::time::Instant::now() + SILENCE_TIMEOUT);
+                match message {
+                    Some(Ok(Message::Text(message))) => match serde_json::from_str::<ServerFrame>(message.as_str()) {
+                        Ok(ServerFrame::Res(response)) => {
+                            if let Some(reply) = pending.remove(&response.id) {
+                                let _ = reply.send(match response.outcome {
+                                    Outcome::Ok(value) => Ok(value),
+                                    Outcome::Err(body) => Err(Error::Api(body)),
+                                });
+                            }
                         }
+                        Ok(ServerFrame::Ev(event)) => {
+                            let _ = events.send(event);
+                        }
+                        Ok(ServerFrame::Pong) => {}
+                        // Skipping the frame would leave a gap in the event stream
+                        // that the caller cannot see, so end the connection.
+                        Err(error) => {
+                            let _ = socket.close(None).await;
+                            break Ended::Protocol(format!("undecodable server frame: {error}"));
+                        }
+                    },
+                    Some(Ok(Message::Close(frame))) => break Ended::Closed(frame.map(close_info)),
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => break Ended::Closed(None),
                     }
-                    Ok(ServerFrame::Ev(event)) => {
-                        let _ = events.send(event);
-                    }
-                    Ok(ServerFrame::Pong) => {}
-                    // Skipping the frame would leave a gap in the event stream
-                    // that the caller cannot see, so end the connection.
-                    Err(error) => {
-                        let _ = socket.close(None).await;
-                        break Ended::Protocol(format!("undecodable server frame: {error}"));
-                    }
-                },
-                Some(Ok(Message::Close(frame))) => break Ended::Closed(frame.map(close_info)),
-                Some(Ok(_)) => {}
-                Some(Err(_)) | None => break Ended::Closed(None),
-            },
+            }
         }
     };
     for (_, reply) in pending.drain() {
