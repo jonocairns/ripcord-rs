@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use reqwest::StatusCode;
 use ripcord_protocol::{
     Empty, ErrorBody, ErrorCode, FileRef, Ready, ServerInfo, TempFile, Tokens,
@@ -6,6 +8,12 @@ use ripcord_protocol::{
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{Connection, Error, Events, connection};
+
+/// How long to wait for a server to accept a connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a small JSON request may take in total. Uploads have no total
+/// limit, so a large file on a slow link still finishes.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The HTTP side of a server: login, 2FA, token refresh, and logout.
 #[derive(Debug, Clone)]
@@ -18,7 +26,10 @@ impl Auth {
     /// `base_url` is the server's HTTP origin, such as `https://chat.example.com`.
     pub fn new(base_url: &str) -> Auth {
         Auth {
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .build()
+                .expect("HTTP client with only timeouts set"),
             base_url: base_url.trim_end_matches('/').to_string(),
         }
     }
@@ -28,7 +39,8 @@ impl Auth {
     }
 
     pub async fn info(&self) -> Result<ServerInfo, Error> {
-        decode(self.http.get(self.url("/info")).send().await?).await
+        let request = self.http.get(self.url("/info")).timeout(REQUEST_TIMEOUT);
+        decode(request.send().await?).await
     }
 
     /// Signs in, registering the identity if it is new and the server allows it.
@@ -97,7 +109,8 @@ impl Auth {
         path: &str,
         body: &B,
     ) -> Result<T, Error> {
-        decode(self.http.post(self.url(path)).json(body).send().await?).await
+        let request = self.http.post(self.url(path)).json(body);
+        decode(request.timeout(REQUEST_TIMEOUT).send().await?).await
     }
 }
 

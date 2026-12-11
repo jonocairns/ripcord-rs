@@ -16,6 +16,7 @@ use ripcord_client::protocol::{
     Category, Channel, ChannelAccess, ChannelKind, ChannelPermission, ErrorCode, FileRef, Me,
     Member, Permission, PresenceStatus, Role, ServerInfo, Tokens,
     http::{LoginRequest, LoginResponse, Verify2faRequest},
+    methods::{ChangePassword, ChangePasswordParams},
 };
 use tokio::task::JoinHandle;
 
@@ -129,7 +130,7 @@ impl Auth {
                 });
                 ConnectOutcome::Connected {
                     client: Arc::new(Client {
-                        session: Mutex::new(Session::Open(client)),
+                        session: Mutex::new(Session::Open(Arc::new(client))),
                         notify,
                     }),
                 }
@@ -176,9 +177,11 @@ pub struct Client {
     notify: JoinHandle<()>,
 }
 
-/// The core client while open, and what it last held once closed.
+/// The core client while open, and what it last held once closed. Requests
+/// hold their own reference, so one in flight finishes before the socket
+/// closes.
 enum Session {
-    Open(ripcord_client::Client),
+    Open(Arc<ripcord_client::Client>),
     Closed { state: Arc<State>, tokens: Tokens },
 }
 
@@ -262,14 +265,6 @@ impl Client {
         }
     }
 
-    /// Adopts tokens that a request renewed, such as a password change.
-    pub fn set_tokens(&self, tokens: Tokens) {
-        match &mut *self.session() {
-            Session::Open(client) => client.set_tokens(tokens),
-            Session::Closed { tokens: kept, .. } => *kept = tokens,
-        }
-    }
-
     pub fn is_owner(&self) -> bool {
         self.snapshot().is_owner()
     }
@@ -285,6 +280,34 @@ impl Client {
     pub fn has_channel_permission(&self, channel_id: i64, permission: Permission) -> bool {
         self.snapshot()
             .has_channel_permission(channel_id, permission)
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl Client {
+    /// Changes the signed-in user's password, the only request allowed while
+    /// `me.must_change_password` is set. The server renews the tokens; the
+    /// client adopts them and the listener hears, so save `tokens()` then as
+    /// after any change. After a forced change the client reconnects, and
+    /// the next state is the full one.
+    pub async fn change_password(&self, current: String, new: String) -> Result<(), RipcordError> {
+        let client = match &*self.session() {
+            Session::Open(client) => client.clone(),
+            Session::Closed { .. } => {
+                return Err(RipcordError::Closed {
+                    code: Some(1000),
+                    reason: "closed".into(),
+                });
+            }
+        };
+        let tokens = client
+            .request::<ChangePassword>(ChangePasswordParams {
+                current_password: current,
+                new_password: new,
+            })
+            .await?;
+        client.set_tokens(tokens);
+        Ok(())
     }
 }
 
