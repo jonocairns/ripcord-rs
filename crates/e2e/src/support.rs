@@ -60,7 +60,7 @@ pub async fn wait_for<T>(
                 return Ok(found);
             }
         }
-        bail!("connection closed first: {:?}", events.close_info())
+        bail!("connection ended first: {:?}", events.ended())
     })
     .await
     .map_err(|_| anyhow!("no matching event within {WAIT:?}"))?
@@ -71,9 +71,10 @@ pub async fn wait_closed(events: &mut Events) -> Result<CloseInfo> {
     tokio::time::timeout(WAIT, async { while events.next().await.is_some() {} })
         .await
         .map_err(|_| anyhow!("connection still open after {WAIT:?}"))?;
-    events
-        .close_info()
-        .ok_or_else(|| anyhow!("closed without a close frame"))
+    match events.ended() {
+        Some(Error::Closed(Some(info))) => Ok(info),
+        other => bail!("expected a close frame, got {other:?}"),
+    }
 }
 
 /// The TOTP code for `secret` at `offset_steps` 30 s steps from now.

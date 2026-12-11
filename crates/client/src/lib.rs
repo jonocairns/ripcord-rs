@@ -20,7 +20,7 @@
 //! while let Some(frame) = events.next().await {
 //!     println!("#{} {:?}", frame.seq, frame.event);
 //! }
-//! println!("closed: {:?}", events.close_info());
+//! println!("ended: {:?}", events.ended());
 //! # Ok(()) }
 //! ```
 
@@ -44,7 +44,8 @@ pub enum Error {
     /// The connection closed. The close code is in `protocol::close`.
     #[error("connection closed: {0:?}")]
     Closed(Option<CloseInfo>),
-    /// The server sent something this client cannot decode.
+    /// The server sent something this client cannot decode. The connection
+    /// is closed, since skipping a frame could leave a gap in the events.
     #[error("protocol: {0}")]
     Protocol(String),
 }

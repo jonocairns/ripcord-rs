@@ -31,6 +31,28 @@ pub struct CloseInfo {
     pub reason: String,
 }
 
+/// Why the connection task stopped.
+#[derive(Debug, Clone)]
+enum Ended {
+    Closed(Option<CloseInfo>),
+    Protocol(String),
+}
+
+impl Ended {
+    fn error(&self) -> Error {
+        match self {
+            Ended::Closed(info) => Error::Closed(info.clone()),
+            Ended::Protocol(message) => Error::Protocol(message.clone()),
+        }
+    }
+}
+
+type Shared = Arc<Mutex<Option<Ended>>>;
+
+fn ended_error(shared: &Shared) -> Option<Error> {
+    shared.lock().expect("end lock").as_ref().map(Ended::error)
+}
+
 struct Request {
     method: &'static str,
     params: Value,
@@ -42,7 +64,7 @@ struct Request {
 #[derive(Clone)]
 pub struct Connection {
     requests: mpsc::UnboundedSender<Request>,
-    closed: Arc<Mutex<Option<CloseInfo>>>,
+    ended: Shared,
 }
 
 impl Connection {
@@ -55,21 +77,21 @@ impl Connection {
             params,
             reply,
         };
-        self.requests.send(request).map_err(|_| self.closed())?;
-        let value = response.await.map_err(|_| self.closed())??;
+        self.requests.send(request).map_err(|_| self.ended())?;
+        let value = response.await.map_err(|_| self.ended())??;
         serde_json::from_value(value)
             .map_err(|e| Error::Protocol(format!("decoding the {} result: {e}", M::NAME)))
     }
 
-    fn closed(&self) -> Error {
-        Error::Closed(self.closed.lock().expect("close lock").clone())
+    fn ended(&self) -> Error {
+        ended_error(&self.ended).unwrap_or(Error::Closed(None))
     }
 }
 
 /// The connection's events after `ready`, in order.
 pub struct Events {
     events: mpsc::UnboundedReceiver<EventFrame>,
-    closed: Arc<Mutex<Option<CloseInfo>>>,
+    ended: Shared,
 }
 
 impl Events {
@@ -78,10 +100,12 @@ impl Events {
         self.events.recv().await
     }
 
-    /// The server's close code and reason, once the connection has closed
-    /// with one.
-    pub fn close_info(&self) -> Option<CloseInfo> {
-        self.closed.lock().expect("close lock").clone()
+    /// Why the stream ended, once [`Events::next`] has returned `None`:
+    /// [`Error::Closed`] with the server's close frame, or [`Error::Protocol`]
+    /// when the server sent a frame this client could not decode. Either way,
+    /// reconnect for a fresh `ready`, unless the code is `close::BANNED`.
+    pub fn ended(&self) -> Option<Error> {
+        ended_error(&self.ended)
     }
 }
 
@@ -137,15 +161,15 @@ pub(crate) async fn connect(
 
     let (requests_tx, requests) = mpsc::unbounded_channel();
     let (events_tx, events) = mpsc::unbounded_channel();
-    let closed = Arc::new(Mutex::new(None));
-    tokio::spawn(run(socket, requests, events_tx, closed.clone()));
+    let ended: Shared = Arc::new(Mutex::new(None));
+    tokio::spawn(run(socket, requests, events_tx, ended.clone()));
     Ok((
         Connection {
             requests: requests_tx,
-            closed: closed.clone(),
+            ended: ended.clone(),
         },
         ready,
-        Events { events, closed },
+        Events { events, ended },
     ))
 }
 
@@ -155,31 +179,31 @@ async fn run(
     mut socket: Socket,
     mut requests: mpsc::UnboundedReceiver<Request>,
     events: mpsc::UnboundedSender<EventFrame>,
-    closed: Arc<Mutex<Option<CloseInfo>>>,
+    shared: Shared,
 ) {
     let mut pending: HashMap<u64, Reply> = HashMap::new();
     let mut next_id = 1;
     let mut ping =
         tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
-    let close = loop {
+    let ended = loop {
         tokio::select! {
             request = requests.recv() => {
                 let Some(request) = request else {
                     let _ = socket.close(None).await;
-                    break None;
+                    break Ended::Closed(None);
                 };
                 let id = next_id;
                 next_id += 1;
                 let frame = ClientFrame::Req { id, m: request.method.to_string(), p: request.params };
                 if let Err(error) = socket.send(text(&frame)).await {
                     let _ = request.reply.send(Err(error.into()));
-                    break None;
+                    break Ended::Closed(None);
                 }
                 pending.insert(id, request.reply);
             }
             _ = ping.tick() => {
                 if socket.send(text(&ClientFrame::Ping)).await.is_err() {
-                    break None;
+                    break Ended::Closed(None);
                 }
             }
             message = socket.next() => match message {
@@ -196,18 +220,23 @@ async fn run(
                         let _ = events.send(event);
                     }
                     Ok(ServerFrame::Pong) => {}
-                    Err(error) => tracing::warn!(%error, "undecodable server frame"),
+                    // Skipping the frame would leave a gap in the event stream
+                    // that the caller cannot see, so end the connection.
+                    Err(error) => {
+                        let _ = socket.close(None).await;
+                        break Ended::Protocol(format!("undecodable server frame: {error}"));
+                    }
                 },
-                Some(Ok(Message::Close(frame))) => break frame.map(close_info),
+                Some(Ok(Message::Close(frame))) => break Ended::Closed(frame.map(close_info)),
                 Some(Ok(_)) => {}
-                Some(Err(_)) | None => break None,
+                Some(Err(_)) | None => break Ended::Closed(None),
             },
         }
     };
-    *closed.lock().expect("close lock") = close.clone();
-    for (_, reply) in pending {
-        let _ = reply.send(Err(Error::Closed(close.clone())));
+    for (_, reply) in pending.drain() {
+        let _ = reply.send(Err(ended.error()));
     }
+    *shared.lock().expect("end lock") = Some(ended);
 }
 
 #[cfg(test)]
@@ -225,5 +254,46 @@ mod tests {
             "wss://chat.example.com/ws"
         );
         assert!(ws_url("chat.example.com").is_err());
+    }
+
+    /// A server that sends `ready`, then the given frame, then waits.
+    async fn fake_server(after_ready: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            socket.next().await; // auth
+            let ready = serde_json::json!({
+                "t": "ev", "seq": 1, "e": "ready",
+                "d": {
+                    "protocolVersion": 1,
+                    "server": {"id": "s", "name": "n", "version": "1", "hasPassword": false, "allowNewUsers": true},
+                    "me": {"id": 1, "identity": "a", "mustChangePassword": false, "totpEnabled": false}
+                }
+            });
+            socket.send(Message::text(ready.to_string())).await.unwrap();
+            socket.next().await; // the request
+            socket.send(Message::text(after_ready)).await.unwrap();
+            while socket.next().await.is_some() {}
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn an_undecodable_frame_ends_the_connection_with_a_protocol_error() {
+        // A known event with a payload of the wrong shape.
+        let url = fake_server(r#"{"t":"ev","seq":2,"e":"user.presence","d":{"userId":"x"}}"#).await;
+        let (conn, _, mut events) = connect(&url, "token").await.unwrap();
+        let request =
+            conn.request::<ripcord_protocol::methods::TotpStatus>(ripcord_protocol::Empty {});
+        assert!(matches!(request.await, Err(Error::Protocol(_))));
+        assert!(events.next().await.is_none());
+        assert!(matches!(events.ended(), Some(Error::Protocol(_))));
+        assert!(matches!(
+            conn.request::<ripcord_protocol::methods::TotpStatus>(ripcord_protocol::Empty {})
+                .await,
+            Err(Error::Protocol(_))
+        ));
     }
 }
