@@ -544,6 +544,19 @@ pub async fn read_state(env: &Env) -> Result<()> {
             .is_some_and(|r| r.unread_count >= 1),
         "events() sends after the state applies the event",
     )?;
+    // refresh_tokens() renews the pair for HTTP routes such as uploads, and
+    // the connection carries on. Replaying `before` here would count as a
+    // lost-response retry and supersede the client's new refresh token, so
+    // the single-use rule stays covered by refresh_rotation.
+    let before = client.tokens();
+    let fresh = client.refresh_tokens().await?;
+    ensure(
+        fresh != before && client.tokens() == fresh,
+        "refresh_tokens() stores the new pair",
+    )?;
+    auth.upload(&fresh.token, "after-refresh.txt", b"hi".to_vec())
+        .await
+        .context("uploading with the renewed token")?;
     wait_until(&client, "three unread", |state, _| {
         state
             .read_states

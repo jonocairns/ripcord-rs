@@ -13,6 +13,11 @@ cd "$rust_dir"
 # names, so a shared dir makes one worktree build against another's sources.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$(dirname "$rust_dir")")}"
 
+# RIPCORD_SKIP_DESKTOP=1 skips the GPUI desktop crate, which takes about
+# 10 GB and many minutes to build. Merges into rust/port run it in full.
+exclude=()
+[ "${RIPCORD_SKIP_DESKTOP:-}" = 1 ] && exclude=(--exclude ripcord-desktop)
+
 cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+cargo clippy --workspace "${exclude[@]}" --all-targets --locked -- -D warnings
+cargo test --workspace "${exclude[@]}" --locked

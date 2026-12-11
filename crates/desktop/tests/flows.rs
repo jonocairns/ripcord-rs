@@ -1,0 +1,869 @@
+//! Headless GPUI flows against a real server. `scripts/e2e.sh` runs them with
+//! `RIPCORD_E2E_URL` and `RIPCORD_E2E_SECRET_TOKEN` set; without them they
+//! are ignored. Each flow opens the real `RipcordApp` in a test window, drives
+//! it through its views, and lets every change draw a frame.
+
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use gpui::{AppContext as _, Entity, TestAppContext, TestDispatcher, VisualTestContext};
+use gpui_component::Root;
+use ripcord_client::{
+    Auth, Client, Status,
+    protocol::{
+        ChannelKind, Event, PresenceStatus,
+        http::{LoginRequest, LoginResponse},
+        methods::{
+            ClaimOwnership, ClaimOwnershipParams, PasswordParams, SendMessage, SendMessageParams,
+            TotpConfirm, TotpConfirmParams, TotpSetup, UpdateProfile, UpdateProfileParams,
+        },
+    },
+};
+use ripcord_desktop::{
+    app::{RipcordApp, Screen},
+    chat::{Action, ChatView},
+    connect::ConnectView,
+    settings::Page,
+};
+
+const WAIT: Duration = Duration::from_secs(15);
+const PASSWORD: &str = "desktop-flows-1";
+
+fn url() -> String {
+    std::env::var("RIPCORD_E2E_URL").expect("RIPCORD_E2E_URL")
+}
+
+/// A unique name per run, so flows can rerun against one server.
+fn unique(prefix: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    format!("{prefix}{}", nanos % 1_000_000)
+}
+
+/// A tokio runtime for the test's own direct client calls.
+fn tokio() -> tokio::runtime::Runtime {
+    tokio::runtime::Runtime::new().unwrap()
+}
+
+struct Harness {
+    cx: &'static mut VisualTestContext,
+    app: Entity<RipcordApp>,
+    _dir: TempDir,
+}
+
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Opens the app in a test window with an empty session dir.
+fn open_app() -> Harness {
+    open_app_in(std::env::temp_dir().join(unique("ripcord-desktop-flows-")))
+}
+
+/// Opens the app on the session saved in `dir`, as a relaunch does. The
+/// network runs on real threads, so the test scheduler may park while it
+/// waits.
+fn open_app_in(dir: PathBuf) -> Harness {
+    let dispatcher = TestDispatcher::new(0);
+    dispatcher.allow_parking();
+    let cx = Box::leak(Box::new(TestAppContext::build(dispatcher, None)));
+    cx.update(ripcord_desktop::init);
+    let session = dir.clone();
+    let (root, cx) = cx.add_window_view(move |window, cx| {
+        let view = cx.new(|cx| RipcordApp::new(session, window, cx));
+        Root::new(view, window, cx)
+    });
+    let app = cx
+        .update(|_, cx| root.read(cx).view().clone())
+        .downcast::<RipcordApp>()
+        .unwrap();
+    Harness {
+        cx,
+        app,
+        _dir: TempDir(dir),
+    }
+}
+
+impl Harness {
+    /// Runs the app until `done` holds, letting network results arrive.
+    fn wait_until(&mut self, what: &str, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
+        let start = Instant::now();
+        loop {
+            self.cx.run_until_parked();
+            if done(self.cx) {
+                return;
+            }
+            assert!(start.elapsed() < WAIT, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn connect_view(&mut self) -> Entity<ConnectView> {
+        let app = self.app.clone();
+        self.wait_until("the sign-in screen", |cx| {
+            cx.update(|_, cx| matches!(app.read(cx).screen, Screen::Connect(_)))
+        });
+        self.cx.update(|_, cx| match &app.read(cx).screen {
+            Screen::Connect(view) => view.clone(),
+            _ => unreachable!(),
+        })
+    }
+
+    fn chat_view(&mut self) -> Entity<ChatView> {
+        let app = self.app.clone();
+        self.wait_until("the chat screen", |cx| {
+            cx.update(|_, cx| matches!(app.read(cx).screen, Screen::Chat(_)))
+        });
+        self.cx.update(|_, cx| match &app.read(cx).screen {
+            Screen::Chat(view) => view.clone(),
+            _ => unreachable!(),
+        })
+    }
+
+    fn type_into(
+        &mut self,
+        input: impl Fn(&ConnectView) -> &Entity<gpui_component::input::InputState>,
+        view: &Entity<ConnectView>,
+        text: &str,
+    ) {
+        let text = text.to_string();
+        self.cx.update(|window, cx| {
+            let input = input(view.read(cx)).clone();
+            input.update(cx, |state, cx| state.set_value(text, window, cx));
+        });
+    }
+
+    fn submit(&mut self, view: &Entity<ConnectView>) {
+        self.cx
+            .update(|window, cx| view.update(cx, |view, cx| view.submit(window, cx)));
+    }
+
+    /// Server step, then login with `identity`, ending on the step after it.
+    fn sign_in(&mut self, identity: &str) -> Entity<ConnectView> {
+        self.sign_in_at(&url(), identity)
+    }
+
+    fn sign_in_at(&mut self, server: &str, identity: &str) -> Entity<ConnectView> {
+        let view = self.connect_view();
+        self.type_into(|v| &v.url, &view, server);
+        self.submit(&view);
+        let v = view.clone();
+        self.wait_until("the login step", |cx| {
+            cx.update(|_, cx| v.read(cx).step() == "login")
+        });
+        self.type_into(|v| &v.identity, &view, identity);
+        self.type_into(|v| &v.password, &view, PASSWORD);
+        self.submit(&view);
+        view
+    }
+}
+
+/// The authenticator code for `secret`, `offset_steps` 30-second steps from
+/// now. The server takes each code once, from the current step or one
+/// either side, so each use needs a different step.
+fn totp_code(secret: &str, offset_steps: i64) -> String {
+    let totp = totp_rs::Builder::new()
+        .with_secret(totp_rs::Secret::try_from_base32(secret).unwrap())
+        .build()
+        .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    totp.generate((now + offset_steps * 30) as u64).to_string()
+}
+
+fn register(
+    auth: &Auth,
+    rt: &tokio::runtime::Runtime,
+    identity: &str,
+) -> ripcord_client::protocol::Tokens {
+    let request = LoginRequest {
+        identity: identity.into(),
+        password: PASSWORD.into(),
+        ..Default::default()
+    };
+    match rt.block_on(auth.login(&request)).unwrap() {
+        LoginResponse::Ok(tokens) => tokens,
+        other => panic!("expected tokens, got {other:?}"),
+    }
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn sign_in_pick_a_channel_and_see_presence() {
+    let mut h = open_app();
+
+    // A wrong server address shows an error and stays on the server step.
+    let view = h.connect_view();
+    h.type_into(|v| &v.url, &view, "127.0.0.1:9");
+    h.submit(&view);
+    let v = view.clone();
+    h.wait_until("the unreachable-server error", |cx| {
+        cx.update(|_, cx| !v.read(cx).is_busy() && v.read(cx).error().is_some())
+    });
+    assert_eq!(h.cx.update(|_, cx| view.read(cx).step()), "server");
+
+    let identity = unique("alice");
+    h.sign_in(&identity);
+    let chat = h.chat_view();
+
+    // The session is saved, so the tokens can be reused at the next launch.
+    let saved = ripcord_desktop::store::load(&h._dir.0);
+    assert_eq!(saved.server_url.as_deref(), Some(url().as_str()));
+    assert!(saved.tokens.is_some());
+
+    // The first text channel opens; picking another one moves the selection.
+    let text_channels: Vec<i64> = h.cx.update(|_, cx| {
+        chat.read(cx)
+            .ordered_channels()
+            .into_iter()
+            .filter(|c| c.kind == ChannelKind::Text)
+            .map(|c| c.id)
+            .collect()
+    });
+    assert!(text_channels.len() >= 2, "the seed has two text channels");
+    assert_eq!(
+        h.cx.update(|_, cx| chat.read(cx).selected),
+        Some(text_channels[0])
+    );
+    h.cx.update(|window, cx| {
+        chat.update(cx, |chat, cx| {
+            chat.select(Some(text_channels[1]), window, cx)
+        })
+    });
+    h.cx.run_until_parked();
+    assert_eq!(
+        h.cx.update(|_, cx| chat.read(cx).selected),
+        Some(text_channels[1])
+    );
+
+    // Another member coming online shows in the member list.
+    let rt = tokio();
+    let auth = Auth::new(&url());
+    let bob = unique("bob");
+    let mut tokens = register(&auth, &rt, &bob);
+    let bob_client = rt.block_on(Client::connect(auth, &mut tokens)).unwrap();
+    let bob_id = bob_client.state().me.id;
+    let c = chat.clone();
+    h.wait_until("bob online in the member list", |cx| {
+        cx.update(|_, cx| {
+            c.read(cx)
+                .state
+                .members
+                .get(&bob_id)
+                .is_some_and(|m| m.status == PresenceStatus::Online)
+        })
+    });
+    drop(bob_client);
+    h.wait_until("bob offline in the member list", |cx| {
+        cx.update(|_, cx| {
+            c.read(cx)
+                .state
+                .members
+                .get(&bob_id)
+                .is_some_and(|m| m.status == PresenceStatus::Offline)
+        })
+    });
+
+    // A plain member sees only their own settings.
+    h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
+    h.cx.run_until_parked();
+    let settings = h.cx.update(|_, cx| chat.read(cx).settings.clone()).unwrap();
+    assert_eq!(
+        h.cx.update(|_, cx| settings.read(cx).pages()),
+        [Page::Account, Page::Server]
+    );
+
+    // Signing out forgets the session and returns to sign-in.
+    h.cx.update(|_, cx| chat.update(cx, |chat, cx| chat.sign_out(cx)));
+    h.connect_view();
+    assert_eq!(ripcord_desktop::store::load(&h._dir.0).tokens, None);
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn two_factor_sign_in_with_a_code_and_a_recovery_code() {
+    // Enrol carol in 2FA directly, keeping her secret and recovery codes.
+    let rt = tokio();
+    let auth = Auth::new(&url());
+    let carol = unique("carol");
+    let mut tokens = register(&auth, &rt, &carol);
+    let client = rt.block_on(Client::connect(auth, &mut tokens)).unwrap();
+    let setup = rt
+        .block_on(client.request::<TotpSetup>(PasswordParams {
+            password: PASSWORD.into(),
+        }))
+        .unwrap();
+    let code = |offset_steps| totp_code(&setup.secret, offset_steps);
+    rt.block_on(client.request::<TotpConfirm>(TotpConfirmParams {
+        setup_token: setup.setup_token.clone(),
+        code: code(0),
+    }))
+    .unwrap();
+    drop(client);
+
+    // With an authenticator code.
+    let mut h = open_app();
+    let view = h.sign_in(&carol);
+    let v = view.clone();
+    h.wait_until("the 2FA step", |cx| {
+        cx.update(|_, cx| v.read(cx).step() == "2fa")
+    });
+    h.type_into(|v| &v.code, &view, &code(1));
+    h.submit(&view);
+    let chat = h.chat_view();
+    h.cx.update(|_, cx| chat.update(cx, |chat, cx| chat.sign_out(cx)));
+
+    // A wrong code is refused; then a recovery code works.
+    let view = h.sign_in(&carol);
+    let v = view.clone();
+    h.wait_until("the 2FA step", |cx| {
+        cx.update(|_, cx| v.read(cx).step() == "2fa")
+    });
+    h.type_into(|v| &v.code, &view, "000000");
+    h.submit(&view);
+    h.wait_until("the wrong-code error", |cx| {
+        cx.update(|_, cx| !v.read(cx).is_busy() && v.read(cx).error().is_some())
+    });
+    h.cx.update(|_, cx| view.update(cx, |view, cx| view.set_recovery(true, cx)));
+    h.type_into(|v| &v.code, &view, &setup.recovery_codes[0]);
+    h.submit(&view);
+    h.chat_view();
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn an_owner_opens_every_admin_page() {
+    let mut h = open_app();
+    let identity = unique("olivia");
+    h.sign_in(&identity);
+    let chat = h.chat_view();
+
+    // Claim ownership through the app's own client.
+    let token = std::env::var("RIPCORD_E2E_SECRET_TOKEN").expect("RIPCORD_E2E_SECRET_TOKEN");
+    let client: Arc<Client> = h.cx.update(|_, cx| chat.read(cx).client.clone());
+    tokio()
+        .block_on(client.request::<ClaimOwnership>(ClaimOwnershipParams { token }))
+        .unwrap();
+    let c = chat.clone();
+    h.wait_until("the owner role", |cx| {
+        cx.update(|_, cx| c.read(cx).state.is_owner())
+    });
+
+    h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
+    h.cx.run_until_parked();
+    let settings = h.cx.update(|_, cx| chat.read(cx).settings.clone()).unwrap();
+    let pages = h.cx.update(|_, cx| settings.read(cx).pages());
+    assert_eq!(
+        pages,
+        [
+            Page::Account,
+            Page::Server,
+            Page::Channels,
+            Page::Roles,
+            Page::Invites,
+            Page::Emoji
+        ]
+    );
+    for page in pages {
+        h.cx.update(|window, cx| settings.update(cx, |s, cx| s.open(page, window, cx)));
+        h.cx.run_until_parked();
+        assert_eq!(h.cx.update(|_, cx| settings.read(cx).page), page);
+    }
+
+    // Banning bob through his profile actions shows him as banned; unbanning
+    // brings him back.
+    let rt = tokio();
+    let bob = unique("bob");
+    let bob_tokens = register(&Auth::new(&url()), &rt, &bob);
+    let bob_id = rt
+        .block_on(Client::connect(Auth::new(&url()), &mut bob_tokens.clone()))
+        .unwrap()
+        .state()
+        .me
+        .id;
+    let banned = |h: &mut Harness, want: bool, what: &str| {
+        let c = chat.clone();
+        h.wait_until(what, |cx| {
+            cx.update(|_, cx| {
+                c.read(cx)
+                    .state
+                    .members
+                    .get(&bob_id)
+                    .is_some_and(|m| m.banned == want)
+            })
+        });
+    };
+    for (action, want, what) in [
+        (Action::Ban, true, "bob banned"),
+        (Action::Unban, false, "bob unbanned"),
+    ] {
+        h.cx.update(|window, cx| {
+            chat.update(cx, |chat, cx| {
+                chat.moderate(bob_id, action, None, String::new(), window, cx)
+            })
+        });
+        banned(&mut h, want, what);
+    }
+
+    // Creating an invite lists it.
+    h.cx.update(|window, cx| settings.update(cx, |s, cx| s.create_invite(window, cx)));
+    let s = settings.clone();
+    h.wait_until("the new invite", |cx| {
+        cx.update(|_, cx| !s.read(cx).invites.is_empty())
+    });
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn a_saved_session_resumes_and_survives_two_factor_enrolment() {
+    let mut h = open_app();
+    let identity = unique("dana");
+    h.sign_in(&identity);
+    let chat = h.chat_view();
+    let dir = h._dir.0.clone();
+
+    // Only the user can read the saved session.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(dir.join("session.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // Turning on 2FA in settings renews the tokens, and the app saves them.
+    let before = ripcord_desktop::store::load(&dir).tokens.unwrap();
+    h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
+    h.cx.run_until_parked();
+    let settings = h.cx.update(|_, cx| chat.read(cx).settings.clone()).unwrap();
+    let set = |h: &mut Harness,
+               input: fn(
+        &ripcord_desktop::settings::Inputs,
+    ) -> &Entity<gpui_component::input::InputState>,
+               text: String| {
+        h.cx.update(|window, cx| {
+            let input = input(&settings.read(cx).inputs).clone();
+            input.update(cx, |state, cx| state.set_value(text, window, cx));
+        });
+    };
+    set(&mut h, |i| &i.totp_password, PASSWORD.into());
+    h.cx.update(|window, cx| settings.update(cx, |s, cx| s.start_totp(window, cx)));
+    let s = settings.clone();
+    h.wait_until("the 2FA secret", |cx| {
+        cx.update(|_, cx| s.read(cx).totp_secret().is_some())
+    });
+    let secret =
+        h.cx.update(|_, cx| settings.read(cx).totp_secret().unwrap().to_string());
+    set(&mut h, |i| &i.totp_code, totp_code(&secret, 0));
+    h.cx.update(|window, cx| settings.update(cx, |s, cx| s.confirm_totp(window, cx)));
+    h.wait_until("2FA on", |cx| cx.update(|_, cx| s.read(cx).totp_enabled()));
+    h.wait_until("the renewed tokens saved", |_| {
+        ripcord_desktop::store::load(&dir).tokens.as_ref() != Some(&before)
+    });
+
+    // Relaunching on the same dir lands in chat without signing in.
+    let mut relaunched = open_app_in(dir);
+    let chat = relaunched.chat_view();
+    let me = relaunched
+        .cx
+        .update(|_, cx| chat.read(cx).state.me.identity.clone());
+    assert_eq!(me, identity);
+}
+
+/// A server this flow can stop and restart on the same port and data.
+struct OwnServer {
+    bin: String,
+    data: TempDir,
+    port: u16,
+    child: Option<std::process::Child>,
+}
+
+impl OwnServer {
+    fn start() -> OwnServer {
+        let bin = std::env::var("RIPCORD_E2E_SERVER_BIN").expect("RIPCORD_E2E_SERVER_BIN");
+        let data = TempDir(std::env::temp_dir().join(unique("ripcord-desktop-server-")));
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut server = OwnServer {
+            bin,
+            data,
+            port,
+            child: None,
+        };
+        server.run();
+        server
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn run(&mut self) {
+        std::fs::create_dir_all(&self.data.0).unwrap();
+        let child = std::process::Command::new(&self.bin)
+            .env("RIPCORD_DATA_DIR", &self.data.0)
+            .env("RIPCORD_HOST", "127.0.0.1")
+            .env("RIPCORD_PORT", self.port.to_string())
+            .env("RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE", "1000")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        self.child = Some(child);
+        let rt = tokio();
+        let auth = Auth::new(&self.url());
+        let start = Instant::now();
+        while rt.block_on(auth.info()).is_err() {
+            assert!(start.elapsed() < WAIT, "the server did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// SIGTERM, so it closes sockets as a restart does.
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            std::process::Command::new("kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status()
+                .unwrap();
+            child.wait().unwrap();
+        }
+    }
+}
+
+impl Drop for OwnServer {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn messages_arrive_send_and_survive_a_restart() {
+    let mut server = OwnServer::start();
+    let rt = tokio();
+    let auth = Auth::new(&server.url());
+    let bob = unique("bob");
+    let mut bob_tokens = register(&auth, &rt, &bob);
+    let bob_client = rt
+        .block_on(Client::connect(auth.clone(), &mut bob_tokens))
+        .unwrap();
+    let mut bob_events = bob_client.events();
+
+    let mut h = open_app();
+    h.sign_in_at(&server.url(), &unique("alice"));
+    let chat = h.chat_view();
+    let channel_id = h.cx.update(|_, cx| chat.read(cx).selected).unwrap();
+    let shown = |h: &mut Harness, content: &str, what: &str| {
+        let c = chat.clone();
+        let content = content.to_string();
+        h.wait_until(what, |cx| {
+            cx.update(|_, cx| {
+                c.read(cx)
+                    .messages
+                    .read(cx)
+                    .messages
+                    .iter()
+                    .any(|m| m.content == content)
+            })
+        });
+    };
+    let send = |client: &Client, content: &str| {
+        rt.block_on(client.request::<SendMessage>(SendMessageParams {
+            channel_id,
+            content: content.into(),
+            files: vec![],
+        }))
+        .unwrap()
+    };
+
+    // A message from bob arrives in the open channel.
+    send(&bob_client, "hello from bob");
+    shown(&mut h, "hello from bob", "bob's message");
+
+    // Typing `@` and part of bob's name offers him; accepting inserts the
+    // mention token, and sending reaches bob in wire form. New accounts share
+    // a default display name, so bob takes his own first.
+    rt.block_on(bob_client.request::<UpdateProfile>(UpdateProfileParams {
+        name: Some(bob.clone()),
+        bio: None,
+        banner_color: None,
+    }))
+    .unwrap();
+    let bob_id = bob_client.state().me.id;
+    let c = chat.clone();
+    h.wait_until("bob's new name", |cx| {
+        cx.update(|_, cx| {
+            c.read(cx)
+                .state
+                .members
+                .get(&bob_id)
+                .is_some_and(|m| m.name == bob)
+        })
+    });
+    let composer = h.cx.update(|_, cx| chat.read(cx).composer.clone());
+    let input = h.cx.update(|_, cx| composer.read(cx).input.clone());
+    h.cx.update(|window, cx| input.update(cx, |i, cx| i.focus(window, cx)));
+    h.cx.simulate_input(&format!("hi @{}", &bob[..4]));
+    let completions = h.cx.update(|_, cx| composer.read(cx).completions());
+    assert!(completions.contains(&format!("@{bob}")), "{completions:?}");
+    h.cx.update(|window, cx| composer.update(cx, |c, cx| c.accept(window, cx)));
+    h.cx.update(|window, cx| composer.update(cx, |c, cx| c.submit(window, cx)));
+    let sent = format!("hi <@{bob_id}>");
+    let received = rt.block_on(async {
+        loop {
+            match bob_events.recv().await.unwrap() {
+                Event::MessageCreated(m) if m.user_id != bob_id => break m,
+                _ => {}
+            }
+        }
+    });
+    assert_eq!(received.content, sent);
+    shown(&mut h, &sent, "my own message");
+
+    // A message sent while the app is disconnected shows once it reconnects:
+    // the server does not replay events, so the app reloads the channel.
+    drop(bob_client);
+    server.stop();
+    let c = chat.clone();
+    h.wait_until("reconnecting", |cx| {
+        cx.update(|_, cx| c.read(cx).client.status() == Status::Reconnecting)
+    });
+    // Stay down through three failed retries (0.5, 1 and 2 s, give or take
+    // 20%), so the next one waits at least 3.2 s and bob can send first.
+    std::thread::sleep(Duration::from_millis(4500));
+    server.run();
+    let mut bob_tokens = register(&auth, &rt, &bob);
+    let bob_client = rt.block_on(Client::connect(auth, &mut bob_tokens)).unwrap();
+    send(&bob_client, "sent during the gap");
+    assert_eq!(
+        h.cx.update(|_, cx| chat.read(cx).client.status()),
+        Status::Reconnecting,
+        "the app reconnected before bob sent, so this proves nothing"
+    );
+    shown(
+        &mut h,
+        "sent during the gap",
+        "the message sent during the gap",
+    );
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn attach_edit_react_delete_page_back_and_read() {
+    let rt = tokio();
+    let auth = Auth::new(&url());
+    let mut h = open_app();
+    h.sign_in(&unique("mia"));
+    let chat = h.chat_view();
+    let list = h.cx.update(|_, cx| chat.read(cx).messages.clone());
+    let thumbnails = h.cx.update(|_, cx| chat.read(cx).thumbnails.clone());
+    let text_channels: Vec<i64> = h.cx.update(|_, cx| {
+        chat.read(cx)
+            .ordered_channels()
+            .into_iter()
+            .filter(|c| c.kind == ChannelKind::Text)
+            .map(|c| c.id)
+            .collect()
+    });
+    let (channel_id, other_id) = (text_channels[0], text_channels[1]);
+    // Draws a frame, so the visible rows load their images.
+    let draw = |h: &mut Harness| {
+        h.cx.update(|window, _| window.refresh());
+        h.cx.run_until_parked();
+    };
+
+    // Attach a small PNG and send it: the row has the file, and the image
+    // loads once, through the thumbnail cache.
+    let png = h._dir.0.join("dot.png");
+    std::fs::create_dir_all(&h._dir.0).unwrap();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))
+        .save(&png)
+        .unwrap();
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.attach(png, window, cx)));
+    let c = chat.clone();
+    h.wait_until("the upload", |cx| {
+        cx.update(|_, cx| c.read(cx).pending.len() == 1)
+    });
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.send("look".into(), window, cx)));
+    let l = list.clone();
+    h.wait_until("the attachment message", |cx| {
+        cx.update(|_, cx| {
+            l.read(cx)
+                .messages
+                .iter()
+                .any(|m| m.content == "look" && m.files.len() == 1)
+        })
+    });
+    assert!(h.cx.update(|_, cx| chat.read(cx).pending.is_empty()));
+    let file_url = h.cx.update(|_, cx| {
+        let l = list.read(cx);
+        let file = &l
+            .messages
+            .iter()
+            .find(|m| m.content == "look")
+            .unwrap()
+            .files[0];
+        format!("{}{}", url(), file.path())
+    });
+    let t = thumbnails.clone();
+    h.wait_until("the thumbnail", |cx| {
+        cx.update(|window, cx| {
+            window.refresh();
+            t.read(cx).urls().any(|u| u == file_url)
+        })
+    });
+    let id = h.cx.update(|_, cx| {
+        list.read(cx)
+            .messages
+            .iter()
+            .find(|m| m.content == "look")
+            .unwrap()
+            .id
+    });
+    let message = |h: &mut Harness| {
+        h.cx.update(|_, cx| list.read(cx).messages.iter().find(|m| m.id == id).cloned())
+    };
+
+    // Edit, react to, and delete it.
+    h.cx.update(|window, cx| list.update(cx, |l, cx| l.edit(id, "look again".into(), window, cx)));
+    h.wait_until("the edit", |cx| {
+        cx.update(|_, cx| {
+            l.read(cx)
+                .messages
+                .iter()
+                .any(|m| m.id == id && m.content == "look again" && m.updated_at.is_some())
+        })
+    });
+    h.cx.update(|window, cx| {
+        list.update(cx, |l, cx| l.toggle_reaction(id, "👍".into(), window, cx))
+    });
+    h.wait_until("the reaction", |cx| {
+        cx.update(|_, cx| {
+            l.read(cx)
+                .messages
+                .iter()
+                .any(|m| m.id == id && m.reactions.len() == 1)
+        })
+    });
+    h.cx.update(|window, cx| list.update(cx, |l, cx| l.delete(id, window, cx)));
+    h.wait_until("the delete", |cx| {
+        cx.update(|_, cx| l.read(cx).messages.iter().all(|m| m.id != id))
+    });
+    assert!(message(&mut h).is_none());
+
+    // A reference-style image names an outside URL: nothing loads from it.
+    h.cx.update(|window, cx| {
+        chat.update(cx, |c, cx| {
+            c.send(
+                "![tracker][r]\n\n[r]: http://127.0.0.1:9/x.png".into(),
+                window,
+                cx,
+            )
+        })
+    });
+    h.wait_until("the reference image message", |cx| {
+        cx.update(|_, cx| {
+            l.read(cx)
+                .messages
+                .iter()
+                .any(|m| m.content.contains("[r]:"))
+        })
+    });
+    for _ in 0..5 {
+        draw(&mut h);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let public = format!("{}/public/", url());
+    h.cx.update(|_, cx| {
+        let t = thumbnails.read(cx);
+        let outside: Vec<_> = t.urls().filter(|u| !u.starts_with(&public)).collect();
+        assert!(outside.is_empty(), "fetched outside /public/: {outside:?}");
+    });
+
+    // 60 messages from bob, more than a page: reopening the channel shows
+    // the newest page, and paging back adds the rest once each.
+    let mut bob_tokens = register(&auth, &rt, &unique("bob"));
+    let bob = rt
+        .block_on(Client::connect(auth.clone(), &mut bob_tokens))
+        .unwrap();
+    let page = unique("page");
+    for i in 0..60 {
+        rt.block_on(bob.request::<SendMessage>(SendMessageParams {
+            channel_id,
+            content: format!("{page} {i}"),
+            files: vec![],
+        }))
+        .unwrap();
+    }
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.select(Some(other_id), window, cx)));
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.select(Some(channel_id), window, cx)));
+    h.wait_until("the newest page", |cx| {
+        cx.update(|_, cx| !l.read(cx).loading && l.read(cx).messages.len() == 50)
+    });
+    assert!(h.cx.update(|_, cx| list.read(cx).next_cursor.is_some()));
+    h.cx.update(|_, cx| list.update(cx, |l, cx| l.load_older(cx)));
+    h.wait_until("the older page", |cx| {
+        cx.update(|_, cx| !l.read(cx).loading && l.read(cx).messages.len() > 50)
+    });
+    let ids: Vec<i64> =
+        h.cx.update(|_, cx| list.read(cx).messages.iter().map(|m| m.id).collect());
+    let pages = h.cx.update(|_, cx| {
+        list.read(cx)
+            .messages
+            .iter()
+            .filter(|m| m.content.starts_with(&page))
+            .count()
+    });
+    assert_eq!(pages, 60);
+    let mut unique_ids = ids.clone();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+    assert_eq!(unique_ids.len(), ids.len(), "no message twice");
+
+    // A message in the other channel adds one unread; opening it reads it.
+    let unread = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            c.read(cx)
+                .state
+                .read_states
+                .get(&other_id)
+                .map_or(0, |r| r.unread_count)
+        })
+    };
+    let before = unread(h.cx);
+    let mut carol_tokens = register(&auth, &rt, &unique("carol"));
+    let carol = rt
+        .block_on(Client::connect(auth, &mut carol_tokens))
+        .unwrap();
+    rt.block_on(carol.request::<SendMessage>(SendMessageParams {
+        channel_id: other_id,
+        content: "over here".into(),
+        files: vec![],
+    }))
+    .unwrap();
+    h.wait_until("one more unread", |cx| unread(cx) == before + 1);
+    // The app marks a channel read only while its window is active.
+    h.cx.update(|window, _| window.activate_window());
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.select(Some(other_id), window, cx)));
+    h.wait_until("read", |cx| unread(cx) == 0);
+}

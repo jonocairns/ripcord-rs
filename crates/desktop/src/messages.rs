@@ -1,0 +1,1151 @@
+//! The open channel's messages: history fetched with `messages.list` and kept
+//! current from the client's events, rendered as Markdown with mentions,
+//! custom emoji, attachments and reactions.
+//!
+//! Message content is Markdown with `<@id>` and `<:name:id>` tokens.
+//! [`to_markdown`] turns the tokens into link and image syntax that the
+//! plugins here render. Raw HTML is off, and the only images that load are
+//! custom emoji and attachments from the server, all through [`Thumbnails`].
+
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use gpui::{
+    AppContext as _, Context, Entity, EntityId, FontWeight, ImageCache, ImageCacheError,
+    InteractiveElement as _, IntoElement, ListAlignment, ObjectFit, ParentElement as _,
+    RenderImage, Resource, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
+};
+use gpui_component::{
+    ActiveTheme as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    message_scroller::{MessageScroller, MessageScrollerState},
+    text::{
+        MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextView,
+        markdown_ast,
+    },
+    v_flex,
+};
+use ripcord_client::{
+    Client, State,
+    protocol::{
+        Event, FileRef, Message, Permission,
+        methods::{
+            DeleteMessage, EditMessage, EditMessageParams, ListMessages, ListMessagesParams,
+            MessageIdParams, ToggleReaction, ToggleReactionParams,
+        },
+    },
+};
+
+use crate::{
+    chat::{call, member_avatar, user_color},
+    composer::{Composer, Submit},
+    net,
+};
+
+/// Messages per `messages.list` page.
+const PAGE: u32 = 50;
+/// How long "x is typing…" shows after each `message.typing`.
+const TYPING_SHOWN: Duration = Duration::from_secs(8);
+/// Reactions offered in the picker besides the server's custom emoji.
+const QUICK_REACTIONS: &[&str] = &["👍", "❤️", "😂", "🎉", "😮", "😢", "🔥", "👀"];
+
+pub struct MessageList {
+    client: Arc<Client>,
+    /// The server's HTTP origin, such as `http://127.0.0.1:4991`.
+    origin: String,
+    state: Arc<State>,
+    pub channel_id: Option<i64>,
+    /// Oldest first.
+    pub messages: Vec<Message>,
+    pub next_cursor: Option<String>,
+    pub loading: bool,
+    /// Bumped on every reload, so a page that arrives after a channel switch
+    /// or a newer reload is dropped.
+    generation: u64,
+    scroller: Entity<MessageScrollerState>,
+    markdown: MarkdownExtensions,
+    names: Names,
+    /// The window's image cache; dialogs render outside it, so they set it.
+    thumbnails: Entity<Thumbnails>,
+    /// Members typing in the open channel, and when they last signalled.
+    typing: HashMap<i64, Instant>,
+}
+
+impl MessageList {
+    pub fn new(
+        client: Arc<Client>,
+        origin: String,
+        thumbnails: Entity<Thumbnails>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let state = client.state();
+        let scroller =
+            cx.new(|cx| MessageScrollerState::new(0, cx).with_alignment(ListAlignment::Bottom));
+        let names = Names::default();
+        let markdown = MarkdownExtensions::default()
+            .raw_html(false)
+            .plugin(MentionPlugin {
+                names: names.clone(),
+            })
+            .plugin(ImagePlugin {
+                allowed: format!("{origin}/public/"),
+            })
+            .parser_revision(1);
+        Self {
+            client,
+            origin,
+            state,
+            channel_id: None,
+            messages: Vec::new(),
+            next_cursor: None,
+            loading: false,
+            generation: 0,
+            scroller,
+            markdown,
+            names,
+            thumbnails,
+            typing: HashMap::new(),
+        }
+    }
+
+    pub fn set_state(&mut self, state: Arc<State>, cx: &mut Context<Self>) {
+        if let Ok(mut names) = self.names.write() {
+            *names = state
+                .members
+                .values()
+                .map(|m| (m.id, m.name.clone()))
+                .collect();
+        }
+        self.state = state;
+        cx.notify();
+    }
+
+    /// Shows `channel_id`, loading its newest page.
+    pub fn open(&mut self, channel_id: Option<i64>, cx: &mut Context<Self>) {
+        if self.channel_id != channel_id {
+            self.channel_id = channel_id;
+            self.typing.clear();
+            self.messages.clear();
+            self.next_cursor = None;
+            self.scroller.update(cx, |s, cx| s.reset(0, cx));
+        }
+        self.reload(cx);
+    }
+
+    /// Fetches the newest page again and replaces the history with it. The
+    /// server does not replay missed events, so this runs after a reconnect
+    /// and when the event stream lagged.
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.loading = false;
+        let Some(channel_id) = self.channel_id else {
+            return;
+        };
+        self.fetch(channel_id, None, cx);
+    }
+
+    /// Fetches the page before the oldest loaded message, if there is one.
+    pub fn load_older(&mut self, cx: &mut Context<Self>) {
+        let (Some(channel_id), Some(before)) = (self.channel_id, self.next_cursor.clone()) else {
+            return;
+        };
+        if !self.loading {
+            self.fetch(channel_id, Some(before), cx);
+        }
+    }
+
+    fn fetch(&mut self, channel_id: i64, before: Option<String>, cx: &mut Context<Self>) {
+        self.loading = true;
+        let generation = self.generation;
+        let client = self.client.clone();
+        let older = before.is_some();
+        let params = ListMessagesParams {
+            channel_id,
+            before,
+            limit: Some(PAGE),
+        };
+        let page = net::spawn(
+            cx,
+            async move { client.request::<ListMessages>(params).await },
+        );
+        cx.spawn(async move |this, cx| {
+            let page = page.await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.loading = false;
+                let page = match page {
+                    Ok(page) => page,
+                    Err(error) => {
+                        tracing::warn!(%error, "loading messages");
+                        return;
+                    }
+                };
+                let mut messages = page.messages;
+                messages.reverse();
+                if !older {
+                    // Keep what arrived live while the page was in flight.
+                    if let Some(newest) = messages.last().map(|m| m.id) {
+                        messages.extend(this.messages.drain(..).filter(|m| m.id > newest));
+                    }
+                } else {
+                    // Rows the list already holds are not added twice.
+                    messages.retain(|m| this.messages.iter().all(|held| held.id != m.id));
+                }
+                this.next_cursor = page.next_cursor;
+                let count = messages.len();
+                if older {
+                    messages.append(&mut this.messages);
+                    this.messages = messages;
+                    this.scroller.update(cx, |s, cx| {
+                        s.prepend(count, cx);
+                    });
+                } else {
+                    this.messages = messages;
+                    this.scroller.update(cx, |s, cx| {
+                        s.reset(count, cx);
+                        s.scroll_to_end(cx);
+                    });
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Applies a `message.*` event to the open channel.
+    pub fn apply(&mut self, event: &Event, cx: &mut Context<Self>) {
+        let position = |this: &Self, id: i64| this.messages.iter().position(|m| m.id == id);
+        match event {
+            Event::MessageCreated(m) if Some(m.channel_id) == self.channel_id => {
+                self.typing.remove(&m.user_id);
+                if position(self, m.id).is_none() {
+                    self.messages.push(m.clone());
+                    let mine = m.user_id == self.state.me.id;
+                    self.scroller.update(cx, |s, cx| {
+                        s.append(1, cx);
+                        // Sending shows your message even when scrolled up.
+                        if mine {
+                            s.scroll_to_end(cx);
+                        }
+                    });
+                }
+            }
+            Event::MessageUpdated(m) => {
+                if let Some(ix) = position(self, m.id) {
+                    self.messages[ix] = m.clone();
+                    self.scroller.update(cx, |s, cx| {
+                        s.remeasure_items(ix..ix + 1, cx);
+                    });
+                }
+            }
+            Event::MessageDeleted(deleted) => {
+                if let Some(ix) = position(self, deleted.id) {
+                    self.messages.remove(ix);
+                    self.scroller.update(cx, |s, cx| {
+                        s.splice(ix..ix + 1, 0, cx);
+                    });
+                }
+            }
+            Event::MessageTyping(t)
+                if Some(t.channel_id) == self.channel_id && t.user_id != self.state.me.id =>
+            {
+                self.typing.insert(t.user_id, Instant::now());
+                // Redraw once it has expired, so the line goes away.
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(TYPING_SHOWN).await;
+                    this.update(cx, |_, cx| cx.notify()).ok();
+                })
+                .detach();
+            }
+            // Attachment links signed before the rotation stopped working.
+            Event::ChannelFileAccess(f) if Some(f.channel_id) == self.channel_id => self.reload(cx),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    /// "alice is typing…" for the members who signalled in the last
+    /// [`TYPING_SHOWN`], or `None`.
+    pub fn typing_line(&self) -> Option<String> {
+        let mut names: Vec<&str> = self
+            .typing
+            .iter()
+            .filter(|(_, at)| at.elapsed() < TYPING_SHOWN)
+            .filter_map(|(id, _)| self.state.members.get(id).map(|m| m.name.as_str()))
+            .collect();
+        names.sort_unstable();
+        match names.as_slice() {
+            [] => None,
+            [one] => Some(format!("{one} is typing…")),
+            [a, b] => Some(format!("{a} and {b} are typing…")),
+            _ => Some("Several people are typing…".into()),
+        }
+    }
+
+    fn url(&self, file: &FileRef) -> String {
+        format!("{}{}", self.origin, file.path())
+    }
+
+    pub fn toggle_reaction(
+        &mut self,
+        message_id: i64,
+        emoji: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let params = ToggleReactionParams { message_id, emoji };
+        call::<ToggleReaction, _>(&self.client, params, window, cx, |_, _, _, _| {});
+    }
+
+    pub fn edit(
+        &mut self,
+        message_id: i64,
+        content: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let params = EditMessageParams {
+            message_id,
+            content,
+        };
+        call::<EditMessage, _>(&self.client, params, window, cx, |_, _, _, _| {});
+    }
+
+    pub fn delete(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let params = MessageIdParams { message_id };
+        call::<DeleteMessage, _>(&self.client, params, window, cx, |_, _, _, _| {});
+    }
+
+    fn open_reaction_picker(
+        &mut self,
+        message_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let list = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let Some(view) = list.upgrade() else {
+                return dialog;
+            };
+            let this = view.read(cx);
+            let mut choices: Vec<(String, gpui::AnyElement)> = QUICK_REACTIONS
+                .iter()
+                .map(|e| (e.to_string(), div().text_xl().child(*e).into_any_element()))
+                .collect();
+            choices.extend(this.state.emojis.values().map(|e| {
+                (
+                    format!("<:{}:{}>", e.name, e.id),
+                    img(this.url(&e.file)).size(px(28.)).into_any_element(),
+                )
+            }));
+            dialog.title("Add a reaction").w(px(360.)).child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .image_cache(this.thumbnails.clone())
+                    .children(
+                        choices
+                            .into_iter()
+                            .enumerate()
+                            .map(|(ix, (emoji, element))| {
+                                let list = list.clone();
+                                div()
+                                    .id(("reaction-choice", ix))
+                                    .role(gpui::Role::Button)
+                                    .aria_label(SharedString::from(emoji.clone()))
+                                    .p_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|el| el.bg(cx.theme().accent))
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        list.update(cx, |this, cx| {
+                                            this.toggle_reaction(
+                                                message_id,
+                                                emoji.clone(),
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                        .ok();
+                                    })
+                                    .child(element)
+                            }),
+                    ),
+            )
+        });
+    }
+
+    fn open_editor(&mut self, message: &Message, window: &mut Window, cx: &mut Context<Self>) {
+        let message_id = message.id;
+        let state = self.state.clone();
+        let content = crate::composer::from_wire(&message.content, &state);
+        let origin = self.origin.clone();
+        let editor = cx.new(|cx| Composer::new(state, origin, window, cx));
+        editor.update(cx, |editor, cx| {
+            editor.input.update(cx, |input, cx| {
+                input.set_value(content, window, cx);
+                input.focus(window, cx);
+            })
+        });
+        cx.subscribe_in(
+            &editor,
+            window,
+            move |this, _, submit: &Submit, window, cx| {
+                if !submit.0.is_empty() {
+                    this.edit(message_id, submit.0.clone(), window, cx);
+                }
+                window.close_dialog(cx);
+            },
+        )
+        .detach();
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title("Edit message")
+                .w(px(560.))
+                .child(editor.clone())
+        });
+    }
+
+    fn confirm_delete(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let list = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let list = list.clone();
+            dialog.title("Delete this message?").w(px(360.)).child(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(
+                        Button::new("cancel-delete")
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("confirm-delete")
+                            .danger()
+                            .label("Delete")
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                list.update(cx, |this, cx| this.delete(message_id, window, cx))
+                                    .ok();
+                            }),
+                    ),
+            )
+        });
+    }
+
+    fn render_message(&self, ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(message) = self.messages.get(ix) else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let state = &self.state;
+        let id = message.id;
+        let author = state.members.get(&message.user_id);
+        let name = author.map_or("Deleted user".to_string(), |m| m.name.clone());
+        let time = local_time(message.created_at);
+        // Messages from one author within five minutes share a header.
+        let continued = ix
+            .checked_sub(1)
+            .and_then(|prev| self.messages.get(prev))
+            .is_some_and(|prev| {
+                prev.user_id == message.user_id && message.created_at - prev.created_at < 300_000
+            });
+        let mine = message.user_id == state.me.id;
+        let can_react =
+            state.has_channel_permission(message.channel_id, Permission::ReactToMessages);
+        let can_edit = mine && message.editable;
+        let can_delete = mine || state.has_permission(Permission::ManageMessages);
+
+        let avatar_column = div().w(px(36.)).flex_none().when(!continued, |el| {
+            el.child(member_avatar(
+                author,
+                &name,
+                message.user_id,
+                &self.origin,
+                36.,
+            ))
+        });
+        let header = (!continued).then(|| {
+            h_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(user_color(message.user_id))
+                        .child(name.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(time.clone()),
+                )
+        });
+        let body = (!message.content.is_empty()).then(|| {
+            let markdown = to_markdown(&message.content, state, &self.origin);
+            TextView::markdown(("body", id as u64), markdown)
+                .markdown_extensions(self.markdown.clone())
+        });
+        let attachments = message.files.iter().map(|file| {
+            let url = self.url(file);
+            if file.mime_type.starts_with("image/") {
+                img(url)
+                    .id(SharedString::from(format!("file-{}", file.id)))
+                    .role(gpui::Role::Image)
+                    .aria_label(SharedString::from(file.original_name.clone()))
+                    .mt_1()
+                    .w(px(360.))
+                    .h(px(240.))
+                    .rounded_md()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .id(SharedString::from(format!("file-{}", file.id)))
+                    .role(gpui::Role::Link)
+                    .aria_label(SharedString::from(file.original_name.clone()))
+                    .mt_1()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .w(px(360.))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| cx.open_url(&url))
+                    .child("📄")
+                    .child(div().flex_1().truncate().child(file.original_name.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(human_size(file.size)),
+                    )
+                    .into_any_element()
+            }
+        });
+        let reactions = group_reactions(message, state.me.id);
+        let reaction_chips =
+            reactions
+                .into_iter()
+                .enumerate()
+                .map(|(rx, (emoji, count, reacted))| {
+                    let label = match custom_emoji(&emoji).and_then(|(_, id)| state.emojis.get(&id))
+                    {
+                        Some(e) => img(self.url(&e.file)).size(px(16.)).into_any_element(),
+                        None => div()
+                            .child(emoji.trim_matches(['<', '>']).to_string())
+                            .into_any_element(),
+                    };
+                    let emoji_for_click = emoji.clone();
+                    h_flex()
+                        .id(("reaction", rx))
+                        .role(gpui::Role::Button)
+                        .aria_label(SharedString::from(format!("{emoji}, {count}")))
+                        .aria_toggled(if reacted {
+                            gpui::Toggled::True
+                        } else {
+                            gpui::Toggled::False
+                        })
+                        .gap_1()
+                        .px_2()
+                        .rounded_full()
+                        .border_1()
+                        .text_sm()
+                        .border_color(if reacted { theme.primary } else { theme.border })
+                        .when(reacted, |el| el.bg(theme.primary.opacity(0.15)))
+                        .when(can_react, |el| {
+                            el.cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.toggle_reaction(id, emoji_for_click.clone(), window, cx)
+                                }))
+                        })
+                        .child(label)
+                        .child(count.to_string())
+                });
+        let action = |key: &'static str, label: &'static str| {
+            Button::new(SharedString::from(format!("{key}-{id}")))
+                .ghost()
+                .compact()
+                .label(label)
+        };
+        let toolbar = h_flex()
+            .absolute()
+            .top_1()
+            .right_4()
+            .gap_0p5()
+            .p_0p5()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .opacity(0.)
+            .group_hover("message-row", |s| s.opacity(1.))
+            .when(can_react, |el| {
+                el.child(action("react", "React").on_click(cx.listener(
+                    move |this, _, window, cx| this.open_reaction_picker(id, window, cx),
+                )))
+            })
+            .when(can_edit, |el| {
+                el.child(action("edit", "Edit").on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        if let Some(message) = this.messages.iter().find(|m| m.id == id).cloned() {
+                            this.open_editor(&message, window, cx)
+                        }
+                    },
+                )))
+            })
+            .when(can_delete, |el| {
+                el.child(action("delete", "Delete").on_click(
+                    cx.listener(move |this, _, window, cx| this.confirm_delete(id, window, cx)),
+                ))
+            });
+        let preview: String = message.content.chars().take(200).collect();
+        h_flex()
+            .id(("message", id as u64))
+            .group("message-row")
+            .role(gpui::Role::ListItem)
+            .aria_label(SharedString::from(format!("{name}, {time}: {preview}")))
+            .relative()
+            .items_start()
+            .gap_3()
+            .px_4()
+            .when(continued, |el| el.py_0p5())
+            .when(!continued, |el| el.pt_3().pb_0p5())
+            .hover(|el| el.bg(theme.accent.opacity(0.3)))
+            .child(avatar_column)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .children(header)
+                    .children(body)
+                    .when(message.updated_at.is_some(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("(edited)"),
+                        )
+                    })
+                    .children(attachments)
+                    .when(!message.reactions.is_empty(), |el| {
+                        el.child(h_flex().flex_wrap().gap_1().mt_1().children(reaction_chips))
+                    }),
+            )
+            .child(toolbar)
+            .into_any_element()
+    }
+}
+
+impl gpui::Render for MessageList {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity().downgrade();
+        let empty = self.messages.is_empty() && !self.loading;
+        let channel = self
+            .channel_id
+            .and_then(|id| self.state.channels.get(&id))
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        div()
+            .id("messages")
+            .role(gpui::Role::List)
+            .aria_label(SharedString::from(format!("Messages in #{channel}")))
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .when(empty, |el| {
+                el.items_center().justify_center().child(
+                    div()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("This is the start of #{channel}.")),
+                )
+            })
+            .when(!empty, |el| {
+                el.child(
+                    MessageScroller::new(
+                        "message-scroller",
+                        self.scroller.clone(),
+                        move |ix, _, cx| {
+                            let Some(view) = this.upgrade() else {
+                                return div().into_any_element();
+                            };
+                            // Reaching the oldest loaded row fetches the page before it.
+                            if ix == 0 {
+                                let weak = this.clone();
+                                cx.defer(move |cx| {
+                                    weak.update(cx, |this, cx| this.load_older(cx)).ok();
+                                });
+                            }
+                            view.update(cx, |this, cx| this.render_message(ix, cx))
+                        },
+                    )
+                    // Rows carry their own spacing; the scroller's would put
+                    // 32px under every message.
+                    .with_row_style(gpui::StyleRefinement::default().p(px(0.)))
+                    .flex_1(),
+                )
+            })
+            .child(
+                div()
+                    .id("typing")
+                    .role(gpui::Role::Status)
+                    .h(px(20.))
+                    .flex_none()
+                    .px_4()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .children(self.typing_line()),
+            )
+    }
+}
+
+/// Groups a message's reactions by emoji in the order each was first used:
+/// the emoji, how many, and whether `me` is one of them.
+fn group_reactions(message: &Message, me: i64) -> Vec<(String, usize, bool)> {
+    let mut groups: Vec<(String, usize, bool)> = Vec::new();
+    for reaction in &message.reactions {
+        match groups.iter_mut().find(|g| g.0 == reaction.emoji) {
+            Some(group) => {
+                group.1 += 1;
+                group.2 |= reaction.user_id == me;
+            }
+            None => groups.push((reaction.emoji.clone(), 1, reaction.user_id == me)),
+        }
+    }
+    groups
+}
+
+/// The name and id of a `<:name:id>` token.
+fn custom_emoji(token: &str) -> Option<(&str, i64)> {
+    let inner = token.strip_prefix("<:")?.strip_suffix('>')?;
+    let (name, id) = inner.rsplit_once(':')?;
+    let valid = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    valid.then_some(())?;
+    Some((name, id.parse().ok()?))
+}
+
+/// The wire content with each `<@id>` as `[@name](mention:id)` and each
+/// `<:name:id>` as `![:name:](emoji:url)`, leaving code spans and blocks
+/// alone. Unknown members read `@unknown`; deleted emoji read `:name:`.
+pub fn to_markdown(content: &str, state: &State, origin: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(at) = rest.find(['`', '<']) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if rest.starts_with('`') {
+            // A code span or block runs to the next run of as many backticks.
+            let ticks = rest.len() - rest.trim_start_matches('`').len();
+            let fence = &rest[..ticks];
+            let end = rest[ticks..]
+                .match_indices(fence)
+                .find(|(ix, _)| !rest[ticks + ix + ticks..].starts_with('`'))
+                .map_or(rest.len(), |(ix, _)| ticks + ix + ticks);
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        }
+        let token = rest.find('>').map(|end| &rest[..=end]);
+        let mention =
+            token.and_then(|t| t.strip_prefix("<@")?.strip_suffix('>')?.parse::<i64>().ok());
+        if let (Some(token), Some(id)) = (token, mention) {
+            let name = state
+                .members
+                .get(&id)
+                .map_or("unknown", |m| m.name.as_str());
+            out.push_str(&format!("[@{}](mention:{id})", escape(name)));
+            rest = &rest[token.len()..];
+        } else if let Some((token, (name, id))) = token.and_then(|t| Some((t, custom_emoji(t)?))) {
+            match state.emojis.get(&id) {
+                Some(emoji) => out.push_str(&format!(
+                    "![:{}:](emoji:{origin}{})",
+                    escape(&emoji.name),
+                    emoji.file.path()
+                )),
+                None => out.push_str(&format!(":{}:", escape(name))),
+            }
+            rest = &rest[token.len()..];
+        } else {
+            out.push('<');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Backslash-escapes ASCII punctuation so a name reads as plain text.
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_ascii_punctuation() {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn plain_text(nodes: &[markdown_ast::Node]) -> String {
+    nodes
+        .iter()
+        .map(|node| match node {
+            markdown_ast::Node::Text(text) => text.value.clone(),
+            other => other.children().map(|c| plain_text(c)).unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// Renders `[@name](mention:id)` as a highlighted name.
+/// Renders `[@name](mention:id)` as the member's current name. The link
+/// text is ignored, so a sender who writes the link by hand cannot show one
+/// member's name on another's mention.
+struct MentionPlugin {
+    names: Names,
+}
+
+/// Member names by id, shared with [`MentionPlugin`] and kept current by
+/// [`MessageList::set_state`].
+type Names = Arc<std::sync::RwLock<HashMap<i64, String>>>;
+
+impl MarkdownPlugin for MentionPlugin {
+    fn name(&self) -> &str {
+        "mention"
+    }
+
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        _: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        let markdown_ast::Node::Link(link) = node else {
+            return None;
+        };
+        let id: i64 = link.url.strip_prefix("mention:")?.parse().ok()?;
+        // The plain text, for selection and copying, is still the name.
+        Some(MarkdownNode::new("mention", id).text(plain_text(&link.children)))
+    }
+
+    fn render(&self, node: &MarkdownNode, _: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        let name = node
+            .data::<i64>()
+            .and_then(|id| self.names.read().ok()?.get(id).cloned())
+            .unwrap_or_else(|| "unknown".into());
+        div()
+            .px_0p5()
+            .rounded_sm()
+            .bg(cx.theme().primary.opacity(0.2))
+            .text_color(cx.theme().primary)
+            .child(format!("@{name}"))
+    }
+}
+
+/// Renders every Markdown image. Only custom emoji from this server load;
+/// any other image shows its alt text, so viewers never fetch a URL that a
+/// sender chose.
+struct ImagePlugin {
+    /// The URL prefix of the server's files.
+    allowed: String,
+}
+
+impl MarkdownPlugin for ImagePlugin {
+    fn name(&self) -> &str {
+        "image"
+    }
+
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        _: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        let (url, alt) = match node {
+            markdown_ast::Node::Image(image) => (Some(image.url.as_str()), &image.alt),
+            // `![x][r]` with `[r]: https://…` defined elsewhere: alt text only.
+            markdown_ast::Node::ImageReference(image) => (None, &image.alt),
+            _ => return None,
+        };
+        let emoji = url
+            .and_then(|url| url.strip_prefix("emoji:"))
+            .filter(|url| url.starts_with(&self.allowed))
+            .map(str::to_string);
+        Some(MarkdownNode::new("image", emoji).text(alt.clone()))
+    }
+
+    fn render(&self, node: &MarkdownNode, _: &mut Window, _: &mut gpui::App) -> impl IntoElement {
+        match node.data::<Option<String>>().cloned().flatten() {
+            Some(url) => img(url).size(px(22.)).into_any_element(),
+            None => div().child(node.as_text().to_string()).into_any_element(),
+        }
+    }
+}
+
+/// `epoch_ms` as a local time, with the date unless it is today.
+pub fn local_time(epoch_ms: i64) -> String {
+    let Ok(at) = jiff::Timestamp::from_millisecond(epoch_ms) else {
+        return String::new();
+    };
+    let zone = jiff::tz::TimeZone::system();
+    let at = at.to_zoned_datetime(zone.clone());
+    let today = jiff::Timestamp::now().to_zoned_datetime(zone).date();
+    if at.date() == today {
+        at.strftime("%H:%M").to_string()
+    } else {
+        at.strftime("%-d %b %Y %H:%M").to_string()
+    }
+}
+
+pub fn human_size(bytes: i64) -> String {
+    match bytes {
+        b if b < 1024 => format!("{b} B"),
+        b if b < 1024 * 1024 => format!("{:.1} KB", b as f64 / 1024.),
+        b => format!("{:.1} MB", b as f64 / 1024. / 1024.),
+    }
+}
+
+/// Decoded images, downscaled to display size and evicted least recently
+/// used once they pass [`Thumbnails::BUDGET`] bytes. GPUI keeps every image
+/// it loads without a cache like this.
+pub struct Thumbnails {
+    this: WeakEntity<Self>,
+    /// `{origin}/public/`: nothing else is fetched.
+    allowed: String,
+    http: reqwest::Client,
+    entries: HashMap<String, Thumbnail>,
+    tick: u64,
+}
+
+struct Thumbnail {
+    load: Load,
+    used: u64,
+}
+
+enum Load {
+    /// Views to notify once it loads.
+    Pending(Vec<EntityId>),
+    Ready(Arc<RenderImage>),
+    Failed(ImageCacheError),
+}
+
+impl Thumbnails {
+    /// Decoded bytes kept before the least recently used are dropped.
+    const BUDGET: usize = 32 << 20;
+    /// The largest decoded size, in pixels: a 360×240 point box on a 2×
+    /// display.
+    const MAX: (u32, u32) = (720, 480);
+
+    pub fn new(origin: &str, cx: &mut Context<Self>) -> Self {
+        Self {
+            this: cx.entity().downgrade(),
+            allowed: format!("{origin}/public/"),
+            http: reqwest::Client::new(),
+            entries: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    /// The URLs it has loaded or is loading, for tests.
+    pub fn urls(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
+    }
+
+    /// Drops failed loads, so they are fetched again, as after a reconnect.
+    pub fn forget_failures(&mut self) {
+        self.entries
+            .retain(|_, e| !matches!(e.load, Load::Failed(_)));
+    }
+
+    fn finish(
+        &mut self,
+        url: String,
+        result: Result<RenderImage, ImageCacheError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.entries.get_mut(&url) else {
+            return;
+        };
+        let load = match result {
+            Ok(image) => Load::Ready(Arc::new(image)),
+            Err(error) => Load::Failed(error),
+        };
+        if let Load::Pending(views) = std::mem::replace(&mut entry.load, load) {
+            for view in views {
+                gpui::App::notify(cx, view);
+            }
+        }
+        self.evict(cx);
+    }
+
+    fn evict(&mut self, cx: &mut gpui::App) {
+        let size = |entry: &Thumbnail| match &entry.load {
+            Load::Ready(image) => {
+                let s = image.size(0);
+                s.width.0 as usize * s.height.0 as usize * 4
+            }
+            _ => 0,
+        };
+        let mut total: usize = self.entries.values().map(size).sum();
+        while total > Self::BUDGET {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .filter(|(_, e)| matches!(e.load, Load::Ready(_)))
+                .min_by_key(|(_, e)| e.used)
+                .map(|(url, _)| url.clone())
+            else {
+                break;
+            };
+            let entry = self.entries.remove(&oldest).expect("listed above");
+            total -= size(&entry);
+            if let Load::Ready(image) = entry.load {
+                cx.drop_image(image, None);
+            }
+        }
+    }
+}
+
+/// Fetches and decodes `url` at most [`Thumbnails::MAX`] pixels.
+async fn fetch_thumbnail(http: reqwest::Client, url: String) -> anyhow::Result<RenderImage> {
+    let response = http.get(&url).send().await?.error_for_status()?;
+    let bytes = response.bytes().await?;
+    tokio::task::spawn_blocking(move || {
+        let image = image::load_from_memory(&bytes)?;
+        let (max_w, max_h) = Thumbnails::MAX;
+        let image = if image.width() > max_w || image.height() > max_h {
+            image.thumbnail(max_w, max_h)
+        } else {
+            image
+        };
+        let mut data = image.into_rgba8();
+        // GPUI draws BGRA.
+        for pixel in data.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        Ok(RenderImage::new(vec![image::Frame::new(data)]))
+    })
+    .await?
+}
+
+impl ImageCache for Thumbnails {
+    fn load(
+        &mut self,
+        resource: &Resource,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        let Resource::Uri(uri) = resource else {
+            return Some(Err(ImageCacheError::Other(Arc::new(anyhow::anyhow!(
+                "only server images load"
+            )))));
+        };
+        let url = uri.to_string();
+        if !url.starts_with(&self.allowed) {
+            return Some(Err(ImageCacheError::Other(Arc::new(anyhow::anyhow!(
+                "only server images load"
+            )))));
+        }
+        self.tick += 1;
+        if let Some(entry) = self.entries.get_mut(&url) {
+            entry.used = self.tick;
+            return match &mut entry.load {
+                Load::Ready(image) => Some(Ok(image.clone())),
+                Load::Failed(error) => Some(Err(error.clone())),
+                Load::Pending(views) => {
+                    views.push(window.current_view());
+                    None
+                }
+            };
+        }
+        self.entries.insert(
+            url.clone(),
+            Thumbnail {
+                load: Load::Pending(vec![window.current_view()]),
+                used: self.tick,
+            },
+        );
+        let fetch = net::spawn(cx, fetch_thumbnail(self.http.clone(), url.clone()));
+        let this = self.this.clone();
+        cx.spawn(async move |cx| {
+            let result = fetch
+                .await
+                .map_err(|error| ImageCacheError::Other(Arc::new(error)));
+            this.update(cx, |this, cx| this.finish(url, result, cx))
+                .ok();
+        })
+        .detach();
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> State {
+        let ready = serde_json::json!({
+            "protocolVersion": ripcord_client::protocol::PROTOCOL_VERSION,
+            "server": {"id": "s", "name": "s", "description": null, "version": "1", "hasPassword": false, "allowNewUsers": true},
+            "me": {"id": 1, "identity": "me", "totpEnabled": false, "mustChangePassword": false},
+            "roles": [],
+            "members": [{"id": 12, "name": "al_[ice]", "bio": null, "bannerColor": null, "roleIds": [], "banned": false, "status": "online", "createdAt": 1}],
+            "categories": [],
+            "channels": [],
+            "channelPermissions": [],
+            "emojis": [{"id": 3, "name": "party", "file": {"id": 9, "name": "e.png", "originalName": "e.png", "mimeType": "image/png", "size": 3}, "userId": 12, "createdAt": 1}],
+            "readStates": []
+        });
+        State::new(serde_json::from_value(ready).expect("a ready snapshot"))
+    }
+
+    #[test]
+    fn tokens_become_markdown_outside_code() {
+        let state = state();
+        let md = |s| to_markdown(s, &state, "http://h");
+        assert_eq!(md("hi <@12>!"), "hi [@al\\_\\[ice\\]](mention:12)!");
+        assert_eq!(md("<@99>"), "[@unknown](mention:99)");
+        assert_eq!(md("<:party:3>"), "![:party:](emoji:http://h/public/e.png)");
+        assert_eq!(md("<:gone:4>"), ":gone:");
+        assert_eq!(md("`<@12>` <@12>"), "`<@12>` [@al\\_\\[ice\\]](mention:12)");
+        assert_eq!(
+            md("```\n<@12>\n```\n<@12>"),
+            "```\n<@12>\n```\n[@al\\_\\[ice\\]](mention:12)"
+        );
+        assert_eq!(md("a < b <b> <@x> 日本"), "a < b <b> <@x> 日本");
+        assert_eq!(md("``a ` <@12>`` <@12"), "``a ` <@12>`` <@12");
+        assert_eq!(md("`open <@12>"), "`open <@12>");
+    }
+
+    #[test]
+    fn reactions_group_by_emoji_in_first_use_order() {
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": 1, "channelId": 1, "userId": 2, "content": "", "editable": true, "createdAt": 1,
+            "reactions": [
+                {"userId": 2, "emoji": "👍", "createdAt": 1},
+                {"userId": 1, "emoji": "<:party:3>", "createdAt": 2},
+                {"userId": 1, "emoji": "👍", "createdAt": 3}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            group_reactions(&message, 1),
+            [
+                ("👍".to_string(), 2, true),
+                ("<:party:3>".to_string(), 1, true)
+            ]
+        );
+        assert_eq!(custom_emoji("<:party:3>"), Some(("party", 3)));
+        assert_eq!(custom_emoji("<:a b:3>"), None);
+    }
+}
