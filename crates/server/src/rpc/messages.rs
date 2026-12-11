@@ -308,12 +308,16 @@ pub async fn toggle_reaction(
             (chat::stored_reaction(emoji), None)
         }
     };
+    // A custom emoji's older reactions keep the name it had then, so match
+    // them by its file as well.
     let removed = sqlx::query(
-        "DELETE FROM message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?",
+        "DELETE FROM message_reactions
+         WHERE message_id = ? AND user_id = ? AND (emoji = ? OR file_id = ?)",
     )
     .bind(row.id)
     .bind(user_id)
     .bind(&stored)
+    .bind(file_id)
     .execute(&state.db.write)
     .await?;
     if removed.rows_affected() == 0 {

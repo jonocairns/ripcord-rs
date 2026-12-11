@@ -445,6 +445,24 @@ pub async fn reactions_with_custom_emoji(env: &Env) -> Result<()> {
             && stored.reactions[0].emoji == format!("<:party_time:{}>", emoji.id),
         format!("the reaction follows the rename: {stored:?}"),
     )?;
+    // The reaction was stored under the old name; toggling removes it.
+    let after = rex
+        .conn
+        .request::<ToggleReaction>(ToggleReactionParams {
+            message_id: message.id,
+            emoji: token.clone(),
+        })
+        .await?;
+    ensure(
+        after.reactions.is_empty(),
+        format!("a reaction from before the rename toggles off: {after:?}"),
+    )?;
+    rex.conn
+        .request::<ToggleReaction>(ToggleReactionParams {
+            message_id: message.id,
+            emoji: token.clone(),
+        })
+        .await?;
     let response = http().get(auth.file_url(&emoji.file)).send().await?;
     ensure(
         response.status() == 200
@@ -470,7 +488,7 @@ pub async fn reactions_with_custom_emoji(env: &Env) -> Result<()> {
         .await?;
     // As in v2.8, the reaction keeps the name the emoji had when it was added.
     ensure(
-        page.messages[0].reactions[0].emoji == ":party:",
+        page.messages[0].reactions[0].emoji == ":party_time:",
         format!(
             "a deleted emoji's reaction keeps its name: {:?}",
             page.messages[0]
