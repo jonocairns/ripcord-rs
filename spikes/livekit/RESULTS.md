@@ -86,9 +86,34 @@ Config and supervision:
 
 Memory under share churn:
 
-- Before building on these numbers, profile the growth. Set `debug_handler_port` on loopback, take `/debug/pprof/heap` before and after 40 share cycles, find what `livekit-server` keeps per published track, and report it upstream. Run a few hundred cycles to see whether the growth levels off.
+- Before building on these numbers, profile the growth. Set `debug_handler: {port: N}` (it binds per `bind_addresses`, so loopback), take `/debug/pprof/heap` before and after 40 share cycles, find what `livekit-server` keeps per published track, and report it upstream. Run a few hundred cycles to see whether the growth levels off.
 - `GOMEMLIMIT` alone is not a fix: at 100 MiB it held memory down but cost about 300% CPU in steady GC.
 - If the growth is unbounded, the supervisor can restart the child while no one is in a call and RSS is over a threshold. A restart costs nothing then, and returns the process to 45 MB. During a call, a restart costs 1.3 to 3.7 s of media.
+
+**Decided in s3: publish every video track once per session, without simulcast, and mute it between uses.** s3's profile found the growth is live heap, about 1.45 MB per share stop and start, linear over 200 cycles and again after a child restart. It sits in `bucket.(*Bucket).createSlots`, reached from `MediaTrack.AddReceiver`. A follow-up reading of LiveKit's pion fork traced it to simulcast video only: each unpublished simulcast layer's receive buffer stays reachable until the publisher leaves. Audio and video published with `simulcast: false` are freed. So:
+
+- Screen share and camera are each published once per voice session with simulcast off. Between uses the client mutes the track and stops capture. It unpublishes only when the server revokes the source, or when the preset or codec changes.
+- The server reports `sharingScreen` and `webcamEnabled` only while the track is published **and** unmuted. LiveKit 1.14.0 sends no webhook for mutes, so the server polls participant track state once a second in rooms that have video published.
+- Revoking `SHARE_SCREEN` or `WEBCAM` still unpublishes the track server-side in the same `UpdateParticipant` call, muted or not, so a muted track cannot be unmuted after a revoke. The client then drops its publication, as below.
+- The supervisor keeps restarting the child once no one has been in voice for two minutes and its RSS is over 80 MB, as a safety net.
+
+s3's measurement confirms it. The run used one room that never emptied, with one sharer (640x360 VP8, mic on) and three listeners. The Go heap was read after a forced GC, 50 cycles per phase, all on one build (`crates/e2e/examples/churn.rs`, kept out of the suite):
+
+| Phase | Heap at start → end | Per cycle | livekit-server RSS |
+| --- | --- | --- | --- |
+| Mute and unmute one published share, no simulcast | 17.3 → 17.8 MB | +0.01 MB | 80.0 → 80.5 MB |
+| Unpublish and republish, no simulcast | 17.8 → 22.8 MB | +0.10 MB (+0.04 after the first 10) | 88 → 102 MB |
+| Unpublish and republish, simulcast | 18.6 → 92.2 MB | +1.47 MB, linear | 102 → 211 MB |
+| The sharer leaves, listeners stay (30 s, 150 s) | 92.2 → 15.1, 14.3 MB | | 211 MB |
+| Everyone leaves (25 s) | 10.2 MB | | 212 MB |
+| Eight participants, each with a mic and a muted published share | 45.5 MB | | 212 MB |
+
+- **The simulcast leak is freed when its publisher leaves.** RSS on macOS does not come back, even though Go reports the memory released: 129 MB of HeapReleased at 150 s. On Linux, Go's `MADV_DONTNEED` should return it; that is unverified.
+- **The idle restart took the child back to 48 MB.**
+- **Eight muted shares cost 35 MB of heap over an empty server.** Most of it is per-subscriber forwarding state (`rtpstats.NewRTPStatsSender`, `sfu.newSequencer`) for 8 × 7 subscriptions, plus each published track's receive buffer. It is fan-out, not a leak.
+- The e2e check `video churn keeps livekit-server's heap flat` runs 30 mute and unmute cycles of a screen and a camera, then 3 revoke, regrant and republish cycles. It measured +0.03 MB a cycle.
+- e2e asserts that mute and unmute cycles of a screen and a camera, plus revoke, regrant and republish cycles, grow livekit-server's live heap by under 0.2 MB a cycle.
+- Revisit simulcast once a LiveKit release pins webrtc-pion v4.2.29-warp.1 or later. To check a release, read the replace line in its `go.mod`. v1.14.0 has `replace github.com/pion/webrtc/v4 => github.com/livekit/webrtc-pion/v4 v4.2.25-warp.5`, which leaks. `v4.2.29-warp.1` or later carries pion's fix (pion/webrtc#3707, commit `032822e0`, "Release stopped streams for undeclared SSRCs"): `RTPReceiver.Stop()` now removes the stream from `DTLSTransport.simulcastStreams`. To confirm on a new pin, run `crates/e2e/examples/churn.rs` and compare its simulcast phase with its single-layer phase.
 
 Client behaviour that s3's e2e and c3 must handle:
 

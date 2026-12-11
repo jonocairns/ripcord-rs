@@ -241,11 +241,12 @@ pub async fn kick(ctx: Ctx<'_>, p: ModerateUserParams) -> ApiResult<Empty> {
     let (state, session) = ctx;
     can_moderate(ctx, p.user_id).await?;
     let reason = p.reason.clone().unwrap_or_default();
-    if state
+    let closed = state
         .hub
-        .close_user(p.user_id, close::KICKED, &reason, None)
-        == 0
-    {
+        .close_user(p.user_id, close::KICKED, &reason, None);
+    // A seat waiting for its user to reconnect goes too.
+    let evicted = crate::voice::evict(state, p.user_id, true).await;
+    if closed == 0 && !evicted {
         return Err(ApiError::new(ErrorCode::NotFound, "User is not connected"));
     }
     let mut conn = state.db.write.acquire().await?;
@@ -291,6 +292,7 @@ pub async fn ban(ctx: Ctx<'_>, p: ModerateUserParams) -> ApiResult<Empty> {
         p.reason.as_deref().unwrap_or(""),
         None,
     );
+    crate::voice::evict(state, p.user_id, false).await;
     publish_user(state, p.user_id).await?;
     Ok(Empty {})
 }

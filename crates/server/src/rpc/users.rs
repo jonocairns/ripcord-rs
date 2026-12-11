@@ -165,6 +165,7 @@ pub async fn delete(ctx: Ctx<'_>, p: UserIdParams) -> ApiResult<Empty> {
         "Your account was deleted by a server owner.",
         None,
     );
+    crate::voice::evict(state, p.user_id, false).await;
     state
         .hub
         .broadcast(Event::UserDeleted(Deleted { id: p.user_id }));

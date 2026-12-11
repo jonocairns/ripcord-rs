@@ -144,11 +144,13 @@ fn close_info(frame: CloseFrame) -> CloseInfo {
 pub(crate) async fn connect(
     base_url: &str,
     token: &str,
+    instance_id: Option<&str>,
 ) -> Result<(Connection, Ready, Events), Error> {
     let url = ws_url(base_url)?;
-    let (socket, ready) = tokio::time::timeout(CONNECT_TIMEOUT, handshake(&url, token))
-        .await
-        .map_err(|_| Error::Closed(None))??;
+    let (socket, ready) =
+        tokio::time::timeout(CONNECT_TIMEOUT, handshake(&url, token, instance_id))
+            .await
+            .map_err(|_| Error::Closed(None))??;
 
     let (requests_tx, requests) = mpsc::unbounded_channel();
     let (events_tx, events) = mpsc::unbounded_channel();
@@ -165,11 +167,16 @@ pub(crate) async fn connect(
 }
 
 /// Opens the socket, authenticates, and waits for `ready`.
-async fn handshake(url: &str, token: &str) -> Result<(Socket, Ready), Error> {
+async fn handshake(
+    url: &str,
+    token: &str,
+    instance_id: Option<&str>,
+) -> Result<(Socket, Ready), Error> {
     let (mut socket, _) = tokio_tungstenite::connect_async(url).await?;
     socket
         .send(text(&ClientFrame::Auth {
             token: token.to_string(),
+            client_instance_id: instance_id.map(str::to_string),
         }))
         .await?;
     let ready = loop {
@@ -310,7 +317,7 @@ mod tests {
     async fn an_undecodable_frame_ends_the_connection_with_a_protocol_error() {
         // A known event with a payload of the wrong shape.
         let url = fake_server(r#"{"t":"ev","seq":2,"e":"user.presence","d":{"userId":"x"}}"#).await;
-        let (conn, _, mut events) = connect(&url, "token").await.unwrap();
+        let (conn, _, mut events) = connect(&url, "token", None).await.unwrap();
         let request =
             conn.request::<ripcord_protocol::methods::TotpStatus>(ripcord_protocol::Empty {});
         assert!(matches!(request.await, Err(Error::Protocol(_))));

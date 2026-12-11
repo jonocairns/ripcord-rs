@@ -207,6 +207,8 @@ pub struct Session {
     /// The access token version this connection is valid for. Credential
     /// changes made on this connection move it forward.
     pub token_version: AtomicI64,
+    /// The `clientInstanceId` the client sent, if any.
+    pub client_instance_id: Option<String>,
 }
 
 pub async fn upgrade(State(state): State<SharedState>, ws: WebSocketUpgrade) -> Response {
@@ -233,9 +235,12 @@ async fn run(state: SharedState, mut socket: WebSocket) {
     }
 
     let result = serve(&state, &session, &mut socket, &mut registration).await;
+    let mut close_code = None;
     if let Err((code, reason)) = result {
+        close_code = Some(code);
         send_close(&mut socket, code, &reason).await;
     }
+    crate::voice::disconnected(&state, session.conn_id, user_id, close_code).await;
 
     if state.hub.unregister(session.conn_id, user_id) {
         broadcast_presence(&state, user_id).await;
@@ -265,7 +270,11 @@ async fn authenticate(state: &AppState, socket: &mut WebSocket) -> Result<Sessio
         Ok(_) => None,
         Err(_) => return Err(unauthorized("Authentication timed out")),
     };
-    let Some(ClientFrame::Auth { token }) = frame else {
+    let Some(ClientFrame::Auth {
+        token,
+        client_instance_id,
+    }) = frame
+    else {
         return Err(unauthorized("The first frame must be auth"));
     };
     let Some(claims) = tokens::verify_access(state, &token) else {
@@ -282,6 +291,7 @@ async fn authenticate(state: &AppState, socket: &mut WebSocket) -> Result<Sessio
         conn_id: 0,
         user_id: claims.user_id,
         token_version: AtomicI64::new(claims.token_version),
+        client_instance_id,
     })
 }
 
@@ -409,6 +419,7 @@ pub async fn build_ready(state: &AppState, user_id: i64) -> sqlx::Result<Ready> 
             channel_permissions: vec![],
             emojis: vec![],
             read_states: vec![],
+            voice: vec![],
         });
     }
     // Changes to who sees what wait until the snapshot is taken; their events
@@ -417,6 +428,9 @@ pub async fn build_ready(state: &AppState, user_id: i64) -> sqlx::Result<Ready> 
     let access = Access::load(pool).await?;
     let channels = access.visible_channels(user_id);
     let channel_ids: Vec<i64> = channels.iter().map(|c| c.id).collect();
+    let voice = state
+        .voice
+        .members(|id| channels.iter().any(|c| c.id == id));
     Ok(Ready {
         protocol_version: PROTOCOL_VERSION,
         server,
@@ -428,6 +442,7 @@ pub async fn build_ready(state: &AppState, user_id: i64) -> sqlx::Result<Ready> 
         channel_permissions: access.channel_permissions(user_id),
         emojis: crate::chat::emojis(pool, None).await?,
         read_states: crate::chat::read_states(pool, user_id, &channel_ids).await?,
+        voice,
     })
 }
 
