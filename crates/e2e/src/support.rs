@@ -77,6 +77,12 @@ pub async fn wait_closed(events: &mut Events) -> Result<CloseInfo> {
     }
 }
 
+fn unix_secs() -> Result<i64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64)
+}
+
 /// The TOTP code for `secret` at `offset_steps` 30 s steps from now.
 pub fn totp_code(secret: &str, offset_steps: i64) -> Result<String> {
     let secret =
@@ -85,9 +91,7 @@ pub fn totp_code(secret: &str, offset_steps: i64) -> Result<String> {
         .with_secret(secret)
         .build()
         .map_err(|e| anyhow!("building TOTP: {e:?}"))?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs() as i64;
+    let now = unix_secs()?;
     Ok(totp.generate((now + offset_steps * 30) as u64).to_string())
 }
 
@@ -96,5 +100,24 @@ pub fn ensure(condition: bool, message: impl Into<String>) -> Result<()> {
         Ok(())
     } else {
         Err(anyhow!(message.into()))
+    }
+}
+
+/// A TOTP code the server accepts now that is not in `used`, and adds it
+/// there. The server takes each code once, and only from the current step or
+/// one either side, so when those are spent this waits for the next step.
+pub async fn fresh_totp_code(secret: &str, used: &mut Vec<String>) -> Result<String> {
+    loop {
+        let into_step = unix_secs()? % 30;
+        // The previous step's code lapses at the next boundary.
+        let offsets: &[i64] = if into_step < 25 { &[0, 1, -1] } else { &[0, 1] };
+        for &offset in offsets {
+            let code = totp_code(secret, offset)?;
+            if !used.contains(&code) {
+                used.push(code.clone());
+                return Ok(code);
+            }
+        }
+        tokio::time::sleep(Duration::from_secs((31 - into_step) as u64)).await;
     }
 }

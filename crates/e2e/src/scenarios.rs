@@ -16,7 +16,8 @@ use ripcord_client::{
 use crate::{
     Env,
     support::{
-        connect, ensure, expect_err, login, login_request, totp_code, wait_closed, wait_for,
+        connect, ensure, expect_err, fresh_totp_code, login, login_request, totp_code, wait_closed,
+        wait_for,
     },
 };
 
@@ -375,9 +376,11 @@ pub async fn two_factor(env: &Env) -> Result<()> {
             .await,
         ErrorCode::BadRequest,
     )?;
-    let used_code = totp_code(&setup.secret, 0)?;
+    let mut used_codes = Vec::new();
     let renewed = frank
-        .request::<TotpConfirm>(confirm(used_code.clone()))
+        .request::<TotpConfirm>(confirm(
+            fresh_totp_code(&setup.secret, &mut used_codes).await?,
+        ))
         .await?;
 
     let kicked = wait_closed(&mut other_events).await?;
@@ -417,15 +420,8 @@ pub async fn two_factor(env: &Env) -> Result<()> {
         verify(challenge().await?, totp_code(&setup.secret, 5)?, false).await,
         ErrorCode::Unauthorized,
     )?;
-    // Each code signs in once, so use a neighbouring step's code.
-    let next_code = [1, -1]
-        .into_iter()
-        .map(|step| totp_code(&setup.secret, step))
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .find(|code| *code != used_code)
-        .expect("neighbouring codes differ");
-    verify(challenge().await?, next_code, false).await?;
+    let code = fresh_totp_code(&setup.secret, &mut used_codes).await?;
+    verify(challenge().await?, code, false).await?;
 
     let recovery = setup.recovery_codes[0].clone();
     verify(challenge().await?, recovery.clone(), true).await?;
@@ -439,7 +435,61 @@ pub async fn two_factor(env: &Env) -> Result<()> {
         true,
     )
     .await?;
-    auth.connect(&tokens.token).await?;
+    let (_watcher, _, mut watcher_events) = auth.connect(&tokens.token).await?;
+
+    // Regenerating replaces every unused recovery code.
+    let password_and_code = |code: String| PasswordAndCodeParams {
+        password: "frank-password".into(),
+        code,
+    };
+    let regenerated = frank
+        .request::<TotpRegenerateRecoveryCodes>(password_and_code(
+            fresh_totp_code(&setup.secret, &mut used_codes).await?,
+        ))
+        .await?;
+    ensure(
+        regenerated.recovery_codes.len() == 8
+            && !regenerated
+                .recovery_codes
+                .iter()
+                .any(|c| setup.recovery_codes.contains(c)),
+        "eight new recovery codes",
+    )?;
+    expect_err(
+        verify(challenge().await?, setup.recovery_codes[2].clone(), true).await,
+        ErrorCode::Unauthorized,
+    )?;
+    verify(
+        challenge().await?,
+        regenerated.recovery_codes[0].clone(),
+        true,
+    )
+    .await?;
+
+    // Disabling renews the caller's tokens and closes the other sessions.
+    expect_err(
+        frank
+            .request::<TotpDisable>(PasswordAndCodeParams {
+                password: "wrong-password".into(),
+                code: totp_code(&setup.secret, 0)?,
+            })
+            .await,
+        ErrorCode::BadRequest,
+    )?;
+    let disabled = frank
+        .request::<TotpDisable>(password_and_code(
+            fresh_totp_code(&setup.secret, &mut used_codes).await?,
+        ))
+        .await?;
+    let kicked = wait_closed(&mut watcher_events).await?;
+    ensure(
+        kicked.code == close::KICKED,
+        format!("disabling 2FA closed the other session with {kicked:?}"),
+    )?;
+    let status = frank.request::<TotpStatus>(Empty {}).await?;
+    ensure(!status.enabled, "2FA is off")?;
+    login(&auth, "frank", "frank-password").await?;
+    auth.connect(&disabled.token).await?;
     Ok(())
 }
 
