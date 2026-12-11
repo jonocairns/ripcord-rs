@@ -1,0 +1,58 @@
+//! The saved session: the last server and the tokens for it. Refresh tokens
+//! work once, so the app saves after every change.
+
+use std::path::{Path, PathBuf};
+
+use ripcord_client::protocol::Tokens;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Saved {
+    pub server_url: Option<String>,
+    pub tokens: Option<Tokens>,
+}
+
+/// `$RIPCORD_DESKTOP_DIR`, or the platform's per-user data directory.
+pub fn default_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("RIPCORD_DESKTOP_DIR") {
+        return dir.into();
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/Ripcord")
+    } else {
+        home.join(".local/share/ripcord")
+    }
+}
+
+fn file(dir: &Path) -> PathBuf {
+    dir.join("session.json")
+}
+
+pub fn load(dir: &Path) -> Saved {
+    std::fs::read(file(dir))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Writes through a temporary file, readable only by the user, so a crash
+/// mid-write never loses the only valid refresh token.
+pub fn save(dir: &Path, saved: &Saved) {
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let tmp = dir.join("session.json.tmp");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut tmp_file = options.open(&tmp)?;
+        std::io::Write::write_all(&mut tmp_file, &serde_json::to_vec_pretty(saved)?)?;
+        tmp_file.sync_all()?;
+        std::fs::rename(tmp, file(dir))
+    };
+    if let Err(error) = write() {
+        tracing::error!(%error, "saving the session");
+    }
+}
