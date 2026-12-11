@@ -47,7 +47,7 @@ use ripcord_client::{
 
 use crate::{
     chat::{ChatView, call, call_renewing, local_date, role_tag, upload_file},
-    media::{audio, capture},
+    media::{audio, capture, ptt},
     net,
     voice::{Prefs, Voice},
 };
@@ -364,7 +364,7 @@ impl SettingsView {
         if keybind.is_empty() {
             return self.set_voice_prefs(|p| p.push_to_talk = None, window, cx);
         }
-        match crate::media::ptt::Keybind::parse(&keybind) {
+        match ptt::Keybind::parse(&keybind) {
             Ok(_) => self.set_voice_prefs(|p| p.push_to_talk = Some(keybind), window, cx),
             Err(message) => window.push_notification(Notification::error(message), cx),
         }
@@ -425,28 +425,31 @@ impl SettingsView {
             .child(choices("voice-output", &prefs.output, names(outputs), cx, |p, v| {
                 p.output = v
             }))
-            .child(heading("Camera"))
-            .child(choices(
-                "voice-camera",
-                &prefs.camera,
-                cameras.iter().map(|c| (c.id.clone(), c.name.clone())),
-                cx,
-                |p, v| p.camera = v,
-            ))
-            .child(heading("Push to talk"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("While muted, holding this key sends your voice, even when Ripcord is in the background. Leave it empty to turn push to talk off."),
-            )
-            .child(field("Key, such as Control+Space or F13", &self.inputs.push_to_talk))
-            .child(
-                Button::new("save-push-to-talk")
-                    .primary()
-                    .label("Save key")
-                    .on_click(cx.listener(|this, _, window, cx| this.save_push_to_talk(window, cx))),
-            )
+            .when(capture::SUPPORTED, |page| {
+                page.child(heading("Camera")).child(choices(
+                    "voice-camera",
+                    &prefs.camera,
+                    cameras.iter().map(|c| (c.id.clone(), c.name.clone())),
+                    cx,
+                    |p, v| p.camera = v,
+                ))
+            })
+            .when(ptt::SUPPORTED, |page| {
+                page.child(heading("Push to talk"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("While muted, holding this key sends your voice, even when Ripcord is in the background. Leave it empty to turn push to talk off."),
+                    )
+                    .child(field("Key, such as Control+Space or F13", &self.inputs.push_to_talk))
+                    .child(
+                        Button::new("save-push-to-talk")
+                            .primary()
+                            .label("Save key")
+                            .on_click(cx.listener(|this, _, window, cx| this.save_push_to_talk(window, cx))),
+                    )
+            })
             .into_any_element()
     }
 

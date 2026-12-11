@@ -13,6 +13,9 @@ use std::{
     time::Duration,
 };
 
+/// Whether this platform has a global push-to-talk key.
+pub const SUPPORTED: bool = cfg!(target_os = "macos");
+
 #[cfg(target_os = "macos")]
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -83,7 +86,7 @@ fn key_code(name: &str) -> Option<u16> {
 
 impl Keybind {
     pub fn parse(keybind: &str) -> Result<Keybind, String> {
-        if !cfg!(target_os = "macos") {
+        if !SUPPORTED {
             return Err("Global push-to-talk works only on macOS for now.".into());
         }
         let mut bind = Keybind {
