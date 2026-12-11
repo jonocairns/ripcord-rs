@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # The iOS end-to-end tests. Builds the server, starts it on a fresh data dir,
-# builds the XCFramework, generates the Xcode project, and runs the app's
-# unit tests (RipcordTests) and UI tests (RipcordUITests) on an iPhone
-# simulator against the server, then cleans up, shutting the simulator down
-# again if it booted it. Xcode's build output stays in rust/ios/build.
-# RIPCORD_IOS_SIMULATOR_ID picks a simulator by UDID; the default is the
-# iPhone 17 on iOS 26.5. RIPCORD_IOS_SCREENSHOT_DIR, when set, is where the
-# UI tests save simulator screenshots of the sign-in, channel list, and chat
-# screens. Run from anywhere; it enters the repo's Nix shell if needed.
+# seeds it with crates/e2e's ripcord-ios-fixture (an Owner, a second member,
+# and a private channel in a second category, behind a proxy the reconnect
+# test can cut), builds the XCFramework, generates the Xcode project, and
+# runs the app's unit tests (RipcordTests) and UI tests (RipcordUITests) on
+# an iPhone simulator against the server, then cleans up. Xcode's build
+# output stays in rust/ios/build. The default simulator is the iPhone 17 Pro
+# on iOS 26.5, which the script shuts down when it finishes, so it holds no
+# memory afterwards. RIPCORD_IOS_SIMULATOR_ID picks another by UDID and
+# leaves it running. RIPCORD_IOS_SCREENSHOT_DIR, when set, is where the
+# UI tests save simulator screenshots (sign-in.png, channel-list.png,
+# channel-list-unread.png, and chat.png). Run from anywhere; it enters the
+# repo's Nix shell if needed.
 set -euo pipefail
 
 rust_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -31,29 +35,51 @@ xcode() {
 }
 devices=$(xcode xcrun simctl list devices available)
 simulator="${RIPCORD_IOS_SIMULATOR_ID:-$(awk '/^-- /{ios265 = $0 == "-- iOS 26.5 --"; next}
-  ios265 && /^    iPhone 17 \(/{match($0, /\([0-9A-F-]+\)/); print substr($0, RSTART + 1, RLENGTH - 2); exit}' <<<"$devices")}"
-[ -n "$simulator" ] || { echo "no iPhone 17 simulator on iOS 26.5" >&2; exit 1; }
+  ios265 && /^    iPhone 17 Pro \(/{match($0, /\([0-9A-F-]+\)/); print substr($0, RSTART + 1, RLENGTH - 2); exit}' <<<"$devices")}"
+[ -n "$simulator" ] || { echo "no iPhone 17 Pro simulator on iOS 26.5" >&2; exit 1; }
+# The script owns the default simulator, so it always shuts it down.
+shut_down_simulator=true
+[ -n "${RIPCORD_IOS_SIMULATOR_ID:-}" ] && shut_down_simulator=false
 
-cargo build --locked --bin ripcord-server
-ios/build-xcframework.sh
+cargo build --locked --bin ripcord-server --bin ripcord-ios-fixture
 
+# Heavy runs (iOS builds and simulators) across the Rust port's lanes go one
+# at a time, so they share swap and disk without exhausting them.
+lock="$HOME/.cache/rc-heavy-run.lock"
+took_lock=false
 work="$(mktemp -d)"
 server_pid=
-shut_down_simulator=false
+fixture_pid=
 cleanup() {
   local status=$?
+  trap - INT TERM
+  [ -n "$fixture_pid" ] && kill "$fixture_pid" 2>/dev/null || true
   [ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null || true
   wait 2>/dev/null || true
-  # xcodebuild usually shuts down a simulator it booted; this covers runs it
-  # did not finish.
-  if $shut_down_simulator; then xcode xcrun simctl shutdown "$simulator" >/dev/null 2>&1 || true; fi
-  if [ "$status" -ne 0 ] && [ -f "$work/server.log" ]; then
-    echo "--- last lines of server.log"
-    tail -n 20 "$work/server.log"
+  # Before taking the lock, the simulator may be another run's.
+  if $took_lock && $shut_down_simulator; then xcode xcrun simctl shutdown "$simulator" >/dev/null 2>&1 || true; fi
+  if [ "$status" -ne 0 ]; then
+    for log in "$work/server.log" "$work/fixture.log"; do
+      [ -f "$log" ] && { echo "--- last lines of $(basename "$log")"; tail -n 20 "$log"; }
+    done
   fi
   rm -rf "$work"
+  if $took_lock; then rm -rf "$lock"; fi
 }
 trap cleanup EXIT
+# Exiting through a signal runs the EXIT trap too, which releases the lock.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+mkdir -p "$(dirname "$lock")"
+until mkdir "$lock" 2>/dev/null; do
+  echo "waiting for the heavy-run lock, held by: $(cat "$lock/owner" 2>/dev/null || echo unknown)" >&2
+  sleep 15
+done
+took_lock=true
+echo "ios e2e-ios.sh $$ $(date)" >"$lock/owner"
+
+ios/build-xcframework.sh
 
 mkdir -p "$work/data"
 RIPCORD_DATA_DIR="$work/data" RIPCORD_HOST=127.0.0.1 RIPCORD_PORT=0 \
@@ -68,12 +94,29 @@ for _ in $(seq 200); do
   sleep 0.1
 done
 [ -n "$url" ] || { echo "the server did not start listening" >&2; exit 1; }
+secret_token=$(sed -n 's/^Secret token: //p' "$work/server.out")
+[ -n "$secret_token" ] || { echo "the server printed no secret token" >&2; exit 1; }
 
-[[ "$(xcode xcrun simctl list devices)" == *"$simulator) (Booted)"* ]] || shut_down_simulator=true
+# The fixture seeds the server, prints NAME=value lines for the tests, then
+# keeps running as the proxy.
+mkdir -p "$work/control"
+"$CARGO_TARGET_DIR/debug/ripcord-ios-fixture" "$url" "$secret_token" "$work/control" \
+  >"$work/fixture.out" 2>"$work/fixture.log" &
+fixture_pid=$!
+for _ in $(seq 300); do
+  grep -q '^RIPCORD_PROXY_URL=' "$work/fixture.out" && break
+  kill -0 "$fixture_pid" 2>/dev/null || { echo "the fixture exited during seeding" >&2; exit 1; }
+  sleep 0.1
+done
+grep -q '^RIPCORD_PROXY_URL=' "$work/fixture.out" || { echo "the fixture did not finish seeding" >&2; exit 1; }
+fixture_env=()
+while IFS= read -r line; do fixture_env+=("TEST_RUNNER_$line"); done <"$work/fixture.out"
+
 # xcodebuild passes TEST_RUNNER_-prefixed variables to the tests without the
 # prefix.
 xcode "$xcodegen" generate --quiet --spec "$ios/project.yml"
-xcode TEST_RUNNER_RIPCORD_SERVER_URL="$url" \
+xcode TEST_RUNNER_RIPCORD_SERVER_URL="$url" "${fixture_env[@]}" \
+  TEST_RUNNER_RIPCORD_CONTROL_DIR="$work/control" \
   TEST_RUNNER_RIPCORD_SCREENSHOT_DIR="${RIPCORD_IOS_SCREENSHOT_DIR:-}" xcodebuild test \
   -project "$ios/Ripcord.xcodeproj" -scheme Ripcord -destination "id=$simulator" \
   -derivedDataPath "$ios/build/DerivedData" \
