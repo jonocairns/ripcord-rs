@@ -13,6 +13,9 @@ pub struct AppState {
     /// `settings.auth_token_secret`: signs JWTs and keys the TOTP encryption.
     pub auth_secret: String,
     pub hub: Hub,
+    /// Held for writing by changes to who can see which channel and for
+    /// reading while sending events to a channel's viewers. See `access`.
+    pub visibility: tokio::sync::RwLock<()>,
     pub totp_replay: ReplayGuard,
     pub limits: Limits,
     /// See [`Config::idle_timeout`].
@@ -59,6 +62,7 @@ impl AppState {
             db,
             auth_secret,
             hub: Hub::default(),
+            visibility: tokio::sync::RwLock::new(()),
             totp_replay: ReplayGuard::default(),
             limits,
             idle_timeout: config.idle_timeout,

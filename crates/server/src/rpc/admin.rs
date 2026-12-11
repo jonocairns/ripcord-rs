@@ -1,6 +1,4 @@
-//! The ownership claim and the few admin methods s0 needs to exercise login:
-//! server settings (the join password), invites, and kick and ban. s1 owns
-//! the full admin and moderation surface.
+//! The ownership claim, server settings, invites, and kick and ban.
 
 use ripcord_protocol::{
     Empty, ErrorCode, Event, Invite, OWNER_ROLE_ID, Permission, ServerInfo, close, methods::*,
@@ -9,6 +7,7 @@ use serde_json::json;
 
 use super::Ctx;
 use crate::{
+    access::{self, Change},
     auth::password,
     db::{activity, now_ms, sha256_hex},
     error::{ApiError, ApiResult},
@@ -30,6 +29,7 @@ pub async fn claim_ownership(
         tracing::warn!(user_id = session.user_id, "failed secret token attempt");
         return Err(ApiError::forbidden("Invalid secret token"));
     }
+    let change = Change::begin(state).await?;
     let mut tx = state.db.write.begin().await?;
     let inserted = sqlx::query(
         "INSERT OR IGNORE INTO user_roles (user_id, role_id, created_at) VALUES (?, ?, ?)",
@@ -58,12 +58,12 @@ pub async fn claim_ownership(
         user_id = session.user_id,
         "secret token used; owner role granted"
     );
-    // s1: also push the private channels the new Owner can now see.
     publish_user(state, session.user_id).await?;
+    change.publish().await?;
     Ok(Empty {})
 }
 
-async fn publish_user(state: &crate::state::AppState, user_id: i64) -> ApiResult<()> {
+pub(super) async fn publish_user(state: &crate::state::AppState, user_id: i64) -> ApiResult<()> {
     if let Some(member) = store::member(state, user_id).await? {
         state.hub.broadcast(Event::UserUpdated(member));
     }
@@ -74,16 +74,16 @@ pub async fn update_settings(
     (state, session): Ctx<'_>,
     p: UpdateServerSettingsParams,
 ) -> ApiResult<ServerInfo> {
-    store::require(&state.db.read, session.user_id, Permission::ManageSettings).await?;
-    if p.name
-        .as_ref()
-        .is_some_and(|n| n.trim().is_empty() || n.len() > 64)
-    {
-        return Err(ApiError::field(
-            ErrorCode::BadRequest,
-            "name",
-            "Name must be 1 to 64 characters",
-        ));
+    access::require(&state.db.read, session.user_id, Permission::ManageSettings).await?;
+    // The v2.8 limits.
+    if let Some(name) = &p.name {
+        super::check_len("name", name.trim(), 2, 24)?;
+    }
+    if let Some(description) = &p.description {
+        super::check_len("description", description, 0, 128)?;
+    }
+    if let Some(password) = &p.password {
+        super::check_len("password", password, 0, 32)?;
     }
     let password_hash = match &p.password {
         None => None,
@@ -122,7 +122,7 @@ pub async fn update_settings(
 }
 
 pub async fn create_invite((state, session): Ctx<'_>, p: CreateInviteParams) -> ApiResult<Invite> {
-    store::require(&state.db.read, session.user_id, Permission::ManageInvites).await?;
+    access::require(&state.db.read, session.user_id, Permission::ManageInvites).await?;
     let max_uses = p.max_uses.unwrap_or(0);
     if !(0..=100).contains(&max_uses) {
         return Err(ApiError::field(
@@ -183,6 +183,34 @@ pub async fn create_invite((state, session): Ctx<'_>, p: CreateInviteParams) -> 
     })
 }
 
+pub async fn list_invites((state, session): Ctx<'_>) -> ApiResult<Vec<Invite>> {
+    access::require(&state.db.read, session.user_id, Permission::ManageInvites).await?;
+    Ok(store::invites(&state.db.read).await?)
+}
+
+pub async fn delete_invite((state, session): Ctx<'_>, p: InviteIdParams) -> ApiResult<Empty> {
+    access::require(&state.db.read, session.user_id, Permission::ManageInvites).await?;
+    let mut tx = state.db.write.begin().await?;
+    let code: Option<String> =
+        sqlx::query_scalar("DELETE FROM invites WHERE id = ? RETURNING code")
+            .bind(p.invite_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(code) = code else {
+        return Err(ApiError::not_found("Invite not found"));
+    };
+    activity(
+        &mut tx,
+        "DELETED_INVITE",
+        Some(session.user_id),
+        Some(json!({ "code": code })),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Empty {})
+}
+
 fn random_code(len: usize) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     (0..len)
@@ -190,15 +218,15 @@ fn random_code(len: usize) -> String {
         .collect()
 }
 
-/// Checks `MANAGE_USERS` and that only Owners act on Owners.
-async fn can_moderate((state, session): Ctx<'_>, target: i64) -> ApiResult<()> {
-    let grants = store::require(&state.db.read, session.user_id, Permission::ManageUsers).await?;
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = ?)")
-        .bind(target)
-        .fetch_one(&state.db.read)
-        .await?;
-    if !exists {
-        return Err(ApiError::new(ErrorCode::NotFound, "User not found"));
+/// Checks `MANAGE_USERS` and that only Owners act on Owners. Returns the
+/// caller's grants.
+pub(super) async fn can_moderate(
+    (state, session): Ctx<'_>,
+    target: i64,
+) -> ApiResult<ripcord_protocol::MemberGrants> {
+    let grants = access::require(&state.db.read, session.user_id, Permission::ManageUsers).await?;
+    if !store::user_exists(&state.db.read, target).await? {
+        return Err(ApiError::not_found("User not found"));
     }
     let target_is_owner = store::role_ids(&state.db.read, target)
         .await?
@@ -206,7 +234,7 @@ async fn can_moderate((state, session): Ctx<'_>, target: i64) -> ApiResult<()> {
     if target_is_owner && !grants.is_owner {
         return Err(ApiError::forbidden("Only Owners can act on an Owner"));
     }
-    Ok(())
+    Ok(grants)
 }
 
 pub async fn kick(ctx: Ctx<'_>, p: ModerateUserParams) -> ApiResult<Empty> {

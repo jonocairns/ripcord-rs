@@ -24,6 +24,10 @@ impl ApiError {
         Self::new(ErrorCode::Forbidden, message)
     }
 
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::NotFound, message)
+    }
+
     pub fn rate_limited(message: impl Into<String>, retry_after_ms: u64) -> Self {
         let mut body = ErrorBody::new(ErrorCode::RateLimited, message);
         body.retry_after_ms = Some(retry_after_ms);

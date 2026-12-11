@@ -1,18 +1,14 @@
-//! Reads that turn database rows into protocol types, and the global
-//! permission check. s1 grows the permission check with channel overrides.
+//! Reads that turn database rows into protocol types. Permission checks and
+//! channel visibility are in `access`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use ripcord_protocol::{
-    Category, Channel, ChannelKind, ErrorCode, Member, OWNER_ROLE_ID, Permission, PresenceStatus,
-    Role, ServerInfo,
+    Category, Channel, ChannelKind, Invite, Member, Permission, PresenceStatus, Role, ServerInfo,
 };
 use sqlx::SqlitePool;
 
-use crate::{
-    error::{ApiError, ApiResult},
-    state::AppState,
-};
+use crate::state::AppState;
 
 pub async fn server_info(pool: &SqlitePool) -> sqlx::Result<ServerInfo> {
     let (id, name, description, password, allow_new_users): (
@@ -55,7 +51,9 @@ macro_rules! member_query {
     };
 }
 
-fn to_member(row: MemberRow, role_ids: Vec<i64>, online: bool) -> Member {
+/// `idle` is the hub's view of the user's connections: `None` when they have
+/// none, otherwise whether every one of them is idle.
+fn to_member(row: MemberRow, role_ids: Vec<i64>, idle: Option<bool>) -> Member {
     let (id, name, bio, banner_color, banned, presence, created_at) = row;
     Member {
         id,
@@ -64,10 +62,11 @@ fn to_member(row: MemberRow, role_ids: Vec<i64>, online: bool) -> Member {
         banner_color,
         role_ids,
         banned,
-        status: match (online, presence.as_str()) {
-            (false, _) => PresenceStatus::Offline,
-            (true, "away") => PresenceStatus::Away,
-            (true, _) => PresenceStatus::Online,
+        status: match (idle, presence.as_str()) {
+            (None, _) => PresenceStatus::Offline,
+            (Some(_), "away") => PresenceStatus::Away,
+            (Some(true), _) => PresenceStatus::Idle,
+            (Some(false), _) => PresenceStatus::Online,
         },
         created_at,
     }
@@ -82,7 +81,7 @@ pub async fn member(state: &AppState, user_id: i64) -> sqlx::Result<Option<Membe
         return Ok(None);
     };
     let role_ids = role_ids(&state.db.read, user_id).await?;
-    Ok(Some(to_member(row, role_ids, state.hub.is_online(user_id))))
+    Ok(Some(to_member(row, role_ids, state.hub.presence(user_id))))
 }
 
 pub async fn members(state: &AppState) -> sqlx::Result<Vec<Member>> {
@@ -97,7 +96,7 @@ pub async fn members(state: &AppState) -> sqlx::Result<Vec<Member>> {
     {
         roles.entry(user_id).or_default().push(role_id);
     }
-    let online = state.hub.online_users();
+    let presences = state.hub.presences();
     Ok(rows
         .into_iter()
         .map(|row| {
@@ -105,7 +104,7 @@ pub async fn members(state: &AppState) -> sqlx::Result<Vec<Member>> {
             to_member(
                 row,
                 roles.remove(&id).unwrap_or_default(),
-                online.contains(&id),
+                presences.get(&id).copied(),
             )
         })
         .collect())
@@ -158,9 +157,8 @@ pub async fn categories(pool: &SqlitePool) -> sqlx::Result<Vec<Category>> {
         .collect())
 }
 
-/// Channels the user can see. Until s1 adds overrides, private channels are
-/// visible to Owners only.
-pub async fn visible_channels(pool: &SqlitePool, is_owner: bool) -> sqlx::Result<Vec<Channel>> {
+/// Every channel, or one, ordered by position.
+pub async fn channels(pool: &SqlitePool, only: Option<i64>) -> sqlx::Result<Vec<Channel>> {
     #[derive(sqlx::FromRow)]
     struct ChannelRow {
         id: i64,
@@ -170,12 +168,14 @@ pub async fn visible_channels(pool: &SqlitePool, is_owner: bool) -> sqlx::Result
         private: bool,
         position: i64,
         category_id: Option<i64>,
+        voice_bitrate: Option<i64>,
+        voice_dtx: Option<bool>,
     }
     let rows: Vec<ChannelRow> = sqlx::query_as(
-        "SELECT id, type AS kind, name, topic, private, position, category_id FROM channels
-         WHERE ? OR private = 0 ORDER BY position, id",
+        "SELECT id, type AS kind, name, topic, private, position, category_id, voice_bitrate, voice_dtx
+         FROM channels WHERE ?1 IS NULL OR id = ?1 ORDER BY position, id",
     )
-    .bind(is_owner)
+    .bind(only)
     .fetch_all(pool)
     .await?;
     Ok(rows
@@ -192,48 +192,55 @@ pub async fn visible_channels(pool: &SqlitePool, is_owner: bool) -> sqlx::Result
             private: row.private,
             position: row.position,
             category_id: row.category_id,
+            voice_bitrate: row.voice_bitrate.unwrap_or(96_000),
+            voice_dtx: row.voice_dtx.unwrap_or(false),
         })
         .collect())
 }
 
-/// A user's global permissions: the union of their roles'. Owners hold all.
-pub struct Grants {
-    pub is_owner: bool,
-    permissions: HashSet<Permission>,
+pub async fn user_exists(pool: &SqlitePool, user_id: i64) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = ?)")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
 }
 
-impl Grants {
-    pub fn has(&self, permission: Permission) -> bool {
-        self.is_owner || self.permissions.contains(&permission)
-    }
+pub async fn channel(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Channel>> {
+    Ok(channels(pool, Some(id)).await?.pop())
 }
 
-pub async fn grants(pool: &SqlitePool, user_id: i64) -> sqlx::Result<Grants> {
-    let is_owner = role_ids(pool, user_id).await?.contains(&OWNER_ROLE_ID);
-    let permissions = sqlx::query_scalar::<_, String>(
-        "SELECT DISTINCT rp.permission FROM role_permissions rp
-         JOIN user_roles ur ON ur.role_id = rp.role_id WHERE ur.user_id = ?",
+pub async fn category(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Category>> {
+    let row: Option<(i64, String, i64)> =
+        sqlx::query_as("SELECT id, name, position FROM categories WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|(id, name, position)| Category { id, name, position }))
+}
+
+pub async fn role(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Role>> {
+    Ok(roles(pool).await?.into_iter().find(|role| role.id == id))
+}
+
+pub async fn invites(pool: &SqlitePool) -> sqlx::Result<Vec<Invite>> {
+    type InviteRow = (i64, String, i64, Option<i64>, i64, Option<i64>, i64);
+    let rows: Vec<InviteRow> = sqlx::query_as(
+        "SELECT id, code, creator_id, max_uses, uses, expires_at, created_at FROM invites ORDER BY id",
     )
-    .bind(user_id)
     .fetch_all(pool)
-    .await?
-    .iter()
-    .filter_map(|p| Permission::parse(p))
-    .collect();
-    Ok(Grants {
-        is_owner,
-        permissions,
-    })
-}
-
-pub async fn require(pool: &SqlitePool, user_id: i64, permission: Permission) -> ApiResult<Grants> {
-    let grants = grants(pool, user_id).await?;
-    if grants.has(permission) {
-        Ok(grants)
-    } else {
-        Err(ApiError::new(
-            ErrorCode::Forbidden,
-            format!("Missing permission {}", permission.as_str()),
-        ))
-    }
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, code, creator_id, max_uses, uses, expires_at, created_at)| Invite {
+                id,
+                code,
+                creator_id,
+                max_uses,
+                uses,
+                expires_at,
+                created_at,
+            },
+        )
+        .collect())
 }
