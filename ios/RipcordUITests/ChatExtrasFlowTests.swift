@@ -1,0 +1,173 @@
+import XCTest
+
+/// Reactions, attachments, photo uploads, typing, and the member list. The
+/// fixture's #gallery holds Sam's post with an image and a text file, which
+/// others reacted to with 👍 twice, 🎉, and the custom `cat` emoji. Tone,
+/// the voice peer, is away.
+final class ChatExtrasFlowTests: RipcordUITestCase {
+    @MainActor
+    private func element(_ identifier: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(identifier: identifier).firstMatch
+    }
+
+    @MainActor
+    private func waitForLabel(_ element: XCUIElement, _ label: String) async {
+        await waitUntil(element, NSPredicate(format: "label == %@", label), timeout: 10)
+    }
+
+    @MainActor
+    func testGalleryShowsAttachmentsAndReactions() async throws {
+        try launchFresh()
+        signIn()
+        openChannel("gallery")
+        let post = message(containing: "The new logo")
+        XCTAssertTrue(post.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(post.label.hasPrefix("Sam,"), post.label)
+
+        let file = element("attachment-release-notes.txt")
+        XCTAssertTrue(file.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(file.label.contains("release-notes.txt"), file.label)
+        XCTAssertTrue(file.label.contains("bytes"), file.label)
+        XCTAssertEqual(app.buttons["reaction-👍"].label, "👍, 2")
+        XCTAssertEqual(app.buttons["reaction-🎉"].label, "🎉, 1")
+        XCTAssertEqual(app.buttons["reaction-:cat:"].label, ":cat:, 1")
+        XCTAssertFalse(app.buttons["reaction-👍"].isSelected)
+
+        let image = app.buttons["attachment-ripcord-logo.png"]
+        XCTAssertTrue(image.exists, app.debugDescription)
+        // Lets the thumbnail and the emoji image load.
+        try await Task.sleep(for: .seconds(2))
+        capture("chat-reactions-attachments")
+
+        image.tap()
+        XCTAssertTrue(app.images["fullImage"].waitForExistence(timeout: 10), app.debugDescription)
+        app.buttons["closeImage"].tap()
+        XCTAssertTrue(app.images["fullImage"].waitForNonExistence(timeout: 5))
+    }
+
+    /// Leaves the reactions as the fixture made them, for the other tests.
+    @MainActor
+    func testReactionsToggleAndAddFromThePicker() async throws {
+        try launchFresh()
+        signIn()
+        openChannel("gallery")
+        let thumbsUp = app.buttons["reaction-👍"]
+        XCTAssertTrue(thumbsUp.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertEqual(thumbsUp.label, "👍, 2")
+
+        thumbsUp.tap()
+        await waitForLabel(thumbsUp, "👍, 3")
+        XCTAssertTrue(thumbsUp.isSelected)
+        thumbsUp.tap()
+        await waitForLabel(thumbsUp, "👍, 2")
+        XCTAssertFalse(thumbsUp.isSelected)
+
+        message(containing: "The new logo").press(forDuration: 1)
+        let add = app.buttons["Add Reaction"]
+        XCTAssertTrue(add.waitForExistence(timeout: 5), app.debugDescription)
+        add.tap()
+        let cat = app.buttons["pick-:cat:"]
+        XCTAssertTrue(cat.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(app.buttons["pick-👍"].exists)
+        cat.tap()
+        let catChip = app.buttons["reaction-:cat:"]
+        await waitForLabel(catChip, ":cat:, 2")
+        XCTAssertTrue(catChip.isSelected)
+
+        catChip.tap()
+        await waitForLabel(catChip, ":cat:, 1")
+    }
+
+    /// Picks a photo from the simulator's library, removes it, picks one
+    /// again, and sends it without text.
+    @MainActor
+    func testPickedPhotoIsSentAsAnAttachment() async throws {
+        try launchFresh()
+        signIn()
+        openChannel("General Text")
+        let pending = element("pendingFile")
+
+        pickPhoto()
+        XCTAssertTrue(pending.waitForExistence(timeout: 20), app.debugDescription)
+        app.buttons["removePending"].tap()
+        XCTAssertTrue(pending.waitForNonExistence(timeout: 5))
+
+        pickPhoto()
+        XCTAssertTrue(pending.waitForExistence(timeout: 20), app.debugDescription)
+        let send = app.buttons["sendMessage"]
+        await waitUntil(send, NSPredicate(format: "isEnabled == true"), timeout: 20)
+        send.tap()
+        XCTAssertTrue(pending.waitForNonExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(
+            app.buttons["attachment-photo.jpg"].waitForExistence(timeout: 10), app.debugDescription)
+    }
+
+    @MainActor
+    private func pickPhoto() {
+        app.buttons["attachPhoto"].tap()
+        let photo = app.images.matching(NSPredicate(format: "label BEGINSWITH 'Photo'")).firstMatch
+        XCTAssertTrue(photo.waitForExistence(timeout: 15), app.debugDescription)
+        // The picker runs in another process and slides in after its
+        // photos exist.
+        let hittable = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "isHittable == true"), object: photo)
+        XCTWaiter().wait(for: [hittable], timeout: 10)
+        photo.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+    }
+
+    /// Sam's typing shows and then expires; the app's own typing reaches
+    /// Sam.
+    @MainActor
+    func testTypingShowsForOthersAndExpires() async throws {
+        let peer = try await Peer.connect()
+        try launchFresh()
+        signIn()
+        openChannel("General Text")
+        try await peer.send("Is anyone around to review the iOS build?", in: "General Text")
+        XCTAssertTrue(message(containing: "review the iOS build").waitForExistence(timeout: 10))
+
+        try await peer.signalTyping(in: "General Text")
+        let typing = app.staticTexts["typingIndicator"]
+        XCTAssertTrue(typing.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertEqual(typing.label, "Sam is typing…")
+        capture("typing")
+        // Shown for eight seconds after the last signal.
+        XCTAssertTrue(typing.waitForNonExistence(timeout: 15), app.debugDescription)
+
+        composer.tap()
+        composer.typeText("On it")
+        var heard = false
+        for _ in 0..<40 {
+            heard = try peer.heardOthersTyping(in: "General Text")
+            if heard { break }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        XCTAssertTrue(heard, "Sam heard no typing from the app")
+    }
+
+    @MainActor
+    func testMemberListGroupsByPresence() async throws {
+        let peer = try await Peer.connect()
+        try launchFresh()
+        signIn()
+        openChannel("General Text")
+        app.buttons["showMembers"].tap()
+
+        let sam = element("member-Sam")
+        XCTAssertTrue(sam.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertEqual(sam.label, "Sam, online")
+        XCTAssertEqual(element("member-Tone").label, "Tone, away")
+        XCTAssertEqual(element("member-Ava").label, "Ava, offline")
+        for heading in ["Online — ", "Away — ", "Offline — "] {
+            XCTAssertTrue(
+                app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", heading))
+                    .firstMatch.exists, heading)
+        }
+        capture("members")
+
+        app.buttons["closeMembers"].tap()
+        XCTAssertTrue(sam.waitForNonExistence(timeout: 5))
+        // Sam stays online until the list is checked.
+        withExtendedLifetime(peer) {}
+    }
+}

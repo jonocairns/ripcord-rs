@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The iOS end-to-end tests. Builds the server, starts it on a fresh data dir,
 # seeds it with crates/e2e's ripcord-ios-fixture (an Owner, a second member,
-# and a private channel in a second category, behind a proxy the reconnect
-# test can cut), seats ripcord-voice-peer in General Voice with a tone and a
+# a private channel in a second category, and a custom emoji and a post with
+# attachments and reactions, behind a proxy the reconnect test can cut), seats ripcord-voice-peer in General Voice with a tone and a
 # generated screen share, builds the XCFramework, generates the Xcode project, and
 # runs the app's unit tests (RipcordTests) and UI tests (RipcordUITests) on
 # an iPhone simulator against the server, then cleans up. Xcode's build
@@ -11,8 +11,8 @@
 # memory afterwards. RIPCORD_IOS_SIMULATOR_ID picks another by UDID and
 # leaves it running. RIPCORD_IOS_SCREENSHOT_DIR, when set, is where the
 # UI tests save simulator screenshots (sign-in.png, channel-list.png,
-# channel-list-unread.png, chat.png, voice-channel.png, and
-# screen-share.png). Run from anywhere; it enters the
+# channel-list-unread.png, chat.png, chat-reactions-attachments.png,
+# typing.png, members.png, voice-channel.png, and screen-share.png). Run from anywhere; it enters the
 # repo's Nix shell if needed.
 set -euo pipefail
 

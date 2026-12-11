@@ -6,7 +6,10 @@
 //! and an `announcements` channel that members can read but not post in, and
 //! a `history` text channel with 120 messages, so the history takes three
 //! pages, and a `stage` voice channel where members may listen but not
-//! speak. It prints the credentials and the proxy's URL as `NAME=value`
+//! speak. The Owner adds a `cat` custom emoji, and in a `gallery` text
+//! channel the second member posts a message with an image and a text file
+//! attached, which others react to with 👍, 🎉, and `cat`. Tone is set away,
+//! so the member list shows each presence. It prints the credentials and the proxy's URL as `NAME=value`
 //! lines for
 //! `rust/scripts/e2e-ios.sh` to pass to the tests. It then forwards
 //! connections from the proxy URL to the server until killed. While
@@ -20,14 +23,15 @@ use anyhow::{Context, Result, bail};
 use ripcord_client::{
     Auth,
     protocol::{
-        ChannelKind, ChannelPermission, Ready,
+        ChannelKind, ChannelPermission, PresenceStatus, Ready, Tokens,
         http::{LoginRequest, LoginResponse},
         methods::{
             ChannelOverrideSubject, ClaimOwnership, ClaimOwnershipParams, CreateCategory,
-            CreateCategoryParams, CreateChannel, CreateChannelParams, MarkChannelRead,
-            MarkReadParams, SendMessage, SendMessageParams, SetChannelOverride,
-            SetChannelOverrideParams, UpdateChannel, UpdateChannelParams, UpdateProfile,
-            UpdateProfileParams,
+            CreateCategoryParams, CreateChannel, CreateChannelParams, CreateEmoji,
+            CreateEmojiParams, MarkChannelRead, MarkReadParams, SendMessage, SendMessageParams,
+            SetChannelOverride, SetChannelOverrideParams, SetStatus, SetStatusParams,
+            ToggleReaction, ToggleReactionParams, UpdateChannel, UpdateChannelParams,
+            UpdateProfile, UpdateProfileParams,
         },
     },
 };
@@ -49,6 +53,11 @@ const POSTERS: [(&str, &str, &str); 3] = [
     ("cleo", "cleo-fixture-password", "Cleo"),
 ];
 const HISTORY_MESSAGES: usize = 120;
+/// The custom emoji's image and the gallery's attachments.
+const CAT_PNG: &[u8] = include_bytes!("../../../../spikes/desktop-chat/assets/emoji/cat.png");
+const LOGO_PNG: &[u8] =
+    include_bytes!("../../../../ios/Ripcord/Assets.xcassets/RipcordLogo.imageset/RipcordLogo.png");
+const NOTES_TXT: &str = "Ripcord release notes\n\n- Reactions, attachments and typing on iOS\n";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -61,7 +70,7 @@ async fn main() -> Result<()> {
         })?;
     let auth = Auth::new(&url);
 
-    let (owner, ready) = connect(&auth, OWNER).await?;
+    let (owner, ready, owner_tokens) = connect(&auth, OWNER).await?;
     owner
         .request::<ClaimOwnership>(ClaimOwnershipParams {
             token: secret_token,
@@ -165,10 +174,11 @@ async fn main() -> Result<()> {
         .await?;
     let mut posters = Vec::new();
     for poster in POSTERS {
-        posters.push(connect(&auth, poster).await?.0);
+        posters.push(connect(&auth, poster).await?);
     }
     for n in 1..=HISTORY_MESSAGES {
         posters[n % posters.len()]
+            .0
             .request::<SendMessage>(SendMessageParams {
                 channel_id: history,
                 content: format!("History message {n}"),
@@ -182,9 +192,70 @@ async fn main() -> Result<()> {
             channel_id: history,
         })
         .await?;
-    drop((owner, posters));
-    connect(&auth, PEER).await?;
-    connect(&auth, VOICE_PEER).await?;
+
+    let gallery = create(
+        ChannelKind::Text,
+        "gallery",
+        text_category,
+        "Pictures and files",
+        false,
+    )
+    .await?;
+    let cat = auth
+        .upload(&owner_tokens.token, "cat.png", CAT_PNG.to_vec())
+        .await?;
+    let cat = owner
+        .request::<CreateEmoji>(CreateEmojiParams {
+            file_id: cat.id,
+            name: "cat".into(),
+        })
+        .await?;
+    let (peer, _, peer_tokens) = connect(&auth, PEER).await?;
+    let mut files = Vec::new();
+    for (name, bytes) in [
+        ("ripcord-logo.png", LOGO_PNG.to_vec()),
+        ("release-notes.txt", NOTES_TXT.as_bytes().to_vec()),
+    ] {
+        files.push(auth.upload(&peer_tokens.token, name, bytes).await?.id);
+    }
+    let post = peer
+        .request::<SendMessage>(SendMessageParams {
+            channel_id: gallery,
+            content: "The new logo, and the release notes for Friday.".into(),
+            files,
+        })
+        .await?;
+    let cat = format!("<:cat:{}>", cat.id);
+    let reactions = [
+        (&owner, "👍"),
+        (&posters[0].0, "👍"),
+        (&posters[1].0, "🎉"),
+        (&owner, cat.as_str()),
+    ];
+    for (member, emoji) in reactions {
+        member
+            .request::<ToggleReaction>(ToggleReactionParams {
+                message_id: post.id,
+                emoji: emoji.into(),
+            })
+            .await?;
+    }
+    owner
+        .request::<MarkChannelRead>(MarkReadParams {
+            channel_id: gallery,
+        })
+        .await?;
+    drop((owner, posters, peer));
+    // Chosen away is stored, so Tone shows away while ripcord-voice-peer
+    // keeps them connected.
+    connect(&auth, VOICE_PEER)
+        .await?
+        .0
+        .request::<SetStatus>(SetStatusParams {
+            status: PresenceStatus::Away,
+            auto: false,
+        })
+        .await?;
 
     let server = url
         .strip_prefix("http://")
@@ -226,12 +297,12 @@ async fn main() -> Result<()> {
     }
 }
 
-/// Registers a member, names them, and returns their connection and
-/// snapshot.
+/// Registers a member, names them, and returns their connection, snapshot,
+/// and tokens.
 async fn connect(
     auth: &Auth,
     (identity, password, name): (&str, &str, &str),
-) -> Result<(ripcord_client::Connection, Ready)> {
+) -> Result<(ripcord_client::Connection, Ready, Tokens)> {
     let request = LoginRequest {
         identity: identity.into(),
         password: password.into(),
@@ -247,5 +318,5 @@ async fn connect(
             ..Default::default()
         })
         .await?;
-    Ok((connection, ready))
+    Ok((connection, ready, tokens))
 }
