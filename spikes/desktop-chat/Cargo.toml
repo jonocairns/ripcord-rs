@@ -1,0 +1,22 @@
+[package]
+name = "desktop-chat-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui-component = "=0.13.0"
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit", "runtime_shaders"] }
+anyhow = "1"
+lsp-types = { version = "0.97", features = ["proposed"] }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+objc2 = { version = "0.6", optional = true }
+objc2-app-kit = { version = "0.3", features = ["NSEvent", "NSGraphicsContext", "NSApplication", "NSResponder", "NSWindow"], optional = true }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSString", "NSGeometry", "NSRange"], optional = true }
+
+[features]
+# In-process screenshots, IME keystrokes and the accessibility walk; see src/selftest.rs.
+selftest = ["gpui/test-support", "gpui_platform/test-support", "dep:image", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
