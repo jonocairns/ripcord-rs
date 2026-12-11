@@ -366,6 +366,7 @@ impl Session {
             watched: None,
             last_frames: HashMap::new(),
             lost: Arc::default(),
+            tasks: HashMap::new(),
             ended_tx,
             shared: shared.clone(),
         };
@@ -448,6 +449,9 @@ struct Worker {
     last_frames: HashMap<TrackSid, (u64, u64, u64)>,
     /// Signalled by the audio streams when a device fails or goes away.
     lost: Arc<tokio::sync::Notify>,
+    /// The play or render task of each subscribed track, stopped when the
+    /// track is unsubscribed.
+    tasks: HashMap<TrackSid, tokio::task::AbortHandle>,
     ended_tx: mpsc::UnboundedSender<Kind>,
     shared: Arc<Shared>,
 }
@@ -505,8 +509,25 @@ impl Worker {
                 capture.stop().await;
             }
         }
+        for task in self.tasks.values() {
+            task.abort();
+        }
         self.audio = None;
         let _ = self.room.close().await;
+    }
+
+    /// Keeps `task` as the one task for track `sid`.
+    fn track_task(&mut self, sid: TrackSid, task: tokio::task::AbortHandle) {
+        if let Some(old) = self.tasks.insert(sid, task) {
+            old.abort();
+        }
+    }
+
+    fn play(&mut self, track: RemoteAudioTrack) {
+        if let Some(audio) = &self.audio {
+            let task = audio.play(track.clone());
+            self.track_task(track.sid(), task);
+        }
     }
 
     fn slot(&mut self, kind: Kind) -> &mut Option<Video> {
@@ -547,14 +568,18 @@ impl Worker {
         self.audio = Some(opened);
         self.apply_audio();
         // Tracks subscribed before a reopen play through the new mixer.
-        for participant in self.room.remote_participants().values() {
-            for publication in participant.track_publications().values() {
-                if let (Some(RemoteTrack::Audio(track)), Some(audio)) =
-                    (publication.track(), &self.audio)
-                {
-                    audio.play(track);
-                }
-            }
+        let subscribed: Vec<RemoteAudioTrack> = self
+            .room
+            .remote_participants()
+            .values()
+            .flat_map(|p| p.track_publications().into_values())
+            .filter_map(|publication| match publication.track() {
+                Some(RemoteTrack::Audio(track)) => Some(track),
+                _ => None,
+            })
+            .collect();
+        for track in subscribed {
+            self.play(track);
         }
         Ok(())
     }
@@ -807,11 +832,7 @@ impl Worker {
             RoomEvent::TrackSubscribed {
                 track: RemoteTrack::Audio(track),
                 ..
-            } => {
-                if let Some(audio) = &self.audio {
-                    audio.play(track);
-                }
-            }
+            } => self.play(track),
             RoomEvent::TrackSubscribed {
                 track: RemoteTrack::Video(track),
                 ..
@@ -820,7 +841,17 @@ impl Worker {
                 let watching = self.shared.snapshot.lock().unwrap().watching.clone();
                 if watching.as_ref() == Some(&track.sid()) {
                     self.watched = Some(track.clone());
-                    render(track, self.shared.clone());
+                    let task = render(track.clone(), self.shared.clone());
+                    self.track_task(track.sid(), task);
+                }
+            }
+            RoomEvent::TrackUnsubscribed { track, .. } => {
+                let sid = track.sid();
+                if let Some(task) = self.tasks.remove(&sid) {
+                    task.abort();
+                }
+                if let Some(audio) = &self.audio {
+                    audio.forget(&sid);
                 }
             }
             RoomEvent::ActiveSpeakersChanged { speakers } => {
@@ -1022,7 +1053,7 @@ impl Worker {
 
 /// Decodes a watched video into the snapshot until it ends or someone else
 /// is watched.
-fn render(track: RemoteVideoTrack, shared: Arc<Shared>) {
+fn render(track: RemoteVideoTrack, shared: Arc<Shared>) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
         let sid = track.sid();
         let mut stream = NativeVideoStream::new(track.rtc_track());
@@ -1053,7 +1084,8 @@ fn render(track: RemoteVideoTrack, shared: Arc<Shared>) {
                 s.frame = None;
             }
         });
-    });
+    })
+    .abort_handle()
 }
 
 #[cfg(test)]

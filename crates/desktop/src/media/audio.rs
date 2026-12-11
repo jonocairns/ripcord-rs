@@ -212,10 +212,11 @@ impl Audio {
         self.flags.deafened.store(on, Ordering::Relaxed);
     }
 
-    /// Plays a subscribed remote audio track until it ends.
-    pub fn play(&self, track: RemoteAudioTrack) {
+    /// Plays a subscribed remote audio track until it ends or the returned
+    /// handle aborts it.
+    pub fn play(&self, track: RemoteAudioTrack) -> tokio::task::AbortHandle {
         let mixer = self.mixer.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let sid = track.sid();
             let mut stream = NativeAudioStream::new(track.rtc_track(), RATE as i32, 1);
             while let Some(frame) = stream.next().await {
@@ -230,6 +231,12 @@ impl Audio {
             }
             mixer.lock().unwrap().remove(&sid);
         });
+        task.abort_handle()
+    }
+
+    /// Drops what is queued for a track that was aborted.
+    pub fn forget(&self, sid: &TrackSid) {
+        self.mixer.lock().unwrap().remove(sid);
     }
 }
 
