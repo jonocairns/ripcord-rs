@@ -9,11 +9,12 @@ use livekit::{options::VideoCodec, prelude::TrackSource};
 use ripcord_client::{
     Auth, Connection, Events,
     protocol::{
-        Channel, ChannelKind, ChannelPermission, Empty, ErrorCode, Event, Ready, VoiceMember,
+        Channel, ChannelKind, ChannelPermission, Empty, ErrorCode, Event, Permission, Ready,
+        VoiceMember,
         methods::{
             ChannelOverrideSubject, CreateChannel, CreateChannelParams, DeleteChannelOverride,
             KickUser, ModerateUserParams, SetChannelOverride, SetChannelOverrideParams,
-            UpdateChannel, UpdateChannelParams,
+            UpdateChannel, UpdateChannelParams, UpdateRole, UpdateRoleParams,
         },
         voice::{
             VoiceJoin, VoiceJoinParams, VoiceLeave, VoiceRestoreOrJoin, VoiceSource,
@@ -68,6 +69,16 @@ fn password(identity: &str) -> String {
 async fn user(auth: &Auth, identity: &str) -> Result<(Connection, Ready, Events)> {
     let (_, conn, ready, events) = connect(auth, identity, &password(identity)).await?;
     Ok((conn, ready, events))
+}
+
+/// [`user`] as the client instance `instance`.
+async fn user_as(
+    auth: &Auth,
+    identity: &str,
+    instance: &str,
+) -> Result<(Connection, Ready, Events)> {
+    let tokens = login(auth, identity, &password(identity)).await?;
+    Ok(auth.connect_as(&tokens.token, instance).await?)
 }
 
 /// Creates a voice channel as the owner, private with `overrides` when given.
@@ -635,6 +646,22 @@ pub async fn video_churn_stays_flat(env: &Env) -> Result<()> {
         m.state.sharing_screen && m.state.webcam_enabled
     })
     .await?;
+    // Joining the same channel again keeps the live tracks, so they still
+    // count as on.
+    vic.request::<VoiceJoin>(VoiceJoinParams {
+        channel_id: channel.id,
+        ..Default::default()
+    })
+    .await?;
+    let rejoined = wait_for(&mut wil_events, |e| match e {
+        Event::VoiceJoined(m) if m.user_id == vic_id => Some(*m),
+        _ => None,
+    })
+    .await?;
+    ensure(
+        rejoined.state.sharing_screen && rejoined.state.webcam_enabled,
+        format!("a same-channel rejoin kept the video flags: {rejoined:?}"),
+    )?;
 
     let mute_cycle = async || -> Result<()> {
         for muted in [true, false] {
@@ -747,7 +774,7 @@ pub async fn seat_survives_disconnect(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
     let (_, owner, owner_ready, _) = owner(env).await?;
     let channel = voice_channel(&owner, &owner_ready, "e2e-voice-grace", None).await?;
-    let (alice, alice_ready, alice_events) = user(&auth, "vgrace-alice").await?;
+    let (alice, alice_ready, alice_events) = user_as(&auth, "vgrace-alice", "alice-laptop").await?;
     let (bob, _, mut bob_events) = user(&auth, "vgrace-bob").await?;
     let alice_id = alice_ready.me.id;
     let (alice_peer, _) = Peer::join(&alice, &env.url, channel.id, TONE).await?;
@@ -772,8 +799,9 @@ pub async fn seat_survives_disconnect(env: &Env) -> Result<()> {
         )
         .await?;
 
-    // A second open connection cannot take the seat.
-    let (second, _, _) = user(&auth, "vgrace-alice").await?;
+    // Another client instance's open connection cannot take the seat, nor
+    // can one that names no instance.
+    let (second, _, _) = user_as(&auth, "vgrace-alice", "alice-phone").await?;
     let restore = |conn: Connection| async move {
         conn.request::<VoiceRestoreOrJoin>(VoiceJoinParams {
             channel_id: channel.id,
@@ -782,8 +810,29 @@ pub async fn seat_survives_disconnect(env: &Env) -> Result<()> {
         .await
     };
     expect_err(restore(second.clone()).await, ErrorCode::Conflict)?;
+    let (anonymous, _, _) = user(&auth, "vgrace-alice").await?;
+    expect_err(restore(anonymous).await, ErrorCode::Conflict)?;
 
+    // The same instance takes it back while its old socket is still open,
+    // as after a network drop the server has not noticed yet, and that old
+    // socket closing later no longer touches the seat.
+    let (again, _, again_events) = user_as(&auth, "vgrace-alice", "alice-laptop").await?;
+    let taken = restore(again.clone()).await?;
+    ensure(taken.restored, "the same instance restored the open seat")?;
     drop((alice, alice_events));
+    quiet(
+        &mut bob_events,
+        Duration::from_secs(2),
+        |e| matches!(e, Event::VoiceLeft(l) if l.user_id == alice_id),
+    )
+    .await?;
+    ensure(
+        alice_peer.disconnected().is_none(),
+        "LiveKit kept alice across the takeover",
+    )?;
+
+    // Losing the connection that holds it starts the grace period.
+    drop((again, again_events));
     quiet(
         &mut bob_events,
         Duration::from_secs(3),
@@ -877,8 +926,40 @@ pub async fn kick_and_visibility(env: &Env) -> Result<()> {
         kim.request::<VoiceRestoreOrJoin>(params).await,
         ErrorCode::Forbidden,
     )?;
-    kim.request::<VoiceJoin>(params).await?;
-    kim.request::<VoiceLeave>(Empty {}).await?;
+    let rejoined = kim.request::<VoiceJoin>(params).await?;
+
+    // A role update that takes JOIN_VOICE_CHANNELS away evicts its members.
+    let kim_peer = Peer::connect(&env.url, &rejoined, TONE).await?;
+    let member = owner_ready
+        .roles
+        .iter()
+        .find(|r| r.is_default)
+        .context("the default role")?
+        .clone();
+    let update_member = |permissions: Vec<Permission>| {
+        owner.request::<UpdateRole>(UpdateRoleParams {
+            role_id: member.id,
+            name: member.name.clone(),
+            color: member.color.clone(),
+            permissions,
+        })
+    };
+    let without: Vec<Permission> = member
+        .permissions
+        .iter()
+        .copied()
+        .filter(|p| *p != Permission::JoinVoiceChannels)
+        .collect();
+    update_member(without).await?;
+    let evicted = async {
+        left(&mut owner_events, channel.id, kim_id).await?;
+        kim_peer.wait_disconnected(Duration::from_secs(5)).await
+    }
+    .await;
+    // Put the default role back before checking, so later scenarios join.
+    update_member(member.permissions.clone()).await?;
+    evicted.context("losing JOIN_VOICE_CHANNELS through a role")?;
+    println!("      a role update without JOIN_VOICE_CHANNELS removed the user");
 
     let (pat, pat_ready, mut pat_events) = user(&auth, "vkick-pat").await?;
     let pat_id = pat_ready.me.id;
