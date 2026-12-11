@@ -191,7 +191,7 @@ pub trait ChangeListener: Send + Sync {
 
 /// A change to message history, which the client does not keep. The server
 /// does not replay events, so reload the history you hold after `Lagged`,
-/// and when the status goes from `Reconnecting` back to `Connected`.
+/// and when `Client::generation` changes.
 #[derive(Debug, uniffi::Enum)]
 pub enum MessageEvent {
     Created {
@@ -236,7 +236,11 @@ pub struct Client {
 /// closes.
 enum Session {
     Open(Arc<ripcord_client::Client>),
-    Closed { state: Arc<State>, tokens: Tokens },
+    Closed {
+        state: Arc<State>,
+        tokens: Tokens,
+        generation: u64,
+    },
 }
 
 impl Client {
@@ -290,6 +294,7 @@ impl Client {
             *session = Session::Closed {
                 state: client.state(),
                 tokens: client.tokens(),
+                generation: client.generation(),
             };
         }
     }
@@ -338,6 +343,18 @@ impl Client {
         match &*self.session() {
             Session::Open(client) => client.tokens(),
             Session::Closed { tokens, .. } => tokens.clone(),
+        }
+    }
+
+    /// Starts at 1 and goes up by one each time a reconnect replaces the
+    /// state with a fresh one. Change notifications coalesce, so a
+    /// reconnect can pass without Swift seeing `Reconnecting`; compare this
+    /// instead to know when to reload what it keeps outside the state, such
+    /// as the open channel's history.
+    pub fn generation(&self) -> u64 {
+        match &*self.session() {
+            Session::Open(client) => client.generation(),
+            Session::Closed { generation, .. } => *generation,
         }
     }
 
