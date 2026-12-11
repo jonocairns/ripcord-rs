@@ -31,6 +31,28 @@ The share picker offers two presets, 1080p60 and 1440p30. Both start at 4,000 kb
 
 **The 4 Mbps start cap is not applied.** livekit 0.13 does not let the app set a start bitrate. It writes `x-google-start-bitrate` itself, in `compute_start_bitrate_kbps` in `livekit/src/rtc_engine/peer_transport.rs`. A screen share starts at 90% of the max, so both presets start at about 12,600 kbps. A camera starts at 90% of the max but no higher than 1,000 kbps, which is below v2.8's 1,400. Send-side bandwidth estimation backs a high start off within a few seconds, so on a weak uplink a share opens with a short burst of loss rather than failing. This should be filed upstream as a way to cap or set the start. If users on weak uplinks report choppy share starts, that one line is the place to patch. The app logs the v2.8 start next to the max when it publishes.
 
+## Measured on this Mac
+
+These runs used release builds of the app, driven by `examples/voice_bench.rs` against a local server, with the window at 1280×820 points. The shared content was one window of busy test content: a gradient, a moving 240-pixel box, and 2% of rows refilled with noise every frame. Only that window was captured. The receiver's fps is frames decoded per 2-second window, skipping the first 10 seconds. The sharer logs source frames against encoded frames.
+
+| Run | Receiver | Sharer source → encoded |
+|---|---|---|
+| 1080p60 share, 3 min | mean 59.97 fps, min 56.5, 0 of 88 windows under 54, 0 freezes, 0 lost | 59.98 → 59.97 fps, 2 adapter drops, limit None, target 11.5 Mbps |
+| 1440p30 share, 3 min | mean 30.00 fps, min 29.5, 0 of 83 windows under 27, 0 freezes, 0 lost | 30.00 → 30.00 fps, 0 drops, limit None, target 11.5 Mbps |
+| Camera, 720p30 from a Logitech StreamCam | mean 29.81 fps, min 29.0 | 29.93 → 29.80 fps |
+
+The footprint figures come from `footprint -p`, the app plus its own `VTDecoderXPCService`:
+
+| State | App | With decoder service | Budget |
+|---|---|---|---|
+| Idle in a text channel, 1 min | 74 MB | none | 150 MB |
+| Two-person call watching 1440p30 | 182 MB | 215 MB | none |
+| Five-person call watching a 1080p60 share, 2 min | 184.6 MB mean, 185 peak | 215 MB mean, 218 peak | 250 MB |
+
+In the five-person call, three synthetic peers sent tones, the app used the real microphone with its output on the monitor, and the share kept a 59.97 fps mean.
+
+The test content matters. A first version never restored its noise rows, so after a few seconds the whole window was random noise. At the 14 Mbps ceiling, VideoToolbox's frame dropper then encoded only 16 of 60 source frames a second with `limit=None`. Content that noisy is not what screens show, but the stats log will show the same pattern if it happens to users.
+
 ## Other known gaps
 
 - Each unpublish leaves a transceiver in the publisher's peer connection until the room closes (livekit 0.13). The app unpublishes only on a revoke or a preset change, so this rarely grows.
@@ -39,3 +61,5 @@ The share picker offers two presets, 1080p60 and 1440p30. Both start at 4,000 kb
 ## Tests
 
 `scripts/e2e.sh` runs two desktop voice tests. `tests/flows.rs::join_voice_talk_mute_deafen_share_and_watch` drives the real app against the real server and a `ripcord_e2e::peer::Peer`. `tests/media.rs` drives the media session against a bare livekit-server and covers a revoke. Both use a tone for the mic (`RIPCORD_FAKE_AUDIO=1`) and the synthetic share source, so they run headless.
+
+To repeat a run, start a server, then run `cargo run --release -p ripcord-desktop --example voice_bench -- <flags>`. The flags are listed in the doc comment of `crates/desktop/examples/voice_bench.rs`. Run it once as the sharer with `--share-window <window id>` and once as the viewer with `--watch`, both with `RUST_LOG=info,ripcord_desktop::stats=debug` to get the 2-second stats lines.
