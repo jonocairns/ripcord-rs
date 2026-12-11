@@ -15,6 +15,8 @@
 //!   which starts, kills, and restarts its own server.
 //! - `RIPCORD_E2E_WORK`: a scratch directory for that server's data and log.
 //! - `RIPCORD_E2E_VOICE_PEER_BIN`: the `ripcord-voice-peer` binary.
+//! - `RIPCORD_E2E_LIVEKIT_DEBUG_URL`: the fresh server's livekit-server pprof
+//!   handler on loopback, for the video memory check.
 //!
 //! Every server supervises its own `livekit-server`; the voice scenarios
 //! join it with synthetic participants from `ripcord_e2e::peer`.
@@ -45,6 +47,7 @@ pub struct Env {
     pub server_bin: String,
     pub work_dir: std::path::PathBuf,
     pub voice_peer_bin: String,
+    pub livekit_debug_url: String,
 }
 
 fn var(name: &str) -> Result<String> {
@@ -88,6 +91,7 @@ async fn main() -> Result<()> {
         server_bin: var("RIPCORD_E2E_SERVER_BIN")?,
         work_dir: var("RIPCORD_E2E_WORK")?.into(),
         voice_peer_bin: var("RIPCORD_E2E_VOICE_PEER_BIN")?,
+        livekit_debug_url: var("RIPCORD_E2E_LIVEKIT_DEBUG_URL")?,
     };
 
     let mut failures = Vec::new();
@@ -231,6 +235,12 @@ async fn main() -> Result<()> {
         "voice: revoking SHARE_SCREEN stops a live share",
         f,
         voice::revoke_share(&env),
+    )
+    .await;
+    run(
+        "voice: video churn keeps livekit-server's heap flat",
+        f,
+        voice::video_churn_stays_flat(&env),
     )
     .await;
     run(

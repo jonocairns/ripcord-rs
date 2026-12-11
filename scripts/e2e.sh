@@ -58,11 +58,13 @@ cleanup() {
 trap cleanup EXIT
 
 # Starts the server on data dir $2 with WebSocket idle timeout $3 (default
-# 60 s), logging to $work/$1.*, and sets $url.
+# 60 s), logging to $work/$1.*, and sets $url. A fourth argument of 0 turns
+# on LiveKit's loopback pprof port, which only the e2e memory check uses.
 start_server() {
   local name=$1 data_dir=$2 port=
   RIPCORD_DATA_DIR="$data_dir" RIPCORD_HOST=127.0.0.1 RIPCORD_PORT=0 \
     RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE=1000 RIPCORD_IDLE_TIMEOUT_SECS="${3:-60}" RUST_LOG=info \
+    RIPCORD_LIVEKIT_DEBUG_PORT="${4:-}" \
     "$bin/ripcord-server" >"$work/$name.out" 2>"$work/$name.log" &
   pids+=($!)
   for _ in $(seq 200); do
@@ -80,9 +82,14 @@ start_server() {
 
 idle_timeout_secs=3
 mkdir -p "$work/fresh" "$work/fixture" "$work/idle"
-start_server fresh "$work/fresh"
+start_server fresh "$work/fresh" 60 0
 fresh_url=$url
 secret_token=$(sed -n 's/^Secret token: //p' "$work/fresh.out")
+for _ in $(seq 100); do
+  debug_port=$(sed -n 's/.*"debug_port":\([0-9]*\).*/\1/p' "$work/fresh.log" | head -n 1)
+  [ -n "$debug_port" ] && break
+  sleep 0.1
+done
 
 cp "$fixture/db.sqlite" "$work/fixture/db.sqlite"
 start_server fixture "$work/fixture"
@@ -92,6 +99,7 @@ fixture_owner_password=$(sed -n 's/^New password: //p' "$work/fixture.out")
 start_server idle "$work/idle" "$idle_timeout_secs"
 idle_url=$url
 
+[ -n "$debug_port" ] || { echo "the fresh server logged no LiveKit debug port" >&2; exit 1; }
 [ -n "$secret_token" ] || { echo "the fresh server printed no secret token" >&2; exit 1; }
 [ -n "$fixture_owner_password" ] || { echo "the fixture server did not rotate the seed owner" >&2; exit 1; }
 
@@ -105,6 +113,7 @@ RIPCORD_E2E_URL="$fresh_url" \
   RIPCORD_E2E_SERVER_BIN="$bin/ripcord-server" \
   RIPCORD_E2E_WORK="$work" \
   RIPCORD_E2E_VOICE_PEER_BIN="$bin/ripcord-voice-peer" \
+  RIPCORD_E2E_LIVEKIT_DEBUG_URL="http://127.0.0.1:$debug_port" \
   "$bin/ripcord-e2e"
 
 if $ios; then

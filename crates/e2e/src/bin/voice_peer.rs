@@ -6,8 +6,12 @@
 //!
 //! ```text
 //! ripcord-voice-peer --url http://127.0.0.1:4991 --identity bot --password bot-password \
-//!     [--channel "General Voice"] [--no-mic] [--no-screen] [--size 1920x1080] [--tone 440]
+//!     [--channel "General Voice"] [--no-mic] [--no-screen] [--size 1920x1080] \
+//!     [--camera 1280x720] [--tone 440]
 //! ```
+//!
+//! Video publishes without simulcast, as the clients do. `--camera` adds a
+//! generated camera; there is none by default.
 //!
 //! The account registers on first sign-in when the server allows it. Without
 //! `--channel` it joins the first voice channel it can see. It prints one JSON
@@ -39,7 +43,7 @@ struct Args {
 fn usage() -> ! {
     eprintln!(
         "usage: ripcord-voice-peer --url URL --identity NAME --password PASSWORD \
-         [--channel NAME|ID] [--no-mic] [--no-screen] [--size WxH] [--tone HZ]"
+         [--channel NAME|ID] [--no-mic] [--no-screen] [--size WxH] [--camera WxH] [--tone HZ]"
     );
     std::process::exit(2)
 }
@@ -50,6 +54,7 @@ fn parse() -> Result<Args> {
     let mut media = Media {
         mic: Some(440.0),
         screen: Some((1920, 1080)),
+        ..Default::default()
     };
     while let Some(arg) = args.next() {
         let mut value = || args.next().unwrap_or_else(|| usage());
@@ -65,6 +70,11 @@ fn parse() -> Result<Args> {
                 let size = value();
                 let (w, h) = size.split_once('x').context("--size is WxH")?;
                 media.screen = Some((w.parse()?, h.parse()?));
+            }
+            "--camera" => {
+                let size = value();
+                let (w, h) = size.split_once('x').context("--camera is WxH")?;
+                media.camera = Some((w.parse()?, h.parse()?));
             }
             "-h" | "--help" => usage(),
             other => bail!("unknown argument {other}"),

@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use livekit::prelude::TrackSource;
+use livekit::{options::VideoCodec, prelude::TrackSource};
 use ripcord_client::{
     Auth, Connection, Events,
     protocol::{
@@ -28,12 +28,15 @@ use crate::{
     support::{connect, ensure, expect_err, login, start_server, stop_server, wait_for},
 };
 
-use ChannelPermission::{Join, ShareScreen, Speak, ViewChannel};
+use ChannelPermission::{Join, ShareScreen, Speak, ViewChannel, Webcam};
 
 const MEDIA_WAIT: Duration = Duration::from_secs(20);
 const TONE: Media = Media {
     mic: Some(440.0),
     screen: None,
+    camera: None,
+    codec: VideoCodec::H264,
+    simulcast: false,
 };
 
 /// The voice scenarios' own Owner. Logins are limited per account, so it
@@ -192,6 +195,7 @@ pub async fn media_flows(env: &Env) -> Result<()> {
         Media {
             mic: Some(330.0),
             screen: Some((1920, 1080)),
+            ..Default::default()
         },
     )
     .await?;
@@ -379,6 +383,7 @@ pub async fn listen_only(env: &Env) -> Result<()> {
         Media {
             mic: Some(660.0),
             screen: None,
+            ..Default::default()
         },
     )
     .await;
@@ -393,6 +398,7 @@ pub async fn listen_only(env: &Env) -> Result<()> {
         Media {
             mic: None,
             screen: None,
+            ..Default::default()
         },
     )
     .await?;
@@ -433,6 +439,7 @@ pub async fn revoke_share(env: &Env) -> Result<()> {
     let media = Media {
         mic: Some(440.0),
         screen: Some((640, 360)),
+        ..Default::default()
     };
     let (sharer_peer, joined) = Peer::join(&sharer, &env.url, channel.id, media).await?;
     ensure(
@@ -446,6 +453,7 @@ pub async fn revoke_share(env: &Env) -> Result<()> {
         Media {
             mic: None,
             screen: None,
+            ..Default::default()
         },
     )
     .await?;
@@ -503,11 +511,234 @@ pub async fn revoke_share(env: &Env) -> Result<()> {
     watcher_peer
         .wait_more_frames(sue, TrackSource::Screenshare, 15, MEDIA_WAIT)
         .await?;
+    voice_state(&mut watcher_events, sue, |m| m.state.sharing_screen).await?;
+
+    // A share kept published and muted between shares counts as not
+    // sharing, and unmuting it shares again.
+    sharer_peer.set_muted(TrackSource::Screenshare, true);
+    voice_state(&mut watcher_events, sue, |m| !m.state.sharing_screen).await?;
+    let muted = frames_during(&watcher_peer, sue, Duration::from_secs(2)).await;
+    ensure(muted <= 3, format!("a muted share sent {muted} frames"))?;
+    sharer_peer.set_muted(TrackSource::Screenshare, false);
+    voice_state(&mut watcher_events, sue, |m| m.state.sharing_screen).await?;
+    watcher_peer
+        .wait_more_frames(sue, TrackSource::Screenshare, 15, MEDIA_WAIT)
+        .await?;
+
+    // Revoking SHARE_SCREEN from a muted share stops it for good, even when
+    // the client keeps the publication and unmutes it.
+    sharer_peer.set_muted(TrackSource::Screenshare, true);
+    voice_state(&mut watcher_events, sue, |m| !m.state.sharing_screen).await?;
+    sharer_peer.keep_revoked_tracks();
+    set_override(&owner, channel.id, sue, &[ViewChannel, Join, Speak]).await?;
+    watcher_peer
+        .wait_received(
+            sue,
+            TrackSource::Screenshare,
+            Duration::from_secs(2),
+            "the muted share to end",
+            |r| !r.live,
+        )
+        .await?;
+    sharer_peer.set_muted(TrackSource::Screenshare, false);
+    let after = frames_during(&watcher_peer, sue, Duration::from_secs(3)).await;
+    ensure(
+        after == 0 && !watcher_peer.received(sue, TrackSource::Screenshare).live,
+        format!("an unmute after the revoke delivered {after} frames"),
+    )?;
+    let (_, _, ready, _) = self::owner(env).await?;
+    ensure(
+        ready
+            .voice
+            .iter()
+            .any(|m| m.user_id == sue && !m.state.sharing_screen),
+        "the revoked share does not count as sharing",
+    )?;
+
     sharer.request::<VoiceLeave>(Empty {}).await?;
     watcher.request::<VoiceLeave>(Empty {}).await?;
     sharer_peer.close().await;
     watcher_peer.close().await;
     Ok(())
+}
+
+/// livekit-server's live Go heap in MB, after a forced GC, read twice and
+/// the smaller kept, so a burst of in-flight packets does not count.
+async fn livekit_heap_mb(debug_url: &str) -> Result<f64> {
+    let mut least = f64::MAX;
+    for _ in 0..2 {
+        let text = reqwest::Client::new()
+            .get(format!("{debug_url}/debug/pprof/heap?gc=1&debug=1"))
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        let bytes: f64 = text
+            .lines()
+            .find_map(|l| l.strip_prefix("# HeapAlloc = "))
+            .context("no HeapAlloc in the heap profile")?
+            .trim()
+            .parse()?;
+        least = least.min(bytes / 1_048_576.0);
+    }
+    Ok(least)
+}
+
+/// Waits for `count` more frames of both the screen and the camera.
+async fn both_flowing(watcher: &Peer, publisher: i64, count: u64) -> Result<()> {
+    for source in [TrackSource::Screenshare, TrackSource::Camera] {
+        watcher
+            .wait_more_frames(publisher, source, count, Duration::from_secs(5))
+            .await?;
+    }
+    Ok(())
+}
+
+/// Video published once and muted between uses, as the clients do, keeps
+/// livekit-server's heap flat: mute/unmute cycles of a screen and a camera,
+/// then revoke, regrant and republish cycles, all without simulcast, in one
+/// room that stays busy. Simulcast republishes cost about 1.4 MB a cycle in
+/// livekit-server 1.14.0; this allows 0.2.
+pub async fn video_churn_stays_flat(env: &Env) -> Result<()> {
+    const MUTES: usize = 30;
+    const REVOKES: usize = 3;
+    const MAX_MB_PER_CYCLE: f64 = 0.2;
+    let auth = Auth::new(&env.url);
+    let (_, owner, owner_ready, _) = owner(env).await?;
+    let (vic, vic_ready, _) = user(&auth, "vchurn-vic").await?;
+    let (wil, wil_ready, mut wil_events) = user(&auth, "vchurn-wil").await?;
+    let (vic_id, wil_id) = (vic_ready.me.id, wil_ready.me.id);
+    let all = [ViewChannel, Join, Speak, ShareScreen, Webcam];
+    let channel = voice_channel(
+        &owner,
+        &owner_ready,
+        "e2e-voice-churn",
+        Some(&[(vic_id, &all), (wil_id, &[ViewChannel, Join, Speak])]),
+    )
+    .await?;
+    let media = Media {
+        mic: Some(440.0),
+        screen: Some((640, 360)),
+        camera: Some((320, 240)),
+        ..Default::default()
+    };
+    let (vic_peer, _) = Peer::join(&vic, &env.url, channel.id, media).await?;
+    let (wil_peer, _) = Peer::join(&wil, &env.url, channel.id, TONE).await?;
+    both_flowing(&wil_peer, vic_id, 15).await?;
+    vic_peer
+        .wait_received(wil_id, TrackSource::Microphone, MEDIA_WAIT, "audio", |r| {
+            r.frames >= 50
+        })
+        .await?;
+    voice_state(&mut wil_events, vic_id, |m| {
+        m.state.sharing_screen && m.state.webcam_enabled
+    })
+    .await?;
+
+    let mute_cycle = async || -> Result<()> {
+        for muted in [true, false] {
+            vic_peer.set_muted(TrackSource::Screenshare, muted);
+            vic_peer.set_muted(TrackSource::Camera, muted);
+            if muted {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        both_flowing(&wil_peer, vic_id, 5).await
+    };
+    // Muted video reads as off; unmuted as on again.
+    vic_peer.set_muted(TrackSource::Screenshare, true);
+    vic_peer.set_muted(TrackSource::Camera, true);
+    voice_state(&mut wil_events, vic_id, |m| {
+        !m.state.sharing_screen && !m.state.webcam_enabled
+    })
+    .await?;
+    vic_peer.set_muted(TrackSource::Screenshare, false);
+    vic_peer.set_muted(TrackSource::Camera, false);
+    voice_state(&mut wil_events, vic_id, |m| {
+        m.state.sharing_screen && m.state.webcam_enabled
+    })
+    .await?;
+    // Warm up before the baseline, so first-use allocations do not count.
+    for _ in 0..3 {
+        mute_cycle().await?;
+    }
+    let before = livekit_heap_mb(&env.livekit_debug_url).await?;
+
+    for _ in 0..MUTES {
+        mute_cycle().await?;
+    }
+    for _ in 0..REVOKES {
+        // Revoking SHARE_SCREEN and WEBCAM stops both; the peer unpublishes
+        // them, as the clients do.
+        set_override(&owner, channel.id, vic_id, &[ViewChannel, Join, Speak]).await?;
+        for source in [TrackSource::Screenshare, TrackSource::Camera] {
+            wil_peer
+                .wait_received(vic_id, source, Duration::from_secs(3), "the revoke", |r| {
+                    !r.live
+                })
+                .await?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vic_peer
+            .publishing()
+            .iter()
+            .any(|s| matches!(s, TrackSource::Screenshare | TrackSource::Camera))
+        {
+            ensure(
+                Instant::now() < deadline,
+                "the peer did not unpublish its revoked video",
+            )?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        set_override(&owner, channel.id, vic_id, &all).await?;
+        // The grant arrives through LiveKit's signalling; retry until it has.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let screen_refused = !vic_peer.publishing().contains(&TrackSource::Screenshare)
+                && vic_peer.publish_screen().await.is_err();
+            let camera_refused = !vic_peer.publishing().contains(&TrackSource::Camera)
+                && vic_peer.publish_camera().await.is_err();
+            if !screen_refused && !camera_refused {
+                break;
+            }
+            if Instant::now() > deadline {
+                bail!("the regranted video could not republish");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        for source in [TrackSource::Screenshare, TrackSource::Camera] {
+            wil_peer
+                .wait_received(vic_id, source, MEDIA_WAIT, "the republish", |r| r.live)
+                .await?;
+        }
+        both_flowing(&wil_peer, vic_id, 10).await?;
+    }
+
+    let after = livekit_heap_mb(&env.livekit_debug_url).await?;
+    let per_cycle = (after - before) / (MUTES + REVOKES) as f64;
+    println!(
+        "      livekit-server heap {before:.1} MB -> {after:.1} MB over {} cycles: {per_cycle:+.3} MB a cycle",
+        MUTES + REVOKES
+    );
+    ensure(
+        per_cycle < MAX_MB_PER_CYCLE,
+        format!("livekit-server's heap grew {per_cycle:.3} MB a cycle"),
+    )?;
+    vic.request::<VoiceLeave>(Empty {}).await?;
+    wil.request::<VoiceLeave>(Empty {}).await?;
+    vic_peer.close().await;
+    wil_peer.close().await;
+    Ok(())
+}
+
+/// The screen-share frames `peer` decodes from `publisher` over `span`.
+async fn frames_during(peer: &Peer, publisher: i64, span: Duration) -> u64 {
+    // Let frames already in flight land first.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let start = peer.received(publisher, TrackSource::Screenshare).frames;
+    tokio::time::sleep(span).await;
+    peer.received(publisher, TrackSource::Screenshare).frames - start
 }
 
 /// A dropped WebSocket keeps the seat and the media; another open connection
@@ -527,6 +758,7 @@ pub async fn seat_survives_disconnect(env: &Env) -> Result<()> {
         Media {
             mic: None,
             screen: None,
+            ..Default::default()
         },
     )
     .await?;
@@ -628,6 +860,7 @@ pub async fn kick_and_visibility(env: &Env) -> Result<()> {
     let no_media = Media {
         mic: None,
         screen: None,
+        ..Default::default()
     };
     if let Ok(again) = Peer::connect(&env.url, &kim_joined, no_media).await {
         again.wait_disconnected(Duration::from_secs(5)).await?;
@@ -806,6 +1039,7 @@ pub async fn livekit_restart(env: &Env) -> Result<()> {
         Media {
             mic: Some(330.0),
             screen: Some((640, 360)),
+            ..Default::default()
         },
     )
     .await?;

@@ -39,6 +39,7 @@ use tokio::sync::watch;
 
 /// Ripcord's screen-share ceiling for 1080p30.
 const SCREEN_MAX_BITRATE: u64 = 8_500_000;
+const CAMERA_MAX_BITRATE: u64 = 2_500_000;
 const FPS: u64 = 30;
 
 /// What a peer publishes once it joins.
@@ -48,6 +49,29 @@ pub struct Media {
     pub mic: Option<f64>,
     /// A generated screen share at this size.
     pub screen: Option<(u32, u32)>,
+    /// A generated camera at this size.
+    pub camera: Option<(u32, u32)>,
+    /// The video tracks' codec. H.264 encodes in VideoToolbox on macOS, as
+    /// the desktop app does; VP8 encodes in software.
+    pub codec: VideoCodec,
+    /// Publish video in simulcast layers. Off, as the clients publish it:
+    /// livekit-server 1.14.0 keeps every unpublished simulcast layer's
+    /// receive buffer until the publisher leaves, so each stop and start of
+    /// a simulcast track costs about 1.4 MB.
+    pub simulcast: bool,
+}
+
+impl Default for Media {
+    /// Publishes nothing; H.264 without simulcast once video is set.
+    fn default() -> Media {
+        Media {
+            mic: None,
+            screen: None,
+            camera: None,
+            codec: VideoCodec::H264,
+            simulcast: false,
+        }
+    }
 }
 
 /// What one subscriber decoded from one publisher's track.
@@ -90,14 +114,41 @@ fn source_of(code: i32) -> TrackSource {
 struct Shared {
     received: Mutex<HashMap<Key, Received>>,
     log: Mutex<Vec<String>>,
+    /// Keep a revoked source's publication instead of unpublishing it, as a
+    /// misbehaving client would, so a test can check the server alone.
+    keep_revoked: AtomicBool,
+}
+
+/// Runs `f` in an autorelease pool. libwebrtc's Objective-C bridge on macOS
+/// autoreleases per frame and tokio's threads have no pool, so without one
+/// every frame leaks an IOSurface, charged to VTEncoderXPCService or
+/// VTDecoderXPCService rather than to this process.
+#[cfg(target_os = "macos")]
+fn pool<R>(f: impl FnOnce() -> R) -> R {
+    objc2::rc::autoreleasepool(|_| f())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pool<R>(f: impl FnOnce() -> R) -> R {
+    f()
 }
 
 pub struct Peer {
     pub user_id: i64,
     room: Arc<Room>,
     shared: Arc<Shared>,
-    mic: Option<NativeAudioSource>,
-    screen: Option<NativeVideoSource>,
+    /// One track per source, published once and muted between uses, as the
+    /// clients do. A revoke unpublishes it and a regrant republishes the
+    /// same track.
+    mic: Option<LocalAudioTrack>,
+    screen: Option<LocalVideoTrack>,
+    camera: Option<LocalVideoTrack>,
+    /// Set while the screen or camera is muted: its generator stops making
+    /// frames, as a client stops capture.
+    screen_paused: Arc<AtomicBool>,
+    camera_paused: Arc<AtomicBool>,
+    codec: VideoCodec,
+    simulcast: AtomicBool,
     /// The disconnect reason once LiveKit ends the session.
     disconnected: watch::Receiver<Option<String>>,
     stop: Arc<AtomicBool>,
@@ -150,13 +201,20 @@ impl Peer {
         let mic = media.mic.map(|freq| {
             let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 1000);
             spawn_tone(source.clone(), freq, stop.clone());
-            source
+            LocalAudioTrack::create_audio_track("mic", RtcAudioSource::Native(source))
         });
-        let screen = media.screen.map(|(width, height)| {
+        let (screen_paused, camera_paused): (Arc<AtomicBool>, Arc<AtomicBool>) = Default::default();
+        let video = |name: &str, (width, height): (u32, u32), paused: &Arc<AtomicBool>| {
             let source = NativeVideoSource::new(VideoResolution { width, height }, true);
-            spawn_screen(source.clone(), width, height, stop.clone());
-            source
-        });
+            spawn_video(source.clone(), width, height, stop.clone(), paused.clone());
+            LocalVideoTrack::create_video_track(name, RtcVideoSource::Native(source))
+        };
+        let screen = media
+            .screen
+            .map(|size| video("screen", size, &screen_paused));
+        let camera = media
+            .camera
+            .map(|size| video("camera", size, &camera_paused));
         let (disconnected_tx, disconnected) = watch::channel(None);
         let shared = Arc::new(Shared::default());
         tokio::spawn(listen(events, shared.clone(), disconnected_tx));
@@ -166,6 +224,11 @@ impl Peer {
             shared,
             mic,
             screen,
+            camera,
+            screen_paused,
+            camera_paused,
+            codec: media.codec,
+            simulcast: AtomicBool::new(media.simulcast),
             disconnected,
             stop,
         };
@@ -175,12 +238,14 @@ impl Peer {
         if peer.screen.is_some() {
             peer.publish_screen().await?;
         }
+        if peer.camera.is_some() {
+            peer.publish_camera().await?;
+        }
         Ok(peer)
     }
 
     pub async fn publish_mic(&self) -> Result<()> {
-        let source = self.mic.clone().context("this peer has no microphone")?;
-        let track = LocalAudioTrack::create_audio_track("mic", RtcAudioSource::Native(source));
+        let track = self.mic.clone().context("this peer has no microphone")?;
         let options = TrackPublishOptions {
             source: TrackSource::Microphone,
             ..Default::default()
@@ -189,14 +254,28 @@ impl Peer {
     }
 
     pub async fn publish_screen(&self) -> Result<()> {
-        let source = self.screen.clone().context("this peer has no screen")?;
-        let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(source));
+        let track = self.screen.clone().context("this peer has no screen")?;
         let options = TrackPublishOptions {
             source: TrackSource::Screenshare,
-            video_codec: VideoCodec::H264,
-            simulcast: true,
+            video_codec: self.codec,
+            simulcast: self.simulcast.load(Ordering::SeqCst),
             video_encoding: Some(VideoEncoding {
                 max_bitrate: SCREEN_MAX_BITRATE,
+                max_framerate: FPS as f64,
+            }),
+            ..Default::default()
+        };
+        self.publish(LocalTrack::Video(track), options).await
+    }
+
+    pub async fn publish_camera(&self) -> Result<()> {
+        let track = self.camera.clone().context("this peer has no camera")?;
+        let options = TrackPublishOptions {
+            source: TrackSource::Camera,
+            video_codec: self.codec,
+            simulcast: self.simulcast.load(Ordering::SeqCst),
+            video_encoding: Some(VideoEncoding {
+                max_bitrate: CAMERA_MAX_BITRATE,
                 max_framerate: FPS as f64,
             }),
             ..Default::default()
@@ -224,6 +303,37 @@ impl Peer {
             }
         }
         Ok(())
+    }
+
+    /// Whether later screen-share publishes use simulcast.
+    pub fn set_simulcast(&self, on: bool) {
+        self.simulcast.store(on, Ordering::SeqCst);
+    }
+
+    /// Mutes or unmutes every published track of `source`, keeping it
+    /// published. Muting video also stops its generator, as a client stops
+    /// capture.
+    pub fn set_muted(&self, source: TrackSource, muted: bool) {
+        match source {
+            TrackSource::Screenshare => self.screen_paused.store(muted, Ordering::SeqCst),
+            TrackSource::Camera => self.camera_paused.store(muted, Ordering::SeqCst),
+            _ => {}
+        }
+        for publication in self.room.local_participant().track_publications().values() {
+            if publication.source() == source {
+                if muted {
+                    publication.mute();
+                } else {
+                    publication.unmute();
+                }
+            }
+        }
+    }
+
+    /// From now on, keep publications whose source the server revokes, so a
+    /// test sees what the server does with a client that ignores revocation.
+    pub fn keep_revoked_tracks(&self) {
+        self.shared.keep_revoked.store(true, Ordering::SeqCst);
     }
 
     /// The sources this peer is publishing.
@@ -377,6 +487,10 @@ async fn listen(
                 // LiveKit stops forwarding a revoked source but the SDK keeps
                 // the publication and republishes it on its next full
                 // reconnect, so drop it here.
+                if shared.keep_revoked.load(Ordering::SeqCst) {
+                    note("kept revoked tracks".into());
+                    continue;
+                }
                 let allowed = permission
                     .map(|p| p.can_publish_sources)
                     .unwrap_or_default();
@@ -421,18 +535,20 @@ fn spawn_reader(shared: Arc<Shared>, key: Key, track: RemoteTrack) {
             RemoteTrack::Video(track) => {
                 let mut stream = NativeVideoStream::new(track.rtc_track());
                 while let Some(frame) = stream.next().await {
-                    record(frame.buffer.width(), frame.buffer.height(), 0);
+                    pool(|| record(frame.buffer.width(), frame.buffer.height(), 0));
                 }
             }
             RemoteTrack::Audio(track) => {
                 let mut stream = NativeAudioStream::new(track.rtc_track(), 48_000, 1);
                 while let Some(frame) = stream.next().await {
-                    let peak = frame
-                        .data
-                        .iter()
-                        .map(|s| s.saturating_abs())
-                        .max()
-                        .unwrap_or(0);
+                    let peak = pool(|| {
+                        frame
+                            .data
+                            .iter()
+                            .map(|s| s.saturating_abs())
+                            .max()
+                            .unwrap_or(0)
+                    });
                     record(0, 0, peak);
                 }
             }
@@ -466,8 +582,14 @@ fn spawn_tone(source: NativeAudioSource, freq: f64, stop: Arc<AtomicBool>) {
 }
 
 /// Generates a "desktop": a static fine pattern with a moving block of noise,
-/// so the encoder has work on every frame.
-fn spawn_screen(source: NativeVideoSource, width: u32, height: u32, stop: Arc<AtomicBool>) {
+/// so the encoder has work on every frame. Makes no frames while `paused`.
+fn spawn_video(
+    source: NativeVideoSource,
+    width: u32,
+    height: u32,
+    stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+) {
     std::thread::spawn(move || {
         let (w, h) = (width as usize, height as usize);
         let (noise_w, noise_h) = (w / 10, h / 10);
@@ -482,6 +604,11 @@ fn spawn_screen(source: NativeVideoSource, width: u32, height: u32, stop: Arc<At
         let period = Duration::from_micros(1_000_000 / FPS);
         let mut next = Instant::now();
         while !stop.load(Ordering::SeqCst) {
+            if paused.load(Ordering::SeqCst) {
+                std::thread::sleep(period);
+                next = Instant::now();
+                continue;
+            }
             let mut buffer = I420Buffer::new(width, height);
             let (y, u, v) = buffer.data_mut();
             y[..w * h].copy_from_slice(&base);
@@ -497,7 +624,7 @@ fn spawn_screen(source: NativeVideoSource, width: u32, height: u32, stop: Arc<At
                     *byte = rng as u8;
                 }
             }
-            source.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buffer));
+            pool(|| source.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buffer)));
             frame_no += 1;
             next += period;
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
