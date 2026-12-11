@@ -16,7 +16,7 @@ use std::{
 
 use futures_util::StreamExt;
 use livekit::{
-    options::{TrackPublishOptions, VideoCodec},
+    options::{TrackPublishOptions, VideoCodec, VideoEncoding},
     prelude::*,
     webrtc::{
         audio_stream::native::NativeAudioStream,
@@ -187,6 +187,12 @@ impl Viewer {
                     source: TrackSource::Screenshare,
                     video_codec: VideoCodec::H264,
                     simulcast: false,
+                    // The SDK's default for a 360p screen share is about
+                    // 5 fps, below what the watch check expects.
+                    video_encoding: Some(VideoEncoding {
+                        max_bitrate: 1_000_000,
+                        max_framerate: 30.0,
+                    }),
                     ..Default::default()
                 },
             )
