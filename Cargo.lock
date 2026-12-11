@@ -7164,6 +7164,7 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "jsonwebtoken 12.0.0",
+ "libc",
  "livekit-api",
  "livekit-protocol",
  "md-5 0.11.0",
