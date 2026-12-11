@@ -11,10 +11,14 @@
 //! - `RIPCORD_E2E_IDLE_URL`: a third server on a fresh data dir whose
 //!   WebSocket idle timeout is `RIPCORD_E2E_IDLE_TIMEOUT_SECS`, so the idle
 //!   check does not wait the default 60 s.
+//! - `RIPCORD_E2E_SERVER_BIN`: the server binary, for the reconnect scenario,
+//!   which starts, kills, and restarts its own server.
+//! - `RIPCORD_E2E_WORK`: a scratch directory for that server's data and log.
 //!
 //! Each scenario uses its own accounts. Exits non-zero if any scenario fails.
 
 mod scenarios;
+mod store;
 mod support;
 
 use std::{future::Future, time::Instant};
@@ -29,6 +33,8 @@ pub struct Env {
     pub fixture: serde_json::Value,
     pub idle_url: String,
     pub idle_timeout: std::time::Duration,
+    pub server_bin: String,
+    pub work_dir: std::path::PathBuf,
 }
 
 fn var(name: &str) -> Result<String> {
@@ -66,6 +72,8 @@ async fn main() -> Result<()> {
                 .parse()
                 .context("RIPCORD_E2E_IDLE_TIMEOUT_SECS")?,
         ),
+        server_bin: var("RIPCORD_E2E_SERVER_BIN")?,
+        work_dir: var("RIPCORD_E2E_WORK")?.into(),
     };
 
     let mut failures = Vec::new();
@@ -107,6 +115,18 @@ async fn main() -> Result<()> {
     )
     .await;
     run("kick and ban close codes", f, scenarios::kick_and_ban(&env)).await;
+    run(
+        "client stores follow each other's changes",
+        f,
+        store::two_clients(&env),
+    )
+    .await;
+    run(
+        "client reconnects to a fresh ready after a drop and a restart",
+        f,
+        store::reconnect(&env),
+    )
+    .await;
     run("v2.8 database adoption", f, scenarios::v28_fixture(&env)).await;
     run(
         "silent socket closes at the idle timeout while receiving events",
