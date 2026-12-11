@@ -52,9 +52,16 @@ targets:
   RipcordUITests:
     type: bundle.ui-testing
     platform: iOS
-    sources: [RipcordUITests]
+    # The tests post as a second member through the Rust core, as the app does.
+    sources:
+      - RipcordUITests
+      - path: build/generated
+        group: Generated
     dependencies:
       - target: Ripcord
+      - framework: build/RipcordFFI.xcframework
+        embed: false
+      - sdk: Security.framework
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES

@@ -1,0 +1,143 @@
+import XCTest
+
+@testable import Ripcord
+
+final class MessageListTests: XCTestCase {
+    private func message(_ id: Int64, _ content: String? = nil, edited: Bool = false) -> Message {
+        Message(
+            id: id, channelId: 1, userId: 2, content: content ?? "m\(id)", editable: true,
+            createdAt: id * 1000, updatedAt: edited ? id * 1000 + 1 : nil, files: [], reactions: [])
+    }
+
+    /// A page of `ids`, given oldest first; the server sends pages newest
+    /// first.
+    private func page(_ ids: [Int64], next: String?) -> MessagePage {
+        MessagePage(messages: ids.reversed().map { message($0) }, nextCursor: next)
+    }
+
+    func testOlderPagesPrependOldestFirstWithoutDuplicates() {
+        var list = MessageList()
+        list.mergeNewest(page([4, 5, 6], next: "c1"))
+        XCTAssertEqual(list.messages.map(\.id), [4, 5, 6])
+        XCTAssertEqual(list.olderCursor, "c1")
+
+        // A message from the newest page again, as when history shifts
+        // between requests.
+        list.prependOlder(page([2, 3, 4], next: "c2"))
+        XCTAssertEqual(list.messages.map(\.id), [2, 3, 4, 5, 6])
+        XCTAssertEqual(list.olderCursor, "c2")
+
+        list.prependOlder(page([1], next: nil))
+        XCTAssertEqual(list.messages.map(\.id), [1, 2, 3, 4, 5, 6])
+        XCTAssertFalse(list.hasOlder)
+    }
+
+    func testLiveEventsInsertEditAndDelete() {
+        var list = MessageList()
+        list.mergeNewest(page([4, 5, 6], next: "c1"))
+
+        list.apply(.created(message: message(9)))
+        // Arrives after 9, but was sent first.
+        list.apply(.created(message: message(8)))
+        // The send's result, then its event.
+        list.apply(.created(message: message(9)))
+        // Older than the loaded history: its page brings it.
+        list.apply(.created(message: message(3)))
+        XCTAssertEqual(list.messages.map(\.id), [4, 5, 6, 8, 9])
+
+        list.apply(.updated(message: message(5, "fixed", edited: true)))
+        // Not loaded, so not added.
+        list.apply(.updated(message: message(2, "elsewhere", edited: true)))
+        list.apply(.deleted(id: 4, channelId: 1))
+        XCTAssertEqual(list.messages.map(\.id), [5, 6, 8, 9])
+        XCTAssertEqual(list.messages.first?.content, "fixed")
+        XCTAssertNotNil(list.messages.first?.updatedAt)
+    }
+
+    func testReloadCatchesUpAndKeepsHistoryThatJoinsIt() {
+        var list = MessageList()
+        list.mergeNewest(page([4, 5, 6], next: "c1"))
+        list.prependOlder(page([2, 3], next: "c2"))
+        list.apply(.created(message: message(7)))
+        // Arrived live while the reload was in flight, after the server
+        // answered it.
+        list.apply(.created(message: message(10)))
+
+        // While away, 7 was deleted, 6 edited, and 8 and 9 sent.
+        var newest = page([6, 8, 9], next: "c3")
+        newest.messages[2] = message(6, "edited while away", edited: true)
+        list.mergeNewest(newest)
+
+        XCTAssertEqual(list.messages.map(\.id), [2, 3, 4, 5, 6, 8, 9, 10])
+        XCTAssertEqual(list.messages.first { $0.id == 6 }?.content, "edited while away")
+        // Older pages continue from where they left off.
+        XCTAssertEqual(list.olderCursor, "c2")
+    }
+
+    func testReloadAfterAGapStartsOver() {
+        var list = MessageList()
+        list.mergeNewest(page([4, 5, 6], next: "c1"))
+        list.mergeNewest(page([20, 21, 22], next: "c9"))
+        XCTAssertEqual(list.messages.map(\.id), [20, 21, 22])
+        XCTAssertEqual(list.olderCursor, "c9")
+
+        // A page that reaches the channel's start holds everything.
+        list.mergeNewest(page([1, 20, 21, 22], next: nil))
+        XCTAssertEqual(list.messages.map(\.id), [1, 20, 21, 22])
+        XCTAssertFalse(list.hasOlder)
+    }
+
+    /// A live message newer than the gap must not make the page look joined
+    /// to the old history.
+    func testReloadAfterAGapIgnoresLiveMessagesInThePagesRange() {
+        var list = MessageList()
+        list.mergeNewest(page(Array(11...60), next: "c1"))
+        // 100 messages arrive while offline, then 161 live before the
+        // reload's page returns.
+        list.reloadStarted()
+        list.apply(.created(message: message(161)))
+        list.mergeNewest(page(Array(112...161), next: "c112"))
+
+        XCTAssertEqual(list.messages.map(\.id), Array(112...161))
+        XCTAssertEqual(list.olderCursor, "c112")
+    }
+
+    func testEventsDuringAReloadApplyOverItsPage() {
+        var list = MessageList()
+        list.mergeNewest(page([4, 5, 6], next: "c1"))
+        list.reloadStarted()
+        // The server answered the reload before these happened.
+        list.apply(.deleted(id: 5, channelId: 1))
+        list.apply(.updated(message: message(6, "edited", edited: true)))
+        list.apply(.created(message: message(7)))
+        list.mergeNewest(page([4, 5, 6], next: "c1"))
+
+        XCTAssertEqual(list.messages.map(\.id), [4, 6, 7])
+        XCTAssertEqual(list.messages[1].content, "edited")
+
+        // A later reload does not replay them again.
+        list.mergeNewest(page([4, 5, 6, 7], next: "c1"))
+        XCTAssertEqual(list.messages.map(\.id), [4, 5, 6, 7])
+    }
+
+    func testEmptyChannelIsLoadedWithNothingOlder() {
+        var list = MessageList()
+        XCTAssertFalse(list.loaded)
+        list.mergeNewest(page([], next: nil))
+        XCTAssertTrue(list.loaded)
+        XCTAssertTrue(list.messages.isEmpty)
+        XCTAssertFalse(list.hasOlder)
+    }
+
+    func testTokensRenderAsReadableText() throws {
+        let text = MessageText.attributed(
+            "Hi <@12>, <@99> and <:old:3><:gone:9>\n**done** `x_y`",
+            names: [12: "Sam *Ops*"], emojis: [3: "party"])
+        XCTAssertEqual(
+            String(text.characters), "Hi @Sam *Ops*, @unknown user and :party::gone:\ndone x_y")
+        // A mention is bold, and the name's Markdown characters stay literal.
+        let mention = try XCTUnwrap(text.range(of: "@Sam *Ops*"))
+        XCTAssertEqual(text[mention].runs.count, 1)
+        XCTAssertEqual(text[mention].inlinePresentationIntent, .stronglyEmphasized)
+    }
+}
