@@ -365,6 +365,7 @@ impl Session {
             devices: join.devices,
             watched: None,
             last_frames: HashMap::new(),
+            lost: Arc::default(),
             ended_tx,
             shared: shared.clone(),
         };
@@ -432,7 +433,9 @@ struct Video {
 struct Worker {
     room: Arc<Room>,
     audio: Option<Audio>,
-    mic: Option<LocalTrackPublication>,
+    /// The mic publication and its sender, kept across device changes:
+    /// each republish leaves a transceiver behind in livekit 0.13.
+    mic: Option<(LocalTrackPublication, PcmSender)>,
     screen: Option<Video>,
     camera: Option<Video>,
     allowed: Allowed,
@@ -443,6 +446,8 @@ struct Worker {
     watched: Option<RemoteVideoTrack>,
     /// Counter readings per track sid at the last stats tick.
     last_frames: HashMap<TrackSid, (u64, u64, u64)>,
+    /// Signalled by the audio streams when a device fails or goes away.
+    lost: Arc<tokio::sync::Notify>,
     ended_tx: mpsc::UnboundedSender<Kind>,
     shared: Arc<Shared>,
 }
@@ -486,7 +491,13 @@ impl Worker {
                     };
                     self.problem(what.into());
                 }
-                _ = tick.tick() => self.stats().await,
+                _ = self.lost.notified() => self.reopen_devices().await,
+                _ = tick.tick() => {
+                    self.stats().await;
+                    if self.audio.as_ref().is_some_and(|a| a.default_changed(&self.devices)) {
+                        self.reopen_devices().await;
+                    }
+                }
             }
         }
         for kind in [Kind::Screen, Kind::Camera] {
@@ -510,19 +521,12 @@ impl Worker {
         self.shared.update(|s| s.problem = Some(message));
     }
 
-    /// Opens the devices, and publishes the mic when allowed and not yet
-    /// published.
+    /// Opens the devices with a new mixer, and publishes the mic when
+    /// allowed and not yet published.
     async fn open_audio(&mut self) -> Result<()> {
         self.audio = None;
-        let mic = if self.allowed.mic {
+        if self.allowed.mic && self.mic.is_none() {
             let (track, tx) = audio::pcm_track("microphone");
-            if let Some(old) = self.mic.take() {
-                let _ = self
-                    .room
-                    .local_participant()
-                    .unpublish_track(&old.sid())
-                    .await;
-            }
             let publication = self
                 .room
                 .local_participant()
@@ -534,13 +538,12 @@ impl Worker {
                     },
                 )
                 .await?;
-            self.mic = Some(publication);
-            Some(tx)
-        } else {
-            None
-        };
-        let devices = self.devices.clone();
-        let opened = tokio::task::spawn_blocking(move || Audio::start(mic, &devices)).await??;
+            self.mic = Some((publication, tx));
+        }
+        let mic = self.mic.as_ref().map(|(_, tx)| tx.clone());
+        let (devices, lost) = (self.devices.clone(), self.lost.clone());
+        let opened =
+            tokio::task::spawn_blocking(move || Audio::start(mic, &devices, lost)).await??;
         self.audio = Some(opened);
         self.apply_audio();
         // Tracks subscribed before a reopen play through the new mixer.
@@ -556,6 +559,26 @@ impl Worker {
         Ok(())
     }
 
+    /// Reopens the devices in place after a change of choice, a lost device,
+    /// or a new system default. The mixer, the tracks playing into it, and
+    /// the mic publication stay.
+    async fn reopen_devices(&mut self) {
+        let Some(mut audio) = self.audio.take() else {
+            return;
+        };
+        let devices = self.devices.clone();
+        let (audio, reopened) = tokio::task::spawn_blocking(move || {
+            let reopened = audio.set_devices(&devices);
+            (audio, reopened)
+        })
+        .await
+        .expect("reopening the audio devices");
+        self.audio = Some(audio);
+        if let Err(error) = reopened {
+            self.problem(format!("Could not open the audio device: {error:#}"));
+        }
+    }
+
     /// Applies mute and deafen to the devices and the mic publication.
     fn apply_audio(&self) {
         let transmitting = self.transmit && !self.deafened && self.allowed.mic;
@@ -563,7 +586,7 @@ impl Worker {
             audio.set_transmitting(transmitting);
             audio.set_deafened(self.deafened);
         }
-        if let Some(mic) = &self.mic {
+        if let Some((mic, _)) = &self.mic {
             match (transmitting, mic.is_muted()) {
                 (true, true) => mic.unmute(),
                 (false, false) => mic.mute(),
@@ -605,9 +628,7 @@ impl Worker {
             }
             Cmd::Devices(devices) => {
                 self.devices = devices;
-                if let Err(error) = self.open_audio().await {
-                    self.problem(format!("Could not open the audio device: {error:#}"));
-                }
+                self.reopen_devices().await;
             }
         }
     }
@@ -848,7 +869,7 @@ impl Worker {
             self.unpublish(Kind::Camera).await;
         }
         if !allowed.mic {
-            if let Some(mic) = self.mic.take() {
+            if let Some((mic, _)) = self.mic.take() {
                 let _ = self
                     .room
                     .local_participant()

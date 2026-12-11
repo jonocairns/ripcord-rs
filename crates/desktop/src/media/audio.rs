@@ -87,6 +87,9 @@ struct Jitter {
     playing: bool,
 }
 
+/// The (input, output) device names a set of streams opened.
+type Names = (Option<String>, Option<String>);
+
 /// Remote audio waiting to be played, one queue per track.
 type Mixer = Arc<Mutex<HashMap<TrackSid, Jitter>>>;
 
@@ -105,60 +108,91 @@ pub struct Audio {
     mic: Option<PcmSender>,
     apm: Arc<Mutex<AudioProcessingModule>>,
     fake: bool,
+    /// Signalled when a stream fails, such as when its device goes away.
+    lost: Arc<tokio::sync::Notify>,
+    /// The devices open now.
+    opened: Names,
     /// Dropping it stops the device thread or the tone.
     _running: std::sync::mpsc::Sender<()>,
 }
 
 impl Audio {
     /// Opens the devices: the mic only when `mic` is set, the speakers always.
-    pub fn start(mic: Option<PcmSender>, devices: &Devices) -> Result<Audio> {
+    /// A stream that fails later signals `lost`.
+    pub fn start(
+        mic: Option<PcmSender>,
+        devices: &Devices,
+        lost: Arc<tokio::sync::Notify>,
+    ) -> Result<Audio> {
         let fake = std::env::var_os("RIPCORD_FAKE_AUDIO").is_some_and(|v| v == "1");
         let apm = Arc::new(Mutex::new(AudioProcessingModule::new(
             true, true, true, true,
         )));
         let (running, stop) = std::sync::mpsc::channel();
-        let audio = Audio {
+        let mut audio = Audio {
             mixer: Mixer::default(),
             flags: Arc::default(),
             mic,
             apm,
             fake,
+            lost,
+            opened: (None, None),
             _running: running,
         };
-        audio.open(devices, stop)?;
+        audio.opened = audio.open(devices, stop)?;
         Ok(audio)
     }
 
-    /// Reopens on other devices. The old streams close first.
+    /// Reopens on other devices, or the same ones after a failure. The old
+    /// streams close first; the mixer, and the tracks playing into it, stay.
     pub fn set_devices(&mut self, devices: &Devices) -> Result<()> {
         let (running, stop) = std::sync::mpsc::channel();
         self._running = running;
-        self.open(devices, stop)
+        // After a failure nothing is open, so a device appearing counts as a
+        // change in `default_changed`.
+        self.opened = (None, None);
+        self.opened = self.open(devices, stop)?;
+        Ok(())
     }
 
-    fn open(&self, devices: &Devices, stop: std::sync::mpsc::Receiver<()>) -> Result<()> {
+    /// Whether a device left on the system default is no longer the default.
+    pub fn default_changed(&self, devices: &Devices) -> bool {
+        if self.fake {
+            return false;
+        }
+        let host = cpal::default_host();
+        let name = |device: Option<cpal::Device>| device.and_then(|d| d.name().ok());
+        (devices.output.is_none() && name(host.default_output_device()) != self.opened.1)
+            || (devices.input.is_none()
+                && self.mic.is_some()
+                && name(host.default_input_device()) != self.opened.0)
+    }
+
+    /// Opens the streams, returning the device names.
+    fn open(&self, devices: &Devices, stop: std::sync::mpsc::Receiver<()>) -> Result<Names> {
         if self.fake {
             if let Some(mic) = self.mic.clone() {
                 spawn_tone(mic, self.flags.clone(), stop);
             }
-            return Ok(());
+            return Ok((None, None));
         }
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let (devices, mic, apm, mixer, flags) = (
+        let (devices, mic, apm, mixer, flags, lost) = (
             devices.clone(),
             self.mic.clone(),
             self.apm.clone(),
             self.mixer.clone(),
             self.flags.clone(),
+            self.lost.clone(),
         );
         // cpal streams are not Send, so they live on their own thread until
         // the stop sender drops.
         std::thread::Builder::new()
             .name("ripcord-audio".into())
             .spawn(
-                move || match run_devices(&devices, mic, apm, mixer, flags) {
-                    Ok(streams) => {
-                        let _ = ready_tx.send(Ok(()));
+                move || match run_devices(&devices, mic, apm, mixer, flags, lost) {
+                    Ok((streams, names)) => {
+                        let _ = ready_tx.send(Ok(names));
                         let _ = stop.recv();
                         drop(streams);
                     }
@@ -321,7 +355,8 @@ fn run_devices(
     apm: Arc<Mutex<AudioProcessingModule>>,
     mixer: Mixer,
     flags: Arc<Flags>,
-) -> Result<Vec<cpal::Stream>> {
+    lost: Arc<tokio::sync::Notify>,
+) -> Result<(Vec<cpal::Stream>, Names)> {
     let host = cpal::default_host();
     let output = pick(
         host.output_devices(),
@@ -334,6 +369,7 @@ fn run_devices(
         output.default_output_config()?,
     )?;
     let mut streams = Vec::new();
+    let mut input_name = None;
 
     // The APM needs the time from a sample being written for playback to its
     // echo reaching the capture callback. cpal reports both halves of it.
@@ -357,8 +393,10 @@ fn run_devices(
             output_hz = out_config.sample_rate.0,
             "audio devices"
         );
+        input_name = input.name().ok();
         let in_channels = in_config.channels as usize;
         let (apm, output_delay_ms, flags) = (apm.clone(), output_delay_ms.clone(), flags.clone());
+        let lost = lost.clone();
         let mut to_48k = Resample::new(in_config.sample_rate.0, RATE);
         let mut pending: Vec<i16> = Vec::with_capacity(CHUNK * 4);
         let stream = input.build_input_stream(
@@ -386,7 +424,10 @@ fn run_devices(
                     }
                 }
             },
-            |error| tracing::warn!(%error, "microphone stream"),
+            move |error| {
+                tracing::warn!(%error, "microphone stream");
+                lost.notify_one();
+            },
             None,
         )?;
         stream.play()?;
@@ -418,12 +459,15 @@ fn run_devices(
                 frame.fill(sample as f32 / i16::MAX as f32);
             }
         },
-        |error| tracing::warn!(%error, "speaker stream"),
+        move |error| {
+            tracing::warn!(%error, "speaker stream");
+            lost.notify_one();
+        },
         None,
     )?;
     stream.play()?;
     streams.push(stream);
-    Ok(streams)
+    Ok((streams, (input_name, output.name().ok())))
 }
 
 #[cfg(test)]

@@ -360,6 +360,17 @@ fn mic_mute_deafen_share_watch_and_revoke() {
             assert!(loud_in_a_second(&viewer).await > 50, "the mic is back");
         }
 
+        // Changing devices reopens them without republishing the mic, which
+        // would leave a transceiver behind each time.
+        let (mic_sid, _) = viewer.publication(TrackSource::Microphone).unwrap();
+        session.send(Cmd::Devices(Devices::default()));
+        assert!(loud_in_a_second(&viewer).await > 50, "the mic is back");
+        assert_eq!(
+            viewer.publication(TrackSource::Microphone).unwrap().0,
+            mic_sid,
+            "the mic stays one published track"
+        );
+
         // A share reaches the viewer; stopping mutes it and starting again
         // reuses the same published track.
         session.send(Cmd::Share(Some((ShareSource::Synthetic, P1080_60))));
