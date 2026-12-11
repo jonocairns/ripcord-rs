@@ -193,12 +193,19 @@ final class SessionModel {
         }
     }
 
-    /// Closes the client, forgets the saved session, and shows sign-in at
-    /// once, then revokes the session on the server in the background. The
+    /// Leaves voice (waiting at most a second), closes the client, forgets
+    /// the saved session, and shows sign-in, then revokes the session on the
+    /// server in the background. The
     /// revocation is best effort, so an unreachable server cannot hold up
     /// signing out.
-    func signOut() {
+    func signOut() async {
         guard !busy else { return }
+        // Others would see the voice seat for its grace period otherwise.
+        if let voice, voice.channelId != nil {
+            busy = true
+            await voice.leaveForSignOut()
+            busy = false
+        }
         // Closing freezes the client's tokens, so a refresh cannot replace
         // the pair this revokes.
         client?.close()

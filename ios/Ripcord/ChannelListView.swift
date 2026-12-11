@@ -69,7 +69,7 @@ struct ChannelListView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
                         Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
-                            session.signOut()
+                            Task { await session.signOut() }
                         }
                         .accessibilityIdentifier("signOut")
                     } label: {
