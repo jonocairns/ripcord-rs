@@ -55,6 +55,10 @@ struct Shared {
     connection: Mutex<Option<Connection>>,
     changed: watch::Sender<()>,
     events: broadcast::Sender<Event>,
+    /// Held while spending a refresh token, which works once, so
+    /// [`Client::refresh_tokens`] and the reconnect loop never spend the
+    /// same one.
+    refreshing: tokio::sync::Mutex<()>,
 }
 
 impl Client {
@@ -74,6 +78,7 @@ impl Client {
             connection: Mutex::new(Some(connection)),
             changed: watch::Sender::new(()),
             events: broadcast::Sender::new(256),
+            refreshing: tokio::sync::Mutex::new(()),
         });
         let task = tokio::spawn(run(shared.clone(), events));
         Ok(Client { shared, task })
@@ -112,6 +117,18 @@ impl Client {
     /// (`RecvError::Lagged`).
     pub fn events(&self) -> broadcast::Receiver<Event> {
         self.shared.events.subscribe()
+    }
+
+    /// Spends the refresh token for a new pair, for HTTP routes such as
+    /// `POST /upload` once the access token has expired. Stores the pair and
+    /// wakes [`Client::subscribe`], so save the tokens as after any change.
+    /// A refused refresh token fails with [`Error::Api`] (`Unauthorized`).
+    pub async fn refresh_tokens(&self) -> Result<Tokens, Error> {
+        let _refreshing = self.shared.refreshing.lock().await;
+        let used = self.tokens();
+        let fresh = self.shared.auth.refresh(&used.refresh_token).await?;
+        self.shared.save_refreshed(&used, fresh.clone());
+        Ok(fresh)
     }
 
     /// Sends a request on the current connection. Fails with
@@ -251,11 +268,14 @@ async fn run(shared: Arc<Shared>, mut events: Events) {
         let (connection, ready, next) = loop {
             tokio::time::sleep(jittered(delay)).await;
             delay = (delay * 2).min(MAX_RETRY);
-            let used = shared.tokens.lock().expect("tokens lock").clone();
-            let result = open(&shared.auth, used.clone(), |fresh| {
-                shared.save_refreshed(&used, fresh)
-            })
-            .await;
+            let result = {
+                let _refreshing = shared.refreshing.lock().await;
+                let used = shared.tokens.lock().expect("tokens lock").clone();
+                open(&shared.auth, used.clone(), |fresh| {
+                    shared.save_refreshed(&used, fresh)
+                })
+                .await
+            };
             match result {
                 Ok(opened) => break opened,
                 Err(error) => {
