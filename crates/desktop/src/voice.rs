@@ -127,6 +127,7 @@ pub struct Voice {
     ptt: Option<PushToTalk>,
     _ptt_events: Option<Task<()>>,
     _session_events: Option<Task<()>>,
+    _quit: gpui::Subscription,
 }
 
 impl EventEmitter<Problem> for Voice {}
@@ -152,7 +153,33 @@ impl Voice {
             ptt: None,
             _ptt_events: None,
             _session_events: None,
+            // Others would see a ghost seat for the 60 s grace period.
+            _quit: cx.on_app_quit(Self::leave_on_quit),
         }
+    }
+
+    /// Leaves the server's seat and the LiveKit room together, within
+    /// GPUI's 200 ms shutdown budget.
+    fn leave_on_quit(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> impl std::future::Future<Output = ()> + use<> {
+        let session = self.session.take();
+        let client = self.client.clone();
+        let seated = self.channel_id.take().is_some();
+        net::spawn(cx, async move {
+            let server = async {
+                if seated {
+                    client.request::<VoiceLeave>(Empty {}).await.ok();
+                }
+            };
+            let media = async {
+                if let Some(session) = session {
+                    session.leave().await;
+                }
+            };
+            tokio::join!(server, media);
+        })
     }
 
     fn problem(&self, message: impl Into<String>, cx: &mut Context<Self>) {
@@ -295,11 +322,11 @@ impl Voice {
                         true
                     }
                 };
-                let alive = this.update_in(cx, |this, window, cx| {
+                let alive = this.update(cx, |this, cx| {
                     if frame {
                         this.show_frame(&stage, cx);
                     } else {
-                        this.session_changed(window, cx);
+                        this.session_changed(cx);
                     }
                 });
                 if alive.is_err() {
@@ -318,7 +345,7 @@ impl Voice {
         });
     }
 
-    fn session_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn session_changed(&mut self, cx: &mut Context<Self>) {
         let Some(session) = &self.session else {
             return;
         };
@@ -327,7 +354,7 @@ impl Voice {
         }
         if let Some(reason) = session.read(|s| s.ended.clone()) {
             self.problem(format!("Voice disconnected ({reason})."), cx);
-            self.leave(window, cx);
+            self.leave(cx);
             return;
         }
         let (watching, fps) = session.read(|s| (s.watching.clone(), s.watched_fps));
@@ -418,7 +445,7 @@ impl Voice {
     }
 
     /// Leaves voice on the server and locally.
-    pub fn leave(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn leave(&mut self, cx: &mut Context<Self>) {
         if self.channel_id.is_none() {
             return;
         }

@@ -892,7 +892,8 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
         "run with RIPCORD_FAKE_AUDIO=1"
     );
     let mut h = open_app();
-    h.sign_in(&unique("vera"));
+    let vera = unique("vera");
+    h.sign_in(&vera);
     let chat = h.chat_view();
     let (me, channel_id) = h.cx.update(|_, cx| {
         let chat = chat.read(cx);
@@ -1035,9 +1036,43 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     });
 
     // Leaving frees the seat.
-    h.cx.update(|window, cx| voice.update(cx, |v, cx| v.leave(window, cx)));
+    h.cx.update(|_, cx| voice.update(cx, |v, cx| v.leave(cx)));
     h.wait_until("the desktop out of voice", |cx| {
         cx.update(|_, cx| c.read(cx).state.my_voice().is_none())
     });
+
+    // Signing out and quitting free the seat too, rather than leaving a
+    // ghost for the server's 60 s grace period. Another client watches.
+    let observer = rt
+        .block_on(Client::connect(auth.clone(), &mut tokens.clone()))
+        .unwrap();
+    let seated = |want: bool, what: &str| {
+        let start = Instant::now();
+        while observer.state().voice.contains_key(&me) != want {
+            assert!(start.elapsed() < WAIT, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let join = |h: &mut Harness, voice: &Entity<ripcord_desktop::voice::Voice>| {
+        h.cx.update(|window, cx| voice.update(cx, |v, cx| v.join(channel_id, window, cx)));
+        h.wait_until("the desktop in voice", |cx| {
+            cx.update(|_, cx| voice.read(cx).session.is_some())
+        });
+    };
+    join(&mut h, &voice);
+    seated(true, "the seat before signing out");
+    h.cx.update(|_, cx| chat.update(cx, |chat, cx| chat.sign_out(cx)));
+    seated(false, "the seat to go on sign-out");
+
+    let mut h = open_app();
+    h.sign_in(&vera);
+    let chat = h.chat_view();
+    let voice = h.cx.update(|_, cx| chat.read(cx).voice.clone());
+    join(&mut h, &voice);
+    seated(true, "the seat before quitting");
+    // Quit through a clone: quitting frees the window's test context first.
+    let app_cx: gpui::TestAppContext = h.cx.cx.clone();
+    app_cx.quit();
+    seated(false, "the seat to go on quit");
     rt.block_on(walt.close());
 }

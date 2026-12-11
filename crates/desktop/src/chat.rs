@@ -641,6 +641,7 @@ impl ChatView {
             cx,
             async move { auth.logout(&refresh_token).await },
         ));
+        self.voice.update(cx, |voice, cx| voice.leave(cx));
         store::save(&self.dir, &self.saved(None));
         cx.emit(SignedOut(None));
     }
@@ -1329,8 +1330,8 @@ impl ChatView {
                                 .small()
                                 .danger()
                                 .label("Leave")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.voice.update(cx, |voice, cx| voice.leave(window, cx))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.voice.update(cx, |voice, cx| voice.leave(cx))
                                 })),
                         ),
                 ),
