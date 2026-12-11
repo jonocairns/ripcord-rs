@@ -2,7 +2,8 @@
 # The iOS end-to-end tests. Builds the server, starts it on a fresh data dir,
 # seeds it with crates/e2e's ripcord-ios-fixture (an Owner, a second member,
 # and a private channel in a second category, behind a proxy the reconnect
-# test can cut), builds the XCFramework, generates the Xcode project, and
+# test can cut), seats ripcord-voice-peer in General Voice with a tone and a
+# generated screen share, builds the XCFramework, generates the Xcode project, and
 # runs the app's unit tests (RipcordTests) and UI tests (RipcordUITests) on
 # an iPhone simulator against the server, then cleans up. Xcode's build
 # output stays in rust/ios/build. The default simulator is the iPhone 17 Pro
@@ -10,7 +11,8 @@
 # memory afterwards. RIPCORD_IOS_SIMULATOR_ID picks another by UDID and
 # leaves it running. RIPCORD_IOS_SCREENSHOT_DIR, when set, is where the
 # UI tests save simulator screenshots (sign-in.png, channel-list.png,
-# channel-list-unread.png, and chat.png). Run from anywhere; it enters the
+# channel-list-unread.png, chat.png, voice-channel.png, and
+# screen-share.png). Run from anywhere; it enters the
 # repo's Nix shell if needed.
 set -euo pipefail
 
@@ -41,7 +43,12 @@ simulator="${RIPCORD_IOS_SIMULATOR_ID:-$(awk '/^-- /{ios265 = $0 == "-- iOS 26.5
 shut_down_simulator=true
 [ -n "${RIPCORD_IOS_SIMULATOR_ID:-}" ] && shut_down_simulator=false
 
-cargo build --locked --bin ripcord-server --bin ripcord-ios-fixture
+cargo build --locked --bin ripcord-server --bin ripcord-ios-fixture --bin ripcord-voice-peer
+
+# The server supervises the pinned livekit-server on free media ports, as in
+# e2e.sh.
+export RIPCORD_LIVEKIT_BIN="${RIPCORD_LIVEKIT_BIN:-$HOME/.cache/rc-livekit/livekit-server-1.14.0}"
+export RIPCORD_RTC_PORT=0
 
 # Heavy runs (iOS builds and simulators) across the Rust port's lanes go one
 # at a time, so they share swap and disk without exhausting them.
@@ -50,18 +57,22 @@ took_lock=false
 work="$(mktemp -d)"
 server_pid=
 fixture_pid=
+peer_pid=
 cleanup() {
   local status=$?
   trap - INT TERM
+  [ -n "$peer_pid" ] && kill "$peer_pid" 2>/dev/null || true
   [ -n "$fixture_pid" ] && kill "$fixture_pid" 2>/dev/null || true
   [ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null || true
   wait 2>/dev/null || true
+  # A server that died outright leaves its livekit-server running.
+  [ -f "$work/data/livekit-server.pid" ] && kill -KILL "$(cat "$work/data/livekit-server.pid")" 2>/dev/null || true
   # Before taking the lock, the simulator may be another run's.
   if $took_lock && $shut_down_simulator; then xcode xcrun simctl shutdown "$simulator" >/dev/null 2>&1 || true; fi
   # The heavy work is over, so the next run can start.
   if $took_lock; then rm -rf "$lock"; fi
   if [ "$status" -ne 0 ]; then
-    for log in "$work/server.log" "$work/fixture.log"; do
+    for log in "$work/server.log" "$work/fixture.log" "$work/peer.log"; do
       [ -f "$log" ] && { echo "--- last lines of $(basename "$log")"; tail -n 20 "$log"; }
     done
   fi
@@ -120,6 +131,21 @@ done
 grep -q '^RIPCORD_PROXY_URL=' "$work/fixture.out" || { echo "the fixture did not finish seeding" >&2; exit 1; }
 fixture_env=()
 while IFS= read -r line; do fixture_env+=("TEST_RUNNER_$line"); done <"$work/fixture.out"
+
+# The voice peer sits in General Voice for the voice tests, publishing a
+# 440 Hz tone and a generated screen share.
+peer_identity=$(sed -n 's/^RIPCORD_VOICE_PEER_IDENTITY=//p' "$work/fixture.out")
+peer_password=$(sed -n 's/^RIPCORD_VOICE_PEER_PASSWORD=//p' "$work/fixture.out")
+"$CARGO_TARGET_DIR/debug/ripcord-voice-peer" --url "$url" --identity "$peer_identity" \
+  --password "$peer_password" --channel "General Voice" --size 1280x720 \
+  >"$work/peer.out" 2>"$work/peer.log" &
+peer_pid=$!
+for _ in $(seq 300); do
+  grep -q '"event":"joined"' "$work/peer.out" && break
+  kill -0 "$peer_pid" 2>/dev/null || { echo "the voice peer exited before joining" >&2; exit 1; }
+  sleep 0.1
+done
+grep -q '"event":"joined"' "$work/peer.out" || { echo "the voice peer did not join" >&2; exit 1; }
 
 xcode "$xcodegen" generate --quiet --spec "$ios/project.yml"
 

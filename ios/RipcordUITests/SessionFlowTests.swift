@@ -14,9 +14,7 @@ final class SessionFlowTests: RipcordUITestCase {
             XCTAssertTrue(app.buttons["channel-\(name)"].exists, name)
         }
         for name in ["General Voice", "General Voice 2"] {
-            let row = app.descendants(matching: .any)["channel-\(name)"]
-            XCTAssertTrue(row.exists, name)
-            XCTAssertFalse(app.buttons["channel-\(name)"].exists, "\(name) opens like a text channel")
+            XCTAssertTrue(app.buttons["channel-\(name)"].exists, name)
         }
         XCTAssertTrue(app.staticTexts["Text Channels"].exists)
         XCTAssertTrue(app.staticTexts["Voice Channels"].exists)

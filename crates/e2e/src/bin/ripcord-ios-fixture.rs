@@ -1,11 +1,12 @@
 //! Prepares a fresh server for the iOS UI tests, then proxies to it.
 //!
 //! `ripcord-ios-fixture <server-url> <secret-token> <control-dir>` registers
-//! an Owner (claiming ownership with the server's secret token) and a second
-//! member. It adds a `Staff` category with a private `moderators` channel
+//! an Owner (claiming ownership with the server's secret token), a second
+//! member, and a member named Tone for `ripcord-voice-peer` to sign in as. It adds a `Staff` category with a private `moderators` channel
 //! and an `announcements` channel that members can read but not post in, and
 //! a `history` text channel with 120 messages, so the history takes three
-//! pages. It prints the credentials and the proxy's URL as `NAME=value`
+//! pages, and a `stage` voice channel where members may listen but not
+//! speak. It prints the credentials and the proxy's URL as `NAME=value`
 //! lines for
 //! `rust/scripts/e2e-ios.sh` to pass to the tests. It then forwards
 //! connections from the proxy URL to the server until killed. While
@@ -38,6 +39,8 @@ use tokio::{
 
 const OWNER: (&str, &str, &str) = ("olive", "olive-fixture-password", "Olive");
 const PEER: (&str, &str, &str) = ("sam", "sam-fixture-password", "Sam");
+/// `ripcord-voice-peer` signs in as this member to sit in voice.
+const VOICE_PEER: (&str, &str, &str) = ("tone", "tone-fixture-password", "Tone");
 /// Post the history between them, since a member may send 60 messages a
 /// minute.
 const POSTERS: [(&str, &str, &str); 3] = [
@@ -69,13 +72,13 @@ async fn main() -> Result<()> {
             name: "Staff".into(),
         })
         .await?;
-    let create = |name: &str, category_id: i64, topic: &str, private: bool| {
+    let create = |kind: ChannelKind, name: &str, category_id: i64, topic: &str, private: bool| {
         let owner = &owner;
         let (name, topic) = (name.to_string(), topic.to_string());
         async move {
             let channel = owner
                 .request::<CreateChannel>(CreateChannelParams {
-                    kind: ChannelKind::Text,
+                    kind,
                     name,
                     category_id,
                 })
@@ -92,6 +95,7 @@ async fn main() -> Result<()> {
         }
     };
     create(
+        ChannelKind::Text,
         "moderators",
         category.id,
         "Owners and moderators only",
@@ -100,7 +104,14 @@ async fn main() -> Result<()> {
     .await?;
 
     // Members see announcements but may not post there.
-    let announcements = create("announcements", category.id, "News from the team", true).await?;
+    let announcements = create(
+        ChannelKind::Text,
+        "announcements",
+        category.id,
+        "News from the team",
+        true,
+    )
+    .await?;
     let member_role = ready
         .roles
         .iter()
@@ -130,7 +141,28 @@ async fn main() -> Result<()> {
         .find(|c| c.name == "General Text")
         .and_then(|c| c.category_id)
         .context("no General Text channel")?;
-    let history = create("history", text_category, "A long conversation", false).await?;
+    let history = create(
+        ChannelKind::Text,
+        "history",
+        text_category,
+        "A long conversation",
+        false,
+    )
+    .await?;
+
+    // Members may join the stage but not speak: their token has no
+    // microphone.
+    let stage = create(ChannelKind::Voice, "stage", category.id, "Listen in", true).await?;
+    owner
+        .request::<SetChannelOverride>(SetChannelOverrideParams {
+            subject: ChannelOverrideSubject {
+                channel_id: stage,
+                role_id: Some(member_role.id),
+                user_id: None,
+            },
+            permissions: vec![ChannelPermission::ViewChannel, ChannelPermission::Join],
+        })
+        .await?;
     let mut posters = Vec::new();
     for poster in POSTERS {
         posters.push(connect(&auth, poster).await?.0);
@@ -152,6 +184,7 @@ async fn main() -> Result<()> {
         .await?;
     drop((owner, posters));
     connect(&auth, PEER).await?;
+    connect(&auth, VOICE_PEER).await?;
 
     let server = url
         .strip_prefix("http://")
@@ -162,6 +195,8 @@ async fn main() -> Result<()> {
     println!("RIPCORD_OWNER_PASSWORD={}", OWNER.1);
     println!("RIPCORD_PEER_IDENTITY={}", PEER.0);
     println!("RIPCORD_PEER_PASSWORD={}", PEER.1);
+    println!("RIPCORD_VOICE_PEER_IDENTITY={}", VOICE_PEER.0);
+    println!("RIPCORD_VOICE_PEER_PASSWORD={}", VOICE_PEER.1);
     println!("RIPCORD_PROXY_URL=http://{}", listener.local_addr()?);
 
     let flag = PathBuf::from(control_dir).join("proxy-down");
