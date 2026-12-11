@@ -1,15 +1,12 @@
-//! The permission engine and channel visibility, matching
-//! `apps/server/src/utils/permission-policy.ts` and the loaders in
-//! `db/queries/permissions.ts`.
+//! Loading permission data and acting on it: request checks, channel
+//! visibility, and event fan-out. The rules themselves live in
+//! `ripcord_protocol::MemberGrants`, so clients evaluate the same code the
+//! server enforces; they match v2.8's `permission-policy.ts`.
 //!
 //! Request checks load fresh grants for each request:
 //!
 //! - [`require`] and [`require_owner`] for global permissions.
-//! - [`has_channel`] and [`require_channel`] for a channel permission. A
-//!   public channel grants every channel permission; a private one needs
-//!   `VIEW_CHANNEL` and the permission, each decided by the user's override
-//!   if they have one and otherwise by any of their roles' overrides that
-//!   allows it. Owners pass every check.
+//! - [`has_channel`] and [`require_channel`] for a channel permission.
 //!
 //! Event fan-out uses the same rules without the ban check, since banned
 //! users have no connection:
@@ -24,11 +21,11 @@
 //! Both take `AppState::visibility`, so an event sent to a channel's viewers
 //! never interleaves with a change to who those viewers are.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ripcord_protocol::{
-    Channel, ChannelAccess, ChannelPermission, ChannelPermissionsUpdate, Deleted, Event,
-    OWNER_ROLE_ID, Permission,
+    Channel, ChannelAccess, ChannelOverride, ChannelPermission, ChannelPermissionsUpdate, Deleted,
+    Event, MemberGrants, OWNER_ROLE_ID, Permission,
 };
 use sqlx::SqlitePool;
 use tokio::sync::RwLockWriteGuard;
@@ -39,78 +36,9 @@ use crate::{
     store,
 };
 
-/// A user's global grants: the union of their roles' permissions.
-#[derive(Debug, Clone, Default)]
-pub struct UserGrants {
-    pub banned: bool,
-    pub is_owner: bool,
-    /// Raw `role_permissions` strings, including ones no version knows:
-    /// granting a role compares its stored strings with these.
-    pub permissions: HashSet<String>,
-}
-
-impl UserGrants {
-    pub fn has(&self, permission: Permission) -> bool {
-        self.has_all([permission.as_str()])
-    }
-
-    /// True when the user holds every one of `permissions` (and for none).
-    /// Banned users hold nothing; Owners hold everything.
-    pub fn has_all<'a>(&self, permissions: impl IntoIterator<Item = &'a str>) -> bool {
-        if self.banned {
-            return false;
-        }
-        self.is_owner
-            || permissions
-                .into_iter()
-                .all(|p| self.permissions.contains(p))
-    }
-}
-
-/// One user's override rows on one channel: `(permission, allow)`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ChannelGrants {
-    pub private: bool,
-    pub user: Vec<(String, bool)>,
-    pub roles: Vec<(String, bool)>,
-}
-
-impl ChannelGrants {
-    /// The user's own row decides; otherwise any role row allowing it.
-    pub fn resolve(&self, permission: ChannelPermission) -> bool {
-        let name = permission.as_str();
-        match self.user.iter().find(|(p, _)| p == name) {
-            Some((_, allow)) => *allow,
-            None => self.roles.iter().any(|(p, allow)| p == name && *allow),
-        }
-    }
-}
-
-/// Request authorization for a channel permission. `None` for a missing user
-/// or channel.
-#[allow(dead_code)] // TEMP-S1: used by the admin handlers in the next commit.
-pub fn has_channel_access(
-    user: Option<&UserGrants>,
-    channel: Option<&ChannelGrants>,
-    permission: ChannelPermission,
-) -> bool {
-    let Some(channel) = channel else { return false };
-    if !channel.private {
-        return true;
-    }
-    let Some(user) = user.filter(|u| !u.banned) else {
-        return false;
-    };
-    user.is_owner
-        || (channel.resolve(ChannelPermission::ViewChannel) && channel.resolve(permission))
-}
-
-/// Listings and fan-out: can a connected user see the channel.
-pub fn can_view_channel(is_owner: bool, channel: &ChannelGrants) -> bool {
-    !channel.private || is_owner || channel.resolve(ChannelPermission::ViewChannel)
-}
-
-pub async fn user_grants(pool: &SqlitePool, user_id: i64) -> sqlx::Result<Option<UserGrants>> {
+/// A user's roles and global permissions, or `None` for a missing user.
+/// Stored permission strings no version knows grant nothing and are dropped.
+pub async fn user_grants(pool: &SqlitePool, user_id: i64) -> sqlx::Result<Option<MemberGrants>> {
     let banned: Option<bool> = sqlx::query_scalar("SELECT banned FROM users WHERE id = ?")
         .bind(user_id)
         .fetch_optional(pool)
@@ -118,61 +46,91 @@ pub async fn user_grants(pool: &SqlitePool, user_id: i64) -> sqlx::Result<Option
     let Some(banned) = banned else {
         return Ok(None);
     };
-    let is_owner = store::role_ids(pool, user_id)
-        .await?
-        .contains(&OWNER_ROLE_ID);
-    let permissions = sqlx::query_scalar(
+    let role_ids = store::role_ids(pool, user_id).await?;
+    let permissions = sqlx::query_scalar::<_, String>(
         "SELECT DISTINCT rp.permission FROM role_permissions rp
          JOIN user_roles ur ON ur.role_id = rp.role_id WHERE ur.user_id = ?",
     )
     .bind(user_id)
     .fetch_all(pool)
     .await?
-    .into_iter()
+    .iter()
+    .filter_map(|p| Permission::parse(p))
     .collect();
-    Ok(Some(UserGrants {
+    Ok(Some(MemberGrants {
+        user_id,
+        is_owner: role_ids.contains(&OWNER_ROLE_ID),
+        role_ids,
         banned,
-        is_owner,
         permissions,
     }))
 }
 
-#[allow(dead_code)] // TEMP-S1: used by the admin handlers in the next commit.
-pub async fn channel_grants(
+/// The role and user overrides of every channel, or of one, keyed by
+/// channel. An override with only deny rows is kept with no permissions,
+/// since a user override decides even when it allows nothing.
+pub async fn channel_overrides(
     pool: &SqlitePool,
-    user_id: i64,
+    only: Option<i64>,
+) -> sqlx::Result<HashMap<i64, Vec<ChannelOverride>>> {
+    /// Channel, role or user, permission, allow.
+    type Row = (i64, Option<i64>, Option<i64>, String, bool);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT channel_id, role_id, NULL, permission, allow FROM channel_role_permissions
+           WHERE ?1 IS NULL OR channel_id = ?1
+         UNION ALL
+         SELECT channel_id, NULL, user_id, permission, allow FROM channel_user_permissions
+           WHERE ?1 IS NULL OR channel_id = ?1",
+    )
+    .bind(only)
+    .fetch_all(pool)
+    .await?;
+    let mut grouped: BTreeMap<(i64, Option<i64>, Option<i64>), Vec<ChannelPermission>> =
+        BTreeMap::new();
+    for (channel_id, role_id, user_id, permission, allow) in rows {
+        let allowed = grouped.entry((channel_id, role_id, user_id)).or_default();
+        if let Some(permission) = ChannelPermission::parse(&permission).filter(|_| allow) {
+            allowed.push(permission);
+        }
+    }
+    let mut by_channel: HashMap<i64, Vec<ChannelOverride>> = HashMap::new();
+    for ((channel_id, role_id, user_id), mut permissions) in grouped {
+        permissions.sort_by_key(|p| ChannelPermission::ALL.iter().position(|q| q == p));
+        permissions.dedup();
+        by_channel
+            .entry(channel_id)
+            .or_default()
+            .push(ChannelOverride {
+                role_id,
+                user_id,
+                permissions,
+            });
+    }
+    Ok(by_channel)
+}
+
+/// Whether the channel is private, and its overrides, or `None` if it does
+/// not exist.
+async fn channel_rules(
+    pool: &SqlitePool,
     channel_id: i64,
-) -> sqlx::Result<Option<ChannelGrants>> {
+) -> sqlx::Result<Option<(bool, Vec<ChannelOverride>)>> {
     let private: Option<bool> = sqlx::query_scalar("SELECT private FROM channels WHERE id = ?")
         .bind(channel_id)
         .fetch_optional(pool)
         .await?;
-    match private {
-        None => return Ok(None),
-        Some(false) => return Ok(Some(ChannelGrants::default())),
-        Some(true) => {}
-    }
-    let user = sqlx::query_as(
-        "SELECT permission, allow FROM channel_user_permissions WHERE channel_id = ? AND user_id = ?",
-    )
-    .bind(channel_id)
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?;
-    let roles = sqlx::query_as(
-        "SELECT crp.permission, crp.allow FROM channel_role_permissions crp
-         JOIN user_roles ur ON ur.role_id = crp.role_id
-         WHERE crp.channel_id = ? AND ur.user_id = ?",
-    )
-    .bind(channel_id)
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(Some(ChannelGrants {
-        private: true,
-        user,
-        roles,
-    }))
+    let Some(private) = private else {
+        return Ok(None);
+    };
+    let overrides = if private {
+        channel_overrides(pool, Some(channel_id))
+            .await?
+            .remove(&channel_id)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Ok(Some((private, overrides)))
 }
 
 /// Fails with `forbidden` unless the user holds `permission`.
@@ -180,7 +138,7 @@ pub async fn require(
     pool: &SqlitePool,
     user_id: i64,
     permission: Permission,
-) -> ApiResult<UserGrants> {
+) -> ApiResult<MemberGrants> {
     match user_grants(pool, user_id).await? {
         Some(grants) if grants.has(permission) => Ok(grants),
         _ => Err(ApiError::forbidden(format!(
@@ -190,9 +148,9 @@ pub async fn require(
     }
 }
 
-/// Fails with `forbidden` unless the user is an Owner.
-#[allow(dead_code)] // TEMP-S1: used by the admin handlers in the next commit.
-pub async fn require_owner(pool: &SqlitePool, user_id: i64) -> ApiResult<UserGrants> {
+/// Fails with `forbidden` unless the user is an Owner. Bans do not matter.
+#[allow(dead_code)] // TEMP-S1: used by the moderation handlers in the next commit.
+pub async fn require_owner(pool: &SqlitePool, user_id: i64) -> ApiResult<MemberGrants> {
     match user_grants(pool, user_id).await? {
         Some(grants) if grants.is_owner => Ok(grants),
         _ => Err(ApiError::forbidden(
@@ -201,28 +159,29 @@ pub async fn require_owner(pool: &SqlitePool, user_id: i64) -> ApiResult<UserGra
     }
 }
 
-#[allow(dead_code)] // TEMP-S1: used by the admin handlers in the next commit.
+/// Whether the user can use `permission` in the channel; false for a
+/// missing channel. A missing user still gets public channels.
+#[allow(dead_code)] // TEMP-S1: used by the channel handlers in the next commit.
 pub async fn has_channel(
     pool: &SqlitePool,
     user_id: i64,
     channel_id: i64,
     permission: ChannelPermission,
 ) -> sqlx::Result<bool> {
-    let channel = channel_grants(pool, user_id, channel_id).await?;
-    let user = match &channel {
-        Some(c) if c.private => user_grants(pool, user_id).await?,
-        _ => None,
+    let Some((private, overrides)) = channel_rules(pool, channel_id).await? else {
+        return Ok(false);
     };
-    Ok(has_channel_access(
-        user.as_ref(),
-        channel.as_ref(),
-        permission,
-    ))
+    if !private {
+        return Ok(true);
+    }
+    Ok(user_grants(pool, user_id)
+        .await?
+        .is_some_and(|grants| grants.has_channel(private, &overrides, permission)))
 }
 
 /// Fails with `forbidden` unless the user holds `permission` in the channel.
 /// A missing channel fails the same way, so hidden channels do not show.
-#[allow(dead_code)] // TEMP-S1: used by the admin handlers in the next commit.
+#[allow(dead_code)] // TEMP-S1: used by the channel handlers in the next commit.
 pub async fn require_channel(
     pool: &SqlitePool,
     user_id: i64,
@@ -256,49 +215,34 @@ impl Viewers {
     }
 }
 
-/// The channel's viewers, or `None` if it does not exist.
-pub async fn channel_viewers(pool: &SqlitePool, channel_id: i64) -> sqlx::Result<Option<Viewers>> {
-    let private: Option<bool> = sqlx::query_scalar("SELECT private FROM channels WHERE id = ?")
-        .bind(channel_id)
-        .fetch_optional(pool)
-        .await?;
-    match private {
-        None => return Ok(None),
-        Some(false) => return Ok(Some(Viewers::Everyone)),
-        Some(true) => {}
-    }
-    let view = ChannelPermission::ViewChannel.as_str();
-    let mut viewers: HashSet<i64> =
-        sqlx::query_scalar("SELECT user_id FROM user_roles WHERE role_id = ?")
-            .bind(OWNER_ROLE_ID)
+async fn roles_of_users(pool: &SqlitePool) -> sqlx::Result<HashMap<i64, Vec<i64>>> {
+    let mut roles_of: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (user_id, role_id) in
+        sqlx::query_as::<_, (i64, i64)>("SELECT user_id, role_id FROM user_roles ORDER BY role_id")
             .fetch_all(pool)
             .await?
-            .into_iter()
-            .collect();
-    let user_rows: Vec<(i64, bool)> = sqlx::query_as(
-        "SELECT user_id, allow FROM channel_user_permissions WHERE channel_id = ? AND permission = ?",
-    )
-    .bind(channel_id)
-    .bind(view)
-    .fetch_all(pool)
-    .await?;
-    let decided: HashSet<i64> = user_rows.iter().map(|(id, _)| *id).collect();
-    viewers.extend(
-        user_rows
-            .iter()
-            .filter(|(_, allow)| *allow)
-            .map(|(id, _)| id),
-    );
-    let by_role: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT ur.user_id FROM channel_role_permissions crp
-         JOIN user_roles ur ON ur.role_id = crp.role_id
-         WHERE crp.channel_id = ? AND crp.permission = ? AND crp.allow = 1",
-    )
-    .bind(channel_id)
-    .bind(view)
-    .fetch_all(pool)
-    .await?;
-    viewers.extend(by_role.into_iter().filter(|id| !decided.contains(id)));
+    {
+        roles_of.entry(user_id).or_default().push(role_id);
+    }
+    Ok(roles_of)
+}
+
+/// The channel's viewers, or `None` if it does not exist.
+pub async fn channel_viewers(pool: &SqlitePool, channel_id: i64) -> sqlx::Result<Option<Viewers>> {
+    let Some((private, overrides)) = channel_rules(pool, channel_id).await? else {
+        return Ok(None);
+    };
+    if !private {
+        return Ok(Some(Viewers::Everyone));
+    }
+    let viewers = roles_of_users(pool)
+        .await?
+        .into_iter()
+        .filter(|(user_id, role_ids)| {
+            MemberGrants::new(*user_id, role_ids, false, &[]).can_view(private, &overrides)
+        })
+        .map(|(user_id, _)| user_id)
+        .collect();
     Ok(Some(Viewers::Only(viewers)))
 }
 
@@ -319,119 +263,45 @@ pub async fn send_to_viewers(state: &AppState, channel_id: i64, event: Event) ->
 pub struct Access {
     /// Ordered by position.
     channels: Vec<Channel>,
-    owners: HashSet<i64>,
-    roles_of: HashMap<i64, HashSet<i64>>,
-    /// `(channel, user)` to the user's rows.
-    user_overrides: HashMap<(i64, i64), Vec<(String, bool)>>,
-    /// Channel to `(role, permission, allow)` rows.
-    role_overrides: HashMap<i64, Vec<(i64, String, bool)>>,
+    roles_of: HashMap<i64, Vec<i64>>,
+    overrides: HashMap<i64, Vec<ChannelOverride>>,
 }
 
 impl Access {
     pub async fn load(pool: &SqlitePool) -> sqlx::Result<Access> {
-        let channels = store::channels(pool, None).await?;
-        let mut owners = HashSet::new();
-        let mut roles_of: HashMap<i64, HashSet<i64>> = HashMap::new();
-        for (user_id, role_id) in
-            sqlx::query_as::<_, (i64, i64)>("SELECT user_id, role_id FROM user_roles")
-                .fetch_all(pool)
-                .await?
-        {
-            if role_id == OWNER_ROLE_ID {
-                owners.insert(user_id);
-            }
-            roles_of.entry(user_id).or_default().insert(role_id);
-        }
-        let mut user_overrides: HashMap<(i64, i64), Vec<(String, bool)>> = HashMap::new();
-        for (channel_id, user_id, permission, allow) in
-            sqlx::query_as::<_, (i64, i64, String, bool)>(
-                "SELECT channel_id, user_id, permission, allow FROM channel_user_permissions",
-            )
-            .fetch_all(pool)
-            .await?
-        {
-            user_overrides
-                .entry((channel_id, user_id))
-                .or_default()
-                .push((permission, allow));
-        }
-        let mut role_overrides: HashMap<i64, Vec<(i64, String, bool)>> = HashMap::new();
-        for (channel_id, role_id, permission, allow) in
-            sqlx::query_as::<_, (i64, i64, String, bool)>(
-                "SELECT channel_id, role_id, permission, allow FROM channel_role_permissions",
-            )
-            .fetch_all(pool)
-            .await?
-        {
-            role_overrides
-                .entry(channel_id)
-                .or_default()
-                .push((role_id, permission, allow));
-        }
         Ok(Access {
-            channels,
-            owners,
-            roles_of,
-            user_overrides,
-            role_overrides,
+            channels: store::channels(pool, None).await?,
+            roles_of: roles_of_users(pool).await?,
+            overrides: channel_overrides(pool, None).await?,
         })
     }
 
-    fn grants(&self, user_id: i64, channel: &Channel) -> ChannelGrants {
-        if !channel.private {
-            return ChannelGrants::default();
-        }
-        let roles = self.roles_of.get(&user_id);
-        ChannelGrants {
-            private: true,
-            user: self
-                .user_overrides
-                .get(&(channel.id, user_id))
-                .cloned()
-                .unwrap_or_default(),
-            roles: self
-                .role_overrides
-                .get(&channel.id)
-                .into_iter()
-                .flatten()
-                .filter(|(role_id, ..)| roles.is_some_and(|r| r.contains(role_id)))
-                .map(|(_, permission, allow)| (permission.clone(), *allow))
-                .collect(),
-        }
+    fn member(&self, user_id: i64) -> MemberGrants {
+        let role_ids = self.roles_of.get(&user_id).map_or(&[][..], Vec::as_slice);
+        MemberGrants::new(user_id, role_ids, false, &[])
     }
 
-    fn can_view(&self, user_id: i64, channel: &Channel) -> bool {
-        can_view_channel(
-            self.owners.contains(&user_id),
-            &self.grants(user_id, channel),
-        )
+    fn overrides(&self, channel_id: i64) -> &[ChannelOverride] {
+        self.overrides.get(&channel_id).map_or(&[], Vec::as_slice)
     }
 
     /// The channels the user can see, ordered by position.
     pub fn visible_channels(&self, user_id: i64) -> Vec<Channel> {
+        let member = self.member(user_id);
         self.channels
             .iter()
-            .filter(|c| self.can_view(user_id, c))
+            .filter(|c| member.can_view(c.private, self.overrides(c.id)))
             .cloned()
             .collect()
     }
 
     /// The user's permissions in each private channel they can see.
     pub fn channel_permissions(&self, user_id: i64) -> Vec<ChannelAccess> {
-        let is_owner = self.owners.contains(&user_id);
+        let member = self.member(user_id);
         self.channels
             .iter()
-            .filter(|c| c.private && self.can_view(user_id, c))
-            .map(|channel| {
-                let grants = self.grants(user_id, channel);
-                ChannelAccess {
-                    channel_id: channel.id,
-                    permissions: ChannelPermission::ALL
-                        .into_iter()
-                        .filter(|p| is_owner || grants.resolve(*p))
-                        .collect(),
-                }
-            })
+            .filter(|c| c.private && member.can_view(true, self.overrides(c.id)))
+            .map(|c| member.channel_access(c.id, self.overrides(c.id)))
             .collect()
     }
 
@@ -504,134 +374,7 @@ impl<'a> Change<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ChannelPermission::{Join, ViewChannel};
-
-    fn rows(rows: &[(ChannelPermission, bool)]) -> Vec<(String, bool)> {
-        rows.iter()
-            .map(|(p, allow)| (p.as_str().to_string(), *allow))
-            .collect()
-    }
-
-    fn private(
-        user: &[(ChannelPermission, bool)],
-        roles: &[(ChannelPermission, bool)],
-    ) -> ChannelGrants {
-        ChannelGrants {
-            private: true,
-            user: rows(user),
-            roles: rows(roles),
-        }
-    }
-
-    fn member() -> UserGrants {
-        UserGrants::default()
-    }
-
-    #[test]
-    fn global_grants_need_every_permission_and_owners_bypass() {
-        let mut user = member();
-        user.permissions.insert("UPLOAD_FILES".into());
-        assert!(user.has(Permission::UploadFiles));
-        assert!(!user.has_all(["UPLOAD_FILES", "JOIN_VOICE_CHANNELS"]));
-        assert!(user.has_all([]));
-        // A stale string no version knows still counts as held.
-        user.permissions.insert("VIEW_CHANNELS".into());
-        assert!(user.has_all(["VIEW_CHANNELS"]));
-        user.banned = true;
-        assert!(!user.has_all([]));
-        let owner = UserGrants {
-            is_owner: true,
-            ..member()
-        };
-        assert!(owner.has_all(["UPLOAD_FILES", "ANYTHING"]));
-    }
-
-    #[test]
-    fn channel_access_order_missing_public_view_gate_user_row_owner() {
-        let user = member();
-        assert!(!has_channel_access(Some(&user), None, Join));
-        assert!(has_channel_access(
-            Some(&user),
-            Some(&ChannelGrants::default()),
-            Join
-        ));
-        // A deleted user still gets public channels.
-        assert!(has_channel_access(
-            None,
-            Some(&ChannelGrants::default()),
-            Join
-        ));
-        assert!(!has_channel_access(
-            None,
-            Some(&private(&[(ViewChannel, true)], &[])),
-            ViewChannel
-        ));
-
-        assert!(!has_channel_access(
-            Some(&user),
-            Some(&private(&[], &[])),
-            Join
-        ));
-        // JOIN alone is not enough without VIEW_CHANNEL.
-        assert!(!has_channel_access(
-            Some(&user),
-            Some(&private(&[(Join, true)], &[])),
-            Join
-        ));
-        let both = private(&[(Join, true), (ViewChannel, true)], &[]);
-        assert!(has_channel_access(Some(&user), Some(&both), Join));
-
-        let denied = private(&[(ViewChannel, false), (Join, false)], &[]);
-        let owner = UserGrants {
-            is_owner: true,
-            ..member()
-        };
-        assert!(has_channel_access(Some(&owner), Some(&denied), Join));
-        // Banned users fail private checks, Owners included.
-        let banned_owner = UserGrants {
-            banned: true,
-            ..owner
-        };
-        assert!(!has_channel_access(
-            Some(&banned_owner),
-            Some(&denied),
-            Join
-        ));
-        assert!(has_channel_access(
-            Some(&banned_owner),
-            Some(&ChannelGrants::default()),
-            Join
-        ));
-    }
-
-    #[test]
-    fn a_role_allow_beats_a_role_deny_and_a_user_row_beats_both() {
-        for roles in [
-            [
-                (ViewChannel, true),
-                (Join, true),
-                (ViewChannel, false),
-                (Join, false),
-            ],
-            [
-                (ViewChannel, false),
-                (Join, false),
-                (ViewChannel, true),
-                (Join, true),
-            ],
-        ] {
-            let grants = private(&[], &roles);
-            assert!(has_channel_access(Some(&member()), Some(&grants), Join));
-            let grants = private(&[(Join, false)], &roles);
-            assert!(!has_channel_access(Some(&member()), Some(&grants), Join));
-            assert!(can_view_channel(false, &grants));
-        }
-        let user_allows = private(&[(ViewChannel, true)], &[(ViewChannel, false)]);
-        assert!(can_view_channel(false, &user_allows));
-        let user_denies = private(&[(ViewChannel, false)], &[(ViewChannel, true)]);
-        assert!(!can_view_channel(false, &user_denies));
-        assert!(can_view_channel(true, &user_denies));
-    }
+    use ChannelPermission::ViewChannel;
 
     /// The request loaders, the bulk snapshot, and the viewer query must agree
     /// on who sees a private channel.

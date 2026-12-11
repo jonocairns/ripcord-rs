@@ -8,6 +8,7 @@
 //! events in [`Event`], and new snapshot sections in [`Ready`] as
 //! `#[serde(default)]` fields, so older clients keep decoding newer servers.
 
+mod access;
 pub mod close;
 mod error;
 mod event;
@@ -18,6 +19,7 @@ pub mod methods;
 mod model;
 mod permission;
 
+pub use access::{MemberGrants, can_use_channel};
 pub use error::{ErrorBody, ErrorCode};
 pub use event::{ChannelPermissionsUpdate, Deleted, Event, PresenceUpdate};
 pub use method::{Empty, Method};

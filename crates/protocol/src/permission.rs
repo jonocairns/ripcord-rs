@@ -131,6 +131,13 @@ impl ChannelPermission {
             ChannelPermission::Unknown => "UNKNOWN",
         }
     }
+
+    /// Parses a stored permission string; `None` for strings no version knows.
+    pub fn parse(value: &str) -> Option<ChannelPermission> {
+        ChannelPermission::ALL
+            .into_iter()
+            .find(|p| p.as_str() == value)
+    }
 }
 
 #[cfg(test)]
@@ -143,6 +150,10 @@ mod tests {
             assert_eq!(
                 serde_json::to_value(permission).unwrap(),
                 permission.as_str()
+            );
+            assert_eq!(
+                ChannelPermission::parse(permission.as_str()),
+                Some(permission)
             );
         }
     }
