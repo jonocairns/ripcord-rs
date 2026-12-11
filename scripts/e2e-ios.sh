@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # The iOS end-to-end tests. Builds the server, starts it on a fresh data dir,
 # builds the XCFramework, generates the Xcode project, and runs the app's
-# tests on an iPhone simulator against the server, then cleans up, shutting
-# the simulator down again if it booted it. Xcode's build output stays in
-# rust/ios/build. RIPCORD_IOS_SIMULATOR_ID picks a simulator by UDID; the
-# default is the iPhone 17 on iOS 26.5. Run from anywhere; it enters the
-# repo's Nix shell if needed.
+# unit tests (RipcordTests) and UI tests (RipcordUITests) on an iPhone
+# simulator against the server, then cleans up, shutting the simulator down
+# again if it booted it. Xcode's build output stays in rust/ios/build.
+# RIPCORD_IOS_SIMULATOR_ID picks a simulator by UDID; the default is the
+# iPhone 17 on iOS 26.5. RIPCORD_IOS_SCREENSHOT_DIR, when set, is where the
+# UI tests save simulator screenshots of the sign-in, channel list, and chat
+# screens. Run from anywhere; it enters the repo's Nix shell if needed.
 set -euo pipefail
 
 rust_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -71,7 +73,8 @@ done
 # xcodebuild passes TEST_RUNNER_-prefixed variables to the tests without the
 # prefix.
 xcode "$xcodegen" generate --quiet --spec "$ios/project.yml"
-xcode TEST_RUNNER_RIPCORD_SERVER_URL="$url" xcodebuild test \
+xcode TEST_RUNNER_RIPCORD_SERVER_URL="$url" \
+  TEST_RUNNER_RIPCORD_SCREENSHOT_DIR="${RIPCORD_IOS_SCREENSHOT_DIR:-}" xcodebuild test \
   -project "$ios/Ripcord.xcodeproj" -scheme Ripcord -destination "id=$simulator" \
   -derivedDataPath "$ios/build/DerivedData" \
   -clonedSourcePackagesDirPath "$ios/build/SourcePackages" \

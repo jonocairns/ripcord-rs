@@ -9,7 +9,13 @@ options:
 settings:
   base:
     SWIFT_VERSION: "6.0"
+    # Unsigned for devices. Simulator builds sign ad hoc ("Sign to Run
+    # Locally"), without which the Keychain refuses the app with
+    # errSecMissingEntitlement (-34018).
     CODE_SIGNING_ALLOWED: NO
+    "CODE_SIGNING_ALLOWED[sdk=iphonesimulator*]": YES
+    "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
+    CODE_SIGN_STYLE: Manual
     MARKETING_VERSION: "0.0.0"
     CURRENT_PROJECT_VERSION: "1"
     TARGETED_DEVICE_FAMILY: "1,2"
@@ -32,10 +38,21 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: Ripcord
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
   RipcordTests:
     type: bundle.unit-test
     platform: iOS
     sources: [RipcordTests]
+    dependencies:
+      - target: Ripcord
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+  # Drives the app against the server rust/scripts/e2e-ios.sh starts.
+  RipcordUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [RipcordUITests]
     dependencies:
       - target: Ripcord
     settings:
@@ -47,5 +64,5 @@ schemes:
       targets:
         Ripcord: all
     test:
-      targets: [RipcordTests]
+      targets: [RipcordTests, RipcordUITests]
       gatherCoverageData: false
