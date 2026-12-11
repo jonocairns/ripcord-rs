@@ -1,15 +1,15 @@
 use std::collections::BTreeMap;
 
 use ripcord_protocol::{
-    Category, Channel, ChannelAccess, ChannelPermission, Event, Me, Member, MemberGrants,
-    OWNER_ROLE_ID, Permission, Ready, Role, ServerInfo, VoiceMember, can_use_channel,
+    Category, Channel, ChannelAccess, ChannelPermission, Emoji, Event, Me, Member, MemberGrants,
+    OWNER_ROLE_ID, Permission, ReadState, Ready, Role, ServerInfo, VoiceMember, can_use_channel,
 };
 
 /// What the client knows about the server: the `ready` snapshot with every
 /// later event applied in order. Collections are keyed by id.
 ///
-/// A new event is one arm in [`State::apply`]; s2 adds messages per channel as
-/// a new field here.
+/// A new event is one arm in [`State::apply`]. Message history is not kept
+/// here: fetch it with `messages.list` and apply the `message.*` events to it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct State {
     pub server: ServerInfo,
@@ -23,6 +23,11 @@ pub struct State {
     /// The caller's permissions in each private channel they can see. Public
     /// channels grant every channel permission, so they are not listed.
     pub channel_permissions: Vec<ChannelAccess>,
+    /// The server's custom emoji.
+    pub emojis: BTreeMap<i64, Emoji>,
+    /// The caller's read state by channel. `message.created` from another
+    /// member counts one more unread; `channel.readState` replaces an entry.
+    pub read_states: BTreeMap<i64, ReadState>,
     /// Voice seats in the channels the caller can see, keyed by user id. A
     /// user holds at most one seat.
     pub voice: BTreeMap<i64, VoiceMember>,
@@ -42,6 +47,8 @@ impl State {
             categories: by_id(ready.categories, |c| c.id),
             channels: by_id(ready.channels, |c| c.id),
             channel_permissions: ready.channel_permissions,
+            emojis: by_id(ready.emojis, |e| e.id),
+            read_states: by_id(ready.read_states, |r| r.channel_id),
             voice: by_id(ready.voice, |v| v.user_id),
         }
     }
@@ -81,10 +88,39 @@ impl State {
             Event::ChannelDeleted(deleted) => {
                 self.channel_permissions
                     .retain(|access| access.channel_id != deleted.id);
+                self.read_states.remove(&deleted.id);
                 self.voice.retain(|_, seat| seat.channel_id != deleted.id);
                 return self.channels.remove(&deleted.id).is_some();
             }
             Event::ChannelPermissions(update) => self.channel_permissions = update.channels,
+            Event::ChannelReadState(read_state) => {
+                self.read_states.insert(read_state.channel_id, read_state);
+            }
+            Event::MessageCreated(message) => {
+                if message.user_id == self.me.id || !self.channels.contains_key(&message.channel_id)
+                {
+                    return false;
+                }
+                let read_state = self
+                    .read_states
+                    .entry(message.channel_id)
+                    .or_insert(ReadState {
+                        channel_id: message.channel_id,
+                        last_read_message_id: None,
+                        unread_count: 0,
+                    });
+                read_state.unread_count += 1;
+            }
+            Event::EmojiCreated(emoji) | Event::EmojiUpdated(emoji) => {
+                self.emojis.insert(emoji.id, emoji);
+            }
+            Event::EmojiDeleted(deleted) => return self.emojis.remove(&deleted.id).is_some(),
+            // Message history and attachment links live outside `State`.
+            Event::MessageUpdated(_)
+            | Event::MessageDeleted(_)
+            | Event::MessageTyping(_)
+            | Event::ChannelFileAccess(_)
+            | Event::Unknown => return false,
             Event::VoiceJoined(seat) | Event::VoiceStateUpdated(seat) => {
                 self.voice.insert(seat.user_id, seat);
             }
@@ -98,7 +134,6 @@ impl State {
                 }
                 self.voice.remove(&left.user_id);
             }
-            Event::Unknown => return false,
         }
         true
     }
@@ -192,6 +227,8 @@ mod tests {
             banned: false,
             status: PresenceStatus::Online,
             created_at: 1,
+            avatar: None,
+            banner: None,
         }
     }
 
@@ -228,6 +265,7 @@ mod tests {
             version: "1".into(),
             has_password: false,
             allow_new_users: true,
+            logo: None,
         }
     }
 
@@ -251,8 +289,41 @@ mod tests {
             categories: vec![],
             channels: vec![channel(10, false, 2), channel(11, true, 1)],
             channel_permissions: vec![],
+            emojis: vec![],
+            read_states: vec![],
             voice: vec![],
         })
+    }
+
+    #[test]
+    fn others_messages_count_as_unread_until_a_read_state_arrives() {
+        let mut state = state(vec![MEMBER_ROLE]);
+        let message = |user_id, channel_id| {
+            Event::MessageCreated(ripcord_protocol::Message {
+                id: 1,
+                channel_id,
+                user_id,
+                content: "hi".into(),
+                editable: true,
+                created_at: 1,
+                updated_at: None,
+                files: vec![],
+                reactions: vec![],
+            })
+        };
+        assert!(state.apply(message(8, 10)));
+        assert!(state.apply(message(8, 10)));
+        assert!(!state.apply(message(ME, 10)));
+        assert!(!state.apply(message(8, 404)));
+        assert_eq!(state.read_states[&10].unread_count, 2);
+        assert!(state.apply(Event::ChannelReadState(ReadState {
+            channel_id: 10,
+            last_read_message_id: Some(1),
+            unread_count: 0,
+        })));
+        assert_eq!(state.read_states[&10].unread_count, 0);
+        assert!(state.apply(Event::ChannelDeleted(Deleted { id: 10 })));
+        assert!(!state.read_states.contains_key(&10));
     }
 
     #[test]

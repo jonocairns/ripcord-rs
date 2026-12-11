@@ -9,6 +9,17 @@
 //! | `POST /verify-2fa` | [`Verify2faRequest`] | [`Tokens`](crate::Tokens) |
 //! | `POST /refresh` | [`RefreshRequest`] | [`Tokens`](crate::Tokens) |
 //! | `POST /logout` | [`RefreshRequest`] | `{}` |
+//! | `POST /upload` | the raw file | [`TempFile`](crate::TempFile) |
+//! | `GET`, `HEAD /public/<name>` | | the file |
+//!
+//! `POST /upload` takes the access token in `x-token`, the file name in
+//! `x-file-name` (percent-encoded if not ASCII), and `content-length`. It
+//! needs `UPLOAD_FILES`, uploads enabled, and the size within the server's
+//! limit (413 otherwise); a user may upload 60 files a minute, 4 at a time.
+//!
+//! `GET /public/<name>` serves a [`FileRef`](crate::FileRef) with `ETag`,
+//! `If-None-Match`, and single `Range` requests. Attachments in private
+//! channels need the `accessToken` query parameter, or get 403.
 
 use serde::{Deserialize, Serialize};
 

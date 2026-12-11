@@ -3,8 +3,8 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Result;
 
 use crate::{
-    auth::totp::ReplayGuard, config::Config, db::Db, gateway::Hub, rate_limit::RateLimiter,
-    voice::Voice,
+    auth::totp::ReplayGuard, config::Config, db::Db, files::FileStore, gateway::Hub,
+    rate_limit::RateLimiter, voice::Voice,
 };
 
 pub type SharedState = Arc<AppState>;
@@ -21,6 +21,7 @@ pub struct AppState {
     pub limits: Limits,
     /// See [`Config::idle_timeout`].
     pub idle_timeout: Duration,
+    pub files: FileStore,
     /// Voice seats and the LiveKit child. See `voice`.
     pub voice: Voice,
 }
@@ -35,6 +36,10 @@ pub struct Limits {
     /// Shared by every request that checks the caller's current password.
     pub password_check: RateLimiter,
     pub secret_token: RateLimiter,
+    /// Per user: uploads, message sends and edits together, and reactions.
+    pub upload: RateLimiter,
+    pub send_message: RateLimiter,
+    pub reaction: RateLimiter,
 }
 
 impl AppState {
@@ -60,6 +65,9 @@ impl AppState {
             logout_ip: RateLimiter::new(60, minute),
             password_check: RateLimiter::new(10, minute),
             secret_token: RateLimiter::new(5, quarter_hour),
+            upload: RateLimiter::new(60, minute),
+            send_message: RateLimiter::new(60, minute),
+            reaction: RateLimiter::new(120, minute),
         };
         Ok(Arc::new(AppState {
             db,
@@ -69,6 +77,7 @@ impl AppState {
             totp_replay: ReplayGuard::default(),
             limits,
             idle_timeout: config.idle_timeout,
+            files: FileStore::open(&config.data_dir)?,
             voice: Voice::new(&config.data_dir)?,
         }))
     }

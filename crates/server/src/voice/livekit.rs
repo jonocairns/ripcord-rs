@@ -447,10 +447,7 @@ pub async fn supervise(state: SharedState, listen: SocketAddr, mut stop: watch::
         IpAddr::V6(ip) => format!("[{ip}]"),
         ip => ip.to_string(),
     };
-    let config = lk.config(&format!(
-        "http://{host}:{}/livekit/webhook",
-        listen.port()
-    ));
+    let config = lk.config(&format!("http://{host}:{}/livekit/webhook", listen.port()));
     loop {
         match ensure_binary(&lk.binary).await {
             Ok(()) => break,
@@ -490,8 +487,14 @@ pub async fn supervise(state: SharedState, listen: SocketAddr, mut stop: watch::
         };
         let pid = child.id().unwrap_or(0);
         for pipe in [
-            child.stdout.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
-            child.stderr.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
+            child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
+            child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
         ]
         .into_iter()
         .flatten()
@@ -557,7 +560,11 @@ pub async fn idle_restarts(state: SharedState, mut stop: watch::Receiver<bool>) 
             && empty_ticks >= 2
             && rss > IDLE_RESTART_RSS_KB
         {
-            tracing::info!(pid, rss_kb = rss, "restarting idle livekit-server to return memory");
+            tracing::info!(
+                pid,
+                rss_kb = rss,
+                "restarting idle livekit-server to return memory"
+            );
             state.voice.livekit.request_restart();
             empty_ticks = 0;
         }
@@ -566,7 +573,10 @@ pub async fn idle_restarts(state: SharedState, mut stop: watch::Receiver<bool>) 
 
 async fn wait_ready(port: u16) {
     for _ in 0..400 {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
             return;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;

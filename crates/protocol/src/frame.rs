@@ -31,6 +31,9 @@ pub enum ClientFrame {
     Ping,
 }
 
+// Frames live only between the socket and the event queue, so a large
+// `Ev` costs nothing worth boxing every message event for.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 pub enum ServerFrame {
@@ -118,7 +121,7 @@ mod tests {
     #[test]
     fn older_clients_decode_events_and_codes_they_do_not_know() {
         let frame: ServerFrame = serde_json::from_value(
-            json!({"t": "ev", "seq": 5, "e": "message.created", "d": {"id": 1}}),
+            json!({"t": "ev", "seq": 5, "e": "thread.created", "d": {"id": 1}}),
         )
         .unwrap();
         assert_eq!(

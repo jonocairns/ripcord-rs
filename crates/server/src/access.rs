@@ -24,8 +24,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ripcord_protocol::{
-    Channel, ChannelAccess, ChannelKind, ChannelOverride, ChannelPermission, ChannelPermissionsUpdate, Deleted,
-    Event, MemberGrants, OWNER_ROLE_ID, Permission,
+    Channel, ChannelAccess, ChannelKind, ChannelOverride, ChannelPermission,
+    ChannelPermissionsUpdate, Deleted, Event, MemberGrants, OWNER_ROLE_ID, Permission,
 };
 use sqlx::SqlitePool;
 use tokio::sync::RwLockWriteGuard;
@@ -245,7 +245,6 @@ pub async fn channel_viewers(pool: &SqlitePool, channel_id: i64) -> sqlx::Result
 
 /// Sends an event about a channel to the connected users who can see it, and
 /// to no one if the channel no longer exists.
-#[allow(dead_code)] // s2 messaging sends its channel events through this.
 pub async fn send_to_viewers(state: &AppState, channel_id: i64, event: Event) -> sqlx::Result<()> {
     let _lock = state.visibility.read().await;
     if let Some(viewers) = channel_viewers(&state.db.read, channel_id).await? {
@@ -356,6 +355,8 @@ impl<'a> Change<'a> {
         })
     }
 
+    /// Sends every connected user what changed in their view, with the read
+    /// state of each channel they can newly see.
     /// Sends every connected user what changed in their view, with the
     /// voice seats of voice channels that came into view, then brings voice
     /// seats and their LiveKit grants in line with the change.
@@ -363,13 +364,24 @@ impl<'a> Change<'a> {
         let after = Access::load(&self.state.db.read).await?;
         for user_id in self.state.hub.online_users() {
             for event in self.before.diff(&after, user_id) {
-                let opened = match &event {
-                    Event::ChannelCreated(c) if c.kind == ChannelKind::Voice => Some(c.id),
+                // A channel that just became visible brings its unread count.
+                let created = match &event {
+                    Event::ChannelCreated(channel) => Some(channel.id),
                     _ => None,
                 };
+                let voice =
+                    matches!(&event, Event::ChannelCreated(c) if c.kind == ChannelKind::Voice);
                 self.state.hub.send_to_user(user_id, event);
-                if let Some(channel_id) = opened {
-                    crate::voice::send_channel_members(self.state, user_id, channel_id);
+                if let Some(channel_id) = created {
+                    let read_state =
+                        crate::chat::read_state(&self.state.db.read, user_id, channel_id).await?;
+                    self.state
+                        .hub
+                        .send_to_user(user_id, Event::ChannelReadState(read_state));
+                    // And a voice channel brings who is in it.
+                    if voice {
+                        crate::voice::send_channel_members(self.state, user_id, channel_id);
+                    }
                 }
             }
         }

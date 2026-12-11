@@ -410,6 +410,8 @@ pub async fn build_ready(state: &AppState, user_id: i64) -> sqlx::Result<Ready> 
             categories: vec![],
             channels: vec![],
             channel_permissions: vec![],
+            emojis: vec![],
+            read_states: vec![],
             voice: vec![],
         });
     }
@@ -418,6 +420,7 @@ pub async fn build_ready(state: &AppState, user_id: i64) -> sqlx::Result<Ready> 
     let _lock = state.visibility.read().await;
     let access = Access::load(pool).await?;
     let channels = access.visible_channels(user_id);
+    let channel_ids: Vec<i64> = channels.iter().map(|c| c.id).collect();
     let voice = state
         .voice
         .members(|id| channels.iter().any(|c| c.id == id));
@@ -430,6 +433,8 @@ pub async fn build_ready(state: &AppState, user_id: i64) -> sqlx::Result<Ready> 
         categories: store::categories(pool).await?,
         channels,
         channel_permissions: access.channel_permissions(user_id),
+        emojis: crate::chat::emojis(pool, None).await?,
+        read_states: crate::chat::read_states(pool, user_id, &channel_ids).await?,
         voice,
     })
 }

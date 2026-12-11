@@ -40,6 +40,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/logout", post(logout))
         .layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT))
         .route("/ws", get(gateway::upgrade))
+        .merge(crate::file_routes::routes())
         .route("/rtc", any(voice::livekit::proxy))
         .route("/rtc/{*rest}", any(voice::livekit::proxy))
         .route("/livekit/webhook", post(voice::webhook))

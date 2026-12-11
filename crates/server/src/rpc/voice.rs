@@ -1,9 +1,8 @@
 //! `voice.*` methods. The seats and grants live in `crate::voice`.
 
 use ripcord_protocol::{
-    Empty, ErrorCode, Permission,
+    Empty, ErrorCode, Permission, VoiceState,
     voice::{VoiceJoinOutput, VoiceJoinParams, VoiceUpdateStateParams},
-    VoiceState,
 };
 
 use super::Ctx;
@@ -26,7 +25,12 @@ async fn take(
     p: VoiceJoinParams,
     restore: bool,
 ) -> ApiResult<VoiceJoinOutput> {
-    access::require(&state.db.read, session.user_id, Permission::JoinVoiceChannels).await?;
+    access::require(
+        &state.db.read,
+        session.user_id,
+        Permission::JoinVoiceChannels,
+    )
+    .await?;
     let taken = voice::take_seat(
         state,
         session.user_id,

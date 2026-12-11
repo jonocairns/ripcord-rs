@@ -281,9 +281,10 @@ async fn send(state: &AppState, channel_id: i64, subject: i64, event: Event) {
             Viewers::Only(Default::default())
         }
     };
-    state
-        .hub
-        .send_where(|user_id| user_id == subject || viewers.contains(user_id), event);
+    state.hub.send_where(
+        |user_id| user_id == subject || viewers.contains(user_id),
+        event,
+    );
 }
 
 async fn send_left(state: &AppState, channel_id: i64, user_id: i64) {
@@ -392,8 +393,12 @@ pub async fn update_state(
         if let Some(muted) = sound_muted {
             seat.state.sound_muted = muted;
         }
-        let event = (seat.state != before)
-            .then(|| (seat.channel_id, Event::VoiceStateUpdated(member(user_id, seat))));
+        let event = (seat.state != before).then(|| {
+            (
+                seat.channel_id,
+                Event::VoiceStateUpdated(member(user_id, seat)),
+            )
+        });
         (event, seat.state)
     };
     if let Some((channel_id, event)) = event {
@@ -497,9 +502,11 @@ pub async fn revalidate(state: &AppState) -> sqlx::Result<()> {
     let lk = &state.voice.livekit;
     for (user_id, old) in seats {
         let grants = access::user_grants(pool, user_id).await?;
-        let allowed = grants.zip(channels.get(&old.channel_id)).and_then(|(g, c)| {
-            allowed_sources(&g, c, overrides.get(&c.id).map_or(&[], Vec::as_slice))
-        });
+        let allowed = grants
+            .zip(channels.get(&old.channel_id))
+            .and_then(|(g, c)| {
+                allowed_sources(&g, c, overrides.get(&c.id).map_or(&[], Vec::as_slice))
+            });
         let same = |seat: &Seat| seat.incarnation == old.incarnation;
         match allowed {
             None => {
@@ -516,8 +523,7 @@ pub async fn revalidate(state: &AppState) -> sqlx::Result<()> {
                         continue;
                     };
                     seat.sources = sources.clone();
-                    let mute = !sources.contains(&VoiceSource::Microphone)
-                        && !seat.state.mic_muted;
+                    let mute = !sources.contains(&VoiceSource::Microphone) && !seat.state.mic_muted;
                     seat.state.mic_muted |= mute;
                     mute.then(|| member(user_id, seat))
                 };
@@ -525,7 +531,13 @@ pub async fn revalidate(state: &AppState) -> sqlx::Result<()> {
                 lk.set_sources(&room(old.channel_id), &identity(user_id), &sources)
                     .await;
                 if let Some(seat) = muted {
-                    send(state, seat.channel_id, user_id, Event::VoiceStateUpdated(seat)).await;
+                    send(
+                        state,
+                        seat.channel_id,
+                        user_id,
+                        Event::VoiceStateUpdated(seat),
+                    )
+                    .await;
                 }
             }
             Some(_) => {}
@@ -558,7 +570,13 @@ async fn livekit_restarted(state: &AppState) {
             .collect()
     };
     for seat in changed {
-        send(state, seat.channel_id, seat.user_id, Event::VoiceStateUpdated(seat)).await;
+        send(
+            state,
+            seat.channel_id,
+            seat.user_id,
+            Event::VoiceStateUpdated(seat),
+        )
+        .await;
     }
 }
 
@@ -577,7 +595,11 @@ pub async fn webhook(
     let Ok(event) = state.voice.livekit.webhooks.receive(&body, auth) else {
         return StatusCode::UNAUTHORIZED;
     };
-    let room_name = event.room.as_ref().map(|r| r.name.clone()).unwrap_or_default();
+    let room_name = event
+        .room
+        .as_ref()
+        .map(|r| r.name.clone())
+        .unwrap_or_default();
     let Some(participant) = event.participant else {
         return StatusCode::OK;
     };
@@ -597,7 +619,11 @@ pub async fn webhook(
         .cloned();
     let Some(seat) = seat else {
         if event.event == "participant_joined" {
-            tracing::info!(user_id, channel_id, "removing a LiveKit participant with no seat");
+            tracing::info!(
+                user_id,
+                channel_id,
+                "removing a LiveKit participant with no seat"
+            );
             lk.remove(&room_name, &participant.identity).await;
         }
         return StatusCode::OK;
@@ -661,8 +687,8 @@ pub async fn webhook(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ripcord_protocol::OWNER_ROLE_ID;
     use ChannelPermission::{Join, ShareScreen, Speak, ViewChannel, Webcam};
+    use ripcord_protocol::OWNER_ROLE_ID;
 
     fn channel(private: bool) -> Channel {
         Channel {
@@ -715,7 +741,10 @@ mod tests {
             allowed_sources(&plain, &channel(false), &[]),
             Some(vec![Microphone])
         );
-        assert_eq!(allowed_sources(&grants(&[], &[2]), &channel(false), &[]), None);
+        assert_eq!(
+            allowed_sources(&grants(&[], &[2]), &channel(false), &[]),
+            None
+        );
         // A private channel decides each source by its overrides.
         let listen_only = user_override(&[ViewChannel, Join]);
         assert_eq!(
