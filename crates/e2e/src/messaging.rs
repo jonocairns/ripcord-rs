@@ -16,7 +16,7 @@ use ripcord_client::{
     Auth, Client, Connection, Events,
     protocol::{
         ChannelKind, ChannelPermission, Empty, ErrorCode, Event, FileRef, Message, Ready,
-        StorageSettings, Tokens, methods::*,
+        StorageOverflowAction, StorageSettings, Tokens, methods::*,
     },
 };
 
@@ -739,12 +739,73 @@ pub async fn uploads_and_range(env: &Env) -> Result<()> {
     .await?;
     let gone = http().get(&url).send().await?;
     ensure(gone.status() == 404, "a deleted attachment is gone")?;
+
+    // Over the server quota with delete-oldest, the oldest attachments go
+    // first and other stored files stay. Earlier scenarios leave a few small
+    // files, so the attachments here are large next to them.
+    let size = 100_000;
+    let avatar = auth
+        .upload(&uma.tokens.token, "face.png", sample(200))
+        .await?;
+    let avatar = uma
+        .conn
+        .request::<SetAvatar>(SetImageParams {
+            file_id: Some(avatar.id),
+        })
+        .await?
+        .avatar
+        .context("an avatar")?;
+    let overflow = async {
+        set_storage(UpdateStorageParams {
+            quota: Some(250_000),
+            overflow_action: Some(StorageOverflowAction::DeleteOldFiles),
+            ..Default::default()
+        })
+        .await?;
+        let first = attach_sized(&auth, &uma, channel_id, "first.bin", size).await?;
+        let second = attach_sized(&auth, &uma, channel_id, "second.bin", size).await?;
+        attach_sized(&auth, &uma, channel_id, "third.bin", size).await?;
+        let status = |file: &FileRef| http().get(auth.file_url(file)).send();
+        ensure(
+            status(&first).await?.status() == 404,
+            "the oldest attachment was deleted to make room",
+        )?;
+        ensure(
+            status(&second).await?.status() == 200,
+            "the newer attachment stays",
+        )?;
+        ensure(
+            status(&avatar).await?.status() == 200,
+            "the avatar is not deleted for room",
+        )?;
+        anyhow::Ok(())
+    }
+    .await;
+    set_storage(UpdateStorageParams {
+        quota: Some(original.quota),
+        overflow_action: Some(original.overflow_action),
+        ..Default::default()
+    })
+    .await?;
+    overflow?;
     Ok(())
 }
 
 /// Sends a message with one attachment and returns the attachment.
 async fn attach(auth: &Auth, sender: &User, channel_id: i64, name: &str) -> Result<FileRef> {
-    let temp = auth.upload(&sender.tokens.token, name, sample(300)).await?;
+    attach_sized(auth, sender, channel_id, name, 300).await
+}
+
+async fn attach_sized(
+    auth: &Auth,
+    sender: &User,
+    channel_id: i64,
+    name: &str,
+    size: usize,
+) -> Result<FileRef> {
+    let temp = auth
+        .upload(&sender.tokens.token, name, sample(size))
+        .await?;
     let message = sender
         .conn
         .request::<SendMessage>(SendMessageParams {
