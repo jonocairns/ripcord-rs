@@ -19,13 +19,13 @@ mod model;
 mod permission;
 
 pub use error::{ErrorBody, ErrorCode};
-pub use event::{Event, PresenceUpdate};
+pub use event::{ChannelPermissionsUpdate, Deleted, Event, PresenceUpdate};
 pub use method::{Empty, Method};
 pub use model::{
-    Category, Channel, ChannelKind, Invite, Me, Member, PresenceStatus, Ready, Role, ServerInfo,
-    Tokens,
+    Category, Channel, ChannelAccess, ChannelKind, ChannelOverride, Invite, Me, Member,
+    PresenceStatus, Ready, Role, ServerInfo, Tokens,
 };
-pub use permission::Permission;
+pub use permission::{ChannelPermission, Permission};
 
 /// The Owner role. Its members hold every permission and see every channel,
 /// whatever rows `role_permissions` and the channel overrides have for it.

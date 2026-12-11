@@ -9,6 +9,7 @@ use serde_json::json;
 
 use super::Ctx;
 use crate::{
+    access::{self, Change},
     auth::password,
     db::{activity, now_ms, sha256_hex},
     error::{ApiError, ApiResult},
@@ -30,6 +31,7 @@ pub async fn claim_ownership(
         tracing::warn!(user_id = session.user_id, "failed secret token attempt");
         return Err(ApiError::forbidden("Invalid secret token"));
     }
+    let change = Change::begin(state).await?;
     let mut tx = state.db.write.begin().await?;
     let inserted = sqlx::query(
         "INSERT OR IGNORE INTO user_roles (user_id, role_id, created_at) VALUES (?, ?, ?)",
@@ -58,8 +60,8 @@ pub async fn claim_ownership(
         user_id = session.user_id,
         "secret token used; owner role granted"
     );
-    // s1: also push the private channels the new Owner can now see.
     publish_user(state, session.user_id).await?;
+    change.publish().await?;
     Ok(Empty {})
 }
 
@@ -74,7 +76,7 @@ pub async fn update_settings(
     (state, session): Ctx<'_>,
     p: UpdateServerSettingsParams,
 ) -> ApiResult<ServerInfo> {
-    store::require(&state.db.read, session.user_id, Permission::ManageSettings).await?;
+    access::require(&state.db.read, session.user_id, Permission::ManageSettings).await?;
     if p.name
         .as_ref()
         .is_some_and(|n| n.trim().is_empty() || n.len() > 64)
@@ -122,7 +124,7 @@ pub async fn update_settings(
 }
 
 pub async fn create_invite((state, session): Ctx<'_>, p: CreateInviteParams) -> ApiResult<Invite> {
-    store::require(&state.db.read, session.user_id, Permission::ManageInvites).await?;
+    access::require(&state.db.read, session.user_id, Permission::ManageInvites).await?;
     let max_uses = p.max_uses.unwrap_or(0);
     if !(0..=100).contains(&max_uses) {
         return Err(ApiError::field(
@@ -192,12 +194,8 @@ fn random_code(len: usize) -> String {
 
 /// Checks `MANAGE_USERS` and that only Owners act on Owners.
 async fn can_moderate((state, session): Ctx<'_>, target: i64) -> ApiResult<()> {
-    let grants = store::require(&state.db.read, session.user_id, Permission::ManageUsers).await?;
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = ?)")
-        .bind(target)
-        .fetch_one(&state.db.read)
-        .await?;
-    if !exists {
+    let grants = access::require(&state.db.read, session.user_id, Permission::ManageUsers).await?;
+    if !store::user_exists(&state.db.read, target).await? {
         return Err(ApiError::new(ErrorCode::NotFound, "User not found"));
     }
     let target_is_owner = store::role_ids(&state.db.read, target)

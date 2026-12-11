@@ -24,6 +24,7 @@ use ripcord_protocol::{
 use tokio::sync::{mpsc, watch};
 
 use crate::{
+    access::Access,
     auth::tokens,
     db::now_ms,
     error::ApiError,
@@ -48,6 +49,8 @@ type CloseSignal = Option<(u16, String)>;
 
 struct Conn {
     user_id: i64,
+    /// The client reported inactivity (`users.setStatus` with `auto`).
+    idle: bool,
     events: mpsc::Sender<Event>,
     close: watch::Sender<CloseSignal>,
 }
@@ -63,7 +66,17 @@ struct Registration {
     id: ConnId,
     events: mpsc::Receiver<Event>,
     close: watch::Receiver<CloseSignal>,
-    first_for_user: bool,
+    /// The user's presence changed: this is their first connection, or the
+    /// others were all idle.
+    presence_changed: bool,
+}
+
+fn presence_of(conns: &HashMap<ConnId, Conn>, user_id: i64) -> Option<bool> {
+    let mut idle = None;
+    for conn in conns.values().filter(|c| c.user_id == user_id) {
+        idle = Some(idle.unwrap_or(true) && conn.idle);
+    }
+    idle
 }
 
 impl Hub {
@@ -72,11 +85,12 @@ impl Hub {
         let (events_tx, events) = mpsc::channel(EVENT_BUFFER);
         let (close_tx, close) = watch::channel(None);
         let mut conns = self.conns.lock().expect("hub lock");
-        let first_for_user = !conns.values().any(|c| c.user_id == user_id);
+        let before = presence_of(&conns, user_id);
         conns.insert(
             id,
             Conn {
                 user_id,
+                idle: false,
                 events: events_tx,
                 close: close_tx,
             },
@@ -85,27 +99,54 @@ impl Hub {
             id,
             events,
             close,
-            first_for_user,
+            presence_changed: before != Some(false),
         }
     }
 
-    /// Removes a connection; true if it was the user's last.
+    /// Removes a connection; true if the user's presence changed.
     fn unregister(&self, id: ConnId, user_id: i64) -> bool {
         let mut conns = self.conns.lock().expect("hub lock");
+        let before = presence_of(&conns, user_id);
         conns.remove(&id);
-        !conns.values().any(|c| c.user_id == user_id)
+        before != presence_of(&conns, user_id)
     }
 
     /// Queues an event on every connection. A connection whose queue is full
     /// is closed with `TOO_SLOW` and resyncs from a fresh `ready`.
     pub fn broadcast(&self, event: Event) {
+        self.send_where(|_| true, event);
+    }
+
+    /// Queues an event on the connections of the users `to` accepts.
+    pub fn send_where(&self, mut to: impl FnMut(i64) -> bool, event: Event) {
         let conns = self.conns.lock().expect("hub lock");
-        for conn in conns.values() {
+        for conn in conns.values().filter(|c| to(c.user_id)) {
             if conn.events.try_send(event.clone()).is_err() {
                 conn.close
                     .send_replace(Some((close::TOO_SLOW, "Event queue overflowed".into())));
             }
         }
+    }
+
+    pub fn send_to_user(&self, user_id: i64, event: Event) {
+        self.send_where(|id| id == user_id, event);
+    }
+
+    /// `None` when the user has no connection, otherwise whether every one of
+    /// them is idle.
+    pub fn presence(&self, user_id: i64) -> Option<bool> {
+        presence_of(&self.conns.lock().expect("hub lock"), user_id)
+    }
+
+    /// [`Hub::presence`] for every connected user.
+    pub fn presences(&self) -> HashMap<i64, bool> {
+        let conns = self.conns.lock().expect("hub lock");
+        let mut presences: HashMap<i64, bool> = HashMap::new();
+        for conn in conns.values() {
+            let idle = presences.entry(conn.user_id).or_insert(true);
+            *idle = *idle && conn.idle;
+        }
+        presences
     }
 
     /// Closes the user's connections with `code`, except `keep`. Returns how
@@ -128,11 +169,6 @@ impl Hub {
         for conn in conns.values() {
             conn.close.send_replace(Some((code, reason.to_string())));
         }
-    }
-
-    pub fn is_online(&self, user_id: i64) -> bool {
-        let conns = self.conns.lock().expect("hub lock");
-        conns.values().any(|c| c.user_id == user_id)
     }
 
     pub fn online_users(&self) -> HashSet<i64> {
@@ -177,8 +213,8 @@ async fn run(state: SharedState, mut socket: WebSocket) {
         conn_id: registration.id,
         ..session
     };
-    if registration.first_for_user {
-        broadcast_presence(&state, user_id, true).await;
+    if registration.presence_changed {
+        broadcast_presence(&state, user_id).await;
     }
 
     let result = serve(&state, &session, &mut socket, &mut registration).await;
@@ -187,17 +223,18 @@ async fn run(state: SharedState, mut socket: WebSocket) {
     }
 
     if state.hub.unregister(session.conn_id, user_id) {
-        broadcast_presence(&state, user_id, false).await;
+        broadcast_presence(&state, user_id).await;
     }
 }
 
-async fn broadcast_presence(state: &AppState, user_id: i64, online: bool) {
-    let status = if !online {
-        PresenceStatus::Offline
-    } else {
-        match store::member(state, user_id).await {
-            Ok(Some(member)) => member.status,
-            _ => return,
+/// Tells everyone the user's current status.
+pub async fn broadcast_presence(state: &AppState, user_id: i64) {
+    let status = match store::member(state, user_id).await {
+        Ok(Some(member)) => member.status,
+        Ok(None) => PresenceStatus::Offline,
+        Err(error) => {
+            tracing::error!(%error, "reading presence");
+            return;
         }
     };
     state
@@ -354,9 +391,13 @@ pub async fn build_ready(state: &AppState, user_id: i64) -> sqlx::Result<Ready> 
             members: vec![],
             categories: vec![],
             channels: vec![],
+            channel_permissions: vec![],
         });
     }
-    let grants = store::grants(pool, user_id).await?;
+    // Changes to who sees what wait until the snapshot is taken; their events
+    // reach this connection, which is already registered, after `ready`.
+    let _lock = state.visibility.read().await;
+    let access = Access::load(pool).await?;
     Ok(Ready {
         protocol_version: PROTOCOL_VERSION,
         server,
@@ -364,7 +405,8 @@ pub async fn build_ready(state: &AppState, user_id: i64) -> sqlx::Result<Ready> 
         roles: store::roles(pool).await?,
         members: store::members(state).await?,
         categories: store::categories(pool).await?,
-        channels: store::visible_channels(pool, grants.is_owner).await?,
+        channels: access.visible_channels(user_id),
+        channel_permissions: access.channel_permissions(user_id),
     })
 }
 

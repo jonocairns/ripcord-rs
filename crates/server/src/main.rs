@@ -2,6 +2,7 @@
 //! lines on stderr, and one-time operator notices (the ownership secret
 //! token, rotated seed credentials) go to stdout only, never to the logs.
 
+mod access;
 mod auth;
 mod config;
 mod db;

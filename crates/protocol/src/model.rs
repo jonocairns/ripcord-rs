@@ -1,13 +1,14 @@
 use serde::{Deserialize, Serialize};
 
-use crate::Permission;
+use crate::{ChannelPermission, Permission};
 
 /// The starting snapshot sent as the `ready` event.
 ///
-/// s0 fills the server, the caller, roles, members with presence, categories,
-/// and the channels everyone can see (all of them for Owners). Later chunks
-/// add emojis, voice states, and read states as new `#[serde(default)]`
-/// fields, and s1 adds private channels the caller can see.
+/// It holds the server, the caller, roles, members with presence, categories,
+/// and the channels the caller can see: every public channel, plus the
+/// private channels a role or user override opens to them (all of them for
+/// Owners). Later chunks add emojis, voice states, and read states as new
+/// `#[serde(default)]` fields.
 ///
 /// While `me.must_change_password` is set, every list is empty and only
 /// `auth.changePassword` is allowed.
@@ -26,6 +27,10 @@ pub struct Ready {
     pub categories: Vec<Category>,
     #[serde(default)]
     pub channels: Vec<Channel>,
+    /// The caller's permissions in each private channel in `channels`.
+    /// Public channels grant every channel permission, so they are left out.
+    #[serde(default)]
+    pub channel_permissions: Vec<ChannelAccess>,
 }
 
 /// Public server details, also served by `GET /info`.
@@ -68,12 +73,18 @@ pub struct Member {
     pub created_at: i64,
 }
 
+/// `Away` is the user's own choice and survives reconnects. `Idle` means
+/// every open connection reported inactivity (`users.setStatus` with `auto`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PresenceStatus {
     Online,
     Away,
+    Idle,
     Offline,
+    /// A status this client version does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +119,16 @@ pub struct Channel {
     pub position: i64,
     #[serde(default)]
     pub category_id: Option<i64>,
+    /// Voice channels' Opus bitrate: 64000, 96000, or 128000.
+    #[serde(default = "default_voice_bitrate")]
+    pub voice_bitrate: i64,
+    /// Opus discontinuous transmission for voice channels.
+    #[serde(default)]
+    pub voice_dtx: bool,
+}
+
+fn default_voice_bitrate() -> i64 {
+    96_000
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +138,31 @@ pub enum ChannelKind {
     Voice,
     #[serde(other)]
     Unknown,
+}
+
+/// The channel permissions a user holds in one channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelAccess {
+    pub channel_id: i64,
+    pub permissions: Vec<ChannelPermission>,
+}
+
+/// One role's or one user's override on a channel: the channel permissions
+/// it allows. It denies the rest. Exactly one of `role_id` and `user_id` is
+/// set.
+///
+/// On private channels a user override decides each permission for that
+/// user; otherwise any of their roles' overrides allowing it grants it.
+/// Public channels ignore overrides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<i64>,
+    pub permissions: Vec<ChannelPermission>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

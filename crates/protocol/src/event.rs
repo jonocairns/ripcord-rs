@@ -1,7 +1,7 @@
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::Value;
 
-use crate::{Member, PresenceStatus, Ready, ServerInfo};
+use crate::{Category, Channel, ChannelAccess, Member, PresenceStatus, Ready, Role, ServerInfo};
 
 /// A server event. On the wire `e` holds the name and `d` the payload.
 ///
@@ -23,9 +23,46 @@ pub enum Event {
     /// A user came online, went offline, or changed their status.
     #[serde(rename = "user.presence")]
     UserPresence(PresenceUpdate),
+    /// A user was deleted.
+    #[serde(rename = "user.deleted")]
+    UserDeleted(Deleted),
     /// Public server settings changed.
     #[serde(rename = "server.updated")]
     ServerUpdated(ServerInfo),
+    #[serde(rename = "role.created")]
+    RoleCreated(Role),
+    /// A role's name, colour, permissions, or default flag changed.
+    #[serde(rename = "role.updated")]
+    RoleUpdated(Role),
+    /// A role was deleted. Its members fall back to the default role, which
+    /// arrives as `user.updated`.
+    #[serde(rename = "role.deleted")]
+    RoleDeleted(Deleted),
+    #[serde(rename = "category.created")]
+    CategoryCreated(Category),
+    /// A category was renamed or moved.
+    #[serde(rename = "category.updated")]
+    CategoryUpdated(Category),
+    /// A category was deleted, after a `channel.deleted` for each of its
+    /// channels the receiver could see.
+    #[serde(rename = "category.deleted")]
+    CategoryDeleted(Deleted),
+    /// The receiver can now see this channel: it was created, made public, or
+    /// a grant opened it. Treat it as an upsert.
+    #[serde(rename = "channel.created")]
+    ChannelCreated(Channel),
+    /// A channel the receiver can see changed.
+    #[serde(rename = "channel.updated")]
+    ChannelUpdated(Channel),
+    /// The receiver can no longer see this channel: it was deleted, made
+    /// private, or a grant was revoked. Drop it and everything in it.
+    #[serde(rename = "channel.deleted")]
+    ChannelDeleted(Deleted),
+    /// The receiver's permissions in private channels changed. It replaces
+    /// `Ready::channel_permissions` and arrives before the `channel.created`
+    /// or `channel.deleted` events of the same change.
+    #[serde(rename = "channel.permissions")]
+    ChannelPermissions(ChannelPermissionsUpdate),
     /// An event this client version does not know. Servers never send it.
     #[serde(skip)]
     Unknown,
@@ -39,7 +76,18 @@ impl Event {
             "user.created" => Event::UserCreated(serde_json::from_value(data)?),
             "user.updated" => Event::UserUpdated(serde_json::from_value(data)?),
             "user.presence" => Event::UserPresence(serde_json::from_value(data)?),
+            "user.deleted" => Event::UserDeleted(serde_json::from_value(data)?),
             "server.updated" => Event::ServerUpdated(serde_json::from_value(data)?),
+            "role.created" => Event::RoleCreated(serde_json::from_value(data)?),
+            "role.updated" => Event::RoleUpdated(serde_json::from_value(data)?),
+            "role.deleted" => Event::RoleDeleted(serde_json::from_value(data)?),
+            "category.created" => Event::CategoryCreated(serde_json::from_value(data)?),
+            "category.updated" => Event::CategoryUpdated(serde_json::from_value(data)?),
+            "category.deleted" => Event::CategoryDeleted(serde_json::from_value(data)?),
+            "channel.created" => Event::ChannelCreated(serde_json::from_value(data)?),
+            "channel.updated" => Event::ChannelUpdated(serde_json::from_value(data)?),
+            "channel.deleted" => Event::ChannelDeleted(serde_json::from_value(data)?),
+            "channel.permissions" => Event::ChannelPermissions(serde_json::from_value(data)?),
             _ => Event::Unknown,
         })
     }
@@ -65,10 +113,22 @@ pub struct PresenceUpdate {
     pub status: PresenceStatus,
 }
 
+/// The id of something deleted or no longer visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deleted {
+    pub id: i64,
+}
+
+/// The receiver's permissions in every private channel they can see.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelPermissionsUpdate {
+    pub channels: Vec<ChannelAccess>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Me, PROTOCOL_VERSION};
+    use crate::{ChannelKind, ChannelPermission, Me, PROTOCOL_VERSION};
 
     #[test]
     fn every_variant_round_trips_through_from_parts() {
@@ -90,6 +150,30 @@ mod tests {
             status: PresenceStatus::Online,
             created_at: 1,
         };
+        let role = Role {
+            id: 3,
+            name: "r".into(),
+            color: "#fff".into(),
+            is_default: false,
+            is_persistent: false,
+            permissions: vec![crate::Permission::ManageRoles],
+        };
+        let category = Category {
+            id: 1,
+            name: "c".into(),
+            position: 1,
+        };
+        let channel = Channel {
+            id: 5,
+            kind: ChannelKind::Text,
+            name: "x".into(),
+            topic: None,
+            private: true,
+            position: 0,
+            category_id: Some(1),
+            voice_bitrate: 96_000,
+            voice_dtx: false,
+        };
         let events = [
             Event::Ready(Box::new(Ready {
                 protocol_version: PROTOCOL_VERSION,
@@ -104,6 +188,7 @@ mod tests {
                 members: vec![member.clone()],
                 categories: vec![],
                 channels: vec![],
+                channel_permissions: vec![],
             })),
             Event::UserCreated(member.clone()),
             Event::UserUpdated(member),
@@ -111,7 +196,23 @@ mod tests {
                 user_id: 2,
                 status: PresenceStatus::Away,
             }),
+            Event::UserDeleted(Deleted { id: 2 }),
             Event::ServerUpdated(server),
+            Event::RoleCreated(role.clone()),
+            Event::RoleUpdated(role),
+            Event::RoleDeleted(Deleted { id: 3 }),
+            Event::CategoryCreated(category.clone()),
+            Event::CategoryUpdated(category),
+            Event::CategoryDeleted(Deleted { id: 1 }),
+            Event::ChannelCreated(channel.clone()),
+            Event::ChannelUpdated(channel),
+            Event::ChannelDeleted(Deleted { id: 5 }),
+            Event::ChannelPermissions(ChannelPermissionsUpdate {
+                channels: vec![ChannelAccess {
+                    channel_id: 5,
+                    permissions: vec![ChannelPermission::ViewChannel],
+                }],
+            }),
         ];
         for event in events {
             let wire = serde_json::to_value(&event).unwrap();
