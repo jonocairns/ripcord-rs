@@ -24,7 +24,7 @@ use ripcord_client::{
 };
 use ripcord_desktop::{
     app::{RipcordApp, Screen},
-    chat::ChatView,
+    chat::{Action, ChatView},
     connect::ConnectView,
     settings::Page,
 };
@@ -64,14 +64,19 @@ impl Drop for TempDir {
     }
 }
 
-/// Opens the app in a test window with an empty session dir. The network
-/// runs on real threads, so the test scheduler may park while it waits.
+/// Opens the app in a test window with an empty session dir.
 fn open_app() -> Harness {
+    open_app_in(std::env::temp_dir().join(unique("ripcord-desktop-flows-")))
+}
+
+/// Opens the app on the session saved in `dir`, as a relaunch does. The
+/// network runs on real threads, so the test scheduler may park while it
+/// waits.
+fn open_app_in(dir: PathBuf) -> Harness {
     let dispatcher = TestDispatcher::new(0);
     dispatcher.allow_parking();
     let cx = Box::leak(Box::new(TestAppContext::build(dispatcher, None)));
     cx.update(ripcord_desktop::init);
-    let dir = std::env::temp_dir().join(unique("ripcord-desktop-flows-"));
     let session = dir.clone();
     let (root, cx) = cx.add_window_view(move |window, cx| {
         let view = cx.new(|cx| RipcordApp::new(session, window, cx));
@@ -156,6 +161,21 @@ impl Harness {
         self.submit(&view);
         view
     }
+}
+
+/// The authenticator code for `secret`, `offset_steps` 30-second steps from
+/// now. The server takes each code once, from the current step or one
+/// either side, so each use needs a different step.
+fn totp_code(secret: &str, offset_steps: i64) -> String {
+    let totp = totp_rs::Builder::new()
+        .with_secret(totp_rs::Secret::try_from_base32(secret).unwrap())
+        .build()
+        .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    totp.generate((now + offset_steps * 30) as u64).to_string()
 }
 
 fn register(
@@ -251,6 +271,15 @@ fn sign_in_pick_a_channel_and_see_presence() {
         })
     });
 
+    // A plain member sees only their own settings.
+    h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
+    h.cx.run_until_parked();
+    let settings = h.cx.update(|_, cx| chat.read(cx).settings.clone()).unwrap();
+    assert_eq!(
+        h.cx.update(|_, cx| settings.read(cx).pages()),
+        [Page::Account, Page::Server]
+    );
+
     // Signing out forgets the session and returns to sign-in.
     h.cx.update(|_, cx| chat.update(cx, |chat, cx| chat.sign_out(cx)));
     h.connect_view();
@@ -271,19 +300,7 @@ fn two_factor_sign_in_with_a_code_and_a_recovery_code() {
             password: PASSWORD.into(),
         }))
         .unwrap();
-    // The server takes each code once, from the current step or one either
-    // side, so enrolment and sign-in use different steps.
-    let code = |offset_steps: i64| {
-        let totp = totp_rs::Builder::new()
-            .with_secret(totp_rs::Secret::try_from_base32(&setup.secret).unwrap())
-            .build()
-            .unwrap();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        totp.generate((now + offset_steps * 30) as u64).to_string()
-    };
+    let code = |offset_steps| totp_code(&setup.secret, offset_steps);
     rt.block_on(client.request::<TotpConfirm>(TotpConfirmParams {
         setup_token: setup.setup_token.clone(),
         code: code(0),
@@ -359,10 +376,104 @@ fn an_owner_opens_every_admin_page() {
         assert_eq!(h.cx.update(|_, cx| settings.read(cx).page), page);
     }
 
+    // Banning bob through his profile actions shows him as banned; unbanning
+    // brings him back.
+    let rt = tokio();
+    let bob = unique("bob");
+    let bob_tokens = register(&Auth::new(&url()), &rt, &bob);
+    let bob_id = rt
+        .block_on(Client::connect(Auth::new(&url()), &mut bob_tokens.clone()))
+        .unwrap()
+        .state()
+        .me
+        .id;
+    let banned = |h: &mut Harness, want: bool, what: &str| {
+        let c = chat.clone();
+        h.wait_until(what, |cx| {
+            cx.update(|_, cx| {
+                c.read(cx)
+                    .state
+                    .members
+                    .get(&bob_id)
+                    .is_some_and(|m| m.banned == want)
+            })
+        });
+    };
+    for (action, want, what) in [
+        (Action::Ban, true, "bob banned"),
+        (Action::Unban, false, "bob unbanned"),
+    ] {
+        h.cx.update(|window, cx| {
+            chat.update(cx, |chat, cx| {
+                chat.moderate(bob_id, action, None, String::new(), window, cx)
+            })
+        });
+        banned(&mut h, want, what);
+    }
+
     // Creating an invite lists it.
     h.cx.update(|window, cx| settings.update(cx, |s, cx| s.create_invite(window, cx)));
     let s = settings.clone();
     h.wait_until("the new invite", |cx| {
         cx.update(|_, cx| !s.read(cx).invites.is_empty())
     });
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn a_saved_session_resumes_and_survives_two_factor_enrolment() {
+    let mut h = open_app();
+    let identity = unique("dana");
+    h.sign_in(&identity);
+    let chat = h.chat_view();
+    let dir = h._dir.0.clone();
+
+    // Only the user can read the saved session.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(dir.join("session.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // Turning on 2FA in settings renews the tokens, and the app saves them.
+    let before = ripcord_desktop::store::load(&dir).tokens.unwrap();
+    h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
+    h.cx.run_until_parked();
+    let settings = h.cx.update(|_, cx| chat.read(cx).settings.clone()).unwrap();
+    let set = |h: &mut Harness,
+               input: fn(
+        &ripcord_desktop::settings::Inputs,
+    ) -> &Entity<gpui_component::input::InputState>,
+               text: String| {
+        h.cx.update(|window, cx| {
+            let input = input(&settings.read(cx).inputs).clone();
+            input.update(cx, |state, cx| state.set_value(text, window, cx));
+        });
+    };
+    set(&mut h, |i| &i.totp_password, PASSWORD.into());
+    h.cx.update(|window, cx| settings.update(cx, |s, cx| s.start_totp(window, cx)));
+    let s = settings.clone();
+    h.wait_until("the 2FA secret", |cx| {
+        cx.update(|_, cx| s.read(cx).totp_secret().is_some())
+    });
+    let secret =
+        h.cx.update(|_, cx| settings.read(cx).totp_secret().unwrap().to_string());
+    set(&mut h, |i| &i.totp_code, totp_code(&secret, 0));
+    h.cx.update(|window, cx| settings.update(cx, |s, cx| s.confirm_totp(window, cx)));
+    h.wait_until("2FA on", |cx| cx.update(|_, cx| s.read(cx).totp_enabled()));
+    h.wait_until("the renewed tokens saved", |_| {
+        ripcord_desktop::store::load(&dir).tokens.as_ref() != Some(&before)
+    });
+
+    // Relaunching on the same dir lands in chat without signing in.
+    let mut relaunched = open_app_in(dir);
+    let chat = relaunched.chat_view();
+    let me = relaunched
+        .cx
+        .update(|_, cx| chat.read(cx).state.me.identity.clone());
+    assert_eq!(me, identity);
 }

@@ -47,7 +47,9 @@ pub fn save(dir: &Path, saved: &Saved) {
         options.write(true).create(true).truncate(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        std::io::Write::write_all(&mut options.open(&tmp)?, &serde_json::to_vec_pretty(saved)?)?;
+        let mut tmp_file = options.open(&tmp)?;
+        std::io::Write::write_all(&mut tmp_file, &serde_json::to_vec_pretty(saved)?)?;
+        tmp_file.sync_all()?;
         std::fs::rename(tmp, file(dir))
     };
     if let Err(error) = write() {

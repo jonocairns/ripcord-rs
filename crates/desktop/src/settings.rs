@@ -12,7 +12,7 @@ use gpui::{
     Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
@@ -42,7 +42,7 @@ use ripcord_client::{
     },
 };
 
-use crate::chat::{ChatView, call, local_date, role_tag};
+use crate::chat::{ChatView, call, call_renewing, local_date, role_tag};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -256,6 +256,7 @@ impl SettingsView {
         let mut pages = vec![Page::Account, Page::Server];
         if s.has_permission(Permission::ManageChannels)
             || s.has_permission(Permission::ManageCategories)
+            || s.has_permission(Permission::ManageChannelPermissions)
         {
             pages.push(Page::Channels);
         }
@@ -319,19 +320,12 @@ impl SettingsView {
             current_password: self.inputs.current_password.read(cx).value().to_string(),
             new_password: self.inputs.new_password.read(cx).value().to_string(),
         };
-        call::<ChangePassword, _>(
-            &self.client,
-            params,
-            window,
-            cx,
-            |this, tokens, window, cx| {
-                this.client.set_tokens(tokens);
-                for input in [&this.inputs.current_password, &this.inputs.new_password] {
-                    input.update(cx, |i, cx| i.set_value("", window, cx));
-                }
-                window.push_notification(Notification::success("Password changed"), cx);
-            },
-        );
+        call_renewing::<ChangePassword, _>(&self.client, params, window, cx, |this, window, cx| {
+            for input in [&this.inputs.current_password, &this.inputs.new_password] {
+                input.update(cx, |i, cx| i.set_value("", window, cx));
+            }
+            window.push_notification(Notification::success("Password changed"), cx);
+        });
     }
 
     fn totp_password_and_code(&self, cx: &gpui::App) -> PasswordAndCodeParams {
@@ -382,37 +376,23 @@ impl SettingsView {
             setup_token: setup.setup_token.clone(),
             code: value(&self.inputs.totp_code, cx),
         };
-        call::<TotpConfirm, _>(
-            &self.client,
-            params,
-            window,
-            cx,
-            |this, tokens, window, cx| {
-                this.client.set_tokens(tokens);
-                this.totp_enabled = true;
-                this.totp_setup = None;
-                this.clear_totp_inputs(window, cx);
-                window.push_notification(Notification::success("Two-factor sign-in is on"), cx);
-                cx.notify();
-            },
-        );
+        call_renewing::<TotpConfirm, _>(&self.client, params, window, cx, |this, window, cx| {
+            this.totp_enabled = true;
+            this.totp_setup = None;
+            this.clear_totp_inputs(window, cx);
+            window.push_notification(Notification::success("Two-factor sign-in is on"), cx);
+            cx.notify();
+        });
     }
 
     fn disable_totp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let params = self.totp_password_and_code(cx);
-        call::<TotpDisable, _>(
-            &self.client,
-            params,
-            window,
-            cx,
-            |this, tokens, window, cx| {
-                this.client.set_tokens(tokens);
-                this.totp_enabled = false;
-                this.recovery_codes.clear();
-                this.clear_totp_inputs(window, cx);
-                cx.notify();
-            },
-        );
+        call_renewing::<TotpDisable, _>(&self.client, params, window, cx, |this, window, cx| {
+            this.totp_enabled = false;
+            this.recovery_codes.clear();
+            this.clear_totp_inputs(window, cx);
+            cx.notify();
+        });
     }
 
     fn regenerate_codes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1400,6 +1380,8 @@ impl SettingsView {
                                     .checked(
                                         id == OWNER_ROLE_ID || self.role_permissions.contains(&p),
                                     )
+                                    // Nobody grants a permission they lack.
+                                    .disabled(!self.state.has_permission(p))
                                     .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                         this.toggle_role_permission(p, *checked, cx)
                                     }))

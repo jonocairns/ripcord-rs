@@ -7,7 +7,7 @@ use std::{path::PathBuf, sync::Arc};
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, FontWeight, Hsla, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
@@ -78,6 +78,40 @@ pub fn call<M, V>(
 {
     let client = client.clone();
     let response = net::spawn(cx, async move { client.request::<M>(params).await });
+    finish(response, window, cx, then);
+}
+
+/// Like [`call`] for methods that renew the tokens and revoke the old
+/// refresh token. The client adopts the new pair on the network thread, so
+/// `ChatView` saves it even if this view closes before the reply.
+pub fn call_renewing<M, V>(
+    client: &Arc<Client>,
+    params: M::Params,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    then: impl FnOnce(&mut V, &mut Window, &mut Context<V>) + 'static,
+) where
+    M: Method<Output = Tokens> + 'static,
+    M::Params: Send + 'static,
+    V: 'static,
+{
+    let client = client.clone();
+    let response = net::spawn(cx, async move {
+        let tokens = client.request::<M>(params).await?;
+        client.set_tokens(tokens);
+        Ok(())
+    });
+    finish(response, window, cx, |this, (), window, cx| {
+        then(this, window, cx)
+    });
+}
+
+fn finish<T: 'static, V: 'static>(
+    response: impl std::future::Future<Output = Result<T, ripcord_client::Error>> + 'static,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    then: impl FnOnce(&mut V, T, &mut Window, &mut Context<V>) + 'static,
+) {
     cx.spawn_in(window, async move |this, cx| {
         let response = response.await;
         this.update_in(cx, |this, window, cx| match response {
@@ -193,6 +227,8 @@ impl ChatView {
             _watch,
             _subscriptions,
         };
+        // Tokens refreshed before `subscribe()` would never wake `refresh`.
+        store::save(&this.dir, &this.saved(Some(this.saved_tokens.clone())));
         this.refresh(window, cx);
         this
     }
@@ -205,9 +241,8 @@ impl ChatView {
         let tokens = self.client.tokens();
         if let Status::Stopped(close) = &self.status {
             store::save(&self.dir, &self.saved(None));
-            cx.emit(SignedOut(
-                Some(close.reason.clone()).filter(|r| !r.is_empty()),
-            ));
+            let reason = describe(&ripcord_client::Error::Closed(Some(close.clone())));
+            cx.emit(SignedOut(Some(reason)));
             return;
         }
         if tokens != self.saved_tokens {
@@ -320,15 +355,13 @@ impl ChatView {
             current_password: self.current_password.read(cx).value().to_string(),
             new_password: self.new_password.read(cx).value().to_string(),
         };
-        call::<ChangePassword, _>(&self.client, params, window, cx, |this, tokens, _, _| {
-            this.client.set_tokens(tokens)
-        });
+        call_renewing::<ChangePassword, _>(&self.client, params, window, cx, |_, _, _| {});
     }
 
     /// Opens a member's profile, with the moderation actions the caller may
     /// take on them.
     pub fn open_profile(&mut self, user_id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        let chat = cx.entity();
+        let chat = cx.entity().downgrade();
         let reason = cx.new(|cx| InputState::new(window, cx).placeholder("Reason (optional)"));
         let new_password = cx.new(|cx| {
             InputState::new(window, cx)
@@ -336,17 +369,18 @@ impl ChatView {
                 .masked(true)
         });
         window.open_dialog(cx, move |dialog, _, cx| {
-            let content = chat
-                .read(cx)
-                .render_profile(user_id, &chat, &reason, &new_password, cx);
-            dialog.w(px(440.)).child(content)
+            let content = chat.upgrade().map(|view| {
+                view.read(cx)
+                    .render_profile(user_id, &chat, &reason, &new_password, cx)
+            });
+            dialog.w(px(440.)).children(content)
         });
     }
 
     fn render_profile(
         &self,
         user_id: i64,
-        chat: &Entity<Self>,
+        chat: &WeakEntity<Self>,
         reason: &Entity<InputState>,
         new_password: &Entity<InputState>,
         cx: &gpui::App,
@@ -381,7 +415,8 @@ impl ChatView {
                     let password = new_password.read(cx).value().to_string();
                     chat.update(cx, |this, cx| {
                         this.moderate(user_id, run, reason, password, window, cx)
-                    });
+                    })
+                    .ok();
                 })
         };
 
@@ -446,24 +481,22 @@ impl ChatView {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Roles"),
                 )
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_3()
-                        .children(roles.iter().map(|role| {
-                            let has = member.role_ids.contains(&role.id);
-                            let chat = chat.clone();
-                            let role_id = role.id;
-                            Checkbox::new(("role", role.id as u64))
-                                .label(role.name.clone())
-                                .checked(has)
-                                .on_click(move |checked, window, cx| {
-                                    chat.update(cx, |this, cx| {
-                                        this.set_role(user_id, role_id, *checked, window, cx)
-                                    })
+                .child(h_flex().flex_wrap().gap_3().children(
+                    roles.iter().filter(|r| can_grant(state, r)).map(|role| {
+                        let has = member.role_ids.contains(&role.id);
+                        let chat = chat.clone();
+                        let role_id = role.id;
+                        Checkbox::new(("role", role.id as u64))
+                            .label(role.name.clone())
+                            .checked(has)
+                            .on_click(move |checked, window, cx| {
+                                chat.update(cx, |this, cx| {
+                                    this.set_role(user_id, role_id, *checked, window, cx)
                                 })
-                        })),
-                )
+                                .ok();
+                            })
+                    }),
+                ))
                 .child(
                     div()
                         .text_sm()
@@ -474,7 +507,9 @@ impl ChatView {
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(action("kick", "Kick", false, Action::Kick))
+                        .when(member.status != PresenceStatus::Offline, |el| {
+                            el.child(action("kick", "Kick", false, Action::Kick))
+                        })
                         .child(if member.banned {
                             action("unban", "Unban", false, Action::Unban)
                         } else {
@@ -516,7 +551,7 @@ impl ChatView {
         }
     }
 
-    fn moderate(
+    pub fn moderate(
         &mut self,
         user_id: i64,
         action: Action,
@@ -640,8 +675,16 @@ impl ChatView {
 
     fn render_members(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let mut members: Vec<&Member> = self.state.members.values().filter(|m| !m.banned).collect();
+        let mut members: Vec<&Member> = self.state.members.values().collect();
         members.sort_by_key(|m| m.name.to_lowercase());
+        // Only moderators see banned members, so they can open them to unban.
+        let (banned, members): (Vec<&Member>, Vec<&Member>) =
+            members.into_iter().partition(|m| m.banned);
+        let banned = if self.state.has_permission(Permission::ManageUsers) {
+            banned
+        } else {
+            Vec::new()
+        };
         let (online, offline): (Vec<&Member>, Vec<&Member>) = members
             .into_iter()
             .partition(|m| !matches!(m.status, PresenceStatus::Offline | PresenceStatus::Unknown));
@@ -697,6 +740,9 @@ impl ChatView {
         let offline_heading = heading(format!("OFFLINE — {}", offline.len()));
         let online: Vec<_> = online.into_iter().map(|m| row(m, cx)).collect();
         let offline: Vec<_> = offline.into_iter().map(|m| row(m, cx)).collect();
+        let banned_heading =
+            (!banned.is_empty()).then(|| heading(format!("BANNED — {}", banned.len())));
+        let banned: Vec<_> = banned.into_iter().map(|m| row(m, cx)).collect();
         v_flex()
             .id("members")
             .role(gpui::Role::List)
@@ -712,6 +758,8 @@ impl ChatView {
             .children(online)
             .child(offline_heading)
             .children(offline)
+            .children(banned_heading)
+            .children(banned)
     }
 
     fn render_main(&self, cx: &Context<Self>) -> gpui::AnyElement {
@@ -821,13 +869,20 @@ impl ChatView {
 }
 
 #[derive(Clone, Copy)]
-enum Action {
+pub enum Action {
     Kick,
     Ban,
     Unban,
     ResetPassword,
     ResetTotp,
     Delete,
+}
+
+/// Whether the caller may give `role` to someone: only Owners grant Owner,
+/// and nobody grants a permission they lack.
+pub fn can_grant(state: &ripcord_client::State, role: &ripcord_client::protocol::Role) -> bool {
+    (role.id != OWNER_ROLE_ID || state.is_owner())
+        && role.permissions.iter().all(|p| state.has_permission(*p))
 }
 
 pub fn role_tag(name: &str, color: &str) -> impl IntoElement {

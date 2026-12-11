@@ -7,6 +7,9 @@
 #
 # Prints the bundle path. Extra `VAR=value` pairs after `--` are passed to
 # the app with `open --env`, such as RIPCORD_DESKTOP_DIR for a scratch session.
+# The app's output goes to $CARGO_TARGET_DIR/<profile>/Ripcord.log. A running
+# dev instance is quit first: two instances would spend the same refresh
+# token and sign each other out.
 set -euo pipefail
 
 rust_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -53,6 +56,8 @@ cat >"$app/Contents/Info.plist" <<'PLIST'
 PLIST
 echo "$app"
 if [ "$open_app" = 1 ]; then
+  pkill -x ripcord-desktop 2>/dev/null && sleep 1 || true
   # /usr/bin/open, not Nix's: the shell's PATH may shadow it.
-  /usr/bin/open -n "${envs[@]}" "$app"
+  log="$CARGO_TARGET_DIR/$profile/Ripcord.log"
+  /usr/bin/open --stdout "$log" --stderr "$log" "${envs[@]}" "$app"
 fi
