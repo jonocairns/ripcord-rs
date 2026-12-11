@@ -1,0 +1,335 @@
+import Foundation
+import Observation
+import os
+
+/// The app's session: the sign-in form, and once signed in, the Rust core's
+/// `Client` with a copy of its state for SwiftUI.
+///
+/// It saves the server URL and tokens in the Keychain after login, after
+/// every connect outcome, and after every change, since refresh tokens work
+/// once. At launch it resumes from them without asking for a password.
+@MainActor
+@Observable
+final class SessionModel {
+    enum Phase: Equatable {
+        /// The sign-in form. `errorMessage` says why the last session ended.
+        case signedOut
+        /// Connecting with the saved session.
+        case resuming
+        /// The saved session could not connect, for the given reason. It is
+        /// still saved, so the user can retry or sign out.
+        case offline(String)
+        case signedIn
+    }
+
+    // The sign-in form.
+    var serverURL: String {
+        didSet { if serverURL != oldValue { challengeToken = nil } }
+    }
+    var identity = "" {
+        didSet { if identity != oldValue { challengeToken = nil } }
+    }
+    var password = ""
+    var invite = ""
+    var joinPassword = ""
+    var code = ""
+    var useRecoveryCode = false
+    /// Set while the form asks for a 2FA code.
+    private(set) var challengeToken: String?
+    /// The details of the server at `infoURL`.
+    private(set) var serverInfo: ServerInfo?
+    private(set) var infoURL: String?
+
+    private(set) var phase = Phase.signedOut
+    private(set) var busy = false
+    var errorMessage: String?
+
+    /// The latest snapshot of the signed-in session.
+    private(set) var state: ClientState?
+    private(set) var status = ConnectionStatus.connected
+
+    @ObservationIgnored private var client: Client?
+    /// The server `client` is connected to.
+    @ObservationIgnored private var clientURL = ""
+    @ObservationIgnored private var saved: SavedSession?
+    @ObservationIgnored private let store: KeychainStore
+    @ObservationIgnored private let log = Logger(subsystem: "nz.ripcord", category: "session")
+
+    init(store: KeychainStore = .app) {
+        self.store = store
+        let environment = ProcessInfo.processInfo.environment
+        serverURL = UserDefaults.standard.string(forKey: "serverURL") ?? ""
+        #if DEBUG
+            // The UI tests start from a known server and no saved session.
+            if let url = environment["RIPCORD_SERVER_URL"] { serverURL = url }
+            if environment["RIPCORD_RESET_SESSION"] == "1" { try? store.clear() }
+            // Makes the next resume refresh, as after the access token expires.
+            if environment["RIPCORD_STALE_ACCESS_TOKEN"] == "1", var stale = try? store.load() {
+                stale.token = "refused-access-token"
+                try? store.save(stale)
+            }
+        #endif
+    }
+
+    /// Whether the form needs the server's join password.
+    var needsJoinPassword: Bool {
+        serverInfo?.hasPassword == true && infoURL == Self.normalized(serverURL)
+    }
+
+    /// The server's details for the URL in the form, for its name and whether
+    /// it has a join password.
+    func loadServerInfo() async {
+        guard let url = Self.normalized(serverURL) else { return }
+        guard infoURL != url else { return }
+        guard let info = try? await Auth(baseUrl: url).info(),
+            Self.normalized(serverURL) == url
+        else { return }
+        serverInfo = info
+        infoURL = url
+    }
+
+    /// Connects with the saved session, if there is one.
+    func resume() async {
+        guard phase == .signedOut, let saved = loadSaved() else { return }
+        serverURL = saved.serverURL
+        phase = .resuming
+        await connect(Auth(baseUrl: saved.serverURL), tokens: saved.tokens)
+    }
+
+    /// Tries the saved session again after it could not connect: when the
+    /// user asks, when the app becomes active, and once by itself shortly
+    /// after the server could not be reached.
+    func retry() async {
+        await retry(followingUp: true)
+    }
+
+    private func retry(followingUp: Bool) async {
+        guard case .offline = phase, !busy, let saved else { return }
+        busy = true
+        defer { busy = false }
+        phase = .resuming
+        await connect(
+            Auth(baseUrl: saved.serverURL), tokens: saved.tokens, followingUp: followingUp)
+    }
+
+    /// Logs in, or verifies the 2FA code once the server asked for one, then
+    /// connects.
+    func signIn() async {
+        guard !busy else { return }
+        guard let url = Self.normalized(serverURL) else {
+            errorMessage = "Enter the server address, starting with https:// or http://."
+            return
+        }
+        busy = true
+        defer { busy = false }
+        errorMessage = nil
+        let auth = Auth(baseUrl: url)
+        let tokens: Tokens
+        do {
+            if let challengeToken {
+                tokens = try await auth.verify2fa(
+                    request: Verify2faRequest(
+                        challengeToken: challengeToken,
+                        code: code.trimmingCharacters(in: .whitespaces),
+                        isRecoveryCode: useRecoveryCode))
+            } else {
+                await loadServerInfo()
+                if needsJoinPassword && joinPassword.isEmpty {
+                    errorMessage = "This server needs its join password."
+                    return
+                }
+                let request = LoginRequest(
+                    identity: identity.trimmingCharacters(in: .whitespaces),
+                    password: password,
+                    invite: invite.isEmpty ? nil : invite,
+                    serverPassword: needsJoinPassword ? joinPassword : nil)
+                switch try await auth.login(request: request) {
+                case .twoFactorRequired(let challengeToken):
+                    self.challengeToken = challengeToken
+                    password = ""
+                    return
+                case .ok(let fresh):
+                    tokens = fresh
+                }
+            }
+        } catch {
+            errorMessage = Self.message(for: error)
+            return
+        }
+        password = ""
+        code = ""
+        joinPassword = ""
+        challengeToken = nil
+        UserDefaults.standard.set(url, forKey: "serverURL")
+        save(SavedSession(serverURL: url, tokens: tokens))
+        await connect(auth, tokens: tokens)
+    }
+
+    /// Leaves the 2FA step for the identity and password step.
+    func startOver() {
+        challengeToken = nil
+        code = ""
+        errorMessage = nil
+    }
+
+    /// Changes the password, which is all a session can do while
+    /// `me.mustChangePassword` is set. The core then reconnects for the full
+    /// state, and the change notification saves the renewed tokens.
+    func changePassword(current: String, new: String) async -> Bool {
+        guard let client, !busy else { return false }
+        busy = true
+        defer { busy = false }
+        errorMessage = nil
+        do {
+            try await client.changePassword(current: current, new: new)
+            return true
+        } catch {
+            errorMessage = Self.message(for: error)
+            return false
+        }
+    }
+
+    /// Closes the client, forgets the saved session, and shows sign-in at
+    /// once, then revokes the session on the server in the background. The
+    /// revocation is best effort, so an unreachable server cannot hold up
+    /// signing out.
+    func signOut() {
+        guard !busy else { return }
+        // Closing freezes the client's tokens, so a refresh cannot replace
+        // the pair this revokes.
+        client?.close()
+        let url = client == nil ? saved?.serverURL : Optional(clientURL)
+        let tokens = client?.tokens() ?? saved?.tokens
+        end(reason: nil)
+        if let url, let tokens {
+            Task.detached {
+                try? await Auth(baseUrl: url).logout(refreshToken: tokens.refreshToken)
+            }
+        }
+    }
+
+    /// Connects, and when the server cannot be reached, retries once after a
+    /// short wait if `followingUp`.
+    private func connect(_ auth: Auth, tokens: Tokens, followingUp: Bool = true) async {
+        switch await auth.connect(tokens: tokens, listener: ChangeForwarder(self)) {
+        case .connected(let client):
+            self.client = client
+            clientURL = auth.baseUrl()
+            phase = .signedIn
+            refresh()
+        case .failed(let error, let tokens):
+            if case .Closed(let code, _) = error, code == 4001 || code == 4003 {
+                end(reason: Self.message(for: error))
+            } else {
+                save(SavedSession(serverURL: auth.baseUrl(), tokens: tokens))
+                phase = .offline(Self.message(for: error))
+                if case .Network = error, followingUp {
+                    Task { [weak self] in
+                        try? await Task.sleep(for: .seconds(3))
+                        await self?.retry(followingUp: false)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads the client again after a change notification.
+    fileprivate func refresh() {
+        guard let client else { return }
+        let status = client.status()
+        if case .stopped(let code, let reason) = status {
+            if let me = state?.me { identity = me.identity }
+            end(reason: Self.message(for: RipcordError.Closed(code: code, reason: reason)))
+            return
+        }
+        self.status = status
+        state = client.state()
+        save(SavedSession(serverURL: clientURL, tokens: client.tokens()))
+    }
+
+    /// Closes the client, forgets the saved session, and shows sign-in with
+    /// `reason`.
+    private func end(reason: String?) {
+        client?.close()
+        client = nil
+        state = nil
+        status = .connected
+        saved = nil
+        do {
+            try store.clear()
+        } catch {
+            log.error("clearing the saved session failed: \(String(describing: error))")
+        }
+        phase = .signedOut
+        errorMessage = reason
+    }
+
+    private func loadSaved() -> SavedSession? {
+        do {
+            saved = try store.load()
+        } catch {
+            log.error("reading the saved session failed: \(String(describing: error))")
+            try? store.clear()
+        }
+        return saved
+    }
+
+    /// Saves `session` unless it is already saved, since change notifications
+    /// mostly carry the same tokens.
+    private func save(_ session: SavedSession) {
+        guard session != saved else { return }
+        do {
+            try store.save(session)
+            saved = session
+        } catch {
+            log.error("saving the session failed: \(String(describing: error))")
+        }
+    }
+
+    /// The `http` or `https` origin in `text`, without a trailing slash.
+    nonisolated static func normalized(_ text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed), ["http", "https"].contains(url.scheme),
+            url.host() != nil
+        else { return nil }
+        return trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+    }
+
+    /// What to tell the user about a failed call.
+    nonisolated static func message(for error: any Error) -> String {
+        guard let error = error as? RipcordError else { return error.localizedDescription }
+        switch error {
+        case .Api(.rateLimited, _, _, let retryAfterMs?):
+            return "Too many attempts. Try again in \(max(1, (retryAfterMs + 999) / 1000)) s."
+        case .Api(_, let message, _, _):
+            return message
+        case .Closed(4000?, let reason):
+            return reason.isEmpty ? "You were removed from the server." : reason
+        case .Closed(4001?, let reason):
+            return reason.isEmpty ? "You are banned from this server." : "You are banned: \(reason)"
+        case .Closed(4003?, _):
+            return "Your session expired. Sign in again."
+        case .Closed:
+            return "The server closed the connection. Try again."
+        case .Network:
+            return "Couldn't reach the server. Check the address and your connection."
+        case .Protocol:
+            return "This server runs a version of Ripcord this app doesn't support."
+        }
+    }
+}
+
+/// Forwards the core's change notifications to the model on the main actor.
+/// The core holds this until the client closes, so it holds the model weakly:
+/// the model owns the client, and a strong reference would keep both alive.
+private final class ChangeForwarder: ChangeListener {
+    private weak let model: SessionModel?
+
+    init(_ model: SessionModel) {
+        self.model = model
+    }
+
+    func changed() {
+        Task { @MainActor [model] in model?.refresh() }
+    }
+}
