@@ -521,9 +521,29 @@ pub async fn read_state(env: &Env) -> Result<()> {
 
     let mut tokens = rita.tokens.clone();
     let client = Client::connect(auth.clone(), &mut tokens).await?;
+    let mut client_events = client.events();
     for i in 0..3 {
         send(&olive.conn, channel_id, &format!("unread {i}")).await?;
     }
+    // Apps on `Client` hear messages through `events()`, after the state
+    // has counted them.
+    let first = loop {
+        if let Event::MessageCreated(m) = client_events.recv().await? {
+            break m;
+        }
+    };
+    ensure(
+        first.content == "unread 0",
+        "events() passes message.created",
+    )?;
+    ensure(
+        client
+            .state()
+            .read_states
+            .get(&channel_id)
+            .is_some_and(|r| r.unread_count >= 1),
+        "events() sends after the state applies the event",
+    )?;
     wait_until(&client, "three unread", |state, _| {
         state
             .read_states
