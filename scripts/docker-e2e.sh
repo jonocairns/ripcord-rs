@@ -10,9 +10,18 @@
 # which the container does not publish; e2e.sh covers those.
 #
 # RIPCORD_DOCKER_IMAGE names the image (default ripcord-server:dev), which is
-# kept afterwards. RIPCORD_DOCKER_PLATFORM builds and runs another platform,
-# such as linux/amd64, under emulation. RIPCORD_DOCKER_BUILDER picks a buildx
-# builder. A heavy run: take the shared heavy-run lock on shared machines.
+# removed on exit unless RIPCORD_DOCKER_KEEP=1. RIPCORD_DOCKER_PLATFORM
+# builds and runs another platform, such as linux/amd64, under emulation.
+# RIPCORD_DOCKER_BUILDER picks a buildx builder. A heavy run: take the
+# shared heavy-run lock on shared machines.
+#
+# The build leaves layers and the cargo registry and target caches (about
+# 3 GB) in the builder. To remove them without touching anyone else's build
+# cache, use a builder of your own and remove it afterwards:
+#   docker buildx create --name rc-e2e --driver docker-container
+#   RIPCORD_DOCKER_BUILDER=rc-e2e rust/scripts/docker-e2e.sh
+#   docker buildx rm rc-e2e && docker image rm moby/buildkit:buildx-stable-1
+# (the last only if nothing else uses that BuildKit image).
 set -euo pipefail
 
 rust_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,11 +37,6 @@ bin="$CARGO_TARGET_DIR/debug"
 image="${RIPCORD_DOCKER_IMAGE:-ripcord-server:dev}"
 case "$(uname -m)" in arm64 | aarch64) arch=arm64 ;; *) arch=amd64 ;; esac
 platform="${RIPCORD_DOCKER_PLATFORM:-linux/$arch}"
-docker buildx build ${RIPCORD_DOCKER_BUILDER:+--builder "$RIPCORD_DOCKER_BUILDER"} \
-  --platform "$platform" -t "$image" --load -f "$rust_dir/Dockerfile" "$rust_dir"
-docker image inspect -f '{{.Size}}' "$image" |
-  awk -v image="$image" '{ printf "image %s: %.1f MB\n", image, $1 / 1e6 }'
-
 fixture="$rust_dir/crates/e2e/fixtures/v2.8"
 work="$(mktemp -d)"
 containers=()
@@ -48,9 +52,15 @@ cleanup() {
   fi
   [ ${#containers[@]} -gt 0 ] && docker rm -f "${containers[@]}" >/dev/null 2>&1
   [ ${#volumes[@]} -gt 0 ] && docker volume rm "${volumes[@]}" >/dev/null 2>&1
+  [ "${RIPCORD_DOCKER_KEEP:-}" = 1 ] || docker image rm "$image" >/dev/null 2>&1
   rm -rf "$work"
 }
 trap cleanup EXIT
+
+docker buildx build ${RIPCORD_DOCKER_BUILDER:+--builder "$RIPCORD_DOCKER_BUILDER"} \
+  --platform "$platform" -t "$image" --load -f "$rust_dir/Dockerfile" "$rust_dir"
+docker image inspect -f '{{.Size}}' "$image" |
+  awk -v image="$image" '{ printf "image %s: %.1f MB\n", image, $1 / 1e6 }'
 
 # A port free for both TCP and UDP on 127.0.0.1.
 free_port() {
@@ -143,6 +153,14 @@ for _ in $(seq 100); do
 done
 echo "listening outside loopback: $got"
 [ "$got" = "$want" ] || { echo "expected only: $want" >&2; exit 1; }
+
+# The image ships the pinned livekit-server, so no container may fetch one.
+for c in "${containers[@]}"; do
+  if docker logs "$c" 2>&1 | grep -q "downloading livekit-server"; then
+    echo "$c downloaded livekit-server instead of using the image's copy" >&2
+    exit 1
+  fi
+done
 
 RIPCORD_E2E_SKIP="after a drop and a restart|livekit-server restarts|heap flat|trusted proxies" \
   RIPCORD_E2E_URL="$fresh_url" \

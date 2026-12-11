@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # The Ripcord server and its pinned livekit-server in one image. It keeps the
 # v2.8 image's data volume (/root/.config/sharkord) and ports (4991 for HTTP,
 # 40000 TCP and UDP for media), so upgrading swaps the image on the same
