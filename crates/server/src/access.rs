@@ -24,8 +24,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ripcord_protocol::{
-    Channel, ChannelAccess, ChannelOverride, ChannelPermission, ChannelPermissionsUpdate, Deleted,
-    Event, MemberGrants, OWNER_ROLE_ID, Permission,
+    Channel, ChannelAccess, ChannelKind, ChannelOverride, ChannelPermission,
+    ChannelPermissionsUpdate, Deleted, Event, MemberGrants, OWNER_ROLE_ID, Permission,
 };
 use sqlx::SqlitePool;
 use tokio::sync::RwLockWriteGuard;
@@ -357,6 +357,9 @@ impl<'a> Change<'a> {
 
     /// Sends every connected user what changed in their view, with the read
     /// state of each channel they can newly see.
+    /// Sends every connected user what changed in their view, with the
+    /// voice seats of voice channels that came into view, then brings voice
+    /// seats and their LiveKit grants in line with the change.
     pub async fn publish(self) -> sqlx::Result<()> {
         let after = Access::load(&self.state.db.read).await?;
         for user_id in self.state.hub.online_users() {
@@ -366,6 +369,8 @@ impl<'a> Change<'a> {
                     Event::ChannelCreated(channel) => Some(channel.id),
                     _ => None,
                 };
+                let voice =
+                    matches!(&event, Event::ChannelCreated(c) if c.kind == ChannelKind::Voice);
                 self.state.hub.send_to_user(user_id, event);
                 if let Some(channel_id) = created {
                     let read_state =
@@ -373,10 +378,14 @@ impl<'a> Change<'a> {
                     self.state
                         .hub
                         .send_to_user(user_id, Event::ChannelReadState(read_state));
+                    // And a voice channel brings who is in it.
+                    if voice {
+                        crate::voice::send_channel_members(self.state, user_id, channel_id);
+                    }
                 }
             }
         }
-        Ok(())
+        crate::voice::revalidate(self.state).await
     }
 }
 

@@ -9,10 +9,15 @@ mod media;
 mod messages;
 mod roles;
 mod users;
+mod voice;
 
 use std::future::Future;
 
-use ripcord_protocol::{ErrorCode, Method, methods::*};
+use ripcord_protocol::{
+    ErrorCode, Method,
+    methods::*,
+    voice::{VoiceJoin, VoiceLeave, VoiceRestoreOrJoin, VoiceUpdateState},
+};
 use serde_json::Value;
 
 use crate::{
@@ -172,6 +177,14 @@ pub async fn dispatch(
         }
         UpdateStorageSettings::NAME => {
             call::<UpdateStorageSettings, _, _>(params, |p| media::update_storage(s, p)).await
+        }
+        VoiceJoin::NAME => call::<VoiceJoin, _, _>(params, |p| voice::join(s, p)).await,
+        VoiceRestoreOrJoin::NAME => {
+            call::<VoiceRestoreOrJoin, _, _>(params, |p| voice::restore_or_join(s, p)).await
+        }
+        VoiceLeave::NAME => call::<VoiceLeave, _, _>(params, |_| voice::leave(s)).await,
+        VoiceUpdateState::NAME => {
+            call::<VoiceUpdateState, _, _>(params, |p| voice::update_state(s, p)).await
         }
         _ => Err(ApiError::new(
             ErrorCode::UnknownMethod,

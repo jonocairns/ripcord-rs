@@ -1,0 +1,700 @@
+//! The `livekit-server` child process: a pinned binary checked by sha256, a
+//! generated config passed in the environment, a restart loop, signalling
+//! proxied through our own HTTP port, and the admin calls voice makes.
+//!
+//! Settings, read once at start:
+//!
+//! - `RIPCORD_LIVEKIT_BIN`: where the binary lives (default
+//!   `<data dir>/livekit-server-1.14.0`). A missing or wrong file is replaced
+//!   by the pinned release download, checked against its sha256 pins.
+//! - `RIPCORD_RTC_PORT`, else `SHARKORD_WEBRTC_PORT` (default 40000): the one
+//!   TCP and one UDP port media uses. 0 picks a port free for both.
+//! - `RIPCORD_RTC_IP`, else `SHARKORD_WEBRTC_ANNOUNCED_ADDRESS`: the address
+//!   clients reach media on. Defaults to this host's LAN address; behind NAT,
+//!   set the public one.
+//! - `RIPCORD_LIVEKIT_DEBUG_PORT`: LiveKit's pprof handler on loopback, for
+//!   diagnosing its memory; 0 picks a free port, logged at start. Off by
+//!   default, so production listens only on our HTTP port and the media
+//!   port. The e2e suite turns it on for its memory check.
+//!
+//! LiveKit's own HTTP (signalling and the admin API) listens on a loopback
+//! port picked at start. Clients reach signalling through `/rtc` on our port.
+
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::atomic::{AtomicU32, Ordering},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail};
+use axum::{
+    body::Body,
+    extract::{Request, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::{TokioExecutor, TokioIo},
+};
+use livekit_api::{
+    access_token::{AccessToken, TokenVerifier, VideoGrants},
+    services::room::{RemoveParticipantOptions, RoomClient, UpdateParticipantOptions},
+    webhooks::WebhookReceiver,
+};
+use livekit_protocol::{ParticipantInfo, ParticipantPermission, TrackSource};
+use ripcord_protocol::VoiceSource;
+use sha2::{Digest, Sha256};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    sync::{Notify, watch},
+};
+
+use crate::state::SharedState;
+
+pub const VERSION: &str = "1.14.0";
+
+/// A pinned download: the archive's sha256, the binary's path inside it, and
+/// the binary's sha256.
+struct Pin {
+    url: &'static str,
+    archive_sha256: &'static str,
+    path_in_archive: &'static str,
+    binary_sha256: &'static str,
+}
+
+/// v1.14.0 publishes no macOS asset, so macOS arm64 uses Homebrew's bottle of
+/// the same tag. The Linux pins match the release's `checksums.txt`; s4's
+/// Docker image uses them.
+const PINS: &[(&str, &str, Pin)] = &[
+    (
+        "macos",
+        "aarch64",
+        Pin {
+            url: "https://ghcr.io/v2/homebrew/core/livekit/blobs/sha256:a1fc2842ea39d6999ad14bb7ff6f46d0d925d3ee2cc82c486761ae66a7ce3c8d",
+            archive_sha256: "a1fc2842ea39d6999ad14bb7ff6f46d0d925d3ee2cc82c486761ae66a7ce3c8d",
+            path_in_archive: "livekit/1.14.0/bin/livekit-server",
+            binary_sha256: "8fb2a146bd275a080089f67aa517c78f14af915ba898348ca6bfe5a309bd8e43",
+        },
+    ),
+    (
+        "linux",
+        "x86_64",
+        Pin {
+            url: "https://github.com/livekit/livekit/releases/download/v1.14.0/livekit_1.14.0_linux_amd64.tar.gz",
+            archive_sha256: "9e1e8fccab70d0b5c0c9a507e94d0935fa8aead7aeef9bb4140a1127a1af793b",
+            path_in_archive: "livekit-server",
+            binary_sha256: "5d8ed93ce31a93b8bb27c9f84a299844c59f85ec47bed3b685332943c6b6eed9",
+        },
+    ),
+    (
+        "linux",
+        "aarch64",
+        Pin {
+            url: "https://github.com/livekit/livekit/releases/download/v1.14.0/livekit_1.14.0_linux_arm64.tar.gz",
+            archive_sha256: "30938fd4ffbee4d9e828e5c411342d7d3c9babe4dc0313b6046400ef7c4908c5",
+            path_in_archive: "livekit-server",
+            binary_sha256: "5b70ab01aeaf14692662a36339e1a5a570622e6be369a05ac894bc9563395035",
+        },
+    ),
+];
+
+fn pin() -> Option<&'static Pin> {
+    PINS.iter()
+        .find(|(os, arch, _)| *os == std::env::consts::OS && *arch == std::env::consts::ARCH)
+        .map(|(_, _, pin)| pin)
+}
+
+/// A restart is only free while nobody is in a call. Past this RSS with no
+/// seats, the child is restarted to hand back what screen-share churn kept.
+const IDLE_RESTART_RSS_KB: u64 = 80 * 1024;
+const TOKEN_TTL: Duration = Duration::from_secs(6 * 3600);
+
+pub struct LiveKit {
+    api_key: String,
+    api_secret: String,
+    http_port: u16,
+    rtc_port: u16,
+    node_ip: IpAddr,
+    debug_port: Option<u16>,
+    binary: PathBuf,
+    pid_file: PathBuf,
+    rooms: RoomClient,
+    pub webhooks: WebhookReceiver,
+    proxy: Client<HttpConnector, Body>,
+    child_pid: AtomicU32,
+    restart: Notify,
+}
+
+fn env_var(names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+}
+
+fn random(len: usize) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    (0..len)
+        .map(|_| ALPHABET[rand::random::<u8>() as usize % ALPHABET.len()] as char)
+        .collect()
+}
+
+/// The address other hosts reach this one on. Connecting a UDP socket sends
+/// nothing.
+fn lan_ip() -> Result<IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    socket.connect("192.0.2.1:9")?;
+    Ok(socket.local_addr()?.ip())
+}
+
+/// A port free for both TCP and UDP on every interface.
+fn free_rtc_port() -> Result<u16> {
+    for _ in 0..50 {
+        let tcp = std::net::TcpListener::bind("0.0.0.0:0")?;
+        let port = tcp.local_addr()?.port();
+        if std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok() {
+            return Ok(port);
+        }
+    }
+    bail!("no port free for both TCP and UDP")
+}
+
+fn loopback_port() -> Result<u16> {
+    Ok(std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port())
+}
+
+impl LiveKit {
+    pub fn new(data_dir: &Path) -> Result<LiveKit> {
+        let rtc_port = match env_var(&["RIPCORD_RTC_PORT", "SHARKORD_WEBRTC_PORT"]) {
+            Some(port) => port.parse().context("RIPCORD_RTC_PORT")?,
+            None => 40000,
+        };
+        let rtc_port = if rtc_port == 0 {
+            free_rtc_port()?
+        } else {
+            rtc_port
+        };
+        let node_ip = match env_var(&["RIPCORD_RTC_IP", "SHARKORD_WEBRTC_ANNOUNCED_ADDRESS"]) {
+            Some(ip) => ip.parse().context("RIPCORD_RTC_IP")?,
+            None => lan_ip()?,
+        };
+        let debug_port = match env_var(&["RIPCORD_LIVEKIT_DEBUG_PORT"]) {
+            Some(port) => match port.parse().context("RIPCORD_LIVEKIT_DEBUG_PORT")? {
+                0 => Some(loopback_port()?),
+                port => Some(port),
+            },
+            None => None,
+        };
+        let binary = env_var(&["RIPCORD_LIVEKIT_BIN"])
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join(format!("livekit-server-{VERSION}")));
+        let http_port = loopback_port()?;
+        let api_key = format!("API{}", random(12));
+        let api_secret = random(40);
+        let rooms = RoomClient::with_api_key(
+            &format!("http://127.0.0.1:{http_port}"),
+            &api_key,
+            &api_secret,
+        )
+        .with_request_timeout(Duration::from_secs(5));
+        Ok(LiveKit {
+            webhooks: WebhookReceiver::new(TokenVerifier::with_api_key(&api_key, &api_secret)),
+            rooms,
+            api_key,
+            api_secret,
+            http_port,
+            rtc_port,
+            node_ip,
+            debug_port,
+            binary,
+            pid_file: data_dir.join("livekit-server.pid"),
+            proxy: Client::builder(TokioExecutor::new()).build_http(),
+            child_pid: AtomicU32::new(0),
+            restart: Notify::new(),
+        })
+    }
+
+    /// The running child's pid, or 0.
+    pub fn pid(&self) -> u32 {
+        self.child_pid.load(Ordering::SeqCst)
+    }
+
+    fn config(&self, webhook_url: &str) -> String {
+        // An explicit node_ip matters: without it LiveKit gives every
+        // server-side peer connection public STUN servers, and each opens an
+        // extra ephemeral UDP socket.
+        let mut config = format!(
+            r#"port: {http}
+bind_addresses: ["127.0.0.1"]
+rtc:
+  tcp_port: {rtc}
+  udp_port: {rtc}
+  use_external_ip: false
+  node_ip: {ip}
+keys:
+  {key}: {secret}
+webhook:
+  api_key: {key}
+  urls: ["{webhook_url}"]
+logging:
+  level: info
+"#,
+            http = self.http_port,
+            rtc = self.rtc_port,
+            ip = self.node_ip,
+            key = self.api_key,
+            secret = self.api_secret,
+        );
+        if let Some(port) = self.debug_port {
+            config += &format!("debug_handler:\n  port: {port}\n");
+        }
+        config
+    }
+
+    /// A token for one room that allows publishing only `sources`.
+    pub fn token(&self, identity: &str, room: &str, sources: &[VoiceSource]) -> Result<String> {
+        Ok(AccessToken::with_api_key(&self.api_key, &self.api_secret)
+            .with_identity(identity)
+            .with_ttl(TOKEN_TTL)
+            .with_grants(VideoGrants {
+                room_join: true,
+                room: room.to_string(),
+                can_publish: Some(!sources.is_empty()),
+                can_subscribe: Some(true),
+                can_publish_data: Some(false),
+                can_publish_sources: sources.iter().map(|s| source_name(*s).into()).collect(),
+                can_update_own_metadata: Some(false),
+                ..Default::default()
+            })
+            .to_jwt()?)
+    }
+
+    /// Replaces a live participant's publish sources. LiveKit unpublishes
+    /// any track of a removed source in the same call, muted or not, so a
+    /// muted share cannot be unmuted after its source is revoked.
+    pub async fn set_sources(&self, room: &str, identity: &str, sources: &[VoiceSource]) {
+        let permission = ParticipantPermission {
+            can_subscribe: true,
+            can_publish: !sources.is_empty(),
+            can_publish_data: false,
+            can_publish_sources: sources.iter().map(|s| track_source(*s) as i32).collect(),
+            ..Default::default()
+        };
+        let options = UpdateParticipantOptions {
+            permission: Some(permission),
+            ..Default::default()
+        };
+        if let Err(error) = self.rooms.update_participant(room, identity, options).await {
+            // Not connected to the room: the next join reconciles the grant.
+            tracing::debug!(%error, room, identity, "updating a participant's grant");
+        }
+    }
+
+    /// Removes a participant. A rejoin with a token issued earlier is not
+    /// refused by LiveKit: 1.14.0 does not enforce `revoke_token_ts`. What
+    /// keeps a removed user out is [`super::webhook`], which removes any
+    /// participant that joins without a seat.
+    pub async fn remove(&self, room: &str, identity: &str) {
+        // livekit-server 1.14.0 takes Unix seconds here, though the crate's
+        // docs say milliseconds; it refuses times more than 60 s off.
+        let options = RemoveParticipantOptions {
+            revoke_token_ts: crate::db::now_ms() / 1000,
+        };
+        if let Err(error) = self
+            .rooms
+            .remove_participant_with_options(room, identity, options)
+            .await
+        {
+            tracing::warn!(%error, room, identity, "removing a participant");
+        }
+    }
+
+    /// A room's participants with their tracks, or `None` if LiveKit could
+    /// not say, such as while it restarts or before anyone connected.
+    pub async fn participants(&self, room: &str) -> Option<Vec<ParticipantInfo>> {
+        self.rooms
+            .list_participants(room)
+            .await
+            .inspect_err(|error| tracing::debug!(%error, room, "listing participants"))
+            .ok()
+    }
+
+    /// Asks the supervisor to restart the child now.
+    pub fn request_restart(&self) {
+        self.restart.notify_one();
+    }
+}
+
+pub fn source_name(source: VoiceSource) -> &'static str {
+    match source {
+        VoiceSource::Microphone => "microphone",
+        VoiceSource::Camera => "camera",
+        VoiceSource::ScreenShare => "screen_share",
+        VoiceSource::ScreenShareAudio => "screen_share_audio",
+        VoiceSource::Unknown => "unknown",
+    }
+}
+
+pub fn track_source(source: VoiceSource) -> TrackSource {
+    match source {
+        VoiceSource::Microphone => TrackSource::Microphone,
+        VoiceSource::Camera => TrackSource::Camera,
+        VoiceSource::ScreenShare => TrackSource::ScreenShare,
+        VoiceSource::ScreenShareAudio => TrackSource::ScreenShareAudio,
+        VoiceSource::Unknown => TrackSource::Unknown,
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Streams the file through the hash so the 60 MB binary never sits in
+/// memory.
+fn file_sha256(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 1 << 16];
+    loop {
+        match file.read(&mut buffer)? {
+            0 => return Ok(hex::encode(hasher.finalize())),
+            n => hasher.update(&buffer[..n]),
+        }
+    }
+}
+
+/// Downloads the pinned archive unless `binary` already matches its pin,
+/// checks the archive and the binary, and installs the binary at `binary`.
+async fn ensure_binary(binary: &Path) -> Result<()> {
+    let pin = pin().with_context(|| {
+        format!(
+            "no pinned livekit-server for {} {}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    })?;
+    if file_sha256(binary).is_ok_and(|hash| hash == pin.binary_sha256) {
+        return Ok(());
+    }
+    tracing::info!(url = pin.url, path = %binary.display(), "downloading livekit-server {VERSION}");
+    let archive = reqwest::Client::new()
+        .get(pin.url)
+        // ghcr serves public Homebrew blobs to this anonymous token; GitHub
+        // release downloads ignore it.
+        .bearer_auth("QQ==")
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    if sha256_hex(&archive) != pin.archive_sha256 {
+        bail!("the livekit-server archive does not match its pinned sha256");
+    }
+    let dir = binary.parent().context("binary path has no parent")?;
+    std::fs::create_dir_all(dir)?;
+    let unpack = dir.join(format!(".livekit-unpack-{}", std::process::id()));
+    std::fs::create_dir_all(&unpack)?;
+    let archive_path = unpack.join("archive.tar.gz");
+    std::fs::write(&archive_path, &archive)?;
+    let status = tokio::process::Command::new("tar")
+        .arg("-xzf")
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(&unpack)
+        .arg(pin.path_in_archive)
+        .status()
+        .await?;
+    let extracted = unpack.join(pin.path_in_archive);
+    let result = if !status.success() {
+        Err(anyhow::anyhow!("tar failed: {status}"))
+    } else if file_sha256(&extracted)? != pin.binary_sha256 {
+        Err(anyhow::anyhow!(
+            "the livekit-server binary does not match its pinned sha256"
+        ))
+    } else {
+        std::fs::rename(&extracted, binary).map_err(Into::into)
+    };
+    std::fs::remove_dir_all(&unpack).ok();
+    result
+}
+
+/// Kills a child an earlier run of this server left behind, if it still
+/// holds our ports.
+fn kill_orphan(pid_file: &Path) {
+    let Some(pid) = std::fs::read_to_string(pid_file)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+    else {
+        return;
+    };
+    let comm = std::process::Command::new("ps")
+        .args(["-o", "comm=", "-p", &pid.to_string()])
+        .output();
+    if comm.is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("livekit-server")) {
+        tracing::warn!(pid, "killing a livekit-server left by an earlier run");
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+    }
+    std::fs::remove_file(pid_file).ok();
+}
+
+/// Resident memory of a process in KiB.
+pub fn rss_kb(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        return status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmRSS:"))
+            .and_then(|v| v.split_whitespace().next()?.parse().ok());
+    }
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// Runs `livekit-server` until `stop` turns true, restarting it whenever it
+/// exits or a restart is requested. `listen` is our own HTTP address, for
+/// LiveKit's webhooks.
+pub async fn supervise(state: SharedState, listen: SocketAddr, mut stop: watch::Receiver<bool>) {
+    let lk = &state.voice.livekit;
+    let host = match listen.ip() {
+        ip if ip.is_unspecified() => "127.0.0.1".to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+        ip => ip.to_string(),
+    };
+    let config = lk.config(&format!("http://{host}:{}/livekit/webhook", listen.port()));
+    loop {
+        match ensure_binary(&lk.binary).await {
+            Ok(()) => break,
+            Err(error) => {
+                tracing::error!(error = %format!("{error:#}"), "voice is unavailable until livekit-server is installed; retrying in 30 s");
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    _ = stop.changed() => return,
+                }
+            }
+        }
+    }
+    kill_orphan(&lk.pid_file);
+    tracing::info!(
+        rtc_port = lk.rtc_port,
+        node_ip = %lk.node_ip,
+        http_port = lk.http_port,
+        debug_port = lk.debug_port,
+        "starting livekit-server {VERSION}"
+    );
+    while !*stop.borrow() {
+        let started = Instant::now();
+        let spawned = tokio::process::Command::new(&lk.binary)
+            // The config holds the API secret, so it never touches disk.
+            .env("LIVEKIT_CONFIG", &config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(error) => {
+                tracing::error!(%error, "spawning livekit-server");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        let pid = child.id().unwrap_or(0);
+        for pipe in [
+            child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
+            child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            // Read to EOF whatever the bytes are: if this stops early, the
+            // child's next log write dies of SIGPIPE.
+            tokio::spawn(async move {
+                let mut pipe = BufReader::new(pipe);
+                let mut line = Vec::new();
+                while pipe.read_until(b'\n', &mut line).await.is_ok_and(|n| n > 0) {
+                    let text = String::from_utf8_lossy(&line);
+                    tracing::info!(target: "livekit", "{}", text.trim_end());
+                    line.clear();
+                }
+            });
+        }
+        std::fs::write(&lk.pid_file, pid.to_string()).ok();
+        // A bad config makes the child exit at once; never report it ready.
+        let ready = tokio::select! {
+            ready = wait_ready(lk.http_port) => ready,
+            exit = child.wait() => {
+                tracing::error!(pid, ?exit, "livekit-server exited during start");
+                false
+            }
+            _ = stop.changed() => false,
+        };
+        let exit = if !ready {
+            child.kill().await.ok();
+            "not ready".to_string()
+        } else {
+            lk.child_pid.store(pid, Ordering::SeqCst);
+            tracing::info!(
+                pid,
+                ms = started.elapsed().as_millis() as u64,
+                "livekit-server ready"
+            );
+            tokio::select! {
+                exit = child.wait() => format!("{exit:?}"),
+                _ = lk.restart.notified() => {
+                    child.kill().await.ok();
+                    "restart requested".to_string()
+                }
+                _ = stop.changed() => {
+                    child.kill().await.ok();
+                    "stopping".to_string()
+                }
+            }
+        };
+        if *stop.borrow() {
+            lk.child_pid.store(0, Ordering::SeqCst);
+            std::fs::remove_file(&lk.pid_file).ok();
+            return;
+        }
+        lk.child_pid.store(0, Ordering::SeqCst);
+        tracing::warn!(pid, exit, "livekit-server stopped; restarting");
+        // A restarted SFU starts empty; participants reconnect and
+        // republish, and the webhooks set their track state again.
+        super::livekit_restarted(&state).await;
+        if started.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
+
+/// Restarts the child once nobody has been in voice for two minutes and it holds
+/// more than [`IDLE_RESTART_RSS_KB`]. A safety net: on macOS, Go's freed heap
+/// stays in livekit-server's RSS after a call, and a client that republishes
+/// simulcast video leaks about 1.4 MB a cycle until it leaves. A restart
+/// costs nothing while no one is in a call.
+pub async fn idle_restarts(state: SharedState, mut stop: watch::Receiver<bool>) {
+    // Sample often enough that a short call between two samples still
+    // resets the count; a minute apart, a 50 s call went unseen.
+    let mut tick = tokio::time::interval(Duration::from_secs(10));
+    let mut empty_ticks = 0;
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = stop.changed() => return,
+        }
+        if !state.voice.is_empty() {
+            empty_ticks = 0;
+            continue;
+        }
+        empty_ticks += 1;
+        let pid = state.voice.livekit.pid();
+        if empty_ticks >= 12
+            && let Some(rss) = rss_kb(pid)
+            && rss > IDLE_RESTART_RSS_KB
+        {
+            tracing::info!(
+                pid,
+                rss_kb = rss,
+                "restarting idle livekit-server to return memory"
+            );
+            state.voice.livekit.request_restart();
+            empty_ticks = 0;
+        }
+    }
+}
+
+/// Waits up to 10 s for LiveKit's HTTP port to accept connections.
+async fn wait_ready(port: u16) -> bool {
+    for _ in 0..400 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    false
+}
+
+/// Forwards signalling (`/rtc`, `/rtc/v1`, `/rtc/validate`) to LiveKit,
+/// including the WebSocket upgrade.
+pub async fn proxy(State(state): State<SharedState>, mut req: Request) -> Response {
+    let lk = &state.voice.livekit;
+    let path = req
+        .uri()
+        .path_and_query()
+        .map_or("/", |p| p.as_str())
+        .to_owned();
+    let client_upgrade = hyper::upgrade::on(&mut req);
+    let (mut parts, body) = req.into_parts();
+    parts.uri = match format!("http://127.0.0.1:{}{path}", lk.http_port).parse() {
+        Ok(uri) => uri,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let mut upstream = match lk.proxy.request(Request::from_parts(parts, body)).await {
+        Ok(response) => response,
+        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+    };
+    if upstream.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let upstream_upgrade = hyper::upgrade::on(&mut upstream);
+        tokio::spawn(async move {
+            let (Ok(client), Ok(server)) = (client_upgrade.await, upstream_upgrade.await) else {
+                return;
+            };
+            let (mut client, mut server) = (TokioIo::new(client), TokioIo::new(server));
+            tokio::io::copy_bidirectional(&mut client, &mut server)
+                .await
+                .ok();
+        });
+    }
+    upstream.map(Body::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_supported_platform_has_complete_pins() {
+        for (_, _, pin) in PINS {
+            assert_eq!(pin.archive_sha256.len(), 64);
+            assert_eq!(pin.binary_sha256.len(), 64);
+            assert!(pin.url.contains(VERSION) || pin.url.contains(pin.archive_sha256));
+        }
+        assert!(pin().is_some(), "this platform has no livekit-server pin");
+    }
+
+    #[test]
+    fn source_names_match_livekit() {
+        for source in [
+            VoiceSource::Microphone,
+            VoiceSource::Camera,
+            VoiceSource::ScreenShare,
+            VoiceSource::ScreenShareAudio,
+        ] {
+            assert_eq!(
+                track_source(source).as_str_name().to_lowercase(),
+                source_name(source)
+            );
+        }
+    }
+}

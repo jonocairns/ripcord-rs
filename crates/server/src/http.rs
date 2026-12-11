@@ -9,7 +9,7 @@ use axum::{
     extract::{ConnectInfo, DefaultBodyLimit, State, rejection::JsonRejection},
     http::StatusCode,
     response::IntoResponse,
-    routing::{get, post},
+    routing::{any, get, post},
 };
 use ripcord_protocol::{
     Empty, ErrorCode, Event, ServerInfo, Tokens,
@@ -24,7 +24,7 @@ use crate::{
     error::{ApiError, ApiResult},
     gateway,
     state::{AppState, SharedState},
-    store,
+    store, voice,
 };
 
 const AUTH_BODY_LIMIT: usize = 8 * 1024;
@@ -41,6 +41,9 @@ pub fn router(state: SharedState) -> Router {
         .layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT))
         .route("/ws", get(gateway::upgrade))
         .merge(crate::file_routes::routes())
+        .route("/rtc", any(voice::livekit::proxy))
+        .route("/rtc/{*rest}", any(voice::livekit::proxy))
+        .route("/livekit/webhook", post(voice::webhook))
         .with_state(state)
 }
 

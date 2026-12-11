@@ -4642,6 +4642,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c199ef55c9058adc7b66809d6e0f7c1f204c0e0f87146769e1c1cb241f703ae4"
 dependencies = [
  "async-trait",
+ "base64 0.21.7",
  "chrono",
  "http",
  "livekit-protocol",
@@ -7283,6 +7284,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures-util",
+ "livekit",
+ "objc2 0.6.5",
  "reqwest 0.13.5",
  "ripcord-client",
  "ripcord-protocol",
@@ -7325,10 +7328,15 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac 0.13.0",
+ "hyper",
+ "hyper-util",
  "jsonwebtoken 12.0.0",
+ "livekit-api",
+ "livekit-protocol",
  "md-5 0.11.0",
  "mime_guess",
  "rand 0.10.5",
+ "reqwest 0.13.5",
  "ripcord-protocol",
  "serde",
  "serde_json",
