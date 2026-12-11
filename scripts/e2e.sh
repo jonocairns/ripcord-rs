@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The end-to-end suite. Builds the server and the suite, starts the real
-# server twice on free ports (on a fresh data dir, and on a copy of the v2.8
-# fixture database), runs crates/e2e against both, and cleans up. Exits 0 only
+# server three times on free ports (on a fresh data dir, on a copy of the v2.8
+# fixture database, and on a fresh data dir with a 3 s WebSocket idle timeout
+# for the idle check), runs crates/e2e against them, and cleans up. Exits 0 only
 # when every scenario passes. Run from anywhere; it enters the repo's Nix shell
 # if needed.
 set -euo pipefail
@@ -33,11 +34,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Starts the server on data dir $2, logging to $work/$1.*, and sets $url.
+# Starts the server on data dir $2 with WebSocket idle timeout $3 (default
+# 60 s), logging to $work/$1.*, and sets $url.
 start_server() {
   local name=$1 data_dir=$2 port=
   RIPCORD_DATA_DIR="$data_dir" RIPCORD_HOST=127.0.0.1 RIPCORD_PORT=0 \
-    RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE=1000 RUST_LOG=info \
+    RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE=1000 RIPCORD_IDLE_TIMEOUT_SECS="${3:-60}" RUST_LOG=info \
     "$bin/ripcord-server" >"$work/$name.out" 2>"$work/$name.log" &
   pids+=($!)
   for _ in $(seq 200); do
@@ -53,7 +55,8 @@ start_server() {
   return 1
 }
 
-mkdir -p "$work/fresh" "$work/fixture"
+idle_timeout_secs=3
+mkdir -p "$work/fresh" "$work/fixture" "$work/idle"
 start_server fresh "$work/fresh"
 fresh_url=$url
 secret_token=$(sed -n 's/^Secret token: //p' "$work/fresh.out")
@@ -63,6 +66,9 @@ start_server fixture "$work/fixture"
 fixture_url=$url
 fixture_owner_password=$(sed -n 's/^New password: //p' "$work/fixture.out")
 
+start_server idle "$work/idle" "$idle_timeout_secs"
+idle_url=$url
+
 [ -n "$secret_token" ] || { echo "the fresh server printed no secret token" >&2; exit 1; }
 [ -n "$fixture_owner_password" ] || { echo "the fixture server did not rotate the seed owner" >&2; exit 1; }
 
@@ -71,4 +77,6 @@ RIPCORD_E2E_URL="$fresh_url" \
   RIPCORD_E2E_FIXTURE_URL="$fixture_url" \
   RIPCORD_E2E_FIXTURE_OWNER_PASSWORD="$fixture_owner_password" \
   RIPCORD_E2E_FIXTURE="$fixture/fixture.json" \
+  RIPCORD_E2E_IDLE_URL="$idle_url" \
+  RIPCORD_E2E_IDLE_TIMEOUT_SECS="$idle_timeout_secs" \
   "$bin/ripcord-e2e"

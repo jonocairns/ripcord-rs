@@ -33,8 +33,11 @@ use crate::{
 };
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
-/// Clients ping every 20 s; a connection silent for this long is dead.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// A client that has not taken a frame for this long is closed with
+/// `TOO_SLOW`, so a stalled socket cannot hold up its connection task.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// The largest frame a client may send, before or after auth.
+const MAX_MESSAGE_BYTES: usize = 1 << 20;
 /// Events a connection may have queued before it is closed with `TOO_SLOW`.
 const EVENT_BUFFER: usize = 512;
 /// WebSocket close reasons are limited to 123 bytes.
@@ -156,7 +159,8 @@ pub struct Session {
 }
 
 pub async fn upgrade(State(state): State<SharedState>, ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(move |socket| run(state, socket))
+    ws.max_message_size(MAX_MESSAGE_BYTES)
+        .on_upgrade(move |socket| run(state, socket))
 }
 
 async fn run(state: SharedState, mut socket: WebSocket) {
@@ -277,8 +281,13 @@ async fn serve(
     )
     .await?;
 
+    // Only frames from the client count as activity; events sent to it do
+    // not, so a client that stopped reading and pinging is still closed.
+    let idle = tokio::time::sleep(state.idle_timeout);
+    tokio::pin!(idle);
     loop {
         tokio::select! {
+            () = &mut idle => return Err((close::SERVER_SHUTDOWN, "Idle timeout".into())),
             changed = registration.close.changed() => {
                 let signal = registration.close.borrow_and_update().clone();
                 return match (changed, signal) {
@@ -291,13 +300,13 @@ async fn serve(
                 seq += 1;
                 send(socket, &ServerFrame::Ev(EventFrame { seq, event })).await?;
             }
-            message = tokio::time::timeout(IDLE_TIMEOUT, socket.recv()) => {
-                let text = match message {
-                    Err(_) => return Err((close::SERVER_SHUTDOWN, "Idle timeout".into())),
-                    Ok(None | Some(Err(_)) | Some(Ok(Message::Close(_)))) => return Ok(()),
-                    Ok(Some(Ok(Message::Text(text)))) => text,
-                    Ok(Some(Ok(_))) => continue,
+            message = socket.recv() => {
+                let message = match message {
+                    None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return Ok(()),
+                    Some(Ok(message)) => message,
                 };
+                idle.as_mut().reset(tokio::time::Instant::now() + state.idle_timeout);
+                let Message::Text(text) = message else { continue };
                 match serde_json::from_str::<ClientFrame>(&text) {
                     Ok(ClientFrame::Ping) => send(socket, &ServerFrame::Pong).await?,
                     Ok(ClientFrame::Req { id, m, p }) => {
@@ -361,10 +370,11 @@ pub async fn build_ready(state: &AppState, user_id: i64) -> sqlx::Result<Ready> 
 
 async fn send(socket: &mut WebSocket, frame: &ServerFrame) -> Result<(), (u16, String)> {
     let text = serde_json::to_string(frame).expect("frames serialize");
-    socket
-        .send(Message::Text(text.into()))
-        .await
-        .map_err(|_| (close::SERVER_SHUTDOWN, String::new()))
+    match tokio::time::timeout(SEND_TIMEOUT, socket.send(Message::Text(text.into()))).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err((close::SERVER_SHUTDOWN, String::new())),
+        Err(_) => Err((close::TOO_SLOW, "Send timed out".into())),
+    }
 }
 
 async fn send_close(socket: &mut WebSocket, code: u16, reason: &str) {
@@ -372,7 +382,7 @@ async fn send_close(socket: &mut WebSocket, code: u16, reason: &str) {
         code,
         reason: truncate_reason(reason).into(),
     };
-    let _ = socket.send(Message::Close(Some(frame))).await;
+    let _ = tokio::time::timeout(SEND_TIMEOUT, socket.send(Message::Close(Some(frame)))).await;
 }
 
 #[cfg(test)]

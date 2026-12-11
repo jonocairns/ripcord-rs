@@ -1,6 +1,7 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -20,6 +21,10 @@ pub struct Config {
     /// (`RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE`, default 5). The e2e suite raises
     /// it because all its clients share 127.0.0.1.
     pub login_attempts_per_minute: u32,
+    /// How long a WebSocket may stay silent before the server closes it
+    /// (`RIPCORD_IDLE_TIMEOUT_SECS`, default 60). Clients ping every 20 s;
+    /// only the e2e suite shortens this.
+    pub idle_timeout: Duration,
 }
 
 impl Config {
@@ -41,6 +46,9 @@ impl Config {
             data_dir,
             listen: SocketAddr::new(host, port),
             login_attempts_per_minute: env_parse("RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE")?.unwrap_or(5),
+            idle_timeout: Duration::from_secs(
+                env_parse("RIPCORD_IDLE_TIMEOUT_SECS")?.unwrap_or(60),
+            ),
         })
     }
 

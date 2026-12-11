@@ -15,6 +15,8 @@ pub struct AppState {
     pub hub: Hub,
     pub totp_replay: ReplayGuard,
     pub limits: Limits,
+    /// See [`Config::idle_timeout`].
+    pub idle_timeout: Duration,
 }
 
 /// The v2.8 limits. `login_ip` also covers `/verify-2fa`.
@@ -59,6 +61,7 @@ impl AppState {
             hub: Hub::default(),
             totp_replay: ReplayGuard::default(),
             limits,
+            idle_timeout: config.idle_timeout,
         }))
     }
 }

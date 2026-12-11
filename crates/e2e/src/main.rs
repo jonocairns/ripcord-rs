@@ -8,6 +8,9 @@
 //! - `RIPCORD_E2E_FIXTURE_OWNER_PASSWORD`: the password it printed when it
 //!   rotated the fixture's seed owner.
 //! - `RIPCORD_E2E_FIXTURE`: the fixture's `fixture.json`.
+//! - `RIPCORD_E2E_IDLE_URL`: a third server on a fresh data dir whose
+//!   WebSocket idle timeout is `RIPCORD_E2E_IDLE_TIMEOUT_SECS`, so the idle
+//!   check does not wait the default 60 s.
 //!
 //! Each scenario uses its own accounts. Exits non-zero if any scenario fails.
 
@@ -24,6 +27,8 @@ pub struct Env {
     pub fixture_url: String,
     pub fixture_owner_password: String,
     pub fixture: serde_json::Value,
+    pub idle_url: String,
+    pub idle_timeout: std::time::Duration,
 }
 
 fn var(name: &str) -> Result<String> {
@@ -55,6 +60,12 @@ async fn main() -> Result<()> {
         fixture_owner_password: var("RIPCORD_E2E_FIXTURE_OWNER_PASSWORD")?,
         fixture: serde_json::from_str(&std::fs::read_to_string(&fixture_path)?)
             .with_context(|| format!("reading {fixture_path}"))?,
+        idle_url: var("RIPCORD_E2E_IDLE_URL")?,
+        idle_timeout: std::time::Duration::from_secs(
+            var("RIPCORD_E2E_IDLE_TIMEOUT_SECS")?
+                .parse()
+                .context("RIPCORD_E2E_IDLE_TIMEOUT_SECS")?,
+        ),
     };
 
     let mut failures = Vec::new();
@@ -97,6 +108,12 @@ async fn main() -> Result<()> {
     .await;
     run("kick and ban close codes", f, scenarios::kick_and_ban(&env)).await;
     run("v2.8 database adoption", f, scenarios::v28_fixture(&env)).await;
+    run(
+        "silent socket closes at the idle timeout while receiving events",
+        f,
+        scenarios::idle_timeout(&env),
+    )
+    .await;
 
     if failures.is_empty() {
         println!("all scenarios passed");

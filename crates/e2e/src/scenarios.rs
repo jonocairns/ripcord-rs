@@ -1,6 +1,9 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::tungstenite::Message;
+
+use anyhow::{Result, anyhow, bail};
 use ripcord_client::{
     Auth, Error,
     protocol::{
@@ -437,6 +440,102 @@ pub async fn two_factor(env: &Env) -> Result<()> {
     )
     .await?;
     auth.connect(&tokens.token).await?;
+    Ok(())
+}
+
+/// Runs against a server whose idle timeout is shortened for the suite.
+pub async fn idle_timeout(env: &Env) -> Result<()> {
+    let auth = Auth::new(&env.idle_url);
+    let tokens = login(&auth, "sid", "sid-password").await?;
+    let ws_url = format!("{}/ws", env.idle_url.replacen("http://", "ws://", 1));
+    let auth_frame = serde_json::json!({"t": "auth", "token": tokens.token}).to_string();
+
+    // Two raw sockets: one never sends after auth, one pings every second.
+    let (mut silent, _) = tokio_tungstenite::connect_async(ws_url.as_str()).await?;
+    silent.send(Message::text(auth_frame.clone())).await?;
+    let (mut pinging, _) = tokio_tungstenite::connect_async(ws_url.as_str()).await?;
+    pinging.send(Message::text(auth_frame)).await?;
+    let start = Instant::now();
+
+    // Each registration is a user.created event for the silent client.
+    let feeder = tokio::spawn({
+        let auth = auth.clone();
+        async move {
+            // Aborted once the silent socket closes.
+            for i in 0..1000 {
+                let _ = login(&auth, &format!("feeder{i}"), "feeder-password").await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    });
+    let pinger = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if pinging
+                .send(Message::text(r#"{"t":"ping"}"#))
+                .await
+                .is_err()
+            {
+                return false;
+            }
+            // Drain what arrived; a close means the pinging socket was dropped.
+            while let Ok(Some(message)) =
+                tokio::time::timeout(Duration::from_millis(10), pinging.next()).await
+            {
+                if !matches!(message, Ok(Message::Text(_))) {
+                    return false;
+                }
+            }
+        }
+    });
+
+    let deadline = tokio::time::Instant::now() + env.idle_timeout + Duration::from_secs(10);
+    let mut events = 0;
+    let outcome = loop {
+        match tokio::time::timeout_at(deadline, silent.next()).await {
+            Err(_) => {
+                break Err(anyhow!(
+                    "the silent socket was still open after the deadline"
+                ));
+            }
+            Ok(Some(Ok(Message::Text(text)))) => {
+                if text.as_str().contains(r#""t":"ev""#) {
+                    events += 1;
+                }
+            }
+            Ok(Some(Ok(Message::Close(frame)))) => break Ok(frame),
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(error))) => break Err(anyhow!("the silent socket failed: {error}")),
+            Ok(None) => break Ok(None),
+        }
+    };
+    let elapsed = start.elapsed();
+    feeder.abort();
+    // A wrongly closed pinging socket shows within its next ping.
+    if outcome.is_ok() {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    let pinging_alive = !pinger.is_finished();
+    pinger.abort();
+    let close = outcome?;
+
+    ensure(
+        events >= 5,
+        format!("the silent client got only {events} events"),
+    )?;
+    ensure(
+        elapsed >= env.idle_timeout - Duration::from_millis(500)
+            && elapsed < env.idle_timeout + Duration::from_secs(3),
+        format!(
+            "closed after {elapsed:?}, expected about {:?}",
+            env.idle_timeout
+        ),
+    )?;
+    ensure(
+        close.is_some_and(|f| u16::from(f.code) == close::SERVER_SHUTDOWN),
+        "the idle socket got a close frame",
+    )?;
+    ensure(pinging_alive, "the pinging socket stayed open")?;
     Ok(())
 }
 
