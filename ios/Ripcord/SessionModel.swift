@@ -47,8 +47,12 @@ final class SessionModel {
     /// The latest snapshot of the signed-in session.
     private(set) var state: ClientState?
     private(set) var status = ConnectionStatus.connected
+    /// The voice call of the signed-in session.
+    private(set) var voice: VoiceModel?
 
     @ObservationIgnored private var client: Client?
+    /// The chat on screen, if any.
+    @ObservationIgnored private weak var chat: ChatModel?
     /// The server `client` is connected to.
     @ObservationIgnored private var clientURL = ""
     @ObservationIgnored private var saved: SavedSession?
@@ -189,12 +193,19 @@ final class SessionModel {
         }
     }
 
-    /// Closes the client, forgets the saved session, and shows sign-in at
-    /// once, then revokes the session on the server in the background. The
+    /// Leaves voice (waiting at most a second), closes the client, forgets
+    /// the saved session, and shows sign-in, then revokes the session on the
+    /// server in the background. The
     /// revocation is best effort, so an unreachable server cannot hold up
     /// signing out.
-    func signOut() {
+    func signOut() async {
         guard !busy else { return }
+        // Others would see the voice seat for its grace period otherwise.
+        if let voice, voice.channelId != nil {
+            busy = true
+            await voice.leaveForSignOut()
+            busy = false
+        }
         // Closing freezes the client's tokens, so a refresh cannot replace
         // the pair this revokes.
         client?.close()
@@ -217,6 +228,9 @@ final class SessionModel {
             clientURL = auth.baseUrl()
             phase = .signedIn
             refresh()
+            if let me = state?.me {
+                voice = VoiceModel(client: client, serverURL: clientURL, myId: me.id)
+            }
         case .failed(let error, let tokens):
             if case .Closed(let code, _) = error, code == 4001 || code == 4003 {
                 end(reason: Self.message(for: error))
@@ -233,6 +247,28 @@ final class SessionModel {
         }
     }
 
+    /// A chat for a text channel, which hears the message events for it
+    /// while it is open. Load it with `ChatModel.reload`.
+    func openChat(channelId: Int64) -> ChatModel? {
+        guard let client else { return nil }
+        let chat = ChatModel(channelId: channelId, client: client)
+        self.chat = chat
+        return chat
+    }
+
+    /// Whether the signed-in user has `permission` in a channel, such as
+    /// `.sendMessages`, `.reactToMessages`, or `.uploadFiles`.
+    func can(_ permission: Permission, in channelId: Int64) -> Bool {
+        // Reading `state` makes views that ask update when it changes.
+        guard state != nil, let client else { return false }
+        return client.hasChannelPermission(channelId: channelId, permission: permission)
+    }
+
+    /// Where to load a stored file, such as an avatar, from.
+    func url(of file: FileRef) -> URL? {
+        URL(string: clientURL + filePath(file: file))
+    }
+
     /// Reads the client again after a change notification.
     fileprivate func refresh() {
         guard let client else { return }
@@ -245,13 +281,33 @@ final class SessionModel {
         self.status = status
         state = client.state()
         save(SavedSession(serverURL: clientURL, tokens: client.tokens()))
+        // A reconnect takes the voice seat back.
+        voice?.connectionChanged(status)
+        // The server does not replay the events missed while reconnecting.
+        if let chat, chat.generation != client.generation() {
+            Task { await chat.reload() }
+        }
+    }
+
+    /// Hands a message event to the open chat. After missed events, it
+    /// reloads instead.
+    fileprivate func apply(_ event: MessageEvent) {
+        guard let chat else { return }
+        if case .lagged = event {
+            Task { await chat.reload() }
+        } else {
+            chat.apply(event, myId: state?.me.id)
+        }
     }
 
     /// Closes the client, forgets the saved session, and shows sign-in with
     /// `reason`.
     private func end(reason: String?) {
+        voice?.close()
+        voice = nil
         client?.close()
         client = nil
+        chat = nil
         state = nil
         status = .connected
         saved = nil
@@ -319,17 +375,37 @@ final class SessionModel {
     }
 }
 
-/// Forwards the core's change notifications to the model on the main actor.
-/// The core holds this until the client closes, so it holds the model weakly:
-/// the model owns the client, and a strong reference would keep both alive.
+/// Forwards the core's change notifications and message events to the model
+/// on the main queue, which keeps message events in order. The core holds
+/// this until the client closes, so it holds the model weakly: the model owns
+/// the client, and a strong reference would keep both alive.
 private final class ChangeForwarder: ChangeListener {
     private weak let model: SessionModel?
+    /// Set while a refresh is queued, so a burst of changes copies the state
+    /// once.
+    private let pending = OSAllocatedUnfairLock(initialState: false)
 
     init(_ model: SessionModel) {
         self.model = model
     }
 
     func changed() {
-        Task { @MainActor [model] in model?.refresh() }
+        let queued = pending.withLock { pending in
+            defer { pending = true }
+            return pending
+        }
+        guard !queued else { return }
+        DispatchQueue.main.async { [model, pending] in
+            // Cleared first: a change that lands during the refresh queues
+            // another one.
+            pending.withLock { $0 = false }
+            MainActor.assumeIsolated { model?.refresh() }
+        }
+    }
+
+    func message(event: MessageEvent) {
+        DispatchQueue.main.async { [model] in
+            MainActor.assumeIsolated { model?.apply(event) }
+        }
     }
 }

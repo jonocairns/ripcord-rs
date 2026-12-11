@@ -3,8 +3,15 @@
 //! Swift signs in with [`Auth`], then calls [`Auth::connect`] with the tokens
 //! and a [`ChangeListener`]. The [`Client`] it returns stays connected; Swift
 //! reads [`Client::state`] and [`Client::status`] again whenever the listener
-//! fires. Protocol types cross as records and enums with the same fields, and
-//! every failure is a [`RipcordError`].
+//! fires. Message history is not part of the state: Swift loads it with
+//! [`Client::list_messages`] and applies the [`MessageEvent`]s the listener
+//! hears. Each request is its own typed method; there is no generic request.
+//! Voice seats are part of the state (`ClientState::voice`); the media goes
+//! through the LiveKit Swift SDK with the token [`Client::voice_join`]
+//! returns. Attachments go up over HTTP with [`Client::upload`], and the
+//! temporary files it returns ride along with [`Client::send_message`].
+//! Protocol types cross as records and enums with the same fields, and every
+//! failure is a [`RipcordError`].
 //!
 //! `rust/ios/build-xcframework.sh` builds this crate as a static library and
 //! generates the Swift bindings.
@@ -13,12 +20,22 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use ripcord_client::State;
 use ripcord_client::protocol::{
-    Category, Channel, ChannelAccess, ChannelKind, ChannelPermission, ErrorCode, FileRef, Me,
-    Member, Permission, PresenceStatus, Role, ServerInfo, Tokens,
+    Category, Channel, ChannelAccess, ChannelKind, ChannelPermission, Emoji, Empty, ErrorCode,
+    Event, FileRef, Me, Member, Message, MessagePage, Method, Permission, PresenceStatus, Reaction,
+    ReadState, Role, ServerInfo, TempFile, Tokens, VoiceMember, VoiceSource, VoiceState,
     http::{LoginRequest, LoginResponse, Verify2faRequest},
-    methods::{ChangePassword, ChangePasswordParams},
+    methods::{
+        ChangePassword, ChangePasswordParams, DeleteMessage, DeleteTempFile, EditMessage,
+        EditMessageParams, ListMessages, ListMessagesParams, MarkChannelRead, MarkReadParams,
+        MessageIdParams, SendMessage, SendMessageParams, SignalTyping, TempFileIdParams,
+        ToggleReaction, ToggleReactionParams, TypingParams,
+    },
+    voice::{
+        VoiceJoin, VoiceJoinOutput, VoiceJoinParams, VoiceLeave, VoiceRestoreOrJoin,
+        VoiceUpdateState, VoiceUpdateStateParams,
+    },
 };
-use tokio::task::JoinHandle;
+use tokio::{sync::broadcast::error::RecvError, task::JoinHandle};
 
 uniffi::setup_scaffolding!("ripcord");
 
@@ -110,7 +127,7 @@ impl Auth {
     /// once, so save the tokens from the outcome whether it connected or not
     /// (`Client::tokens` when connected). `listener` hears once right after
     /// connecting, so it can save tokens this refreshed, then every change
-    /// until the client closes or drops.
+    /// and message event until the client closes or drops.
     pub async fn connect(
         &self,
         tokens: Tokens,
@@ -119,19 +136,50 @@ impl Auth {
         let mut tokens = tokens;
         match ripcord_client::Client::connect(self.0.clone(), &mut tokens).await {
             Ok(client) => {
+                let listener: Arc<dyn ChangeListener> = listener.into();
                 let mut changes = client.subscribe();
                 // The receiver starts out seen, which would hide a refresh
                 // during connect from an app that saves tokens on change.
                 changes.mark_changed();
-                let notify = tokio::spawn(async move {
-                    while changes.changed().await.is_ok() {
-                        listener.changed();
+                let notify = tokio::spawn({
+                    let listener = listener.clone();
+                    async move {
+                        while changes.changed().await.is_ok() {
+                            listener.changed();
+                        }
+                    }
+                });
+                let mut events = client.events();
+                let messages = tokio::spawn(async move {
+                    loop {
+                        let event = match events.recv().await {
+                            Ok(Event::MessageCreated(message)) => MessageEvent::Created { message },
+                            Ok(Event::MessageUpdated(message)) => MessageEvent::Updated { message },
+                            Ok(Event::MessageDeleted(deleted)) => MessageEvent::Deleted {
+                                id: deleted.id,
+                                channel_id: deleted.channel_id,
+                            },
+                            Ok(Event::MessageTyping(typing)) => MessageEvent::Typing {
+                                channel_id: typing.channel_id,
+                                user_id: typing.user_id,
+                            },
+                            Ok(Event::ChannelFileAccess(changed)) => {
+                                MessageEvent::FileAccessChanged {
+                                    channel_id: changed.channel_id,
+                                }
+                            }
+                            Ok(_) => continue,
+                            Err(RecvError::Lagged(_)) => MessageEvent::Lagged,
+                            Err(RecvError::Closed) => break,
+                        };
+                        listener.message(event);
                     }
                 });
                 ConnectOutcome::Connected {
                     client: Arc::new(Client {
+                        base_url: self.0.base_url().to_string(),
                         session: Mutex::new(Session::Open(Arc::new(client))),
-                        notify,
+                        tasks: [notify, messages],
                     }),
                 }
             }
@@ -143,10 +191,13 @@ impl Auth {
     }
 }
 
-/// Hears that the client's state, status, or tokens changed. Changes that land
-/// before Swift reads again coalesce into one call. Calls come from a
-/// background thread, so hop to the main actor before touching the UI, and
-/// return quickly: the call shares threads with the connection.
+/// Hears that the client's state, status, or tokens changed, and every
+/// message event. Changes that land before Swift reads again coalesce into one
+/// `changed` call; message events arrive one by one, in order. Calls come from
+/// background threads, so hop to the main actor before touching the UI, and
+/// return quickly: the calls share threads with the connection. `changed` and
+/// `message` come from different threads, so they are not ordered against
+/// each other.
 ///
 /// Rust holds the listener until the client closes or drops, so the listener
 /// must not hold the `Client` strongly; that cycle would keep it connected
@@ -154,6 +205,40 @@ impl Auth {
 #[uniffi::export(callback_interface)]
 pub trait ChangeListener: Send + Sync {
     fn changed(&self);
+    fn message(&self, event: MessageEvent);
+}
+
+/// A change to message history, which the client does not keep, or news
+/// about a channel's messages. The server does not replay events, so reload
+/// the history you hold after `Lagged`, and when `Client::generation`
+/// changes.
+#[derive(Debug, uniffi::Enum)]
+pub enum MessageEvent {
+    Created {
+        message: Message,
+    },
+    /// The content was edited, or reactions or attachments changed.
+    Updated {
+        message: Message,
+    },
+    Deleted {
+        id: i64,
+        channel_id: i64,
+    },
+    /// A member is typing, the signed-in user included. Show it for a few
+    /// seconds unless another arrives; their next message ends it.
+    Typing {
+        channel_id: i64,
+        user_id: i64,
+    },
+    /// The channel's attachment links were re-signed, so links held from
+    /// before stop working in a private channel. Reload its history for
+    /// fresh ones.
+    FileAccessChanged {
+        channel_id: i64,
+    },
+    /// The app read events too slowly and missed some.
+    Lagged,
 }
 
 #[derive(uniffi::Enum)]
@@ -173,8 +258,11 @@ pub enum ConnectOutcome {
 /// Closing or dropping it closes the connection and stops the listener.
 #[derive(uniffi::Object)]
 pub struct Client {
+    /// The server's HTTP origin, for uploads.
+    base_url: String,
     session: Mutex<Session>,
-    notify: JoinHandle<()>,
+    /// Forward changes and message events to the listener.
+    tasks: [JoinHandle<()>; 2],
 }
 
 /// The core client while open, and what it last held once closed. Requests
@@ -182,7 +270,11 @@ pub struct Client {
 /// closes.
 enum Session {
     Open(Arc<ripcord_client::Client>),
-    Closed { state: Arc<State>, tokens: Tokens },
+    Closed {
+        state: Arc<State>,
+        tokens: Tokens,
+        generation: u64,
+    },
 }
 
 impl Client {
@@ -196,11 +288,33 @@ impl Client {
             Session::Closed { state, .. } => state.clone(),
         }
     }
+
+    fn stop_tasks(&self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+
+    /// The core client, unless closed.
+    fn open(&self) -> Result<Arc<ripcord_client::Client>, RipcordError> {
+        match &*self.session() {
+            Session::Open(client) => Ok(client.clone()),
+            Session::Closed { .. } => Err(RipcordError::Closed {
+                code: Some(1000),
+                reason: "closed".into(),
+            }),
+        }
+    }
+
+    /// Sends a request on the open connection.
+    async fn request<M: Method>(&self, params: M::Params) -> Result<M::Output, RipcordError> {
+        Ok(self.open()?.request::<M>(params).await?)
+    }
 }
 
 impl Drop for Client {
     fn drop(&mut self) {
-        self.notify.abort();
+        self.stop_tasks();
     }
 }
 
@@ -209,13 +323,14 @@ impl Client {
     /// Closes the connection and stops the listener. The client keeps its
     /// last state and tokens, and its status becomes `Stopped` with code 1000.
     pub fn close(&self) {
-        self.notify.abort();
+        self.stop_tasks();
         let mut session = self.session();
         if let Session::Open(client) = &*session {
             // Replacing the core client drops it, which closes the socket.
             *session = Session::Closed {
                 state: client.state(),
                 tokens: client.tokens(),
+                generation: client.generation(),
             };
         }
     }
@@ -233,6 +348,9 @@ impl Client {
             categories,
             channels: state.visible_channels().into_iter().cloned().collect(),
             channel_permissions: state.channel_permissions.clone(),
+            emojis: state.emojis.values().cloned().collect(),
+            read_states: state.read_states.values().copied().collect(),
+            voice: state.voice.values().copied().collect(),
         }
     }
 
@@ -265,6 +383,31 @@ impl Client {
         }
     }
 
+    /// Starts at 1 and goes up by one each time a reconnect replaces the
+    /// state with a fresh one. Change notifications coalesce, so a
+    /// reconnect can pass without Swift seeing `Reconnecting`; compare this
+    /// instead to know when to reload what it keeps outside the state, such
+    /// as the open channel's history.
+    pub fn generation(&self) -> u64 {
+        match &*self.session() {
+            Session::Open(client) => client.generation(),
+            Session::Closed { generation, .. } => *generation,
+        }
+    }
+
+    /// For tests: swaps the access token for one the server refuses, as
+    /// after it expires, so the next upload or reconnect refreshes the
+    /// tokens. The app calls it only in DEBUG builds; it grants nothing an
+    /// expired token would not.
+    pub fn expire_access_token_for_testing(&self) {
+        if let Session::Open(client) = &*self.session() {
+            client.set_tokens(Tokens {
+                token: "expired-for-testing".into(),
+                ..client.tokens()
+            });
+        }
+    }
+
     pub fn is_owner(&self) -> bool {
         self.snapshot().is_owner()
     }
@@ -291,24 +434,210 @@ impl Client {
     /// after any change. After a forced change the client reconnects, and
     /// the next state is the full one.
     pub async fn change_password(&self, current: String, new: String) -> Result<(), RipcordError> {
-        let client = match &*self.session() {
-            Session::Open(client) => client.clone(),
-            Session::Closed { .. } => {
-                return Err(RipcordError::Closed {
-                    code: Some(1000),
-                    reason: "closed".into(),
-                });
-            }
-        };
-        let tokens = client
+        let tokens = self
             .request::<ChangePassword>(ChangePasswordParams {
                 current_password: current,
                 new_password: new,
             })
             .await?;
-        client.set_tokens(tokens);
+        // The connection that renewed the tokens is the one to give them to;
+        // a closed client keeps the tokens it closed with.
+        if let Session::Open(client) = &*self.session() {
+            client.set_tokens(tokens);
+        }
         Ok(())
     }
+
+    /// A page of a channel's history, newest first. Pass the previous page's
+    /// `next_cursor` as `before` for the next, older page. `limit` is 1 to
+    /// 100, by default 100.
+    pub async fn list_messages(
+        &self,
+        channel_id: i64,
+        before: Option<String>,
+        limit: Option<u32>,
+    ) -> Result<MessagePage, RipcordError> {
+        self.request::<ListMessages>(ListMessagesParams {
+            channel_id,
+            before,
+            limit,
+        })
+        .await
+    }
+
+    /// Sends Markdown `content` to a text channel, with `files` (the ids of
+    /// [`Client::upload`]'s temporary files) as attachments. `content` may be
+    /// empty when `files` is not. Needs `SendMessages` in the channel
+    /// (`has_channel_permission`). The `Created` event follows.
+    pub async fn send_message(
+        &self,
+        channel_id: i64,
+        content: String,
+        files: Vec<String>,
+    ) -> Result<Message, RipcordError> {
+        self.request::<SendMessage>(SendMessageParams {
+            channel_id,
+            content,
+            files,
+        })
+        .await
+    }
+
+    /// Adds the signed-in user's reaction, or removes it if present.
+    /// `emoji` is a Unicode emoji or `<:name:emojiId>` for a custom one.
+    /// Needs `ReactToMessages` in the channel. The `Updated` event follows.
+    pub async fn toggle_reaction(
+        &self,
+        message_id: i64,
+        emoji: String,
+    ) -> Result<Message, RipcordError> {
+        self.request::<ToggleReaction>(ToggleReactionParams { message_id, emoji })
+            .await
+    }
+
+    /// Tells the channel the user is typing. Send it again about every 3
+    /// seconds while they keep typing.
+    pub async fn signal_typing(&self, channel_id: i64) -> Result<(), RipcordError> {
+        self.request::<SignalTyping>(TypingParams { channel_id })
+            .await?;
+        Ok(())
+    }
+
+    /// Uploads a file over HTTP as a temporary file, which the server
+    /// deletes unless a message uses it within 5 minutes. Needs
+    /// `UploadFiles`. When the server refuses the access token, which
+    /// lasts 24 hours, this refreshes the tokens once and retries; save
+    /// the tokens when the listener hears, as after any change.
+    pub async fn upload(
+        &self,
+        file_name: String,
+        bytes: Vec<u8>,
+    ) -> Result<TempFile, RipcordError> {
+        let client = self.open()?;
+        let token = client.tokens().token;
+        // Each attempt gets its own connection. The server answers a refused
+        // upload without reading the body, and the connection that leaves
+        // made the token refresh after it fail when they shared a pool.
+        let auth = || ripcord_client::Auth::new(&self.base_url);
+        match auth().upload(&token, &file_name, bytes.clone()).await {
+            Err(ripcord_client::Error::Api(body)) if body.code == ErrorCode::Unauthorized => {
+                // A reconnect may have refreshed them meanwhile; refresh
+                // tokens work once, so spend one only if not.
+                let current = client.tokens();
+                let fresh = if current.token == token {
+                    client.refresh_tokens().await?
+                } else {
+                    current
+                };
+                Ok(auth().upload(&fresh.token, &file_name, bytes).await?)
+            }
+            result => Ok(result?),
+        }
+    }
+
+    /// Deletes one of the signed-in user's temporary uploads, such as one
+    /// removed from the composer.
+    pub async fn delete_temp_file(&self, file_id: String) -> Result<(), RipcordError> {
+        self.request::<DeleteTempFile>(TempFileIdParams { file_id })
+            .await?;
+        Ok(())
+    }
+
+    /// Replaces the content of the caller's own message. The `Updated` event
+    /// follows.
+    pub async fn edit_message(
+        &self,
+        message_id: i64,
+        content: String,
+    ) -> Result<Message, RipcordError> {
+        self.request::<EditMessage>(EditMessageParams {
+            message_id,
+            content,
+        })
+        .await
+    }
+
+    /// Deletes the caller's own message, or anyone's with `ManageMessages`.
+    /// The `Deleted` event follows.
+    pub async fn delete_message(&self, message_id: i64) -> Result<(), RipcordError> {
+        self.request::<DeleteMessage>(MessageIdParams { message_id })
+            .await?;
+        Ok(())
+    }
+
+    /// Marks a channel read up to its newest message. The state's read
+    /// states update when the server confirms it to every connection.
+    pub async fn mark_read(&self, channel_id: i64) -> Result<ReadState, RipcordError> {
+        self.request::<MarkChannelRead>(MarkReadParams { channel_id })
+            .await
+    }
+
+    /// Takes a seat in a voice channel, leaving any other first. Needs
+    /// `JoinVoiceChannels` and the channel's `Join`. Connect the LiveKit SDK
+    /// to the server's own origin, with `ws` or `wss` in place of `http` or
+    /// `https`, using the returned token. It may publish only the returned
+    /// `sources`; without the microphone the user listens only, and the
+    /// server keeps the mic muted. Joins are rate limited to 60 a minute.
+    pub async fn voice_join(
+        &self,
+        channel_id: i64,
+        mic_muted: bool,
+        sound_muted: bool,
+    ) -> Result<VoiceJoinOutput, RipcordError> {
+        self.request::<VoiceJoin>(VoiceJoinParams {
+            channel_id,
+            mic_muted,
+            sound_muted,
+        })
+        .await
+    }
+
+    /// After a reconnect (`generation` changed) while in voice: takes back
+    /// the seat the dropped connection held, or joins as `voice_join` does.
+    /// LiveKit media keeps flowing meanwhile, so keep the LiveKit room
+    /// unless it disconnected. Fails with `Conflict` when the seat is in
+    /// another channel or held by another open connection, and with
+    /// `Forbidden` for 60 s after a kick.
+    pub async fn voice_restore_or_join(
+        &self,
+        channel_id: i64,
+        mic_muted: bool,
+        sound_muted: bool,
+    ) -> Result<VoiceJoinOutput, RipcordError> {
+        self.request::<VoiceRestoreOrJoin>(VoiceJoinParams {
+            channel_id,
+            mic_muted,
+            sound_muted,
+        })
+        .await
+    }
+
+    /// Leaves voice; the server removes the user from the LiveKit room.
+    pub async fn voice_leave(&self) -> Result<(), RipcordError> {
+        self.request::<VoiceLeave>(Empty {}).await?;
+        Ok(())
+    }
+
+    /// Reports mute and deafen. A `None` stays unchanged, and unmuting
+    /// without the microphone source is ignored. Returns the resulting state.
+    pub async fn voice_update_state(
+        &self,
+        mic_muted: Option<bool>,
+        sound_muted: Option<bool>,
+    ) -> Result<VoiceState, RipcordError> {
+        self.request::<VoiceUpdateState>(VoiceUpdateStateParams {
+            mic_muted,
+            sound_muted,
+        })
+        .await
+    }
+}
+
+/// The URL path of a stored file, such as an avatar or a custom emoji image,
+/// relative to the server's HTTP origin.
+#[uniffi::export]
+pub fn file_path(file: FileRef) -> String {
+    file.path()
 }
 
 /// What the client knows about the server.
@@ -327,6 +656,14 @@ pub struct ClientState {
     /// The signed-in user's permissions in each private channel in
     /// `channels`. Public channels grant every channel permission.
     pub channel_permissions: Vec<ChannelAccess>,
+    /// The server's custom emoji, by id.
+    pub emojis: Vec<Emoji>,
+    /// The signed-in user's read state in channels with history, by channel
+    /// id. A channel without an entry has nothing unread.
+    pub read_states: Vec<ReadState>,
+    /// The voice seats in `channels`, by user id. A user holds at most one;
+    /// the signed-in user's is the one with `me.id`.
+    pub voice: Vec<VoiceMember>,
 }
 
 /// Where the client's connection stands.
@@ -388,6 +725,57 @@ pub struct FileRef {
     pub mime_type: String,
     pub size: i64,
     pub access_token: Option<String>,
+}
+
+#[uniffi::remote(Record)]
+pub struct Message {
+    pub id: i64,
+    pub channel_id: i64,
+    pub user_id: i64,
+    pub content: String,
+    pub editable: bool,
+    pub created_at: i64,
+    pub updated_at: Option<i64>,
+    pub files: Vec<FileRef>,
+    pub reactions: Vec<Reaction>,
+}
+
+#[uniffi::remote(Record)]
+pub struct Reaction {
+    pub user_id: i64,
+    pub emoji: String,
+    pub created_at: i64,
+}
+
+#[uniffi::remote(Record)]
+pub struct TempFile {
+    pub id: String,
+    pub original_name: String,
+    pub size: i64,
+    pub md5: String,
+    pub extension: String,
+}
+
+#[uniffi::remote(Record)]
+pub struct MessagePage {
+    pub messages: Vec<Message>,
+    pub next_cursor: Option<String>,
+}
+
+#[uniffi::remote(Record)]
+pub struct Emoji {
+    pub id: i64,
+    pub name: String,
+    pub file: FileRef,
+    pub user_id: i64,
+    pub created_at: i64,
+}
+
+#[uniffi::remote(Record)]
+pub struct ReadState {
+    pub channel_id: i64,
+    pub last_read_message_id: Option<i64>,
+    pub unread_count: i64,
 }
 
 #[uniffi::remote(Enum)]
@@ -475,6 +863,41 @@ pub enum ChannelPermission {
     ShareScreen,
     Webcam,
     Unknown,
+}
+
+#[uniffi::remote(Record)]
+pub struct VoiceState {
+    pub mic_muted: bool,
+    pub sound_muted: bool,
+    pub webcam_enabled: bool,
+    pub sharing_screen: bool,
+}
+
+#[uniffi::remote(Record)]
+pub struct VoiceMember {
+    pub channel_id: i64,
+    pub user_id: i64,
+    pub state: VoiceState,
+}
+
+#[uniffi::remote(Enum)]
+pub enum VoiceSource {
+    Microphone,
+    Camera,
+    ScreenShare,
+    ScreenShareAudio,
+    Unknown,
+}
+
+#[uniffi::remote(Record)]
+pub struct VoiceJoinOutput {
+    pub channel_id: i64,
+    pub token: String,
+    pub identity: String,
+    pub room: String,
+    pub sources: Vec<VoiceSource>,
+    pub members: Vec<VoiceMember>,
+    pub restored: bool,
 }
 
 #[uniffi::remote(Record)]

@@ -21,7 +21,10 @@
 //! Every server supervises its own `livekit-server`; the voice scenarios
 //! join it with synthetic participants from `ripcord_e2e::peer`.
 //!
-//! `RIPCORD_E2E_ONLY` runs only the scenarios whose names contain it.
+//! `RIPCORD_E2E_ONLY` runs only the scenarios whose names contain it, and
+//! `RIPCORD_E2E_SKIP` skips those whose names contain any of its
+//! `|`-separated parts. `scripts/docker-e2e.sh` uses it to skip the scenarios
+//! that start a native server or read LiveKit's loopback pprof port.
 //!
 //! Each scenario uses its own accounts. Exits non-zero if any scenario fails.
 
@@ -55,7 +58,10 @@ fn var(name: &str) -> Result<String> {
 }
 
 async fn run(name: &str, failures: &mut Vec<String>, scenario: impl Future<Output = Result<()>>) {
-    if std::env::var("RIPCORD_E2E_ONLY").is_ok_and(|only| !name.contains(&only)) {
+    if std::env::var("RIPCORD_E2E_ONLY").is_ok_and(|only| !name.contains(&only))
+        || std::env::var("RIPCORD_E2E_SKIP")
+            .is_ok_and(|skip| skip.split('|').any(|part| name.contains(part)))
+    {
         return;
     }
     let start = Instant::now();
@@ -124,6 +130,12 @@ async fn main() -> Result<()> {
         "refresh rotation and reuse detection",
         f,
         scenarios::refresh_rotation(&env),
+    )
+    .await;
+    run(
+        "login rate limits follow X-Forwarded-For only from trusted proxies",
+        f,
+        scenarios::trusted_proxy_rate_limits(&env),
     )
     .await;
     run(

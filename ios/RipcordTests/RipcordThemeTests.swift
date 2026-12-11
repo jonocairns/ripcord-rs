@@ -22,6 +22,7 @@ final class RipcordThemeTests: XCTestCase {
         let foregrounds: [(String, Color)] = [
             ("text", RipcordTheme.text), ("muted", RipcordTheme.muted),
             ("accent", RipcordTheme.accent), ("online", RipcordTheme.online),
+            ("away", RipcordTheme.away),
             ("danger", RipcordTheme.danger), ("liveScreen", RipcordTheme.liveScreen),
         ]
         for (appearance, style, contrast) in appearances {

@@ -28,9 +28,14 @@ final class SignInTests: XCTestCase {
         let state = client.state()
         XCTAssertEqual(state.server.name, "ripcord")
         XCTAssertEqual(state.me.identity, "ios-a-\(run)")
+        // The seeded channels, then the fixture's: a member sees the
+        // read-only #announcements but not the private #moderators.
         XCTAssertEqual(
             state.channels.map(\.name),
-            ["General Text", "General Voice", "General Text 2", "General Voice 2"])
+            [
+                "General Text", "General Voice", "General Text 2", "General Voice 2", "announcements",
+                "history", "stage", "gallery",
+            ])
         XCTAssertTrue(client.hasChannelPermission(channelId: state.channels[0].id, permission: .sendMessages))
         XCTAssertFalse(client.hasPermission(permission: .manageChannels))
 
@@ -118,6 +123,8 @@ private final class Changes: ChangeListener {
     func changed() {
         continuation.yield()
     }
+
+    func message(event: MessageEvent) {}
 
     /// Waits for a change after which `done` holds.
     func wait(timeout: Duration, until done: @escaping @Sendable () -> Bool) async throws {

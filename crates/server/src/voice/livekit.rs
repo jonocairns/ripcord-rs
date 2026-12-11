@@ -9,9 +9,10 @@
 //!   by the pinned release download, checked against its sha256 pins.
 //! - `RIPCORD_RTC_PORT`, else `SHARKORD_WEBRTC_PORT` (default 40000): the one
 //!   TCP and one UDP port media uses. 0 picks a port free for both.
-//! - `RIPCORD_RTC_IP`, else `SHARKORD_WEBRTC_ANNOUNCED_ADDRESS`: the address
-//!   clients reach media on. Defaults to this host's LAN address; behind NAT,
-//!   set the public one.
+//! - `RIPCORD_RTC_IP`, else `SHARKORD_WEBRTC_IPV4_ANNOUNCED_ADDRESS` or
+//!   `SHARKORD_WEBRTC_ANNOUNCED_ADDRESS`: the address clients reach media on,
+//!   or a hostname resolved at start. Defaults to this host's LAN address;
+//!   behind NAT or in a container, set the public one.
 //! - `RIPCORD_LIVEKIT_DEBUG_PORT`: LiveKit's pprof handler on loopback, for
 //!   diagnosing its memory; 0 picks a free port, logged at start. Off by
 //!   default, so production listens only on our HTTP port and the media
@@ -149,6 +150,32 @@ fn lan_ip() -> Result<IpAddr> {
     Ok(socket.local_addr()?.ip())
 }
 
+/// A private-range, link-local or unique-local address, which only hosts on
+/// the same network reach.
+fn is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+    }
+}
+
+/// An address, or a hostname resolved once at start (v2.8 accepted either),
+/// preferring IPv4.
+fn announced_ip(value: &str) -> Result<IpAddr> {
+    if let Ok(ip) = value.parse() {
+        return Ok(ip);
+    }
+    let ips: Vec<IpAddr> = std::net::ToSocketAddrs::to_socket_addrs(&(value, 0))
+        .with_context(|| format!("RIPCORD_RTC_IP: cannot resolve {value}"))?
+        .map(|a| a.ip())
+        .collect();
+    ips.iter()
+        .find(|ip| ip.is_ipv4())
+        .or(ips.first())
+        .copied()
+        .with_context(|| format!("RIPCORD_RTC_IP: {value} has no address"))
+}
+
 /// A port free for both TCP and UDP on every interface.
 fn free_rtc_port() -> Result<u16> {
     for _ in 0..50 {
@@ -178,9 +205,26 @@ impl LiveKit {
         } else {
             rtc_port
         };
-        let node_ip = match env_var(&["RIPCORD_RTC_IP", "SHARKORD_WEBRTC_ANNOUNCED_ADDRESS"]) {
-            Some(ip) => ip.parse().context("RIPCORD_RTC_IP")?,
-            None => lan_ip()?,
+        let node_ip = match env_var(&[
+            "RIPCORD_RTC_IP",
+            "SHARKORD_WEBRTC_IPV4_ANNOUNCED_ADDRESS",
+            "SHARKORD_WEBRTC_ANNOUNCED_ADDRESS",
+        ]) {
+            Some(ip) => announced_ip(&ip)?,
+            None => {
+                let ip = lan_ip()?;
+                if is_private(ip) {
+                    // v2.8 looked up its public address at start; we do not,
+                    // so an upgrade that only swaps the image lands here.
+                    tracing::warn!(
+                        "RIPCORD_RTC_IP is not set, so voice announces this host's private \
+                         address {ip}; clients outside its network (or outside the \
+                         container) cannot reach it. Set RIPCORD_RTC_IP to the address \
+                         clients reach this server on"
+                    );
+                }
+                ip
+            }
         };
         let debug_port = match env_var(&["RIPCORD_LIVEKIT_DEBUG_PORT"]) {
             Some(port) => match port.parse().context("RIPCORD_LIVEKIT_DEBUG_PORT")? {
@@ -681,6 +725,18 @@ mod tests {
             assert!(pin.url.contains(VERSION) || pin.url.contains(pin.archive_sha256));
         }
         assert!(pin().is_some(), "this platform has no livekit-server pin");
+    }
+
+    /// The image installs livekit-server itself; if its pins drifted from
+    /// these, the server would reject that binary and download one at start.
+    #[test]
+    fn the_docker_image_pins_the_same_livekit_server() {
+        let dockerfile = include_str!("../../../../Dockerfile");
+        for (_, _, pin) in PINS.iter().filter(|(os, _, _)| *os == "linux") {
+            assert!(dockerfile.contains(pin.archive_sha256), "{}", pin.url);
+            assert!(dockerfile.contains(pin.binary_sha256), "{}", pin.url);
+        }
+        assert!(dockerfile.contains(&format!("/v{VERSION}/livekit_{VERSION}_linux_")));
     }
 
     #[test]

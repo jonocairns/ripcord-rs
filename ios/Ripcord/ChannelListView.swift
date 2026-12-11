@@ -1,10 +1,12 @@
 import SwiftUI
 
-/// The server's channels by category. Text channels open their chat; voice
-/// channels arrive with the voice chunk.
+/// The server's channels by category, with unread counts and who is in each
+/// voice channel. Text channels open their chat and voice channels their
+/// call. The voice bar stays under every screen while in a call.
 struct ChannelListView: View {
     let session: SessionModel
-    @State private var path: [Channel] = []
+    /// The open channels' ids.
+    @State private var path: [Int64] = []
     @ScaledMetric(relativeTo: .body) private var channelIconSize = 17
 
     /// Channels without a category first, then each category in order, each
@@ -67,7 +69,7 @@ struct ChannelListView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
                         Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
-                            session.signOut()
+                            Task { await session.signOut() }
                         }
                         .accessibilityIdentifier("signOut")
                     } label: {
@@ -76,25 +78,31 @@ struct ChannelListView: View {
                     .accessibilityIdentifier("serverMenu")
                 }
             }
-            .navigationDestination(for: Channel.self) { channel in
-                ChatPlaceholderView(channel: channel)
+            .navigationDestination(for: Int64.self) { channelId in
+                if session.state?.channels.first(where: { $0.id == channelId })?.kind == .voice {
+                    VoiceChannelView(session: session, channelId: channelId)
+                } else {
+                    ChatView(session: session, channelId: channelId)
+                }
             }
         }
+        .safeAreaInset(edge: .bottom, spacing: 0) { voiceBar }
         // A channel that disappears, such as one made private, closes its chat.
         .onChange(of: session.state?.channels) { _, channels in
             let visible = Set(channels?.map(\.id) ?? [])
-            path.removeAll { !visible.contains($0.id) }
+            path.removeAll { !visible.contains($0) }
         }
     }
 
     @ViewBuilder private func row(_ channel: Channel) -> some View {
+        let unread = session.state?.readStates.first { $0.channelId == channel.id }?.unreadCount ?? 0
         let label = HStack(spacing: 12) {
             Image(systemName: channel.kind == .voice ? "speaker.wave.2" : "number")
                 .font(.system(size: min(channelIconSize, 24)))
                 .foregroundStyle(RipcordTheme.muted)
                 .frame(width: 24)
                 .accessibilityHidden(true)
-            Text(channel.name).font(.body.weight(.medium))
+            Text(channel.name).font(.body.weight(unread > 0 ? .bold : .medium))
                 .foregroundStyle(RipcordTheme.text)
                 .multilineTextAlignment(.leading)
             if channel.private {
@@ -103,6 +111,15 @@ struct ChannelListView: View {
                     .accessibilityLabel("Private")
             }
             Spacer()
+            if unread > 0 {
+                Text(unread > 99 ? "99+" : "\(unread)")
+                    .font(.caption.weight(.bold)).monospacedDigit()
+                    .foregroundStyle(RipcordTheme.onAccent)
+                    .padding(.horizontal, 7)
+                    .frame(minWidth: 22, minHeight: 22)
+                    .background(RipcordTheme.accent, in: Capsule())
+                    .accessibilityLabel("\(unread) unread")
+            }
         }
         .padding(.horizontal, 8).padding(.vertical, 10)
         .frame(minHeight: 44)
@@ -110,12 +127,49 @@ struct ChannelListView: View {
         .accessibilityElement(children: .combine)
         .accessibilityHint(channel.kind == .voice ? "Voice channel" : "Text channel")
 
-        if channel.kind == .text {
-            NavigationLink(value: channel) { label }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("channel-\(channel.name)")
-        } else {
-            label.accessibilityIdentifier("channel-\(channel.name)")
+        NavigationLink(value: channel.id) { label }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("channel-\(channel.name)")
+        if channel.kind == .voice {
+            voiceMembers(channel)
+        }
+    }
+
+    /// Who sits in a voice channel, under its row.
+    @ViewBuilder private func voiceMembers(_ channel: Channel) -> some View {
+        let seats = (session.state?.voice ?? []).filter { $0.channelId == channel.id }
+            .sorted { $0.userId < $1.userId }
+        ForEach(seats, id: \.userId) { seat in
+            let name = session.state?.members.first { $0.id == seat.userId }?.name ?? "User \(seat.userId)"
+            HStack(spacing: 8) {
+                MemberAvatar(name: name, userId: seat.userId)
+                    .scaleEffect(0.6).frame(width: 24, height: 24)
+                Text(name).font(.subheadline).foregroundStyle(RipcordTheme.muted)
+                if seat.state.micMuted {
+                    Image(systemName: "mic.slash.fill").font(.caption)
+                        .foregroundStyle(RipcordTheme.danger).accessibilityLabel("Muted")
+                }
+                if seat.state.sharingScreen {
+                    Text("Live").font(.caption2.bold()).foregroundStyle(RipcordTheme.liveScreen)
+                        .accessibilityLabel("Sharing screen")
+                }
+                Spacer()
+            }
+            .padding(.leading, 44).padding(.vertical, 2)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("voiceSeat-\(name)")
+        }
+    }
+
+    /// The call's controls while in voice; tapping the channel opens it.
+    @ViewBuilder private var voiceBar: some View {
+        if let voice = session.voice, let channelId = voice.channelId {
+            VoiceBar(
+                voice: voice,
+                channelName: session.state?.channels.first { $0.id == channelId }?.name ?? "Voice"
+            ) {
+                if path.last != channelId { path.append(channelId) }
+            }
         }
     }
 
@@ -140,31 +194,5 @@ struct ChannelListView: View {
             .background(RipcordTheme.sidebar)
             .accessibilityElement(children: .combine)
         }
-    }
-}
-
-/// Stands in for the chat until the messaging chunk lands.
-struct ChatPlaceholderView: View {
-    let channel: Channel
-
-    var body: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "bubble.left.and.bubble.right")
-                .font(.largeTitle).foregroundStyle(RipcordTheme.muted)
-                .accessibilityHidden(true)
-            Text("Welcome to #\(channel.name)").font(.title3.bold())
-            if let topic = channel.topic, !topic.isEmpty {
-                Text(topic).foregroundStyle(RipcordTheme.muted)
-            }
-            Text("Messages arrive in the next version of the app.")
-                .font(.callout).foregroundStyle(RipcordTheme.muted)
-                .accessibilityIdentifier("chatPlaceholder")
-        }
-        .multilineTextAlignment(.center)
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(RipcordTheme.background)
-        .navigationTitle("#\(channel.name)")
-        .navigationBarTitleDisplayMode(.inline)
     }
 }

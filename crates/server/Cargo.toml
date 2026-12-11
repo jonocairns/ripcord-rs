@@ -19,6 +19,7 @@ base64 = "0.22"
 emojis = "0.9"
 futures-util.workspace = true
 hex = "0.4"
+ipnet = "2"
 hmac = "0.13"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
@@ -40,3 +41,6 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v7"] }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"

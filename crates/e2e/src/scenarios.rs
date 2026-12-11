@@ -16,8 +16,8 @@ use ripcord_client::{
 use crate::{
     Env,
     support::{
-        connect, ensure, expect_err, fresh_totp_code, login, login_request, totp_code, wait_closed,
-        wait_for,
+        connect, ensure, expect_err, fresh_totp_code, login, login_request, start_server,
+        totp_code, wait_closed, wait_for,
     },
 };
 
@@ -358,6 +358,80 @@ pub async fn refresh_rotation(env: &Env) -> Result<()> {
     expect_err(
         auth.refresh(&fresh.refresh_token).await,
         ErrorCode::Unauthorized,
+    )?;
+    Ok(())
+}
+
+/// Posts a login that fails validation and returns the status: 400 while the
+/// caller's budget lasts (each attempt spends one), then 429.
+async fn login_status(base: &str, forwarded_for: &str) -> Result<u16> {
+    let response = reqwest::Client::new()
+        .post(format!("{base}/login"))
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", forwarded_for)
+        .body(r#"{"identity":"","password":"xxxx"}"#)
+        .send()
+        .await?;
+    Ok(response.status().as_u16())
+}
+
+/// Starts its own server on `[::]` that trusts only 127.0.0.1 as a reverse
+/// proxy and allows three login attempts a minute per client. Requests over
+/// 127.0.0.1 stand for a proxy and over ::1 for a client reaching the port
+/// directly.
+pub async fn trusted_proxy_rate_limits(env: &Env) -> Result<()> {
+    let data_dir = env.work_dir.join("trusted-proxy");
+    let log = env.work_dir.join("trusted-proxy.log");
+    std::fs::create_dir_all(&data_dir)?;
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    let _server = start_server(
+        &env.server_bin,
+        &data_dir,
+        port,
+        &log,
+        &[
+            ("RIPCORD_HOST", "::"),
+            ("RIPCORD_TRUSTED_PROXIES", "127.0.0.1"),
+            ("RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE", "3"),
+        ],
+    )
+    .await?;
+    let proxy = format!("http://127.0.0.1:{port}");
+    let direct = format!("http://[::1]:{port}");
+    let expect = |got: u16, want: u16, what: &str| {
+        ensure(got == want, format!("{what}: expected {want}, got {got}"))
+    };
+
+    // Through the proxy, each forwarded client has its own budget.
+    for _ in 0..3 {
+        expect(login_status(&proxy, "203.0.113.1").await?, 400, "client A")?;
+    }
+    expect(
+        login_status(&proxy, "203.0.113.1").await?,
+        429,
+        "client A past its budget",
+    )?;
+    // A fake address the client put in front of the one the proxy saw
+    // does not buy a fresh budget.
+    expect(
+        login_status(&proxy, "198.51.100.9, 203.0.113.1").await?,
+        429,
+        "client A with a spoofed first hop",
+    )?;
+    expect(login_status(&proxy, "203.0.113.2").await?, 400, "client B")?;
+
+    // From an untrusted peer the header is ignored: every attempt spends
+    // the peer's own budget, whatever address it claims.
+    for i in 0..3 {
+        let spoofed = format!("203.0.113.{}", 10 + i);
+        expect(login_status(&direct, &spoofed).await?, 400, "direct client")?;
+    }
+    expect(
+        login_status(&direct, "203.0.113.20").await?,
+        429,
+        "direct client claiming a fresh address",
     )?;
     Ok(())
 }

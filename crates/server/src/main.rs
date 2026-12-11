@@ -5,6 +5,7 @@
 mod access;
 mod auth;
 mod chat;
+mod client_ip;
 mod config;
 mod db;
 mod error;
@@ -26,8 +27,23 @@ use anyhow::{Context, Result};
 use ripcord_protocol::close;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Each password hash or check allocates argon2's 19 MiB on a blocking
+    // thread. glibc raises its mmap threshold after the first such free, so
+    // later ones come from that thread's arena and stay resident: eight
+    // logins at once kept 8 x 19 MiB resident. A fixed threshold, set before any thread
+    // starts, returns every block over 128 KiB on free and turns off the
+    // dynamic one. See docs/memory.md.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: mallopt only changes allocator settings, and no other thread
+    // exists yet.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+    }
+    tokio::runtime::Runtime::new()?.block_on(run())
+}
+
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
@@ -69,7 +85,12 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("binding {}", config.listen))?;
     let addr = listener.local_addr()?;
-    tracing::info!(%addr, data_dir = %config.data_dir.display(), "listening");
+    tracing::info!(
+        %addr,
+        data_dir = %config.data_dir.display(),
+        trusted_proxies = ?config.trusted_proxies,
+        "listening"
+    );
 
     let (stop_voice, voice_stopped) = tokio::sync::watch::channel(false);
     let supervisor = tokio::spawn(voice::livekit::supervise(
