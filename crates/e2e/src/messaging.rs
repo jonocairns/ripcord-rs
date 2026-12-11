@@ -708,6 +708,32 @@ pub async fn uploads_and_range(env: &Env) -> Result<()> {
         .send()
         .await?;
     ensure(refused.status() == 401, "upload without a token")?;
+    // A refusal can leave the body unread, so the server drops the connection
+    // and must say so, or a client pools it and sends its token refresh into
+    // a dead socket. Then the refresh-and-retry on the same client works.
+    ensure(
+        refused
+            .headers()
+            .get("connection")
+            .is_some_and(|v| v == "close"),
+        "a refused upload closes its connection",
+    )?;
+    // The server drains a refused body, so a large one gets the 401 rather
+    // than a reset, and the client knows to refresh.
+    let tokens = login(&auth, "msg-rhea", "rhea-password").await?;
+    for _ in 0..8 {
+        expect_err(
+            auth.upload("expired", "big.bin", sample(4 << 20)).await,
+            ErrorCode::Unauthorized,
+        )?;
+    }
+    let tokens = auth
+        .refresh(&tokens.refresh_token)
+        .await
+        .context("a refresh after a refused upload on the same client")?;
+    auth.upload(&tokens.token, "big.bin", sample(1 << 20))
+        .await
+        .context("the retried upload")?;
     let set_storage = |p: UpdateStorageParams| olive.conn.request::<UpdateStorageSettings>(p);
     let original: StorageSettings = olive.conn.request::<GetStorageSettings>(Empty {}).await?;
     expect_err(

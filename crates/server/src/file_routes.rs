@@ -3,11 +3,11 @@
 //! `/public`, so its names, the `accessToken` parameter, and its caching stay
 //! as v2.8 has them.
 
-use std::{collections::HashMap, io::SeekFrom};
+use std::{collections::HashMap, io::SeekFrom, time::Duration};
 
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, BodyDataStream},
     extract::{Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
@@ -107,15 +107,36 @@ fn percent_decode(value: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// How long a refused upload's body is read and discarded, as v2.8's
+/// `req.resume()` does, so the client gets the refusal instead of a reset.
+const DRAIN_LIMIT: Duration = Duration::from_secs(10);
+
+/// A refused upload reads the rest of its body for up to [`DRAIN_LIMIT`] and
+/// then closes the connection, saying so, since the body may be unread: a
+/// client that pooled it would send its next request, such as the token
+/// refresh, into a dead socket.
 async fn upload(State(state): State<SharedState>, request: Request) -> Response {
-    match upload_inner(&state, request).await {
+    let (parts, body) = request.into_parts();
+    let mut body = body.into_data_stream();
+    let mut response = match upload_inner(&state, &parts.headers, &mut body).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
+    };
+    if !response.status().is_success() {
+        let drain = async { while let Some(Ok(_)) = body.next().await {} };
+        let _ = tokio::time::timeout(DRAIN_LIMIT, drain).await;
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
     }
+    response
 }
 
-async fn upload_inner(state: &SharedState, request: Request) -> ApiResult<Response> {
-    let headers = request.headers();
+async fn upload_inner(
+    state: &SharedState,
+    headers: &HeaderMap,
+    body: &mut BodyDataStream,
+) -> ApiResult<Response> {
     let unauthorized = || ApiError::new(ErrorCode::Unauthorized, "Unauthorized");
     let claims = header_str(headers, "x-token")
         .and_then(|token| tokens::verify_access(state, token))
@@ -166,7 +187,7 @@ async fn upload_inner(state: &SharedState, request: Request) -> ApiResult<Respon
     };
 
     let staged = state.files.staging_path(&name);
-    let written = stream_to(&staged, request.into_body(), settings.max_file_size).await;
+    let written = stream_to(&staged, body, settings.max_file_size).await;
     let (size, md5) = match written {
         Ok(Some(done)) => done,
         Ok(None) => {
@@ -199,7 +220,7 @@ async fn upload_inner(state: &SharedState, request: Request) -> ApiResult<Respon
 /// passes `max` bytes.
 async fn stream_to(
     path: &std::path::Path,
-    body: Body,
+    body: &mut BodyDataStream,
     max: i64,
 ) -> ApiResult<Option<(i64, String)>> {
     let mut file = tokio::fs::File::create(path)
@@ -207,8 +228,7 @@ async fn stream_to(
         .map_err(ApiError::internal)?;
     let mut hash = Md5::new();
     let mut size: i64 = 0;
-    let mut stream = body.into_data_stream();
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = body.next().await {
         let chunk = chunk.map_err(|e| ApiError::new(ErrorCode::BadRequest, e.to_string()))?;
         size += chunk.len() as i64;
         if size > max {
