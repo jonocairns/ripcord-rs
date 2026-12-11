@@ -6316,6 +6316,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "totp-rs",
  "tracing",
  "tracing-subscriber",
 ]

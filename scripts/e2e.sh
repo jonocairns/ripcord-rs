@@ -97,7 +97,7 @@ RIPCORD_E2E_URL="$fresh_url" \
 # The desktop app's headless GPUI flows, against the fresh server.
 # RIPCORD_SKIP_DESKTOP=1 skips them (see check.sh).
 if [ "${RIPCORD_SKIP_DESKTOP:-}" != 1 ]; then
-  RIPCORD_E2E_URL="$fresh_url" \
+  RIPCORD_E2E_URL="$fresh_url" RIPCORD_E2E_SECRET_TOKEN="$secret_token" \
     cargo test --locked -p ripcord-desktop --test flows -- --ignored --test-threads 1
 fi
 

@@ -24,3 +24,4 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.16", features = ["test-support"] }
+totp-rs = "6"
