@@ -1,4 +1,5 @@
-//! The signed-in window: the channel list, the open channel with its composer,
+//! The signed-in window: the channel list with who is in each voice channel,
+//! the open channel with its composer, the voice panel and the watched video,
 //! the member list with presence, and profiles. Settings and administration
 //! open in place of the channel.
 
@@ -11,7 +12,7 @@ use gpui::{
     Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
@@ -20,6 +21,7 @@ use gpui_component::{
     tag::Tag,
     v_flex,
 };
+use livekit::prelude::TrackSource;
 use ripcord_client::{
     Auth, Client, Status,
     protocol::{
@@ -42,6 +44,7 @@ use crate::{
     net, parse_color,
     settings::SettingsView,
     store,
+    voice::{Problem, Voice},
 };
 
 /// The session ended. Carries the reason to show, or `None` after the user
@@ -70,6 +73,7 @@ pub struct ChatView {
     /// When `messages.typing` last went out for the open channel.
     typed_at: Option<std::time::Instant>,
     pub settings: Option<Entity<SettingsView>>,
+    pub voice: Entity<Voice>,
     current_password: Entity<InputState>,
     new_password: Entity<InputState>,
     _watch: Task<()>,
@@ -280,7 +284,12 @@ impl ChatView {
         let thumbnails = cx.new(|cx| Thumbnails::new(&server_url, cx));
         let messages = cx
             .new(|cx| MessageList::new(client.clone(), server_url.clone(), thumbnails.clone(), cx));
+        let voice = cx.new(|cx| Voice::new(client.clone(), server_url.clone(), dir.clone(), cx));
         let _subscriptions = vec![
+            cx.subscribe_in(&voice, window, |_, _, problem: &Problem, window, cx| {
+                window.push_notification(Notification::error(problem.0.clone()), cx)
+            }),
+            cx.observe(&voice, |_, _, cx| cx.notify()),
             cx.subscribe_in(&composer, window, |this, _, submit: &Submit, window, cx| {
                 this.typed_at = None;
                 this.send(submit.0.clone(), window, cx)
@@ -314,6 +323,7 @@ impl ChatView {
             sending: false,
             typed_at: None,
             settings: None,
+            voice,
             current_password: password("Current password", window, cx),
             new_password: password("New password", window, cx),
             _watch,
@@ -366,6 +376,13 @@ impl ChatView {
         if reconnected {
             self.thumbnails.update(cx, |t, _| t.forget_failures());
         }
+        self.voice.update(cx, |voice, cx| {
+            if reconnected {
+                voice.reconnected(window, cx)
+            } else {
+                voice.state_changed(&state, cx)
+            }
+        });
         self.messages.update(cx, |messages, cx| {
             messages.set_state(state, cx);
             // The server does not replay what was sent while disconnected.
@@ -1032,20 +1049,16 @@ impl ChatView {
                         theme.muted_foreground
                     })
                     .when(selected, |el| el.bg(theme.accent))
-                    .when(text, |el| {
-                        el.cursor_pointer()
-                            .hover(|el| el.bg(theme.accent.opacity(0.5)))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select(Some(id), window, cx)
-                            }))
-                            .on_key_down(cx.listener(
-                                move |this, event: &KeyDownEvent, window, cx| {
-                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                        this.select(Some(id), window, cx)
-                                    }
-                                },
-                            ))
-                    })
+                    .cursor_pointer()
+                    .hover(|el| el.bg(theme.accent.opacity(0.5)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_channel(id, text, window, cx)
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.open_channel(id, text, window, cx)
+                        }
+                    }))
                     .child(div().w(px(22.)).flex_none().child(sigil))
                     .child(
                         div()
@@ -1076,6 +1089,15 @@ impl ChatView {
                     })
                     .into_any_element(),
             );
+            if !text {
+                let mut seats = self.state.voice_members(id);
+                seats.sort_by_key(|seat| self.member_name(seat.user_id).to_lowercase());
+                rows.extend(
+                    seats
+                        .into_iter()
+                        .map(|seat| self.render_voice_member(seat, cx).into_any_element()),
+                );
+            }
         }
         v_flex()
             .id("channels")
@@ -1085,6 +1107,285 @@ impl ChatView {
             .overflow_y_scroll()
             .gap_0p5()
             .children(rows)
+    }
+
+    /// A text channel opens; a voice channel joins.
+    fn open_channel(&mut self, id: i64, text: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if text {
+            self.select(Some(id), window, cx)
+        } else {
+            self.voice
+                .update(cx, |voice, cx| voice.join(id, window, cx))
+        }
+    }
+
+    fn member_name(&self, user_id: i64) -> String {
+        self.state
+            .members
+            .get(&user_id)
+            .map_or_else(|| format!("User {user_id}"), |m| m.name.clone())
+    }
+
+    /// Someone in a voice channel, with their state. A live share or camera
+    /// in the caller's own call opens on the stage when clicked.
+    fn render_voice_member(
+        &self,
+        seat: &ripcord_client::protocol::voice::VoiceMember,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let user_id = seat.user_id;
+        let name = self.member_name(user_id);
+        let voice = self.voice.read(cx);
+        let speaking = voice.speaking(user_id);
+        let state = seat.state;
+        let mut flags = Vec::new();
+        if speaking {
+            flags.push("speaking");
+        }
+        if state.mic_muted {
+            flags.push("muted");
+        }
+        if state.sound_muted {
+            flags.push("deafened");
+        }
+        if state.sharing_screen {
+            flags.push("sharing their screen");
+        }
+        if state.webcam_enabled {
+            flags.push("camera on");
+        }
+        let label = std::iter::once(name.as_str())
+            .chain(flags)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let watch_tag = |id: &'static str, text: &'static str, source: TrackSource| {
+            let sid = voice.video_of(user_id, source);
+            let watching = sid.is_some() && sid == voice.watching();
+            Button::new((id, user_id as u64))
+                .compact()
+                .xsmall()
+                .label(text)
+                .when(watching, |b| b.primary())
+                .when(!watching, |b| b.danger())
+                .disabled(sid.is_none())
+                .tooltip("Watch")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let sid = sid.clone();
+                    this.voice.update(cx, |voice, cx| voice.watch(sid, cx))
+                }))
+        };
+        let member = self.state.members.get(&user_id);
+        h_flex()
+            .id(("voice-member", user_id as u64))
+            .role(gpui::Role::ListItem)
+            .aria_label(SharedString::from(label))
+            .pl(px(28.))
+            .pr_1()
+            .py_0p5()
+            .gap_2()
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .child(
+                div()
+                    .flex_none()
+                    .rounded_full()
+                    .border_2()
+                    .border_color(if speaking {
+                        theme.success
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .child(member_avatar(member, &name, user_id, &self.server_url, 20.)),
+            )
+            .child(div().flex_1().truncate().child(name))
+            .when(state.mic_muted, |el| el.child(div().text_xs().child("🔇")))
+            .when(state.sound_muted, |el| {
+                el.child(div().text_xs().child("🎧"))
+            })
+            .when(state.webcam_enabled, |el| {
+                el.child(watch_tag("watch-camera", "CAM", TrackSource::Camera))
+            })
+            .when(state.sharing_screen, |el| {
+                el.child(watch_tag("watch-screen", "LIVE", TrackSource::Screenshare))
+            })
+    }
+
+    /// The call controls above the user bar while in voice.
+    fn render_voice_panel(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let theme = cx.theme();
+        let voice = self.voice.read(cx);
+        let channel_id = voice.channel_id?;
+        let channel = self
+            .state
+            .channels
+            .get(&channel_id)
+            .map_or_else(String::new, |c| c.name.clone());
+        let connected = voice.session.is_some();
+        let allowed = voice.read(|s| s.allowed).unwrap_or_default();
+        let sharing = voice.read(|s| s.sharing.is_some()).unwrap_or(false);
+        let camera = voice.read(|s| s.camera.is_some()).unwrap_or(false);
+        let (muted, deafened) = (voice.mic_muted, voice.deafened);
+        let toggle = |id: &'static str, label: &'static str, on: bool| {
+            Button::new(id)
+                .compact()
+                .small()
+                .label(label)
+                .when(on, |b| b.danger())
+                .when(!on, |b| b.ghost())
+        };
+        Some(
+            v_flex()
+                .id("voice-panel")
+                .role(gpui::Role::Group)
+                .aria_label("Voice")
+                .p_2()
+                .gap_1()
+                .border_t_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if connected {
+                            theme.success
+                        } else {
+                            theme.warning
+                        })
+                        .child(if connected {
+                            "Voice connected"
+                        } else {
+                            "Connecting…"
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .truncate()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("🔊 {channel}")),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(
+                            toggle("voice-mute", if muted { "Unmute" } else { "Mute" }, muted)
+                                .disabled(!allowed.mic)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.voice
+                                        .update(cx, |voice, cx| voice.set_muted(!muted, cx))
+                                })),
+                        )
+                        .child(
+                            toggle(
+                                "voice-deafen",
+                                if deafened { "Undeafen" } else { "Deafen" },
+                                deafened,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.voice
+                                        .update(cx, |voice, cx| voice.set_deafened(!deafened, cx))
+                                },
+                            )),
+                        )
+                        .child(
+                            toggle(
+                                "voice-share",
+                                if sharing { "Stop share" } else { "Share" },
+                                sharing,
+                            )
+                            .disabled(!connected || !allowed.screen)
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.voice.update(cx, |voice, cx| {
+                                        if sharing {
+                                            voice.stop_sharing(cx)
+                                        } else {
+                                            voice.open_share_picker(window, cx)
+                                        }
+                                    })
+                                },
+                            )),
+                        )
+                        .child(
+                            toggle(
+                                "voice-camera",
+                                if camera { "Camera off" } else { "Camera" },
+                                camera,
+                            )
+                            .disabled(!connected || !allowed.camera)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.voice
+                                        .update(cx, |voice, cx| voice.set_camera(!camera, cx))
+                                },
+                            )),
+                        )
+                        .child(
+                            Button::new("voice-leave")
+                                .compact()
+                                .small()
+                                .danger()
+                                .label("Leave")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.voice.update(cx, |voice, cx| voice.leave(window, cx))
+                                })),
+                        ),
+                ),
+        )
+    }
+
+    /// The watched share or camera above the messages, while watching.
+    fn render_stage(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let voice = self.voice.read(cx);
+        if !voice.stage.read(cx).watching {
+            return None;
+        }
+        let theme = cx.theme();
+        let who = voice
+            .read(|s| {
+                let sid = s.watching.clone()?;
+                let video = s.videos.iter().find(|v| v.sid == sid)?;
+                let user_id = crate::voice::user_id_of(&video.identity)?;
+                let what = match video.source {
+                    TrackSource::Camera => "camera",
+                    _ => "screen",
+                };
+                Some(format!("{}'s {what}", self.member_name(user_id)))
+            })
+            .flatten()
+            .unwrap_or_else(|| "A share that stopped".into());
+        Some(
+            v_flex()
+                .id("stage")
+                .role(gpui::Role::Group)
+                .aria_label("Watching")
+                .flex_1()
+                .min_h(px(200.))
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    h_flex()
+                        .px_4()
+                        .py_1()
+                        .gap_2()
+                        .text_sm()
+                        .child(div().flex_1().truncate().child(format!("Watching {who}")))
+                        .child(
+                            Button::new("stop-watching")
+                                .ghost()
+                                .compact()
+                                .small()
+                                .label("Stop watching")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.voice.update(cx, |voice, cx| voice.watch(None, cx))
+                                })),
+                        ),
+                )
+                .child(div().flex_1().min_h_0().child(voice.stage.clone())),
+        )
     }
 
     fn render_members(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -1218,6 +1519,7 @@ impl ChatView {
                         el.child(Tag::warning().child("Reconnecting…"))
                     }),
             )
+            .children(self.render_stage(cx))
             .child(match channel {
                 Some(_) => div()
                     .flex_1()
@@ -1418,6 +1720,7 @@ impl Render for ChatView {
                     .flex()
                     .child(self.render_channels(cx)),
             )
+            .children(self.render_voice_panel(cx))
             .child(
                 h_flex()
                     .p_2()
