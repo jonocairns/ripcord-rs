@@ -316,23 +316,39 @@ pub async fn join_password_and_invites(env: &Env) -> Result<()> {
 pub async fn refresh_rotation(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
     let first = login(&auth, "rex", "rex-password").await?;
-    let second = auth.refresh(&first.refresh_token).await?;
-    // A replay inside the 10 s grace window is refused but harms nothing.
+
+    // The response to this refresh is lost, so the client retries with
+    // `first` inside the 10 s grace window and gets a working pair.
+    let lost = auth.refresh(&first.refresh_token).await?;
+    let retried = auth.refresh(&first.refresh_token).await?;
+    ensure(
+        retried.refresh_token != lost.refresh_token,
+        "the retry issues a new refresh token",
+    )?;
     expect_err(
-        auth.refresh(&first.refresh_token).await,
+        auth.refresh(&lost.refresh_token).await,
         ErrorCode::Unauthorized,
     )?;
+    auth.connect(&retried.token).await?;
+    let second = auth.refresh(&retried.refresh_token).await?;
     let third = auth.refresh(&second.refresh_token).await?;
-    auth.connect(&third.token).await?;
+
+    // Once the replacement has been used, a retry is refused but harms nothing.
+    expect_err(
+        auth.refresh(&retried.refresh_token).await,
+        ErrorCode::Unauthorized,
+    )?;
+    let fourth = auth.refresh(&third.refresh_token).await?;
+    auth.connect(&fourth.token).await?;
 
     // Replaying a token rotated more than 10 s ago revokes its whole family.
     tokio::time::sleep(Duration::from_secs(11)).await;
     expect_err(
-        auth.refresh(&second.refresh_token).await,
+        auth.refresh(&retried.refresh_token).await,
         ErrorCode::Unauthorized,
     )?;
     expect_err(
-        auth.refresh(&third.refresh_token).await,
+        auth.refresh(&fourth.refresh_token).await,
         ErrorCode::Unauthorized,
     )?;
 
