@@ -1,0 +1,8 @@
+# The image builds only ripcord-server, but Cargo needs every workspace
+# member's manifest. rust-toolchain.toml stays out: the builder image pins the
+# same Rust, and the file would make rustup fetch clippy and rustfmt.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+crates/e2e/fixtures

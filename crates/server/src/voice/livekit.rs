@@ -705,6 +705,18 @@ mod tests {
         assert!(pin().is_some(), "this platform has no livekit-server pin");
     }
 
+    /// The image installs livekit-server itself; if its pins drifted from
+    /// these, the server would reject that binary and download one at start.
+    #[test]
+    fn the_docker_image_pins_the_same_livekit_server() {
+        let dockerfile = include_str!("../../../../Dockerfile");
+        for (_, _, pin) in PINS.iter().filter(|(os, _, _)| *os == "linux") {
+            assert!(dockerfile.contains(pin.archive_sha256), "{}", pin.url);
+            assert!(dockerfile.contains(pin.binary_sha256), "{}", pin.url);
+        }
+        assert!(dockerfile.contains(&format!("/v{VERSION}/livekit_{VERSION}_linux_")));
+    }
+
     #[test]
     fn source_names_match_livekit() {
         for source in [
