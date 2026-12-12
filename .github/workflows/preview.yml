@@ -40,7 +40,8 @@ jobs:
       - name: Check the preview port configuration
         run: |
           docker run -d --name preview -e RIPCORD_RTC_IP=127.0.0.1 -e RIPCORD_RTC_PORT=41000 -p 127.0.0.1:4992:4991 "$IMAGE"
-          curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:4992/healthz
+          # Docker can accept and reset a connection before the server is listening.
+          curl --retry 15 --retry-all-errors --retry-delay 1 -fsS http://127.0.0.1:4992/healthz
           docker stop preview
       - run: docker save "$IMAGE" | gzip > ripcord-preview-amd64.tar.gz
       - uses: actions/upload-artifact@v4
