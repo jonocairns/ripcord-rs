@@ -1,0 +1,19 @@
+include: project.yml
+targets:
+  Ripcord:
+    info:
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        RipcordInitialServer: $(RIPCORD_PREVIEW_URL)
+        NSLocalNetworkUsageDescription: Ripcord Preview connects to your local chat and voice server.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.jonocairns.ripcord.preview
+        INFOPLIST_KEY_CFBundleDisplayName: Ripcord Preview
+        ASSETCATALOG_COMPILER_APPICON_NAME: PreviewIcon
+        MARKETING_VERSION: 0.1.0
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGNING_ALLOWED: YES

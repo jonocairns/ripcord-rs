@@ -62,7 +62,8 @@ final class SessionModel {
     init(store: KeychainStore = .app) {
         self.store = store
         let environment = ProcessInfo.processInfo.environment
-        serverURL = UserDefaults.standard.string(forKey: "serverURL") ?? ""
+        serverURL = UserDefaults.standard.string(forKey: "serverURL")
+            ?? Bundle.main.object(forInfoDictionaryKey: "RipcordInitialServer") as? String ?? ""
         #if DEBUG
             // The UI tests start from a known server and no saved session.
             if let url = environment["RIPCORD_SERVER_URL"] { serverURL = url }

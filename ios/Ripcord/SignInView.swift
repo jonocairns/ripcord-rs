@@ -80,7 +80,7 @@ struct SignInView: View {
             Image("RipcordLogo").resizable().scaledToFit()
                 .frame(width: dynamicTypeSize.isAccessibilitySize ? 48 : 76, height: 60)
                 .accessibilityHidden(true)
-            Text("Ripcord")
+            Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Ripcord")
                 .font(dynamicTypeSize.isAccessibilitySize ? .title2.bold() : .largeTitle.bold())
                 .tracking(-1)
             if !dynamicTypeSize.isAccessibilitySize {

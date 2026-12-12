@@ -3,7 +3,8 @@
 # (Japanese, Pinyin) engage only for an app launched from a bundle, so run it
 # this way in development too.
 #
-#   scripts/desktop-app.sh [--release] [--dmg] [--no-open] [-- VAR=value ...]
+#   scripts/desktop-app.sh [--preview] [--release] [--dmg] [--no-open] [-- VAR=value ...]
+# --preview uses its own session and optionally embeds RIPCORD_PREVIEW_URL.
 #
 # A debug build is the dev bundle (com.ripcord.desktop.dev). --release makes
 # the release bundle (com.ripcord.desktop): stripped, with the icon, and
@@ -27,11 +28,14 @@ cd "$rust_dir"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$rust_dir")}"
 
 profile=debug
+name=Ripcord
+icon=icon
 open_app=1
 dmg=0
 envs=()
 while [ $# -gt 0 ]; do
   case "$1" in
+    --preview) name="Ripcord Preview" icon=preview ;;
     --release) profile=release ;;
     --dmg) profile=release dmg=1 open_app=0 ;;
     --no-open) open_app=0 ;;
@@ -43,14 +47,16 @@ done
 
 flags=()
 [ "$profile" = release ] && flags=(--release)
+if [ "$icon" = preview ]; then flags+=(--features preview); fi
 cargo build --locked "${flags[@]}" -p ripcord-desktop --bin ripcord-desktop
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/desktop/Cargo.toml | head -n 1)
 id=com.ripcord.desktop
 [ "$profile" = debug ] && id=com.ripcord.desktop.dev
+if [ "$icon" = preview ]; then id=io.github.jonocairns.ripcord.preview.desktop; fi
 out="$CARGO_TARGET_DIR/$profile"
 bin="$out/ripcord-desktop"
-app="$out/Ripcord.app"
+app="$out/$name.app"
 
 # build.rs links the media dylib through @rpath, with one rpath to its build
 # dir and one to Contents/Frameworks. The bundle keeps only the second.
@@ -77,8 +83,10 @@ if [ "$profile" = release ]; then
   /usr/bin/strip -x "$app/Contents/MacOS/ripcord-desktop" "$app/Contents/Frameworks/libripcordmedia.dylib"
 fi
 
-# The icon, from the Electron app's 1024 px PNG.
-icon_png="$rust_dir/assets/icons/icon.png"
+if [ "$icon" = preview ] && [ -n "${RIPCORD_PREVIEW_URL:-}" ]; then
+  printf '%s\n' "$RIPCORD_PREVIEW_URL" >"$app/Contents/Resources/server.txt"
+fi
+icon_png="$rust_dir/assets/icons/$icon.png"
 iconset="$out/Ripcord.iconset"
 rm -rf "$iconset" && mkdir -p "$iconset"
 for size in 16 32 128 256 512; do
@@ -96,8 +104,9 @@ cat >"$app/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
   <key>CFBundleIdentifier</key><string>$id</string>
-  <key>CFBundleName</key><string>Ripcord</string>
-  <key>CFBundleDisplayName</key><string>Ripcord</string>
+  <key>CFBundleName</key><string>$name</string>
+  <key>CFBundleDisplayName</key><string>$name</string>
+  <key>NSLocalNetworkUsageDescription</key><string>$name connects to the chat and voice server you select on your network.</string>
   <key>CFBundleExecutable</key><string>ripcord-desktop</string>
   <key>CFBundleIconFile</key><string>Ripcord</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -124,18 +133,18 @@ echo "$app"
 
 if [ "$dmg" = 1 ]; then
   stage="$out/dmg"
-  image="$out/Ripcord-$version.dmg"
+  image="$out/$name-$version.dmg"
   rm -rf "$stage" "$image" && mkdir -p "$stage"
-  /usr/bin/ditto "$app" "$stage/Ripcord.app"
+  /usr/bin/ditto "$app" "$stage/$name.app"
   ln -s /Applications "$stage/Applications"
-  /usr/bin/hdiutil create -quiet -volname Ripcord -srcfolder "$stage" -format UDZO -ov "$image"
+  /usr/bin/hdiutil create -quiet -volname "$name" -srcfolder "$stage" -format UDZO -ov "$image"
   rm -rf "$stage"
   echo "$image"
 fi
 
 if [ "$open_app" = 1 ]; then
-  pkill -x ripcord-desktop 2>/dev/null && sleep 1 || true
+  /usr/bin/osascript -e "if application id \"$id\" is running then tell application id \"$id\" to quit" 2>/dev/null || true
   # /usr/bin/open, not Nix's: the shell's PATH may shadow it.
-  log="$out/Ripcord.log"
+  log="$out/$name.log"
   /usr/bin/open --stdout "$log" --stderr "$log" "${envs[@]}" "$app"
 fi
