@@ -71,6 +71,16 @@ jobs:
           cache-on-failure: true
       - run: scripts/check.sh
       - run: scripts/e2e.sh --ios
+      # xcodebuild -quiet only names the test. Keep the failing assertion
+      # without dumping the simulator's UI hierarchy or uploading screenshots.
+      - name: Show iOS test failures
+        if: failure()
+        run: |
+          for result in ios/build/DerivedData/Logs/Test/*.xcresult; do
+            [ -d "$result" ] || continue
+            xcrun xcresulttool get test-results tests --path "$result" |
+              jq -r '.. | objects | select(.nodeType == "Failure Message") | .name | split("\n")[0][:300]'
+          done
       - name: Disk left
         if: always()
         run: df -h /
