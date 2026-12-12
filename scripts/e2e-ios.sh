@@ -50,6 +50,18 @@ cargo build --locked --bin ripcord-server --bin ripcord-ios-fixture --bin ripcor
 export RIPCORD_LIVEKIT_BIN="${RIPCORD_LIVEKIT_BIN:-$HOME/.cache/rc-livekit/livekit-server-1.14.0}"
 export RIPCORD_RTC_PORT=0
 
+# The default route can go through a VPN whose address the simulator's ICE
+# transport can't reach. Prefer an active Ethernet or Wi-Fi interface in
+# macOS network order. Leave the server's fallback alone on hosts without one.
+if [ -z "${RIPCORD_RTC_IP:-}${SHARKORD_WEBRTC_IPV4_ANNOUNCED_ADDRESS:-}${SHARKORD_WEBRTC_ANNOUNCED_ADDRESS:-}" ]; then
+  while read -r device; do
+    if address=$(/usr/sbin/ipconfig getifaddr "$device" 2>/dev/null); then
+      export RIPCORD_RTC_IP="$address"
+      break
+    fi
+  done < <(/usr/sbin/scutil --nwi | awk '/^IPv6 /{exit} $1 ~ /^en[0-9]+$/ {print $1}')
+fi
+
 # Heavy runs (iOS builds and simulators) across the Rust port's lanes go one
 # at a time, so they share swap and disk without exhausting them.
 lock="$HOME/.cache/rc-heavy-run.lock"
@@ -103,7 +115,7 @@ ios/build-xcframework.sh
 
 mkdir -p "$work/data"
 RIPCORD_DATA_DIR="$work/data" RIPCORD_HOST=127.0.0.1 RIPCORD_PORT=0 \
-  RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE=1000 RUST_LOG=info \
+  RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE=1000 RUST_LOG=info,ripcord_server::voice::livekit=error,livekit=warn \
   "$CARGO_TARGET_DIR/debug/ripcord-server" >"$work/server.out" 2>"$work/server.log" &
 server_pid=$!
 url=
@@ -133,12 +145,14 @@ fixture_env=()
 while IFS= read -r line; do fixture_env+=("TEST_RUNNER_$line"); done <"$work/fixture.out"
 
 # The voice peer sits in General Voice for the voice tests, publishing a
-# 440 Hz tone and a generated screen share.
+# 440 Hz tone and a generated screen share. Open its command pipe read/write
+# so the peer can start before the tests send any mute or unmute commands.
+mkfifo "$work/control/voice-peer"
 peer_identity=$(sed -n 's/^RIPCORD_VOICE_PEER_IDENTITY=//p' "$work/fixture.out")
 peer_password=$(sed -n 's/^RIPCORD_VOICE_PEER_PASSWORD=//p' "$work/fixture.out")
 "$CARGO_TARGET_DIR/debug/ripcord-voice-peer" --url "$url" --identity "$peer_identity" \
   --password "$peer_password" --channel "General Voice" --size 1280x720 \
-  >"$work/peer.out" 2>"$work/peer.log" &
+  <>"$work/control/voice-peer" >"$work/peer.out" 2>"$work/peer.log" &
 peer_pid=$!
 for _ in $(seq 300); do
   grep -q '"event":"joined"' "$work/peer.out" && break

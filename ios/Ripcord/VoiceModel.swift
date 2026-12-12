@@ -36,7 +36,9 @@ final class VoiceModel {
     private(set) var speaking: Set<Int64> = []
     /// Users whose screen share is published and unmuted.
     private(set) var sharers: [Int64] = []
+    /// The user's choice for this call, even while LiveKit replaces tracks.
     private(set) var watching: Int64?
+    @ObservationIgnored private var missingShareSince: ContinuousClock.Instant?
     private(set) var watchedTrack: RemoteVideoTrack?
     private(set) var watchedVideo = WatchedVideo()
     /// Whether the room holds any track of ours.
@@ -112,10 +114,7 @@ final class VoiceModel {
     /// period. Waits at most a second for the server.
     func leaveForSignOut() async {
         guard channelId != nil else { return }
-        let room = dropMedia()
-        channelId = nil
-        sources = []
-        Task { await room?.disconnect() }
+        close()
         let left = OSAllocatedUnfairLock(initialState: false)
         Task {
             try? await client.voiceLeave()
@@ -130,9 +129,8 @@ final class VoiceModel {
     /// Stops the media when the session ends. The server frees the seat
     /// after its grace period.
     func close() {
+        clearCall()
         let room = dropMedia()
-        channelId = nil
-        sources = []
         Task { await room?.disconnect() }
     }
 
@@ -158,7 +156,9 @@ final class VoiceModel {
     }
 
     func watch(_ userId: Int64) {
+        guard sharers.contains(userId) else { return }
         watching = userId
+        missingShareSince = nil
         sync()
     }
 
@@ -170,7 +170,13 @@ final class VoiceModel {
     /// Takes the seat back after the Ripcord connection reconnected, and the
     /// media back after LiveKit's session ended while the seat lasted.
     func connectionChanged(_ status: ConnectionStatus) {
-        guard status == .connected, channelId != nil, !restoring else { return }
+        guard status == .connected, let channelId else { return }
+        if watching != nil,
+            !client.hasChannelPermission(channelId: channelId, permission: .joinVoiceChannels)
+        {
+            stopWatching()
+        }
+        guard !restoring else { return }
         let current = client.generation()
         guard current != generation || room == nil else { return }
         generation = current
@@ -180,7 +186,7 @@ final class VoiceModel {
     /// Takes back the seat with `voice.restoreOrJoin`. A restored seat keeps
     /// its room. A new seat, after a server restart or a long time away,
     /// comes with a new token the old room cannot use, so the media
-    /// reconnects with it. Mute and deafen carry over.
+    /// reconnects with it. Mute, deafen and watching carry over.
     private func recover() async {
         guard let channelId, !restoring else { return }
         restoring = true
@@ -195,12 +201,15 @@ final class VoiceModel {
                 await applyMicrophone()
             } else {
                 await dropMedia()?.disconnect()
+                guard self.channelId == channelId else { return }
                 try await connect(joined)
             }
         } catch RipcordError.Network, RipcordError.Closed {
             // The connection dropped again; try after the next reconnect.
+            guard self.channelId == channelId else { return }
             generation = 0
         } catch {
+            guard self.channelId == channelId else { return }
             log.error("restoring the voice seat failed: \(String(describing: error))")
             errorMessage = Self.message(for: error)
             await disconnect()
@@ -258,15 +267,19 @@ final class VoiceModel {
         await applyMicrophone()
     }
 
-    /// Stops the media, then clears the call's state.
     private func disconnect() async {
+        clearCall()
         await dropMedia()?.disconnect()
-        channelId = nil
-        sources = []
     }
 
-    /// Detaches the room and what was decoded from it, keeping the seat's
-    /// channel, the sources, and mute and deafen. Returns the room to close.
+    /// End the call before suspending so an in-flight restore can't resume it.
+    private func clearCall() {
+        channelId = nil
+        sources = []
+        watching = nil
+    }
+
+    /// Detaches the room and its decoded media without ending the call.
     private func dropMedia() -> Room? {
         let room = room
         self.room = nil
@@ -277,11 +290,12 @@ final class VoiceModel {
         meters = [:]
         countedTrack?.remove(videoRenderer: frameCounter)
         countedTrack = nil
+        frameCounter.reset()
         subscriptions = [:]
         speaking = []
         sharers = []
         publishing = false
-        watching = nil
+        missingShareSince = nil
         watchedTrack = nil
         watchedVideo = WatchedVideo()
         return room
@@ -329,8 +343,8 @@ final class VoiceModel {
                 .map(\.userId)
         ).sorted()
         if live != sharers { sharers = live }
-        // A share that stops, or mutes, is no longer watched.
-        if let watching, !live.contains(watching) { self.watching = nil }
+        // Don't subscribe to share audio until the matching video is live.
+        let liveWatch = watching.flatMap { live.contains($0) ? $0 : nil }
 
         var wanted: [ObjectIdentifier: (publication: RemoteTrackPublication, wanted: Bool)] = [:]
         var microphones: [String: (userId: Int64, track: RemoteAudioTrack)] = [:]
@@ -344,9 +358,16 @@ final class VoiceModel {
                 default: .other
                 }
             let want = VoiceRules.subscribe(
-                feed, of: userId, watching: watching, deafened: deafened, muted: publication.isMuted)
+                feed, of: userId, watching: liveWatch, deafened: deafened, muted: publication.isMuted)
             let sid = publication.sid.stringValue
             let key = ObjectIdentifier(publication)
+            // A mute on the publication we were watching ends that share.
+            // A replacement can start muted until its publisher has a seat.
+            if feed == .screen, userId == watching, liveWatch == nil,
+                subscriptions[key]?.wanted == true
+            {
+                watching = nil
+            }
             wanted[key] = (publication, want)
             if subscriptions[key]?.wanted != want {
                 Task { [weak self] in
@@ -403,6 +424,17 @@ final class VoiceModel {
 
     private func tick() {
         guard let room else { return }
+        // After a restart the publisher can rejoin later than we do. Give
+        // it time to republish, but don't wait on a departed user forever.
+        if let watching, !sharers.contains(watching), !restoring,
+            room.connectionState == .connected, client.status() == .connected
+        {
+            let since = missingShareSince ?? .now
+            missingShareSince = since
+            if .now - since >= .seconds(15) { stopWatching() }
+        } else {
+            missingShareSince = nil
+        }
         var heard = Set<Int64>()
         if deafened {
             for participant in room.remoteParticipants.values where participant.isSpeaking {
@@ -424,11 +456,15 @@ final class VoiceModel {
         if video != watchedVideo { watchedVideo = video }
     }
 
-    fileprivate func permissionsChanged(_ permissions: ParticipantPermissions) {
+    fileprivate func permissionsChanged(_ permissions: ParticipantPermissions, in room: Room) {
+        guard room === self.room else { return }
         let granted = VoiceRules.sources(
             canPublish: permissions.canPublish, publishable: permissions.canPublishSources)
         guard granted != sources else { return }
         sources = granted
+        // The initial grant arrives before the publisher exists. connect()
+        // applies it once the new room can actually publish.
+        guard room.connectionState != .connecting else { return }
         Task { await applyMicrophone() }
     }
 
@@ -439,25 +475,23 @@ final class VoiceModel {
         guard room === self.room, let channelId else { return }
         log.info("LiveKit disconnected: \(String(describing: reason))")
         _ = dropMedia()
-        // A restore under way reconnects the media itself.
-        if restoring { return }
-        let seatHeld = client.state().voice.contains {
-            $0.userId == myId && $0.channelId == channelId
-        }
         switch reason {
         case .participantRemoved?, .duplicateIdentity?:
             // The server ended the seat, or another device holds it now.
-            self.channelId = nil
-            sources = []
+            clearCall()
             errorMessage =
                 reason == .duplicateIdentity
                 ? "Voice moved to another device." : "You were removed from voice."
         default:
+            // A restore under way reconnects the media itself.
+            if restoring { return }
+            let seatHeld = client.state().voice.contains {
+                $0.userId == myId && $0.channelId == channelId
+            }
             if seatHeld {
                 Task { await recover() }
             } else {
-                self.channelId = nil
-                sources = []
+                clearCall()
                 errorMessage = "Voice disconnected."
             }
         }
@@ -513,7 +547,7 @@ private final class RoomEvents: NSObject, RoomDelegate, Sendable {
         _ room: Room, participant: Participant, didUpdatePermissions permissions: ParticipantPermissions
     ) {
         guard participant is LocalParticipant else { return }
-        Task { @MainActor [model] in model?.permissionsChanged(permissions) }
+        Task { @MainActor [model] in model?.permissionsChanged(permissions, in: room) }
     }
 
     func room(_ room: Room, didDisconnectWithError error: LiveKitError?) {
