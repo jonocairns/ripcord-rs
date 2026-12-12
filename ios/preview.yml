@@ -6,6 +6,11 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         RipcordInitialServer: $(RIPCORD_PREVIEW_URL)
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         NSLocalNetworkUsageDescription: Ripcord Preview connects to your local chat and voice server.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
