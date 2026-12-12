@@ -6,6 +6,30 @@ use std::path::{Path, PathBuf};
 use ripcord_client::protocol::Tokens;
 use serde::{Deserialize, Serialize};
 
+pub const APP_NAME: &str = if cfg!(feature = "preview") {
+    "Ripcord Preview"
+} else {
+    "Ripcord"
+};
+
+/// A private distribution can supply a first-run address without publishing
+/// it in the repository or the generic Windows build.
+pub fn initial_server() -> Option<String> {
+    if !cfg!(feature = "preview") {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let path = if cfg!(target_os = "macos") {
+        dir.join("../Resources/server.txt")
+    } else {
+        dir.join("server.txt")
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Saved {
@@ -20,11 +44,13 @@ pub fn default_dir() -> PathBuf {
     }
     if cfg!(windows) {
         // Windows sets no HOME; %APPDATA% is the roaming profile.
-        return PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Ripcord");
+        return PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(APP_NAME);
     }
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/Ripcord")
+        home.join("Library/Application Support").join(APP_NAME)
+    } else if cfg!(feature = "preview") {
+        home.join(".local/share/ripcord-preview")
     } else {
         home.join(".local/share/ripcord")
     }

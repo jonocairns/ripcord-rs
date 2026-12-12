@@ -20,11 +20,18 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     // Matches the .desktop file, so Wayland shows the icon.
-                    app_id: Some("com.ripcord.desktop".into()),
+                    app_id: Some(
+                        if cfg!(feature = "preview") {
+                            "io.github.jonocairns.ripcord.preview.desktop"
+                        } else {
+                            "com.ripcord.desktop"
+                        }
+                        .into(),
+                    ),
                     ..Default::default()
                 },
                 |window, cx| {
-                    window.set_window_title("Ripcord");
+                    window.set_window_title(store::APP_NAME);
                     let view = cx.new(|cx| RipcordApp::new(store::default_dir(), window, cx));
                     cx.new(|cx| Root::new(view, window, cx))
                 },

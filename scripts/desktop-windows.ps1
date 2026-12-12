@@ -6,24 +6,27 @@
 # static C runtime, as the prebuilt libwebrtc does, so the zip needs no
 # Visual C++ redistributable. Unproven: nothing here has run on Windows yet.
 # See docs/c4-desktop-packaging.md.
+param([switch]$Preview)
 $ErrorActionPreference = "Stop"
 
 $rust = Split-Path -Parent $PSScriptRoot
 Push-Location $rust
 try {
-    cargo build --release --locked -p ripcord-desktop --bin ripcord-desktop
+    $name = if ($Preview) { "Ripcord Preview" } else { "Ripcord" }
+    $flags = if ($Preview) { @("--features", "preview") } else { @() }
+    cargo build --release --locked -p ripcord-desktop --bin ripcord-desktop @flags
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
     $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $rust "target" }
     $out = Join-Path $target "release"
     $version = (Select-String -Path "crates/desktop/Cargo.toml" -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
     $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" }
-    $stage = Join-Path $out "Ripcord"
-    $zip = Join-Path $out "Ripcord-$version-windows-$arch.zip"
+    $stage = Join-Path $out $name
+    $zip = Join-Path $out "$name-$version-windows-$arch.zip"
 
     Remove-Item -Recurse -Force $stage, $zip -ErrorAction SilentlyContinue
     New-Item -ItemType Directory $stage | Out-Null
-    Copy-Item (Join-Path $out "ripcord-desktop.exe") (Join-Path $stage "Ripcord.exe")
+    Copy-Item (Join-Path $out "ripcord-desktop.exe") (Join-Path $stage "$name.exe")
     Compress-Archive -Path $stage -DestinationPath $zip
     Remove-Item -Recurse -Force $stage
     Write-Output $zip

@@ -1,0 +1,55 @@
+name: Preview packages
+on:
+  push:
+    branches: [preview]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: ./scripts/desktop-windows.ps1 -Preview
+      - run: cargo test --locked --release -p ripcord-desktop --features preview --lib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ripcord-preview-windows-x64
+          path: target/release/Ripcord Preview-*-windows-x64.zip
+          if-no-files-found: error
+
+  server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/jonocairns/ripcord-rs:preview
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker buildx build --load --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag "$IMAGE" .
+      - name: Check the preview port configuration
+        run: |
+          docker run -d --name preview -e RIPCORD_RTC_IP=127.0.0.1 -e RIPCORD_RTC_PORT=41000 -p 127.0.0.1:4992:4991 "$IMAGE"
+          curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:4992/healthz
+          docker stop preview
+      - run: docker save "$IMAGE" | gzip > ripcord-preview-amd64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ripcord-preview-server-amd64
+          path: ripcord-preview-amd64.tar.gz
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: docker push "$IMAGE"

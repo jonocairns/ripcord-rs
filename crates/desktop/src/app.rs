@@ -56,7 +56,9 @@ impl RipcordApp {
         };
         match (saved.server_url, saved.tokens) {
             (Some(server_url), Some(_)) => this.resume(server_url, window, cx),
-            (server_url, _) => this.show_connect(server_url, None, window, cx),
+            (server_url, _) => {
+                this.show_connect(server_url.or_else(store::initial_server), None, window, cx)
+            }
         }
         this
     }
