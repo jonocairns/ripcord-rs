@@ -306,7 +306,7 @@ private final class CameraCapture: Capture, AVCaptureVideoDataOutputSampleBuffer
             throw fail("Ripcord needs camera access in System Settings, Privacy & Security, Camera.")
         }
         guard let device = uniqueID.isEmpty ? AVCaptureDevice.default(for: .video) : AVCaptureDevice(uniqueID: uniqueID)
-        else { throw fail("That camera is no longer available.") }
+        else { throw fail("That camera is no longer available. Choose another camera in Settings > Voice & video.") }
         let input = try AVCaptureDeviceInput(device: device)
         session.beginConfiguration()
         guard session.canAddInput(input) else { throw fail("The camera is in use.") }

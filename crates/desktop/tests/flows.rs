@@ -1346,16 +1346,22 @@ async fn signalling_proxy(port: u16) -> (String, tokio::sync::watch::Sender<bool
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn voice_recovers_after_signalling_loss_and_server_restart() {
-    recovery_call(false);
+    recovery_call(3);
 }
 
 #[test]
 #[ignore = "needs a server and waits out the 60 s seat grace period"]
 fn voice_recovers_after_seat_expiry() {
-    recovery_call(true);
+    recovery_call(65);
 }
 
-fn recovery_call(expire_seat: bool) {
+#[test]
+#[ignore = "needs a server and waits out the two-minute capture limit"]
+fn voice_requires_new_capture_after_two_minutes_offline() {
+    recovery_call(123);
+}
+
+fn recovery_call(outage_secs: u64) {
     assert_eq!(std::env::var("RIPCORD_FAKE_AUDIO").as_deref(), Ok("1"));
     let mut server = OwnServer::start();
     let rt = tokio();
@@ -1502,11 +1508,40 @@ fn recovery_call(expire_seat: bool) {
     h.wait_until("desktop disconnected", |_| {
         client.status() != Status::Connected
     });
-    std::thread::sleep(Duration::from_secs(if expire_seat { 65 } else { 3 }));
+    std::thread::sleep(Duration::from_secs(outage_secs));
+    let before = walt.log().len();
     online.send_replace(true);
     reconnect(&mut h, generation);
+    if outage_secs >= 120 {
+        // The original observer stays connected throughout. Even a brief
+        // subscription to a stale share would show up in its event log.
+        rt.block_on(walt.wait_more_frames(me, TrackSource::Microphone, 100, WAIT))
+            .unwrap();
+        assert!(h.cx.update(|_, cx| {
+            voice
+                .read(cx)
+                .read(|s| s.camera.is_none() && s.sharing.is_none())
+                .unwrap()
+        }));
+        let log = walt.log();
+        for source in [1, 3, 4] {
+            assert!(
+                !log[before..]
+                    .iter()
+                    .any(|e| e.starts_with(&format!("subscribed ({me}, {source}) "))),
+                "{log:?}"
+            );
+        }
+        h.cx.update(|_, cx| {
+            voice.update(cx, |v, cx| {
+                v.prefs.camera = Some("ripcord:synthetic".into());
+                v.set_camera(true, cx);
+                v.share(ShareSource::Synthetic, cx);
+            })
+        });
+    }
     check(&mut h, &walt);
-    if expire_seat {
+    if outage_secs >= 60 {
         h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
         h.wait_until("seat released", |_| client.state().my_voice().is_none());
         rt.block_on(walt.close());

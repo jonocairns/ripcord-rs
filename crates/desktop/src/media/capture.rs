@@ -5,11 +5,14 @@
 //! Other platforms have no capture yet: [`SUPPORTED`] is false, nothing is
 //! listed, and starting a capture fails. See docs/c4-desktop-packaging.md.
 
-use std::sync::{Mutex, atomic::AtomicU64};
 #[cfg(target_os = "macos")]
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     sync::atomic::Ordering,
+};
+use std::{
+    sync::{Mutex, atomic::AtomicU64},
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Result, anyhow};
@@ -128,6 +131,28 @@ pub fn list_cameras() -> Vec<Camera> {
     Vec::new()
 }
 
+/// SystemTime includes laptop sleep. Native callbacks can run before the
+/// worker sees a disconnect on wake, so check here as well as on recovery.
+/// Only an explicit new capture gets a new window after expiry.
+struct CaptureWindow(Option<SystemTime>);
+
+impl CaptureWindow {
+    fn check(&mut self, now: SystemTime, connected: bool) -> bool {
+        const LIMIT: Duration = Duration::from_secs(120);
+        if !self
+            .0
+            .is_some_and(|last| now.duration_since(last).is_ok_and(|gap| gap < LIMIT))
+        {
+            self.0 = None;
+            return false;
+        }
+        if connected {
+            self.0 = Some(now);
+        }
+        true
+    }
+}
+
 /// Where a capture's output goes.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct Sink {
@@ -142,6 +167,7 @@ pub struct Sink {
     /// camera, or revoked permission. Runs on a capture thread.
     pub ended: Box<dyn Fn() + Send + Sync>,
     pending: Mutex<Vec<i16>>,
+    window: Mutex<CaptureWindow>,
 }
 
 impl Sink {
@@ -157,7 +183,15 @@ impl Sink {
             dropped: AtomicU64::new(0),
             ended: Box::new(ended),
             pending: Mutex::default(),
+            window: Mutex::new(CaptureWindow(Some(SystemTime::now()))),
         }
+    }
+
+    pub(super) fn current(&self, connected: bool) -> bool {
+        self.window
+            .lock()
+            .unwrap()
+            .check(SystemTime::now(), connected)
     }
 }
 
@@ -168,6 +202,9 @@ extern "C" fn on_video(ctx: *mut c_void, pixel_buffer: *mut c_void) {
     // takes over. Swift wraps this call in an autorelease pool.
     let sink = unsafe { &*(ctx as *const Sink) };
     let buffer = unsafe { NativeBuffer::from_cv_pixel_buffer(pixel_buffer) };
+    if !sink.current(false) {
+        return;
+    }
     sink.frames.fetch_add(1, Ordering::Relaxed);
     if !sink
         .video
@@ -182,6 +219,9 @@ extern "C" fn on_audio(ctx: *mut c_void, samples: *const f32, len: usize) {
     // SAFETY: as in on_video; Swift passes `len` valid mono float samples.
     let sink = unsafe { &*(ctx as *const Sink) };
     let Some(audio) = &sink.audio else { return };
+    if !sink.current(false) {
+        return;
+    }
     let samples = unsafe { std::slice::from_raw_parts(samples, len) };
     let mut pending = sink.pending.lock().unwrap();
     pending.extend(
@@ -334,3 +374,23 @@ struct SendPtr(*mut c_void);
 // SAFETY: only moved to the blocking thread that uses it.
 #[cfg(target_os = "macos")]
 unsafe impl Send for SendPtr {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_expires_at_two_minutes_even_if_wake_looks_connected() {
+        let start = SystemTime::UNIX_EPOCH;
+        let mut capture = CaptureWindow(Some(start));
+        assert!(capture.check(start + Duration::from_secs(65), false));
+        assert!(capture.check(start + Duration::from_millis(119_999), false));
+        assert!(!capture.check(start + Duration::from_secs(120), true));
+        assert!(!capture.check(start + Duration::from_secs(121), true));
+
+        let mut live = CaptureWindow(Some(start));
+        assert!(live.check(start + Duration::from_secs(65), true));
+        assert!(live.check(start + Duration::from_secs(130), true));
+        assert!(!live.check(start + Duration::from_secs(3600), false));
+    }
+}

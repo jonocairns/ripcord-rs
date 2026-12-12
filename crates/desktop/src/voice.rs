@@ -513,6 +513,11 @@ impl Voice {
         let Some(channel_id) = self.channel_id else {
             return;
         };
+        if self.client.status() != Status::Connected
+            && let Some(session) = &self.session
+        {
+            session.signalling_lost();
+        }
         if self.joining {
             return;
         }

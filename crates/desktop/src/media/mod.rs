@@ -408,6 +408,7 @@ pub enum Cmd {
 
 enum Request {
     Control(Cmd),
+    SignallingLost,
     Restore {
         url: String,
         token: String,
@@ -493,6 +494,7 @@ impl Session {
             camera: None,
             allowed: join.allowed,
             paused: false,
+            signalling_lost: false,
             transmit: join.transmitting,
             deafened: join.deafened,
             devices: join.devices,
@@ -522,6 +524,10 @@ impl Session {
 
     pub fn send(&self, cmd: Cmd) {
         let _ = self.cmds.send(Request::Control(cmd));
+    }
+
+    pub(crate) fn signalling_lost(&self) {
+        let _ = self.cmds.send(Request::SignallingLost);
     }
 
     /// Keeps the worker (including capture and watch selection) for the
@@ -637,7 +643,7 @@ impl Video {
     }
 
     fn resume(&self) {
-        if self.capture.is_some() {
+        if self.capture.as_ref().is_some_and(|c| c.sink.current(false)) {
             self.publication.unmute();
             if let Some(audio) = &self.audio {
                 audio.publication.unmute();
@@ -657,6 +663,8 @@ struct Worker {
     allowed: Allowed,
     /// Replacement tracks stay muted until Voice confirms the seat.
     paused: bool,
+    /// Ripcord signalling may go away while LiveKit stays connected.
+    signalling_lost: bool,
     /// What the UI wants: sending the mic, and deafened.
     transmit: bool,
     deafened: bool,
@@ -708,7 +716,9 @@ impl Worker {
                 cmd = cmds.recv() => match cmd {
                     _ if cmds.is_closed() => break,
                     Some(Request::Control(cmd)) => self.command(cmd).await,
+                    Some(Request::SignallingLost) => self.signalling_lost = true,
                     Some(Request::Restore { url, token, allowed, restored, done }) => {
+                        self.check_captures().await;
                         if restored && self.room.connection_state() != ConnectionState::Disconnected {
                             if allowed != self.allowed {
                                 self.permissions_changed(allowed).await;
@@ -726,14 +736,18 @@ impl Worker {
                             });
                         }
                     }
-                    Some(Request::Resume) if self.paused => {
+                    Some(Request::Resume) => {
+                        self.signalling_lost = false;
+                        self.check_captures().await;
+                        if !self.paused {
+                            continue;
+                        }
                         self.paused = false;
                         self.apply_audio();
                         for video in [&self.camera, &self.screen].into_iter().flatten() {
                             video.resume();
                         }
                     }
-                    Some(Request::Resume) => (),
                     None => break,
                 },
                 Some(result) = replacement.join_next() => {
@@ -758,6 +772,7 @@ impl Worker {
                 }
                 _ = self.lost.notified() => self.reopen_devices().await,
                 _ = tick.tick() => {
+                    self.check_captures().await;
                     self.stats().await;
                     if self.audio.as_ref().is_some_and(|a| a.default_changed(&self.devices)) {
                         self.reopen_devices().await;
@@ -777,11 +792,36 @@ impl Worker {
         let _ = self.room.close().await;
     }
 
+    /// Renew only during a healthy call, never from a capture callback.
+    /// Drop expired sources altogether so a later start has no queued media.
+    async fn check_captures(&mut self) {
+        let connected = !self.signalling_lost
+            && !self.paused
+            && self.room.connection_state() == ConnectionState::Connected;
+        let mut expired = false;
+        for kind in [Kind::Camera, Kind::Screen] {
+            if let Some(capture) = self.slot(kind).as_ref().and_then(|v| v.capture.as_ref())
+                && !capture.sink.current(connected)
+            {
+                self.unpublish(kind).await;
+                expired = true;
+            }
+        }
+        if expired {
+            self.problem("Video stopped after two minutes offline. Start your camera or screen share again to resume.".into());
+        }
+    }
+
     async fn prepare_replacement(&mut self, allowed: Allowed) {
         self.paused = true;
         self.apply_audio();
+        // Silence the old senders locally. A signalled mute tells iOS
+        // watchers the user intentionally ended the share.
         for video in [&self.camera, &self.screen].into_iter().flatten() {
-            video.mute();
+            video.track.disable();
+            if let Some(audio) = &video.audio {
+                audio.track.disable();
+            }
         }
         self.stop_revoked_video(allowed).await;
         self.allowed = allowed;
@@ -816,6 +856,7 @@ impl Worker {
         // the latest controls after any stops queued during publication.
         self.open_audio().await?;
         self.sync_remote(false);
+        self.check_captures().await;
         for kind in [Kind::Screen, Kind::Camera] {
             let Some(video) = self.slot(kind) else {
                 continue;
@@ -859,7 +900,6 @@ impl Worker {
     /// Opens the devices with a new mixer, and publishes the mic when
     /// allowed and not yet published.
     async fn open_audio(&mut self) -> Result<()> {
-        self.audio = None;
         if self.allowed.mic && self.mic.is_none() {
             let (track, tx) = audio::pcm_track("microphone");
             if self.paused || !self.transmit || self.deafened {
@@ -878,6 +918,8 @@ impl Worker {
                 .await?;
             self.mic = Some((publication, tx));
         }
+        // Keep playback running if publishing the microphone fails.
+        self.audio = None;
         let mic = self.mic.as_ref().map(|(_, tx)| tx.clone());
         let (devices, lost) = (self.devices.clone(), self.lost.clone());
         let playback = self.shared.playback.clone();
@@ -934,7 +976,7 @@ impl Worker {
     fn apply_audio(&self) {
         let transmitting = !self.paused && self.transmit && !self.deafened && self.allowed.mic;
         if let Some(audio) = &self.audio {
-            audio.set_transmitting(transmitting);
+            audio.set_transmitting(transmitting && self.mic.is_some());
             audio.set_deafened(self.deafened);
         }
         if let Some((mic, _)) = &self.mic {
@@ -1145,11 +1187,16 @@ impl Worker {
     async fn event(&mut self, event: RoomEvent) {
         let reconnected = matches!(event, RoomEvent::Reconnected);
         match event {
+            RoomEvent::Reconnected => {
+                self.check_captures().await;
+                self.reconcile_publications().await;
+            }
             RoomEvent::LocalTrackRepublished {
                 previous_sid,
                 publication,
                 ..
             } => {
+                self.check_captures().await;
                 self.last_frames.remove(&previous_sid);
                 let slot = match publication.source() {
                     TrackSource::Microphone => self
@@ -1252,6 +1299,38 @@ impl Worker {
             _ => {}
         }
         self.sync_remote(reconnected);
+    }
+
+    /// LiveKit finishes all republish attempts before Reconnected, but
+    /// emits LocalTrackRepublished only for successes. Retire detached
+    /// handles, including stopped tracks the next start would otherwise reuse.
+    async fn reconcile_publications(&mut self) {
+        let published = self.room.local_participant().track_publications();
+        let missing = |p: &LocalTrackPublication| !published.contains_key(&p.sid());
+        for kind in [Kind::Screen, Kind::Camera] {
+            if let Some(video) = self.slot(kind)
+                && (missing(&video.publication)
+                    || video
+                        .audio
+                        .as_ref()
+                        .is_some_and(|a| missing(&a.publication)))
+            {
+                let active = video.capture.is_some();
+                self.unpublish(kind).await;
+                if active {
+                    self.problem(format!(
+                        "Could not resume {kind:?}. Start it again to retry."
+                    ));
+                }
+            }
+        }
+        if self.mic.as_ref().is_some_and(|(p, _)| missing(p)) {
+            self.mic = None;
+            self.apply_audio();
+            if let Err(error) = self.open_audio().await {
+                self.problem(format!("Could not restore the microphone: {error:#}"));
+            }
+        }
     }
 
     async fn stop_revoked_video(&mut self, allowed: Allowed) {
