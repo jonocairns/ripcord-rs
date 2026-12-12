@@ -28,6 +28,10 @@ gpui_kit_assets::icon_assets!(
         Settings,
         ArrowLeft,
         ChevronRight,
+        ChevronDown,
+        Ellipsis,
+        MessageSquare,
+        Trash,
         UserRound,
         Server,
         Link2,
@@ -100,6 +104,8 @@ pub fn init(cx: &mut App) {
         colors.button_primary_hover = colors.primary_hover;
         colors.button_primary_active = colors.primary_active;
         colors.button_primary_foreground = colors.primary_foreground;
+        colors.switch = gpui::rgb(0x666174).into();
+        colors.switch_thumb = colors.foreground;
         colors.success = gpui::rgb(0x49c290).into();
     });
     net::init(cx);

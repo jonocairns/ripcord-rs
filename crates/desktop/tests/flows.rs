@@ -15,7 +15,7 @@ use livekit::prelude::TrackSource;
 use ripcord_client::{
     Auth, Client, Status,
     protocol::{
-        ChannelKind, Event, PresenceStatus, Tokens,
+        ChannelKind, Event, Permission, PresenceStatus, Tokens,
         http::{LoginRequest, LoginResponse},
         methods::{
             ClaimOwnership, ClaimOwnershipParams, PasswordParams, SendMessage, SendMessageParams,
@@ -441,6 +441,51 @@ fn an_owner_opens_every_admin_page() {
         h.cx.update(|_, cx| name.read(cx).value().to_string()),
         saved_name
     );
+
+    // Moving between the two seeded text channels preserves each draft.
+    let click = |cx: &mut VisualTestContext, selector| {
+        let target = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_click(target, Default::default());
+        cx.run_until_parked();
+    };
+    click(h.cx, "page-Channels");
+    click(h.cx, "admin-channel-1");
+    let topic =
+        h.cx.update(|_, cx| settings.read(cx).inputs.channel_topic.clone());
+    let original = h.cx.update(|_, cx| topic.read(cx).value());
+    h.cx.update(|w, cx| topic.update(cx, |i, cx| i.set_value("Plans", w, cx)));
+    h.cx.run_until_parked();
+    click(h.cx, "admin-channel-2");
+    assert_eq!(h.cx.update(|_, cx| settings.read(cx).channel), Some(2));
+    assert_ne!(h.cx.update(|_, cx| topic.read(cx).value()), "Plans");
+    click(h.cx, "admin-channel-1");
+    assert_eq!(h.cx.update(|_, cx| topic.read(cx).value()), "Plans");
+    click(h.cx, "cancel-edit");
+    assert_eq!(h.cx.update(|_, cx| topic.read(cx).value()), original);
+    click(h.cx, "admin-channel-1");
+    assert!(h.cx.debug_bounds("save-edit").is_none());
+
+    // A new role opens in place, even if the reply beats the list update.
+    click(h.cx, "page-Roles");
+    click(h.cx, "create-role");
+    h.wait_until("new role editor", |cx| {
+        cx.debug_bounds("group-Messages").is_some()
+    });
+    let id = h.cx.update(|_, cx| settings.read(cx).role.unwrap());
+    click(h.cx, "group-Voice & video");
+    assert!(h.cx.debug_bounds("perm-SHARE_SCREEN").is_none());
+    click(h.cx, "group-Messages");
+    let send = h.cx.debug_bounds("perm-SEND_MESSAGES").unwrap();
+    h.cx.simulate_click(
+        gpui::point(send.left() + gpui::px(8.), send.center().y),
+        Default::default(),
+    );
+    h.cx.run_until_parked();
+    click(h.cx, "group-Messages");
+    click(h.cx, "save-edit");
+    h.wait_until("saved role permissions", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.roles[&id].permissions == [Permission::SendMessages])
+    });
 
     // Banning bob through his profile actions shows him as banned; unbanning
     // brings him back.

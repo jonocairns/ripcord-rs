@@ -1,0 +1,988 @@
+//! Inline channel and role editors. Only the expanded row owns the inputs;
+//! collapsed rows keep their unsaved values until settings closes.
+use super::*;
+use gpui_component::{
+    button::ButtonVariant,
+    menu::{DropdownMenu, PopupMenuItem},
+    switch::Switch,
+};
+use ripcord_client::protocol::{Channel, Role};
+
+fn item(
+    view: &WeakEntity<SettingsView>,
+    label: impl Into<SharedString>,
+    run: impl Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + 'static,
+) -> PopupMenuItem {
+    let view = view.clone();
+    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+        view.update(cx, |this, cx| run(this, window, cx)).ok();
+    })
+}
+
+fn more(id: (&'static str, u64), label: &'static str) -> Button {
+    Button::new(id)
+        .small()
+        .ghost()
+        .icon(IconName::Ellipsis)
+        .tooltip(label)
+        .accessibility_label(label)
+}
+
+fn delete_item(
+    view: &WeakEntity<SettingsView>,
+    label: &'static str,
+    title: String,
+    delete: impl Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + Copy + 'static,
+) -> PopupMenuItem {
+    let view = view.clone();
+    PopupMenuItem::new(label)
+        .icon(IconName::Trash)
+        .danger()
+        .on_click(move |_, window, cx| {
+            let title = title.clone();
+            let view = view.clone();
+            window.open_alert_dialog(cx, move |dialog, _, _| {
+                let view = view.clone();
+                dialog
+                    .confirm()
+                    .centered()
+                    .title(title.clone())
+                    .description("This can’t be undone.")
+                    .ok_text("Delete")
+                    .ok_variant(ButtonVariant::Danger)
+                    .on_ok(move |_, window, cx| {
+                        view.update(cx, |this, cx| delete(this, window, cx)).ok();
+                        true
+                    })
+            });
+        })
+}
+
+fn chevron(open: bool) -> IconName {
+    if open {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    }
+}
+
+fn row_header(
+    id: (&'static str, u64),
+    name: &str,
+    summary: &str,
+    open: bool,
+    cx: &gpui::App,
+) -> Button {
+    let label = if open || summary.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name}, {summary}")
+    };
+    Button::new(id)
+        .ghost()
+        .flex_1()
+        .min_w_0()
+        .h(px(if open || summary.is_empty() { 38. } else { 52. }))
+        .debug_selector(move || format!("{}-{}", id.0, id.1))
+        .accessibility_label(label)
+        .toggled(open)
+        .when(open, |b| b.bg(cx.theme().accent))
+}
+
+fn row_text(name: &str, summary: &str, open: bool, cx: &gpui::App) -> gpui::Div {
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .text_sm()
+        .child(
+            div()
+                .truncate()
+                .font_weight(FontWeight::MEDIUM)
+                .child(name.to_owned()),
+        )
+        .when(!open && !summary.is_empty(), |el| {
+            el.child(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(summary.to_owned()),
+            )
+        })
+}
+
+fn editor_actions(
+    label: &'static str,
+    dirty: bool,
+    valid: bool,
+    cx: &Context<SettingsView>,
+    cancel: impl Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + 'static,
+    save: impl Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + 'static,
+) -> gpui::Div {
+    h_flex()
+        .gap_2()
+        .justify_end()
+        .child(
+            Button::new("cancel-edit")
+                .outline()
+                .min_w(px(84.))
+                .label("Cancel")
+                .debug_selector(|| "cancel-edit".into())
+                .disabled(!dirty)
+                .on_click(cx.listener(move |this, _, w, cx| cancel(this, w, cx))),
+        )
+        .child(
+            Button::new("save-edit")
+                .primary()
+                .label(label)
+                .disabled(!dirty || !valid)
+                .debug_selector(|| "save-edit".into())
+                .on_click(cx.listener(move |this, _, w, cx| save(this, w, cx))),
+        )
+}
+
+impl SettingsView {
+    fn prompt_name(
+        &self,
+        title: &'static str,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        submit: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Copy + 'static,
+    ) {
+        let input = self.inputs.new_name.clone();
+        input.update(cx, |i, cx| i.set_value(initial.to_owned(), window, cx));
+        let action = if initial.is_empty() {
+            "Create"
+        } else {
+            "Rename"
+        };
+        let view = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            dialog
+                .confirm()
+                .centered()
+                .w(px(390.))
+                .title(title)
+                .child(field("Name", &input))
+                .ok_text(action)
+                .on_ok(move |_, window, cx| {
+                    view.update(cx, |this, cx| {
+                        if value(&this.inputs.new_name, cx).is_empty() {
+                            this.inputs.new_name.update(cx, |i, cx| i.focus(window, cx));
+                            return false;
+                        }
+                        submit(this, window, cx);
+                        true
+                    })
+                    .unwrap_or(true)
+                })
+        });
+        let input = self.inputs.new_name.clone();
+        window.on_next_frame(move |window, cx| input.update(cx, |i, cx| i.focus(window, cx)));
+    }
+
+    fn channel_dirty(&self, c: &Channel, cx: &gpui::App) -> bool {
+        value(&self.inputs.channel_name, cx) != c.name
+            || value(&self.inputs.channel_topic, cx) != c.topic.as_deref().unwrap_or_default()
+    }
+
+    pub(super) fn toggle_channel(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        if let Some(old) = self.channel.take() {
+            if self
+                .state
+                .channels
+                .get(&old)
+                .is_some_and(|c| self.channel_dirty(c, cx))
+            {
+                self.channel_drafts.insert(
+                    old,
+                    (
+                        value(&self.inputs.channel_name, cx),
+                        value(&self.inputs.channel_topic, cx),
+                    ),
+                );
+            }
+            if old == id {
+                cx.notify();
+                return;
+            }
+        }
+        self.edit_channel(id, window, cx);
+        self.reveal_editor = true;
+    }
+
+    fn new_channel_menu(&self, id: i64, cx: &Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        Button::new(("new-channel", id as u64))
+            .ghost()
+            .small()
+            .icon(IconName::Plus)
+            .accessibility_label("New channel")
+            .tooltip("New channel")
+            .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |mut menu, _, _| {
+                for (kind, label, title, icon) in [
+                    (
+                        ChannelKind::Text,
+                        "Text channel",
+                        "New text channel",
+                        IconName::Hash,
+                    ),
+                    (
+                        ChannelKind::Voice,
+                        "Voice channel",
+                        "New voice channel",
+                        IconName::Volume2,
+                    ),
+                ] {
+                    menu = menu.item(
+                        item(&view, label, move |this, w, cx| {
+                            this.prompt_name(title, "", w, cx, move |this, w, cx| {
+                                this.create_channel(id, kind, w, cx)
+                            });
+                        })
+                        .icon(icon),
+                    );
+                }
+                menu
+            })
+    }
+
+    fn category_menu(&self, id: i64, up: bool, down: bool, cx: &Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        let name = self.state.categories[&id].name.clone();
+        more(("category-actions", id as u64), "Category actions").dropdown_menu_with_anchor(
+            gpui::Anchor::TopRight,
+            move |menu, _, _| {
+                let rename = item(&view, "Rename category", move |this, w, cx| {
+                    if let Some(c) = this.state.categories.get(&id) {
+                        this.prompt_name("Rename category", &c.name, w, cx, move |this, w, cx| {
+                            this.rename_category(id, w, cx)
+                        });
+                    }
+                });
+                menu.item(rename)
+                    .item(
+                        item(&view, "Move up", move |this, w, cx| {
+                            this.move_category(id, -1, w, cx)
+                        })
+                        .disabled(!up),
+                    )
+                    .item(
+                        item(&view, "Move down", move |this, w, cx| {
+                            this.move_category(id, 1, w, cx)
+                        })
+                        .disabled(!down),
+                    )
+                    .separator()
+                    .item(delete_item(
+                        &view,
+                        "Delete category",
+                        format!("Delete {name} and all its channels?"),
+                        move |this, w, cx| this.delete_category(id, w, cx),
+                    ))
+            },
+        )
+    }
+
+    pub(super) fn render_channels(&self, compact: bool, cx: &Context<Self>) -> gpui::AnyElement {
+        let s = &self.state;
+        let categories = s.has_permission(Permission::ManageCategories);
+        let channels = s.has_permission(Permission::ManageChannels);
+        let editable = channels || s.has_permission(Permission::ManageChannelPermissions);
+        let mut rows = vec![
+            h_flex()
+                .flex_none()
+                .justify_between()
+                .child(heading("Channels"))
+                .when(categories, |el| {
+                    el.child(
+                        Button::new("new-category")
+                            .outline()
+                            .icon(IconName::Plus)
+                            .label("New category")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.prompt_name("New category", "", w, cx, Self::create_category)
+                            })),
+                    )
+                })
+                .into_any_element(),
+        ];
+        let tree = self.channel_tree();
+        for (index, (category, ids)) in tree.iter().enumerate() {
+            if let Some(id) = *category {
+                let name = s.categories[&id].name.clone();
+                let up = index > 0 && tree[index - 1].0.is_some();
+                let down = index + 1 < tree.len();
+                rows.push(
+                    h_flex()
+                        .flex_none()
+                        .mt_2()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .px_2()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(name),
+                        )
+                        .when(channels, |el| el.child(self.new_channel_menu(id, cx)))
+                        .when(categories, |el| {
+                            el.child(self.category_menu(id, up, down, cx))
+                        })
+                        .into_any_element(),
+                );
+            }
+            for (pos, &id) in ids.iter().enumerate() {
+                let c = &s.channels[&id];
+                let open = self.channel == Some(id) && editable;
+                let summary = c.topic.as_deref().unwrap_or_default();
+                let up = category.is_some() && pos > 0;
+                let down = category.is_some() && pos + 1 < ids.len();
+                let view = cx.entity().downgrade();
+                let header = h_flex()
+                    .rounded_md()
+                    .when(open, |el| el.bg(cx.theme().accent))
+                    .child(
+                        row_header(("admin-channel", id as u64), &c.name, summary, open, cx)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2p5()
+                                    .child(if c.kind == ChannelKind::Text {
+                                        IconName::Hash
+                                    } else {
+                                        IconName::Volume2
+                                    })
+                                    .child(row_text(&c.name, summary, open, cx))
+                                    .when(c.private, |el| el.child(IconName::Lock))
+                                    .when(editable, |el| el.child(chevron(open))),
+                            )
+                            .when(editable, |b| {
+                                b.on_click(
+                                    cx.listener(move |this, _, w, cx| {
+                                        this.toggle_channel(id, w, cx)
+                                    }),
+                                )
+                            }),
+                    )
+                    .when(open && channels, |el| {
+                        let name = c.name.clone();
+                        el.child(
+                            more(("channel-actions", id as u64), "Channel actions")
+                                .dropdown_menu_with_anchor(
+                                    gpui::Anchor::TopRight,
+                                    move |menu, _, _| {
+                                        menu.when(up || down, |m| {
+                                            m.item(
+                                                item(&view, "Move up", move |this, w, cx| {
+                                                    this.move_channel(id, -1, w, cx)
+                                                })
+                                                .disabled(!up),
+                                            )
+                                            .item(
+                                                item(&view, "Move down", move |this, w, cx| {
+                                                    this.move_channel(id, 1, w, cx)
+                                                })
+                                                .disabled(!down),
+                                            )
+                                            .separator()
+                                        })
+                                        .item(
+                                            delete_item(
+                                                &view,
+                                                "Delete channel",
+                                                format!("Delete {name}?"),
+                                                move |this, w, cx| this.delete_channel(id, w, cx),
+                                            ),
+                                        )
+                                    },
+                                ),
+                        )
+                    });
+                if open && self.reveal_editor {
+                    self.channel_scroll.scroll_to_item(rows.len());
+                }
+                rows.push(
+                    v_flex()
+                        .flex_none()
+                        .rounded_lg()
+                        .when(open, |el| el.bg(cx.theme().popover))
+                        .child(header)
+                        .when(open, |el| el.child(self.channel_editor(c, compact, cx)))
+                        .into_any_element(),
+                );
+            }
+        }
+        v_flex()
+            .gap_1()
+            .id("admin-channels")
+            .role(gpui::Role::List)
+            .aria_label("Channels")
+            .h_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.channel_scroll)
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn channel_editor(&self, c: &Channel, compact: bool, cx: &Context<Self>) -> gpui::Div {
+        let channel_id = c.id;
+        let s = &self.state;
+        let theme = cx.theme();
+        let manage = s.has_permission(Permission::ManageChannels);
+        let overrides = s.has_permission(Permission::ManageChannelPermissions);
+        let override_rows = self.overrides.iter().map(|o| {
+            let subject = ChannelOverrideSubject {
+                channel_id,
+                role_id: o.role_id,
+                user_id: o.user_id,
+            };
+            let name = match (o.role_id, o.user_id) {
+                (Some(id), _) => s.roles.get(&id).map(|r| format!("Role: {}", r.name)),
+                (_, Some(id)) => s.members.get(&id).map(|m| format!("User: {}", m.name)),
+                _ => None,
+            }
+            .unwrap_or_else(|| "Unknown".into());
+            let key = o.role_id.map_or(o.user_id.unwrap_or(0) * 2, |r| r * 2 + 1);
+            let allowed = o.permissions.clone();
+            v_flex()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(name),
+                        )
+                        .child(small_button(
+                            ("override-delete", key),
+                            "Remove",
+                            cx,
+                            move |this, window, cx| this.delete_override(subject, window, cx),
+                        )),
+                )
+                .child(h_flex().flex_wrap().gap_3().children(
+                    ChannelPermission::ALL.into_iter().map(|p| {
+                        let on = allowed.contains(&p);
+                        let allowed = allowed.clone();
+                        Checkbox::new(SharedString::from(format!("override-{key}-{p:?}")))
+                            .label(channel_permission_label(p))
+                            .checked(on)
+                            .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                                let mut next: Vec<_> =
+                                    allowed.iter().copied().filter(|x| *x != p).collect();
+                                if *checked {
+                                    next.push(p);
+                                }
+                                this.set_override(subject, next, window, cx)
+                            }))
+                    }),
+                ))
+        });
+        v_flex()
+            .p_4()
+            .gap_3()
+            .when(manage, |el| {
+                el.child(
+                    h_flex()
+                        .gap_3()
+                        .when(compact, |el| el.flex_col().items_stretch())
+                        .child(if compact {
+                            field("Name", &self.inputs.channel_name).into_any_element()
+                        } else {
+                            inline_field("Name", &self.inputs.channel_name).into_any_element()
+                        })
+                        .child(if compact {
+                            field("Topic", &self.inputs.channel_topic).into_any_element()
+                        } else {
+                            inline_field("Topic", &self.inputs.channel_topic).into_any_element()
+                        }),
+                )
+                .child(editor_actions(
+                    "Save channel",
+                    self.channel_dirty(c, cx),
+                    !value(&self.inputs.channel_name, cx).is_empty(),
+                    cx,
+                    move |this, w, cx| this.edit_channel(channel_id, w, cx),
+                    move |this, w, cx| this.save_channel(channel_id, w, cx),
+                ))
+                .child(
+                    h_flex()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .pt_3()
+                        .gap_3()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .child("Private channel")
+                                .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                    if c.private {
+                                        "Only people with access can see this channel."
+                                    } else {
+                                        "Visible to everyone on the server."
+                                    },
+                                )),
+                        )
+                        .child(
+                            Switch::new("channel-private")
+                                .checked(c.private)
+                                .color(theme.primary)
+                                .accessibility_label("Private channel")
+                                .on_change(cx.listener(move |this, checked: &bool, w, cx| {
+                                    this.update_channel(
+                                        UpdateChannelParams {
+                                            channel_id,
+                                            private: Some(*checked),
+                                            ..Default::default()
+                                        },
+                                        w,
+                                        cx,
+                                    )
+                                })),
+                        ),
+                )
+            })
+            .when(overrides, |el| {
+                el.child(
+                    h_flex()
+                        .justify_between()
+                        .text_sm()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Permission overrides"),
+                        )
+                        .child(self.override_picker(channel_id, cx)),
+                )
+                .children(override_rows)
+            })
+            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                match (manage, overrides, c.private) {
+                    (true, true, true) => "Privacy and overrides apply immediately.",
+                    (true, true, false) => {
+                        "Privacy changes apply immediately. Overrides only affect private channels."
+                    }
+                    (true, false, _) => "Privacy changes apply immediately.",
+                    _ => "Overrides apply immediately on private channels.",
+                },
+            ))
+    }
+
+    fn override_picker(&self, channel_id: i64, cx: &Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        Button::new(("add-override", channel_id as u64))
+            .ghost()
+            .small()
+            .icon(IconName::Plus)
+            .label("Add")
+            .text_color(cx.theme().primary_hover)
+            .accessibility_label("Add permission override")
+            .tooltip("New overrides start with all channel permissions enabled")
+            .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |mut menu, _, cx| {
+                let Some(entity) = view.upgrade() else {
+                    return menu;
+                };
+                let this = entity.read(cx);
+                let mut roles: Vec<_> = this
+                    .state
+                    .roles
+                    .values()
+                    .filter(|r| r.id != OWNER_ROLE_ID)
+                    .map(|r| (&r.name, r.id))
+                    .collect();
+                let mut members: Vec<_> = this
+                    .state
+                    .members
+                    .values()
+                    .map(|m| (&m.name, m.id))
+                    .collect();
+                roles.sort();
+                members.sort();
+                for (section, choices, is_role) in
+                    [("Roles", roles, true), ("People", members, false)]
+                {
+                    menu = menu.label(section);
+                    for (name, id) in choices {
+                        let subject = ChannelOverrideSubject {
+                            channel_id,
+                            role_id: is_role.then_some(id),
+                            user_id: (!is_role).then_some(id),
+                        };
+                        let present = this
+                            .overrides
+                            .iter()
+                            .any(|o| o.user_id == subject.user_id && o.role_id == subject.role_id);
+                        menu = menu.item(
+                            item(&view, name.clone(), move |this, w, cx| {
+                                this.set_override(subject, ChannelPermission::ALL.to_vec(), w, cx)
+                            })
+                            .disabled(present),
+                        );
+                    }
+                }
+                menu.scrollable(true).max_h(px(280.))
+            })
+    }
+
+    pub(super) fn role_changes(&self, role_id: i64, cx: &gpui::App) -> UpdateRoleParams {
+        UpdateRoleParams {
+            role_id,
+            name: value(&self.inputs.role_name, cx),
+            color: value(&self.inputs.role_color, cx),
+            permissions: self.role_permissions.clone(),
+        }
+    }
+
+    fn role_dirty(&self, role: &Role, cx: &gpui::App) -> bool {
+        value(&self.inputs.role_name, cx) != role.name
+            || value(&self.inputs.role_color, cx) != role.color
+            || self.role_permissions.len() != role.permissions.len()
+            || self
+                .role_permissions
+                .iter()
+                .any(|p| !role.permissions.contains(p))
+    }
+
+    pub(super) fn toggle_role(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        if let Some(old) = self.role.take() {
+            if self
+                .state
+                .roles
+                .get(&old)
+                .is_some_and(|r| self.role_dirty(r, cx))
+            {
+                self.role_drafts.insert(old, self.role_changes(old, cx));
+            }
+            if old == id {
+                cx.notify();
+                return;
+            }
+        }
+        self.edit_role(id, window, cx);
+        self.reveal_editor = true;
+    }
+
+    pub(super) fn render_roles(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let mut roles: Vec<_> = self.state.roles.values().collect();
+        roles.sort_by_key(|r| r.id);
+        let rows = roles.into_iter().enumerate().map(|(index, role)| {
+            let id = role.id;
+            let open = self.role == Some(id);
+            if open && self.reveal_editor {
+                self.role_scroll.scroll_to_item(index + 1);
+            }
+            let owner = id == OWNER_ROLE_ID;
+            let count = if owner {
+                Permission::ALL.len()
+            } else {
+                role.permissions.len()
+            };
+            let summary = if count == 1 {
+                "1 permission".into()
+            } else {
+                format!("{count} permissions")
+            };
+            let deletable = !role.is_persistent && !role.is_default;
+            let view = cx.entity().downgrade();
+            let header = h_flex()
+                .rounded_md()
+                .when(open, |el| el.bg(theme.accent))
+                .child(
+                    row_header(("admin-role", id as u64), &role.name, &summary, open, cx)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2p5()
+                                .child(
+                                    div()
+                                        .size(px(11.))
+                                        .rounded_full()
+                                        .bg(crate::parse_color(&role.color)
+                                            .unwrap_or(theme.muted_foreground)),
+                                )
+                                .child(row_text(&role.name, &summary, open, cx))
+                                .when(role.is_default, |el| {
+                                    el.child(
+                                        div()
+                                            .rounded_sm()
+                                            .bg(theme.secondary)
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .text_xs()
+                                            .child("Default"),
+                                    )
+                                })
+                                .when(owner, |el| el.child(IconName::Lock))
+                                .child(chevron(open)),
+                        )
+                        .on_click(cx.listener(move |this, _, w, cx| this.toggle_role(id, w, cx))),
+                )
+                .when(open && !role.is_default && !owner, |el| {
+                    let name = role.name.clone();
+                    el.child(
+                        more(("role-actions", id as u64), "Role actions")
+                            .dropdown_menu_with_anchor(
+                                gpui::Anchor::TopRight,
+                                move |menu, _, _| {
+                                    menu.item(item(&view, "Make default", move |this, w, cx| {
+                                        this.set_default_role(id, w, cx)
+                                    }))
+                                    .when(
+                                        deletable,
+                                        |menu| {
+                                            menu.separator().item(delete_item(
+                                                &view,
+                                                "Delete role",
+                                                format!("Delete {name}?"),
+                                                move |this, w, cx| this.delete_role(id, w, cx),
+                                            ))
+                                        },
+                                    )
+                                },
+                            ),
+                    )
+                });
+            v_flex()
+                .flex_none()
+                .rounded_lg()
+                .when(open, |el| el.bg(theme.popover))
+                .child(header)
+                .when(open, |el| el.child(self.role_editor(role, cx)))
+        });
+        v_flex()
+            .gap_1()
+            .id("admin-roles")
+            .role(gpui::Role::List)
+            .aria_label("Roles")
+            .h_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.role_scroll)
+            .child(
+                h_flex()
+                    .flex_none()
+                    .justify_between()
+                    .mb_2()
+                    .child(heading("Roles"))
+                    .child(
+                        Button::new("create-role")
+                            .debug_selector(|| "create-role".into())
+                            .outline()
+                            .label("New role")
+                            .icon(IconName::Plus)
+                            .on_click(cx.listener(|this, _, w, cx| this.create_role(w, cx))),
+                    ),
+            )
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn role_editor(&self, role: &Role, cx: &Context<Self>) -> gpui::Div {
+        let theme = cx.theme();
+        let id = role.id;
+        let owner = id == OWNER_ROLE_ID;
+        let color = crate::parse_color(&value(&self.inputs.role_color, cx));
+        let enabled = if owner {
+            Permission::ALL.len()
+        } else {
+            self.role_permissions.len()
+        };
+        v_flex()
+            .p_4()
+            .gap_3()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(inline_field("Name", &self.inputs.role_name))
+                    .child(
+                        div().w(px(130.)).child(labelled_input(
+                            "Colour",
+                            Input::new(&self.inputs.role_color)
+                                .aria_label("Colour")
+                                .when_some(color, |input, color| {
+                                    input.suffix(
+                                        div()
+                                            .size(px(15.))
+                                            .rounded_sm()
+                                            .bg(color)
+                                            .border_1()
+                                            .border_color(theme.border),
+                                    )
+                                }),
+                        )),
+                    ),
+            )
+            .when(color.is_none(), |el| {
+                el.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .child("Use a hex colour like #5865f2."),
+                )
+            })
+            .child(
+                h_flex()
+                    .mt_1()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Permissions"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(if owner {
+                                "All permissions locked".into()
+                            } else {
+                                format!("{enabled} of {} enabled", Permission::ALL.len())
+                            }),
+                    ),
+            )
+            .child(
+                v_flex().border_b_1().border_color(theme.border).children(
+                    GROUPS
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (title, icon, permissions))| {
+                            let open = self.permission_groups[index];
+                            let count = permissions
+                                .iter()
+                                .filter(|p| owner || self.role_permissions.contains(p))
+                                .count();
+                            v_flex()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .child(
+                                    Button::new(("permission-group", index))
+                                        .h(px(38.))
+                                        .ghost()
+                                        .accessibility_label(*title)
+                                        .debug_selector(move || format!("group-{title}"))
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_color(if open {
+                                                            theme.primary_hover
+                                                        } else {
+                                                            theme.muted_foreground
+                                                        })
+                                                        .child(*icon),
+                                                )
+                                                .child(div().flex_1().child(*title))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(format!(
+                                                            "{count} / {}",
+                                                            permissions.len()
+                                                        )),
+                                                )
+                                                .child(chevron(open)),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.permission_groups[index] = !open;
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(open, |el| {
+                                    el.child(h_flex().flex_wrap().pl_3().pb_3().gap_y_2().children(
+                                        permissions.iter().copied().map(|p| {
+                                            div()
+                                                .debug_selector(move || {
+                                                    format!("perm-{}", p.as_str())
+                                                })
+                                                .min_w(px(214.))
+                                                .flex_1()
+                                                .child(
+                                                    Checkbox::new(SharedString::from(format!(
+                                                        "perm-{}",
+                                                        p.as_str()
+                                                    )))
+                                                    .label(permission_label(p.as_str()))
+                                                    .checked(
+                                                        owner || self.role_permissions.contains(&p),
+                                                    )
+                                                    .disabled(
+                                                        owner || !self.state.has_permission(p),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, checked: &bool, _, cx| {
+                                                            this.toggle_role_permission(
+                                                                p, *checked, cx,
+                                                            )
+                                                        },
+                                                    )),
+                                                )
+                                        }),
+                                    ))
+                                })
+                        }),
+                ),
+            )
+            .child(editor_actions(
+                "Save role",
+                self.role_dirty(role, cx),
+                color.is_some() && !value(&self.inputs.role_name, cx).is_empty(),
+                cx,
+                move |this, w, cx| this.edit_role(id, w, cx),
+                Self::save_role,
+            ))
+    }
+}
+
+use Permission::*;
+const GROUPS: [(&str, IconName, &[Permission]); 4] = [
+    (
+        "Messages",
+        IconName::MessageSquare,
+        &[SendMessages, ReactToMessages, UploadFiles, ManageMessages],
+    ),
+    (
+        "Voice & video",
+        IconName::Volume2,
+        &[JoinVoiceChannels, ShareScreen, EnableWebcam],
+    ),
+    (
+        "Moderation",
+        IconName::Users,
+        &[ManageUsers, ManageInvites, ManageRoles],
+    ),
+    (
+        "Server",
+        IconName::Server,
+        &[
+            ManageChannels,
+            ManageChannelPermissions,
+            ManageCategories,
+            ManageEmojis,
+            ManageSettings,
+            ManageStorage,
+            ManageUpdates,
+            ManagePlugins,
+            ExecutePluginCommands,
+        ],
+    ),
+];

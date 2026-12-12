@@ -580,7 +580,9 @@ impl ChatView {
         self.mark_read(window, cx);
         self.update_composer(window, cx);
         if let Some(settings) = &self.settings {
-            settings.update(cx, |settings, cx| settings.refresh(self.state.clone(), cx));
+            settings.update(cx, |settings, cx| {
+                settings.refresh(self.state.clone(), window, cx)
+            });
         }
         cx.notify();
     }
@@ -2072,13 +2074,6 @@ pub enum Action {
 pub fn can_grant(state: &ripcord_client::State, role: &ripcord_client::protocol::Role) -> bool {
     (role.id != OWNER_ROLE_ID || state.is_owner())
         && role.permissions.iter().all(|p| state.has_permission(*p))
-}
-
-pub fn role_tag(name: &str, color: &str) -> impl IntoElement {
-    let color = parse_color(color).unwrap_or(gpui::white());
-    Tag::custom(color.opacity(0.15), color, color.opacity(0.5))
-        .rounded_full()
-        .child(name.to_string())
 }
 
 impl Render for ChatView {
