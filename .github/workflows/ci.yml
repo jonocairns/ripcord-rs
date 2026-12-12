@@ -71,8 +71,6 @@ jobs:
           cache-on-failure: true
       - run: scripts/check.sh
       - run: scripts/e2e.sh --ios
-        env:
-          RIPCORD_SKIP_DESKTOP_MEDIA: "1"
       - name: Disk left
         if: always()
         run: df -h /
