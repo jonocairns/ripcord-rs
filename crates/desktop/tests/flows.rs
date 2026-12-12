@@ -1028,6 +1028,34 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
                 .is_some_and(|v| v.state.mic_muted)
         })
     });
+
+    // Holding push-to-talk opens the mic, but the button still unmutes it.
+    h.cx.simulate_accessibility_activation();
+    for (held, action) in [
+        (true, "Unmute and stay live after key release"),
+        (false, "Unmute"),
+    ] {
+        h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_ptt_held(held, cx)));
+        h.wait_until("push-to-talk state on the server", |cx| {
+            cx.update(|_, cx| {
+                c.read(cx)
+                    .state
+                    .my_voice()
+                    .is_some_and(|v| v.state.mic_muted != held)
+            })
+        });
+        h.cx.run_until_parked();
+        let tree: serde_json::Value = h.cx.update(|window, _| {
+            serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap()
+        });
+        assert!(
+            tree["nodes"]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|node| node["aria"]["label"] == action)
+        );
+    }
     h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_muted(false, cx)));
     h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_deafened(true, cx)));
     h.wait_until("deafened on the server", |cx| {

@@ -430,6 +430,12 @@ impl Voice {
         cx.notify();
     }
 
+    pub fn set_ptt_held(&mut self, held: bool, cx: &mut Context<Self>) {
+        self.ptt_held = held;
+        self.apply_audio(cx);
+        cx.notify();
+    }
+
     /// Watches the push-to-talk key while in voice.
     fn start_ptt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ptt = None;
@@ -448,11 +454,7 @@ impl Voice {
         }));
         self._ptt_events = Some(cx.spawn_in(window, async move |this, cx| {
             while let Some(held) = rx.recv().await {
-                let alive = this.update(cx, |this, cx| {
-                    this.ptt_held = held;
-                    this.apply_audio(cx);
-                    cx.notify();
-                });
+                let alive = this.update(cx, |this, cx| this.set_ptt_held(held, cx));
                 if alive.is_err() {
                     break;
                 }

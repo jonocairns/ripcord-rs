@@ -1242,7 +1242,8 @@ impl ChatView {
         let camera = voice.read(|s| s.camera.is_some()).unwrap_or(false);
         let deafened = voice.deafened;
         let muted = voice.mic_muted || deafened;
-        let transmitting = voice.transmitting();
+        // Push-to-talk temporarily opens the mic without changing the toggle.
+        let talking_on_hold = muted && voice.transmitting();
         let (status, color) = if !connected {
             let presence = me.map_or(PresenceStatus::Online, |m| m.status);
             (presence_label(presence), presence_color(presence, cx))
@@ -1250,10 +1251,12 @@ impl ChatView {
             ("Deafened", theme.danger)
         } else if !allowed.mic {
             ("Listen only", theme.muted_foreground)
-        } else if transmitting {
-            ("Live mic", theme.success)
-        } else {
+        } else if talking_on_hold {
+            ("Live · key held", theme.success)
+        } else if muted {
             ("Muted", theme.danger)
+        } else {
+            ("Live mic", theme.success)
         };
         let row = || {
             h_flex()
@@ -1383,20 +1386,20 @@ impl ChatView {
                                     "Microphone unavailable"
                                 } else if deafened {
                                     "Unmute and undeafen"
+                                } else if talking_on_hold {
+                                    "Unmute and stay live after key release"
                                 } else if muted {
                                     "Unmute"
                                 } else {
                                     "Mute"
                                 },
-                                if transmitting {
-                                    IconName::Mic
-                                } else {
+                                if muted || !allowed.mic {
                                     IconName::MicOff
+                                } else {
+                                    IconName::Mic
                                 },
                             )
-                            .when(muted && !transmitting, |b| {
-                                b.danger().bg(theme.danger.opacity(0.2))
-                            })
+                            .when(muted, |b| b.danger().bg(theme.danger.opacity(0.2)))
                             .disabled(!allowed.mic)
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
