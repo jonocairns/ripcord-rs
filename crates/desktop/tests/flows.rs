@@ -1438,22 +1438,23 @@ fn recovery_call(outage_secs: u64) {
                     .is_some_and(|s| s.state.sharing_screen && s.state.webcam_enabled)
             })
         });
-        for source in [
-            TrackSource::Camera,
-            TrackSource::Screenshare,
-            TrackSource::ScreenshareAudio,
-            TrackSource::Microphone,
+        for (source, size) in [
+            (TrackSource::Camera, (1280, 720)),
+            (TrackSource::Screenshare, (320, 180)),
         ] {
             let received = rt
                 .block_on(peer.wait_more_frames(me, source, 12, WAIT))
                 .unwrap();
-            match source {
-                TrackSource::Camera => assert_eq!((received.width, received.height), (1280, 720)),
-                TrackSource::Screenshare => {
-                    assert_eq!((received.width, received.height), (320, 180))
-                }
-                _ => assert!(received.peak > 1000),
-            }
+            assert_eq!((received.width, received.height), size);
+        }
+        for source in [TrackSource::ScreenshareAudio, TrackSource::Microphone] {
+            let before = peer.received(me, source);
+            rt.block_on(
+                peer.wait_received(me, source, WAIT, "fresh loud audio", |r| {
+                    r.live && r.loud_since(&before) >= 12
+                }),
+            )
+            .unwrap();
         }
         let (before, mut frames) = h.cx.update(|_, cx| {
             let session = voice.read(cx).session.as_ref().unwrap();
