@@ -28,6 +28,8 @@ env:
 
 jobs:
   linux:
+    # A manual run is for the macOS gate; Linux already runs on every push.
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -70,8 +72,12 @@ jobs:
           brew install bash xcodegen
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - run: scripts/check.sh
       - run: scripts/e2e.sh --ios
+        env:
+          RIPCORD_SKIP_DESKTOP_MEDIA: "1"
       - name: Disk left
         if: always()
         run: df -h /

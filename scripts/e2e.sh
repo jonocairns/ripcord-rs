@@ -122,11 +122,15 @@ RIPCORD_E2E_URL="$fresh_url" \
 
 # The desktop app's headless GPUI flows against the fresh server, with a
 # tone for the mic, and its media session against a bare livekit-server.
-# RIPCORD_SKIP_DESKTOP=1 skips them (see check.sh).
+# RIPCORD_SKIP_DESKTOP=1 skips them (see check.sh). RIPCORD_SKIP_DESKTOP_MEDIA=1
+# skips only the media session test, whose watch check misses its frame rate
+# on GitHub's 3-core macOS runners; it still runs in the local gate.
 if [ "${RIPCORD_SKIP_DESKTOP:-}" != 1 ]; then
+  desktop_tests=(--test flows)
+  [ "${RIPCORD_SKIP_DESKTOP_MEDIA:-}" = 1 ] || desktop_tests+=(--test media)
   RIPCORD_E2E_URL="$fresh_url" RIPCORD_E2E_SECRET_TOKEN="$secret_token" \
     RIPCORD_E2E_SERVER_BIN="$bin/ripcord-server" \
-    RIPCORD_FAKE_AUDIO=1 cargo test --locked -p ripcord-desktop --test flows --test media -- --ignored --test-threads 1
+    RIPCORD_FAKE_AUDIO=1 cargo test --locked -p ripcord-desktop "${desktop_tests[@]}" -- --ignored --test-threads 1
 fi
 
 if $ios; then
