@@ -183,7 +183,7 @@ impl SettingsView {
         window.on_next_frame(move |window, cx| input.update(cx, |i, cx| i.focus(window, cx)));
     }
 
-    fn channel_dirty(&self, c: &Channel, cx: &gpui::App) -> bool {
+    pub(super) fn channel_dirty(&self, c: &Channel, cx: &gpui::App) -> bool {
         value(&self.inputs.channel_name, cx) != c.name
             || value(&self.inputs.channel_topic, cx) != c.topic.as_deref().unwrap_or_default()
     }
@@ -648,7 +648,7 @@ impl SettingsView {
         }
     }
 
-    fn role_dirty(&self, role: &Role, cx: &gpui::App) -> bool {
+    pub(super) fn role_dirty(&self, role: &Role, cx: &gpui::App) -> bool {
         value(&self.inputs.role_name, cx) != role.name
             || value(&self.inputs.role_color, cx) != role.color
             || self.role_permissions.len() != role.permissions.len()

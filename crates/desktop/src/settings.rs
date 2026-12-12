@@ -18,6 +18,7 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
+    dialog::DialogFooter,
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     notification::Notification,
@@ -428,13 +429,15 @@ impl SettingsView {
             );
         }
         if page == Page::Voice {
-            let keybind = self
-                .voice(cx)
-                .and_then(|v| v.read(cx).prefs.push_to_talk.clone())
-                .unwrap_or_default();
-            self.inputs
-                .push_to_talk
-                .update(cx, |i, cx| i.set_value(keybind, window, cx));
+            if self.devices.is_none() {
+                let keybind = self
+                    .voice(cx)
+                    .and_then(|v| v.read(cx).prefs.push_to_talk.clone())
+                    .unwrap_or_default();
+                self.inputs
+                    .push_to_talk
+                    .update(cx, |i, cx| i.set_value(keybind, window, cx));
+            }
             let listed = cx.background_spawn(async {
                 let (inputs, outputs) = audio::list_devices();
                 (inputs, outputs, capture::list_cameras())
@@ -571,10 +574,110 @@ impl SettingsView {
             .into_any_element()
     }
 
+    fn has_draft(&self, page: Page, cx: &gpui::App) -> bool {
+        let inputs = &self.inputs;
+        match page {
+            Page::Account => {
+                self.profile_dirty(&self.profile_changes(cx))
+                    || self.totp_setup.is_some()
+                    || [
+                        &inputs.current_password,
+                        &inputs.new_password,
+                        &inputs.totp_password,
+                        &inputs.totp_code,
+                    ]
+                    .iter()
+                    .any(|i| !i.read(cx).value().is_empty())
+            }
+            Page::Voice => {
+                ptt::SUPPORTED
+                    && self.devices.is_some()
+                    && self.voice(cx).is_some_and(|voice| {
+                        value(&inputs.push_to_talk, cx)
+                            != voice
+                                .read(cx)
+                                .prefs
+                                .push_to_talk
+                                .as_deref()
+                                .unwrap_or_default()
+                    })
+            }
+            Page::Server => {
+                (self.state.has_permission(Permission::ManageSettings) && self.server_dirty(cx))
+                    || (!self.state.is_owner() && !value(&inputs.claim_token, cx).is_empty())
+            }
+            Page::Channels => {
+                !self.channel_drafts.is_empty()
+                    || self
+                        .channel
+                        .and_then(|id| self.state.channels.get(&id))
+                        .is_some_and(|c| self.channel_dirty(c, cx))
+            }
+            Page::Roles => {
+                !self.role_drafts.is_empty()
+                    || self
+                        .role
+                        .and_then(|id| self.state.roles.get(&id))
+                        .is_some_and(|r| self.role_dirty(r, cx))
+            }
+            Page::Invites => !value(&inputs.invite_uses, cx).is_empty(),
+            Page::Emoji => !value(&inputs.emoji_name, cx).is_empty(),
+        }
+    }
+
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.chat
-            .update(cx, |chat, cx| chat.close_settings(window, cx))
-            .ok();
+        let drafts: Vec<_> = self
+            .pages()
+            .into_iter()
+            .filter(|page| self.has_draft(*page, cx))
+            .map(Page::label)
+            .collect();
+        let chat = self.chat.clone();
+        let leave = move |window: &mut Window, cx: &mut gpui::App| {
+            chat.update(cx, |chat, cx| chat.close_settings(window, cx))
+                .ok();
+        };
+        let pages = match drafts.as_slice() {
+            [] => return leave(window, cx),
+            [page] => page.to_string(),
+            [first @ .., last] => format!("{} and {last}", first.join(", ")),
+        };
+        let message = format!("Returning to chat will discard your edits in {pages}.");
+        let discard = cx.focus_handle();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let discard = discard.clone();
+            let leave = leave.clone();
+            let confirm = leave.clone();
+            // The stock alert maps Enter to OK even when Keep editing has focus.
+            dialog
+                .centered()
+                .title("Discard unsaved changes?")
+                .description(message.clone())
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("keep-editing")
+                                .label("Keep editing")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("discard-changes")
+                                .label("Discard changes")
+                                .track_focus(&discard)
+                                .danger()
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    leave(window, cx);
+                                }),
+                        ),
+                )
+                .on_ok(move |_, window, cx| {
+                    if discard.is_focused(window) {
+                        confirm(window, cx);
+                    }
+                    true
+                })
+        });
     }
 
     /// Asks for one image, uploads it as a temporary file, and runs `then`
@@ -653,6 +756,15 @@ impl SettingsView {
             bio: Some(self.inputs.bio.read(cx).value().trim().to_owned()),
             banner_color: (!banner.is_empty()).then_some(banner),
         }
+    }
+
+    fn profile_dirty(&self, changes: &UpdateProfileParams) -> bool {
+        self.state.my_member().is_some_and(|m| {
+            changes.name.as_deref() != Some(m.name.as_str())
+                || changes.bio.as_deref().unwrap_or_default()
+                    != m.bio.as_deref().unwrap_or_default()
+                || changes.banner_color != m.banner_color
+        })
     }
 
     fn save_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -766,6 +878,14 @@ impl SettingsView {
     }
 
     // Server.
+
+    fn server_dirty(&self, cx: &gpui::App) -> bool {
+        let server = &self.state.server;
+        value(&self.inputs.server_name, cx) != server.name
+            || self.inputs.server_description.read(cx).value().trim()
+                != server.description.as_deref().unwrap_or_default()
+            || !self.inputs.server_password.read(cx).value().is_empty()
+    }
 
     fn save_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let password = self.inputs.server_password.read(cx).value().to_string();
@@ -1133,8 +1253,23 @@ impl SettingsView {
             window.push_notification(Notification::error("Type the new name first"), cx);
             return;
         }
-        let params = RenameEmojiParams { emoji_id, name };
-        call::<RenameEmoji, _>(&self.client, params, window, cx, |_, _, _, _| {});
+        let params = RenameEmojiParams {
+            emoji_id,
+            name: name.clone(),
+        };
+        call::<RenameEmoji, _>(
+            &self.client,
+            params,
+            window,
+            cx,
+            move |this, _, window, cx| {
+                if value(&this.inputs.emoji_name, cx) == name {
+                    this.inputs
+                        .emoji_name
+                        .update(cx, |i, cx| i.set_value("", window, cx));
+                }
+            },
+        );
     }
 
     fn delete_emoji(&mut self, emoji_id: i64, window: &mut Window, cx: &mut Context<Self>) {
@@ -1163,7 +1298,12 @@ impl SettingsView {
             params,
             window,
             cx,
-            |this, invite, window, cx| {
+            move |this, invite, window, cx| {
+                if value(&this.inputs.invite_uses, cx) == uses {
+                    this.inputs
+                        .invite_uses
+                        .update(cx, |i, cx| i.set_value("", window, cx));
+                }
                 cx.write_to_clipboard(ClipboardItem::new_string(invite.code.clone()));
                 window.push_notification(Notification::success("Invite created and copied"), cx);
                 this.invites.push(invite);
@@ -1275,12 +1415,7 @@ impl SettingsView {
                 )
         };
         let changes = self.profile_changes(cx);
-        let dirty = me.is_some_and(|m| {
-            changes.name.as_deref() != Some(m.name.as_str())
-                || changes.bio.as_deref().unwrap_or_default()
-                    != m.bio.as_deref().unwrap_or_default()
-                || changes.banner_color != m.banner_color
-        });
+        let dirty = self.profile_dirty(&changes);
         let colour = changes.banner_color.as_deref().and_then(crate::parse_color);
         // An omitted colour keeps the saved colour on the server.
         let invalid_colour = colour.is_none()
@@ -1526,10 +1661,7 @@ impl SettingsView {
         let can_manage = self.state.has_permission(Permission::ManageSettings);
         let server = &self.state.server;
         let allow_new_users = server.allow_new_users;
-        let dirty = value(&self.inputs.server_name, cx) != server.name
-            || self.inputs.server_description.read(cx).value().trim()
-                != server.description.as_deref().unwrap_or_default()
-            || !self.inputs.server_password.read(cx).value().is_empty();
+        let dirty = self.server_dirty(cx);
         v_flex()
             .gap_3()
             .child(

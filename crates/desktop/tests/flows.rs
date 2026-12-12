@@ -458,6 +458,14 @@ fn an_owner_opens_every_admin_page() {
     click(h.cx, "admin-channel-2");
     assert_eq!(h.cx.update(|_, cx| settings.read(cx).channel), Some(2));
     assert_ne!(h.cx.update(|_, cx| topic.read(cx).value()), "Plans");
+    // Back also protects drafts in collapsed rows on other pages.
+    click(h.cx, "page-Roles");
+    click(h.cx, "back-to-chat");
+    assert!(h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    click(h.cx, "page-Channels");
     click(h.cx, "admin-channel-1");
     assert_eq!(h.cx.update(|_, cx| topic.read(cx).value()), "Plans");
     click(h.cx, "cancel-edit");
@@ -536,6 +544,34 @@ fn an_owner_opens_every_admin_page() {
     h.cx.simulate_click(back, Default::default());
     h.cx.run_until_parked();
     assert!(h.cx.update(|_, cx| chat.read(cx).settings.is_none()));
+
+    // Escape from a focused field needs explicit confirmation to discard it.
+    h.cx.update(|w, cx| chat.update(cx, |c, cx| c.open_settings(w, cx)));
+    h.cx.run_until_parked();
+    h.cx.update(|w, cx| {
+        let settings = chat.read(cx).settings.clone().unwrap();
+        let name = settings.read(cx).inputs.name.clone();
+        name.update(cx, |i, cx| {
+            i.set_value("Unsaved", w, cx);
+            i.focus(w, cx);
+        });
+    });
+    h.cx.run_until_parked();
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    assert!(h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(h.cx.update(|_, cx| chat.read(cx).settings.is_some()));
+    click(h.cx, "back-to-chat");
+    h.cx.simulate_keystrokes("tab enter");
+    h.cx.run_until_parked();
+    assert!(h.cx.update(|_, cx| chat.read(cx).settings.is_none()));
+    assert_eq!(
+        h.cx.update(|_, cx| chat.read(cx).state.my_member().unwrap().name.clone()),
+        saved_name
+    );
 }
 
 #[test]
