@@ -278,10 +278,26 @@ fn sign_in_pick_a_channel_and_see_presence() {
         })
     });
 
-    // A plain member sees only their own settings.
-    h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
+    // Opening our own profile leaves chat in place until we choose Edit profile.
+    h.cx.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(760.)));
+    h.cx.run_until_parked();
+    let me = h.cx.debug_bounds("my-member-row").unwrap().center();
+    h.cx.simulate_click(me, Default::default());
+    h.cx.run_until_parked();
+    assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(h.cx.update(|_, cx| chat.read(cx).settings.is_none()));
+    assert!(h.cx.debug_bounds("profile-action").is_some());
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("profile-action").is_none());
+
+    h.cx.simulate_click(me, Default::default());
+    h.cx.run_until_parked();
+    let edit = h.cx.debug_bounds("profile-action").unwrap().center();
+    h.cx.simulate_click(edit, Default::default());
     h.cx.run_until_parked();
     let settings = h.cx.update(|_, cx| chat.read(cx).settings.clone()).unwrap();
+    assert_eq!(h.cx.update(|_, cx| settings.read(cx).page), Page::Account);
     assert_eq!(
         h.cx.update(|_, cx| settings.read(cx).pages()),
         [Page::Account, Page::Voice, Page::Server]

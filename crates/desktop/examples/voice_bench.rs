@@ -234,7 +234,7 @@ fn main() {
                         {
                             done[5] = true;
                             chat.update(cx, |c, cx| {
-                                c.open_profile(id, window, cx);
+                                c.open_management(id, window, cx);
                                 c.confirm_moderation(id, Action::Delete, window, cx)
                             });
                         }

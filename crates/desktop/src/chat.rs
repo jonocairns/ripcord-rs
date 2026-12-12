@@ -18,6 +18,7 @@ use gpui_component::{
     h_flex,
     input::{Input, InputState},
     notification::Notification,
+    popover::Popover,
     tag::Tag,
     v_flex,
 };
@@ -205,8 +206,138 @@ pub fn member_avatar(
     }
 }
 
-/// The saved identity as it appears in both My account and member profiles.
-pub(crate) fn profile_header(member: &Member, origin: &str, cx: &gpui::App) -> gpui::Div {
+/// Shared by the member popover and the live preview in My account.
+pub(crate) fn profile_card(
+    member: &Member,
+    state: &ripcord_client::State,
+    origin: &str,
+    cx: &gpui::App,
+) -> gpui::Div {
+    static DUSK: std::sync::LazyLock<Arc<gpui::Image>> = std::sync::LazyLock::new(|| {
+        Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            include_bytes!("dusk.png").to_vec(),
+        ))
+    });
+    let theme = cx.theme();
+    let color = member.banner_color.as_deref().and_then(parse_color);
+    let image = match &member.banner {
+        Some(file) => Some(img(format!("{origin}{}", file.path()))),
+        None if color.is_none() => Some(img(DUSK.clone())),
+        None => None,
+    };
+    let banner = div()
+        .flex_none()
+        .h(px(84.))
+        .overflow_hidden()
+        .rounded_t_xl()
+        .bg(color.unwrap_or(theme.accent))
+        .when_some(image, |el, image| {
+            el.child(
+                image
+                    .w_full()
+                    .h(px(84.))
+                    .rounded_t_xl()
+                    .object_fit(gpui::ObjectFit::Cover),
+            )
+        });
+    let avatar = div()
+        .relative()
+        .mt(px(-34.))
+        .ml(px(12.))
+        .p_1()
+        .self_start()
+        .bg(theme.popover)
+        .rounded_full()
+        .text_2xl()
+        .child(member_avatar(
+            Some(member),
+            &member.name,
+            member.id,
+            origin,
+            66.,
+        ))
+        .child(
+            div()
+                .absolute()
+                .right_1()
+                .bottom_1()
+                .size(px(21.))
+                .rounded_full()
+                .border_color(theme.popover)
+                .border(px(3.))
+                .bg(presence_color(member.status, cx)),
+        );
+    let roles = member.role_ids.iter().filter_map(|id| state.roles.get(id));
+    v_flex()
+        .w(px(324.))
+        .flex_none()
+        .rounded_xl()
+        .overflow_hidden()
+        .bg(theme.popover)
+        .text_color(theme.foreground)
+        .child(banner)
+        .child(avatar)
+        .child(
+            v_flex()
+                .gap_3()
+                .px_4()
+                .pt_1p5()
+                .pb_4()
+                .child(
+                    v_flex()
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_weight(FontWeight::BOLD)
+                                .child(member.name.clone()),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(presence_label(member.status))
+                                .when(member.banned, |el| {
+                                    el.child(div().text_color(theme.danger).child("Banned"))
+                                }),
+                        ),
+                )
+                .when_some(
+                    member.bio.as_ref().filter(|bio| !bio.trim().is_empty()),
+                    |el, bio| el.child(div().text_sm().child(bio.clone())),
+                )
+                .when(!member.role_ids.is_empty(), |el| {
+                    el.child(h_flex().flex_wrap().gap_1p5().children(roles.map(|role| {
+                        h_flex()
+                            .max_w_full()
+                            .gap_1p5()
+                            .rounded_md()
+                            .bg(theme.secondary)
+                            .px_2()
+                            .py_0p5()
+                            .child(
+                                div()
+                                    .size(px(7.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(parse_color(&role.color).unwrap_or(theme.muted_foreground)),
+                            )
+                            .child(div().text_xs().truncate().child(role.name.clone()))
+                    })))
+                })
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(gpui_component::Icon::new(IconName::CalendarDays).size_3p5())
+                        .child(format!("Member since {}", local_date(member.created_at))),
+                ),
+        )
+}
+
+fn profile_header(member: &Member, origin: &str, cx: &gpui::App) -> gpui::Div {
     let theme = cx.theme();
     h_flex()
         .min_w_0()
@@ -710,9 +841,95 @@ impl ChatView {
         call_renewing::<ChangePassword, _>(&self.client, params, window, cx, |_, _, _| {});
     }
 
-    /// Opens a member's profile, with the moderation actions the caller may
-    /// take on them.
-    pub fn open_profile(&mut self, user_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+    fn can_manage(&self, member: &Member) -> bool {
+        member.id != self.state.me.id
+            && self.state.has_permission(Permission::ManageUsers)
+            && (!member.role_ids.contains(&OWNER_ROLE_ID) || self.state.is_owner())
+    }
+
+    fn profile_popover(&self, id: i64, trigger: Button, cx: &Context<Self>) -> Popover {
+        let chat = cx.entity().downgrade();
+        Popover::new(("profile", id as u64))
+            .anchor(gpui::Anchor::RightCenter)
+            .offset(px(18.))
+            .trigger(trigger)
+            .p_0()
+            .rounded_xl()
+            .content(move |_, window, cx| {
+                let Some(view) = chat.upgrade() else {
+                    return div();
+                };
+                let this = view.read(cx);
+                let Some(member) = this.state.members.get(&id) else {
+                    return div();
+                };
+                let is_me = id == this.state.me.id;
+                let chat = chat.clone();
+                let card = profile_card(member, &this.state, &this.server_url, cx)
+                    .relative()
+                    .child(
+                        Button::new("close-profile")
+                            .ghost()
+                            .small()
+                            .rounded(px(14.))
+                            .size(px(28.))
+                            .absolute()
+                            .top_2()
+                            .right_2()
+                            .bg(cx.theme().sidebar.opacity(0.8))
+                            .icon(gpui_component::IconName::Close)
+                            .accessibility_label("Close profile")
+                            .on_click(
+                                cx.listener(|state, _, window, cx| state.dismiss(window, cx)),
+                            ),
+                    )
+                    .when(is_me || this.can_manage(member), |el| {
+                        el.child(
+                            Button::new("profile-action")
+                                .small()
+                                .outline()
+                                .h(px(30.))
+                                .absolute()
+                                .top(px(94.))
+                                .right_4()
+                                .debug_selector(|| "profile-action".into())
+                                .icon(if is_me {
+                                    IconName::Pencil
+                                } else {
+                                    IconName::Shield
+                                })
+                                .label(if is_me {
+                                    "Edit profile"
+                                } else {
+                                    "Manage member"
+                                })
+                                .on_click(cx.listener(move |state, _, window, cx| {
+                                    state.dismiss(window, cx);
+                                    chat.update(cx, |this, cx| {
+                                        if is_me {
+                                            if window.has_active_sheet(cx) {
+                                                window.close_sheet(cx);
+                                            }
+                                            this.open_settings(window, cx);
+                                        } else {
+                                            this.open_management(id, window, cx);
+                                        }
+                                    })
+                                    .ok();
+                                })),
+                        )
+                    });
+                div().image_cache(this.thumbnails.clone()).child(
+                    div()
+                        .id("profile-scroll")
+                        .max_h(window.viewport_size().height - px(32.))
+                        .overflow_y_scroll()
+                        .child(card),
+                )
+            })
+    }
+
+    pub fn open_management(&mut self, user_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let chat = cx.entity().downgrade();
         let thumbnails = self.thumbnails.clone();
         let reason = cx.new(|cx| InputState::new(window, cx).placeholder("Reason (optional)"));
@@ -724,7 +941,7 @@ impl ChatView {
         window.open_dialog(cx, move |dialog, _, cx| {
             let content = chat.upgrade().map(|view| {
                 view.read(cx)
-                    .render_profile(user_id, &chat, &reason, &new_password, cx)
+                    .render_management(user_id, &chat, &reason, &new_password, cx)
             });
             dialog
                 .centered()
@@ -736,7 +953,7 @@ impl ChatView {
         });
     }
 
-    fn render_profile(
+    fn render_management(
         &self,
         user_id: i64,
         chat: &WeakEntity<Self>,
@@ -753,12 +970,11 @@ impl ChatView {
         let state = &self.state;
         let mut roles: Vec<_> = state.roles.values().collect();
         roles.sort_by_key(|r| r.id);
-        let target_is_owner = member.role_ids.contains(&OWNER_ROLE_ID);
-        let is_me = member.id == state.me.id;
-        let can_moderate = state.has_permission(Permission::ManageUsers)
-            && !is_me
-            && (!target_is_owner || state.is_owner());
-        let owner_only = state.is_owner() && !is_me;
+        if !self.can_manage(member) {
+            return div()
+                .child("You can no longer manage this member.")
+                .into_any_element();
+        }
 
         let action = |id: &'static str, label: &'static str, danger: bool, run: Action| {
             let chat = chat.clone();
@@ -791,85 +1007,51 @@ impl ChatView {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title)
         };
-        let banner_color = member.banner_color.as_deref().and_then(parse_color);
         v_flex()
             .gap_3()
             .child(profile_header(member, &self.server_url, cx).pr_6())
-            .when(member.banner.is_some() || banner_color.is_some(), |el| {
-                el.child(
-                    div()
-                        .h(px(if member.banner.is_some() { 96. } else { 8. }))
-                        .rounded_md()
-                        .overflow_hidden()
-                        .bg(banner_color.unwrap_or(theme.accent))
-                        .when_some(member.banner.as_ref(), |el, banner| {
-                            el.child(
-                                img(format!("{}{}", self.server_url, banner.path()))
-                                    .size_full()
-                                    .object_fit(gpui::ObjectFit::Cover),
-                            )
+            .child(section("Roles"))
+            .child(
+                h_flex().flex_wrap().gap_3().children(
+                    roles
+                        .iter()
+                        .filter(|r| member.role_ids.contains(&r.id) || can_grant(state, r))
+                        .map(|role| {
+                            let has = member.role_ids.contains(&role.id);
+                            let chat = chat.clone();
+                            let role_id = role.id;
+                            Checkbox::new(("role", role.id as u64))
+                                .label(role.name.clone())
+                                .checked(has)
+                                .on_click(move |checked, window, cx| {
+                                    chat.update(cx, |this, cx| {
+                                        this.set_role(user_id, role_id, *checked, window, cx)
+                                    })
+                                    .ok();
+                                })
                         }),
-                )
-            })
-            .when_some(member.bio.clone(), |el, bio| {
-                el.child(div().text_sm().child(bio))
-            })
-            .when(!can_moderate && !member.role_ids.is_empty(), |el| {
-                el.child(
-                    h_flex().flex_wrap().gap_1p5().children(
-                        roles
-                            .iter()
-                            .filter(|r| member.role_ids.contains(&r.id))
-                            .map(|r| role_tag(&r.name, &r.color)),
-                    ),
-                )
-            })
-            .when(can_moderate, |el| {
-                el.child(section("Roles"))
+                ),
+            )
+            .child(section("Moderation"))
+            .child(
+                h_flex()
+                    .gap_2()
                     .child(
-                        h_flex().flex_wrap().gap_3().children(
-                            roles
-                                .iter()
-                                .filter(|r| member.role_ids.contains(&r.id) || can_grant(state, r))
-                                .map(|role| {
-                                    let has = member.role_ids.contains(&role.id);
-                                    let chat = chat.clone();
-                                    let role_id = role.id;
-                                    Checkbox::new(("role", role.id as u64))
-                                        .label(role.name.clone())
-                                        .checked(has)
-                                        .on_click(move |checked, window, cx| {
-                                            chat.update(cx, |this, cx| {
-                                                this.set_role(
-                                                    user_id, role_id, *checked, window, cx,
-                                                )
-                                            })
-                                            .ok();
-                                        })
-                                }),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(reason).aria_label("Reason")),
                     )
-                    .child(section("Moderation"))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(reason).aria_label("Reason")),
-                            )
-                            .when(member.status != PresenceStatus::Offline, |el| {
-                                el.child(action("kick", "Kick", false, Action::Kick))
-                            })
-                            .child(if member.banned {
-                                action("unban", "Unban", false, Action::Unban)
-                            } else {
-                                action("ban", "Ban", true, Action::Ban)
-                            }),
-                    )
-            })
-            .when(owner_only, |el| {
+                    .when(member.status != PresenceStatus::Offline, |el| {
+                        el.child(action("kick", "Kick", false, Action::Kick))
+                    })
+                    .child(if member.banned {
+                        action("unban", "Unban", false, Action::Unban)
+                    } else {
+                        action("ban", "Ban", true, Action::Ban)
+                    }),
+            )
+            .when(state.is_owner(), |el| {
                 el.child(section("Account access"))
                     .child(
                         h_flex()
@@ -1525,29 +1707,24 @@ impl ChatView {
             .partition(|m| !matches!(m.status, PresenceStatus::Offline | PresenceStatus::Unknown));
         let row = |member: &Member, cx: &Context<Self>| {
             let id = member.id;
-            h_flex()
-                .id(("member", id as u64))
-                .role(gpui::Role::ListItem)
-                .aria_label(SharedString::from(format!(
+            let trigger = Button::new(("member", id as u64))
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .hover(theme.accent.opacity(0.5))
+                        .active(theme.accent),
+                )
+                .w_full()
+                .h(px(38.))
+                .when(id == self.state.me.id, |b| {
+                    b.debug_selector(|| "my-member-row".into())
+                })
+                .accessibility_label(SharedString::from(format!(
                     "{}, {}",
                     member.name,
                     presence_label(member.status)
                 )))
-                .tab_index(0)
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .focus_visible(|el| el.border_color(theme.primary))
-                .text_sm()
-                .gap_2()
                 .px_2()
-                .py_1()
-                .rounded_md()
                 .cursor_pointer()
-                .hover(|el| el.bg(cx.theme().accent.opacity(0.5)))
-                .when(member.status == PresenceStatus::Offline, |el| {
-                    el.text_color(theme.muted_foreground)
-                })
-                .on_click(cx.listener(move |this, _, window, cx| this.open_profile(id, window, cx)))
                 .child(
                     div()
                         .relative()
@@ -1570,7 +1747,17 @@ impl ChatView {
                                 .bg(presence_color(member.status, cx)),
                         ),
                 )
-                .child(div().truncate().child(member.name.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .text_sm()
+                        .when(member.status == PresenceStatus::Offline, |el| {
+                            el.text_color(theme.muted_foreground)
+                        })
+                        .child(member.name.clone()),
+                );
+            self.profile_popover(id, trigger, cx)
         };
         let heading = |text: String| {
             div()

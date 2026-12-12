@@ -47,7 +47,7 @@ use ripcord_client::{
 };
 
 use crate::{
-    chat::{ChatView, call, call_renewing, local_date, profile_header, role_tag, upload_file},
+    chat::{ChatView, call, call_renewing, local_date, profile_card, role_tag, upload_file},
     media::{audio, capture, ptt},
     net,
     voice::{Prefs, Voice},
@@ -235,12 +235,14 @@ impl SettingsView {
             emoji_name: input("party_parrot", false, window, cx),
             push_to_talk: input("Control+Space", false, window, cx),
         };
-        cx.subscribe(&inputs.banner, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        })
-        .detach();
+        for input in [&inputs.name, &inputs.bio, &inputs.banner] {
+            cx.subscribe(input, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         if let Some(me) = state.my_member() {
             let (name, bio, banner) = (
                 me.name.clone(),
@@ -553,14 +555,18 @@ impl SettingsView {
         });
     }
 
-    fn save_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn profile_changes(&self, cx: &gpui::App) -> UpdateProfileParams {
         let name = value(&self.inputs.name, cx);
         let banner = value(&self.inputs.banner, cx);
-        let params = UpdateProfileParams {
+        UpdateProfileParams {
             name: (!name.is_empty()).then_some(name),
             bio: Some(value(&self.inputs.bio, cx)),
             banner_color: (!banner.is_empty()).then_some(banner),
-        };
+        }
+    }
+
+    fn save_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let params = self.profile_changes(cx);
         call::<UpdateProfile, _>(&self.client, params, window, cx, |_, _, window, cx| {
             window.push_notification(Notification::success("Profile saved"), cx)
         });
@@ -1184,31 +1190,26 @@ impl SettingsView {
                         .on_click(cx.listener(|this, _, window, cx| this.start_totp(window, cx))),
                 )
         };
-        v_flex()
+        let editor = v_flex()
+            .min_w(px(354.))
+            .flex_1()
             .gap_3()
             .child(
-                h_flex()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap_2()
-                    .when_some(me, |el, member| {
-                        el.child(profile_header(member, &self.origin, cx))
-                    })
-                    .child(
-                        h_flex()
-                            .id("status")
-                            .role(gpui::Role::Group)
-                            .aria_label("Status")
-                            .rounded_lg()
-                            .p_0p5()
-                            .bg(theme.sidebar)
-                            .child(status_button(
-                                "status-online",
-                                "Online",
-                                PresenceStatus::Online,
-                            ))
-                            .child(status_button("status-away", "Away", PresenceStatus::Away)),
-                    ),
+                h_flex().justify_between().child(heading("Profile")).child(
+                    h_flex()
+                        .id("status")
+                        .role(gpui::Role::Group)
+                        .aria_label("Status")
+                        .rounded_lg()
+                        .p_0p5()
+                        .bg(theme.sidebar)
+                        .child(status_button(
+                            "status-online",
+                            "Online",
+                            PresenceStatus::Online,
+                        ))
+                        .child(status_button("status-away", "Away", PresenceStatus::Away)),
+                ),
             )
             .child(
                 h_flex()
@@ -1229,7 +1230,6 @@ impl SettingsView {
                         |this, window, cx| this.set_image::<SetBanner>(None, window, cx),
                     )),
             )
-            .child(section("Profile", cx))
             .child(
                 h_flex()
                     .items_end()
@@ -1259,6 +1259,25 @@ impl SettingsView {
                     .primary()
                     .label("Save profile")
                     .on_click(cx.listener(|this, _, window, cx| this.save_profile(window, cx))),
+            );
+        v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .items_start()
+                    .flex_wrap()
+                    .gap_6()
+                    .child(editor)
+                    .when_some(me, |row, member| {
+                        let changes = self.profile_changes(cx);
+                        let mut preview = member.clone();
+                        if let Some(name) = changes.name {
+                            preview.name = name;
+                        }
+                        preview.bio = changes.bio;
+                        preview.banner_color = changes.banner_color.or(preview.banner_color);
+                        row.child(profile_card(&preview, &self.state, &self.origin, cx))
+                    }),
             )
             .child(section("Password", cx))
             .child(
@@ -1917,15 +1936,18 @@ impl SettingsView {
         };
         h_flex()
             .gap_1()
-            .when_some(current.filter(|_| id != "avatar"), |row, file| {
-                row.child(
-                    img(self.file_url(file))
-                        .flex_none()
-                        .size(px(32.))
-                        .rounded_md()
-                        .object_fit(gpui::ObjectFit::Cover),
-                )
-            })
+            .when_some(
+                current.filter(|_| !matches!(id, "avatar" | "banner")),
+                |row, file| {
+                    row.child(
+                        img(self.file_url(file))
+                            .flex_none()
+                            .size(px(32.))
+                            .rounded_md()
+                            .object_fit(gpui::ObjectFit::Cover),
+                    )
+                },
+            )
             .child(
                 Button::new(SharedString::from(format!("upload-{id}")))
                     .outline()
@@ -2099,6 +2121,7 @@ impl Render for SettingsView {
                     .child(
                         div()
                             .max_w(px(match page {
+                                Page::Account => 800.,
                                 Page::Channels | Page::Roles | Page::Invites | Page::Emoji => 900.,
                                 _ => 600.,
                             }))
