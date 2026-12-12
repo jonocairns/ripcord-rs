@@ -1,0 +1,73 @@
+name: CI
+
+# Linux runs on every pull request: fmt, clippy and unit tests, then the
+# end-to-end suite against a native server and against the Docker image.
+# It skips the GPUI desktop crate, which only builds its full app on macOS.
+#
+# macOS runs the full gate (desktop included, plus the iOS UI tests) on pushes
+# to main and on demand from the Actions tab, because macOS minutes cost ten
+# times Linux minutes on a private repository.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # No debug info: it keeps the target dir small enough for the runners'
+  # disks and the Actions cache.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RIPCORD_SKIP_DESKTOP: "1"
+      CC: clang-21
+      CXX: clang++-21
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      # LiveKit's libwebrtc ships Chromium's libc++, which webrtc-sys builds
+      # only with clang 21 or later; it also needs the glib headers.
+      - name: Install clang 21 and libwebrtc's headers
+        run: |
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash /tmp/llvm.sh 21
+          sudo apt-get install -y --no-install-recommends libglib2.0-dev
+      - name: Install Rust
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/check.sh
+      - run: scripts/e2e.sh --docker
+
+  macos:
+    if: github.event_name != 'pull_request'
+    runs-on: macos-26
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust and the iOS targets
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-ios-sim aarch64-apple-ios
+      - name: Install xcodegen
+        run: brew install xcodegen
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/check.sh
+      - run: scripts/e2e.sh --ios
+      - name: Disk left
+        if: always()
+        run: df -h /
