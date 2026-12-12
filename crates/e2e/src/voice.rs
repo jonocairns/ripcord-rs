@@ -1102,6 +1102,41 @@ fn livekit_pid(log: &std::path::Path) -> Option<u32> {
         .map(|pid| pid as u32)
 }
 
+/// The usual CI log tail only shows ListParticipants by the time a wait expires.
+async fn restart_sender(peer: &Peer, source: TrackSource, log: &std::path::Path) -> String {
+    let track = match peer.published_track(source) {
+        Ok(track) => track,
+        Err(error) => return error.to_string(),
+    };
+    let sid = track.sid();
+    let published = std::fs::read_to_string(log).map(|text| {
+        text.lines()
+            .rev()
+            .take_while(|l| !l.contains("livekit-server ready"))
+            .any(|l| l.contains("mediaTrack published") && l.contains(sid.as_str()))
+    });
+    let sent = match tokio::time::timeout(Duration::from_secs(1), track.get_stats()).await {
+        Ok(Ok(stats)) => stats
+            .into_iter()
+            .filter_map(|s| match s {
+                livekit::webrtc::stats::RtcStats::OutboundRtp(rtp) => {
+                    Some((rtp.stream.ssrc, rtp.sent.packets_sent))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        Ok(Err(e)) => {
+            return format!("{sid}: stats failed: {e}; SFU logged publication: {published:?}");
+        }
+        Err(_) => return format!("{sid}: stats timed out; SFU logged publication: {published:?}"),
+    };
+    format!(
+        "user {} {source:?} {sid} muted={} (SSRC, packets sent) {sent:?}; SFU logged publication: {published:?}",
+        peer.user_id,
+        track.is_muted()
+    )
+}
+
 /// Starts its own server, kills its `livekit-server` mid-call, and checks the
 /// supervisor restarts it and every participant's media comes back with the
 /// seats intact.
@@ -1128,14 +1163,13 @@ pub async fn livekit_restart(env: &Env) -> Result<()> {
     };
 
     let (ann, ann_ready, _) = user(&auth, "vrestart-ann").await?;
-    let (ben, ben_ready, mut ben_events) = user(&auth, "vrestart-ben").await?;
+    let (ben, _, mut ben_events) = user(&auth, "vrestart-ben").await?;
     let voice = ann_ready
         .channels
         .iter()
         .find(|c| c.kind == ChannelKind::Voice)
         .context("a seeded voice channel")?
         .id;
-    let (ann_id, ben_id) = (ann_ready.me.id, ben_ready.me.id);
     let (ann_peer, _) = Peer::join(
         &ann,
         &url,
@@ -1148,20 +1182,31 @@ pub async fn livekit_restart(env: &Env) -> Result<()> {
     )
     .await?;
     let (ben_peer, _) = Peer::join(&ben, &url, voice, TONE).await?;
-    ben_peer
-        .wait_received(
-            ann_id,
-            TrackSource::Screenshare,
-            MEDIA_WAIT,
-            "frames",
-            |r| r.frames >= 15,
-        )
-        .await?;
-    ann_peer
-        .wait_received(ben_id, TrackSource::Microphone, MEDIA_WAIT, "audio", |r| {
-            r.frames >= 50
-        })
-        .await?;
+    let mut flows = Vec::new();
+    for (publisher, watcher, source) in [
+        (&ann_peer, &ben_peer, TrackSource::Screenshare),
+        (&ann_peer, &ben_peer, TrackSource::Microphone),
+        (&ben_peer, &ann_peer, TrackSource::Microphone),
+    ] {
+        let sid = publisher.published_track(source)?.sid();
+        watcher
+            .wait_received(
+                publisher.user_id,
+                source,
+                MEDIA_WAIT,
+                "media before restart",
+                |r| {
+                    r.live
+                        && r.sid.as_ref() == Some(&sid)
+                        && match source {
+                            TrackSource::Microphone => r.loud >= 50,
+                            _ => r.frames >= 15 && (r.width, r.height) == (640, 360),
+                        }
+                },
+            )
+            .await?;
+        flows.push((publisher, watcher, source, sid));
+    }
 
     let killed = Instant::now();
     let status = std::process::Command::new("kill")
@@ -1179,15 +1224,43 @@ pub async fn livekit_restart(env: &Env) -> Result<()> {
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     let respawned = killed.elapsed();
-    ben_peer
-        .wait_more_frames(ann_id, TrackSource::Screenshare, 15, MEDIA_WAIT)
-        .await?;
-    ben_peer
-        .wait_more_frames(ann_id, TrackSource::Microphone, 50, MEDIA_WAIT)
-        .await?;
-    ann_peer
-        .wait_more_frames(ben_id, TrackSource::Microphone, 50, MEDIA_WAIT)
-        .await?;
+    for (publisher, watcher, source, old) in flows {
+        let id = publisher.user_id;
+        let start = watcher.received(id, source);
+        let result = watcher
+            .wait_received(
+                id,
+                source,
+                MEDIA_WAIT,
+                &format!("fresh media replacing {old}"),
+                |r| {
+                    r.live
+                        && r.sid.as_ref() != Some(&old)
+                        && match source {
+                            TrackSource::Microphone => r.loud_since(&start) >= 50,
+                            _ => r.frames_since(&start) >= 15,
+                        }
+                },
+            )
+            .await;
+        let received = match result {
+            Ok(r) => r,
+            Err(error) => {
+                let detail = restart_sender(publisher, source, &log).await;
+                return Err(error).context(format!(
+                    "restart: {detail}; publisher events {:?}",
+                    publisher.log()
+                ));
+            }
+        };
+        let sid = publisher.published_track(source)?.sid();
+        ensure(
+            received.sid.as_ref() == Some(&sid),
+            format!(
+                "restart: expected new {source:?} {sid} from {id}, got {received:?} after {old}"
+            ),
+        )?;
+    }
     println!(
         "      livekit-server {old_pid} killed; {new_pid} ready after {} ms, all media back after {} ms",
         respawned.as_millis(),

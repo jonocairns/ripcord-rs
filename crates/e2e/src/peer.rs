@@ -87,6 +87,8 @@ pub struct Received {
     pub height: u32,
     /// The loudest audio sample so far.
     pub peak: i16,
+    /// Audio frames with a peak above 1000 in this subscription.
+    pub loud: u64,
     /// The track is currently subscribed.
     pub live: bool,
 }
@@ -103,15 +105,25 @@ impl Received {
         self.width = width;
         self.height = height;
         self.peak = self.peak.max(peak);
+        self.loud += u64::from(peak > 1000);
     }
 
-    fn advanced(&self, start: &Self, count: u64) -> bool {
-        let before = if self.subscription == start.subscription {
-            start.frames - start.blank_frames
+    /// Frames decoded on this subscription since `start`, excluding flush frames.
+    pub fn frames_since(&self, start: &Self) -> u64 {
+        let frames = self.frames - self.blank_frames;
+        if self.subscription == start.subscription {
+            frames - (start.frames - start.blank_frames)
         } else {
-            0
-        };
-        self.live && self.frames - self.blank_frames >= before + count
+            frames
+        }
+    }
+
+    pub fn loud_since(&self, start: &Self) -> u64 {
+        if self.subscription == start.subscription {
+            self.loud - start.loud
+        } else {
+            self.loud
+        }
     }
 }
 
@@ -195,7 +207,6 @@ pub struct Peer {
     room: Arc<Room>,
     shared: Arc<Shared>,
     listener: tokio::task::JoinHandle<()>,
-    mic: Option<LocalAudioTrack>,
     /// Mute between uses, but after unpublish make a fresh track on the
     /// same generator. Reusing the track makes WebRTC rewrite its ID in
     /// SDP. With two pending videos LiveKit can then attach both to one SID
@@ -278,7 +289,6 @@ impl Peer {
             room: Arc::new(room),
             shared,
             listener,
-            mic,
             screen,
             camera,
             screen_paused,
@@ -288,8 +298,8 @@ impl Peer {
             disconnected,
             stop,
         };
-        if peer.mic.is_some() {
-            peer.publish_mic().await?;
+        if let Some(track) = mic {
+            publish_mic(&peer.room.local_participant(), track).await?;
         }
         if peer.screen.is_some() {
             peer.publish_screen().await?;
@@ -298,15 +308,6 @@ impl Peer {
             peer.publish_camera().await?;
         }
         Ok(peer)
-    }
-
-    pub async fn publish_mic(&self) -> Result<()> {
-        let track = self.mic.clone().context("this peer has no microphone")?;
-        let options = TrackPublishOptions {
-            source: TrackSource::Microphone,
-            ..Default::default()
-        };
-        self.publish(LocalTrack::Audio(track), options).await
     }
 
     pub async fn publish_screen(&self) -> Result<()> {
@@ -322,7 +323,12 @@ impl Peer {
             }),
             ..Default::default()
         };
-        self.publish(LocalTrack::Video(track), options).await
+        publish(
+            &self.room.local_participant(),
+            LocalTrack::Video(track),
+            options,
+        )
+        .await
     }
 
     pub async fn publish_camera(&self) -> Result<()> {
@@ -338,18 +344,12 @@ impl Peer {
             }),
             ..Default::default()
         };
-        self.publish(LocalTrack::Video(track), options).await
-    }
-
-    async fn publish(&self, track: LocalTrack, options: TrackPublishOptions) -> Result<()> {
-        let source = options.source;
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            self.room.local_participant().publish_track(track, options),
+        publish(
+            &self.room.local_participant(),
+            LocalTrack::Video(track),
+            options,
         )
         .await
-        .map_err(|_| anyhow!("publishing {source:?} timed out"))??;
-        Ok(())
     }
 
     /// Stops publishing every track of `source`.
@@ -394,16 +394,19 @@ impl Peer {
         self.shared.keep_revoked.store(true, Ordering::SeqCst);
     }
 
-    /// The publication SID and the WebRTC ID sent in the publish request.
-    pub fn video_ids(&self, source: TrackSource) -> Result<(TrackSid, String)> {
-        let track = self
-            .room
+    pub fn published_track(&self, source: TrackSource) -> Result<LocalTrack> {
+        self.room
             .local_participant()
             .track_publications()
             .into_values()
             .find(|p| p.source() == source)
             .and_then(|p| p.track())
-            .with_context(|| format!("user {} has no published {source:?}", self.user_id))?;
+            .with_context(|| format!("user {} has no published {source:?}", self.user_id))
+    }
+
+    /// The publication SID and the WebRTC ID sent in the publish request.
+    pub fn video_ids(&self, source: TrackSource) -> Result<(TrackSid, String)> {
+        let track = self.published_track(source)?;
         Ok((track.sid(), track.rtc_track().id()))
     }
 
@@ -503,7 +506,7 @@ impl Peer {
             source,
             within,
             &format!("{count} more frames"),
-            |r| r.advanced(&start, count),
+            |r| r.live && r.frames_since(&start) >= count,
         )
         .await
     }
@@ -540,6 +543,26 @@ impl Drop for Peer {
     }
 }
 
+async fn publish(
+    local: &LocalParticipant,
+    track: LocalTrack,
+    options: TrackPublishOptions,
+) -> Result<()> {
+    let source = options.source;
+    tokio::time::timeout(Duration::from_secs(10), local.publish_track(track, options))
+        .await
+        .map_err(|_| anyhow!("publishing {source:?} timed out"))??;
+    Ok(())
+}
+
+async fn publish_mic(local: &LocalParticipant, track: LocalAudioTrack) -> Result<()> {
+    let options = TrackPublishOptions {
+        source: TrackSource::Microphone,
+        ..Default::default()
+    };
+    publish(local, LocalTrack::Audio(track), options).await
+}
+
 async fn listen(
     mut events: tokio::sync::mpsc::UnboundedReceiver<RoomEvent>,
     shared: Arc<Shared>,
@@ -547,11 +570,43 @@ async fn listen(
 ) {
     let note = |line: String| shared.log.lock().unwrap().push(line);
     let mut subscription = 0;
+    let mut mic = None;
     let reason = loop {
         let Some(event) = events.recv().await else {
             break "event stream ended".into();
         };
         match event {
+            RoomEvent::LocalTrackPublished {
+                participant,
+                track: LocalTrack::Audio(track),
+                ..
+            } if track.source() == TrackSource::Microphone => {
+                mic = Some((participant, track));
+            }
+            RoomEvent::LocalTrackUnpublished { publication, .. }
+                if publication.source() == TrackSource::Microphone
+                    && !publication.was_unpublished_for_republish() =>
+            {
+                mic = None;
+            }
+            RoomEvent::LocalTrackRepublished {
+                previous_sid,
+                publication,
+                ..
+            } => {
+                note(format!(
+                    "republished {:?} {previous_sid} -> {}",
+                    publication.source(),
+                    publication.sid()
+                ));
+            }
+            RoomEvent::TrackPublished { publication, .. } => {
+                note(format!(
+                    "remote published {:?} {}",
+                    publication.source(),
+                    publication.sid()
+                ));
+            }
             RoomEvent::TrackSubscriptionFailed {
                 track_sid, error, ..
             } => {
@@ -607,7 +662,36 @@ async fn listen(
                 }
             }
             RoomEvent::Reconnecting => note("reconnecting".into()),
-            RoomEvent::Reconnected => note("reconnected".into()),
+            RoomEvent::Reconnected => {
+                note("reconnected".into());
+                // LiveKit 0.13 emits Reconnected even when automatic republish
+                // lost a track. As on desktop, restore only a missing, still
+                // permitted mic, without disturbing a successful republish.
+                if let Some((local, track)) = &mic
+                    && local.permission().is_some_and(|p| {
+                        p.can_publish
+                            && p.can_publish_sources
+                                .contains(&code(TrackSource::Microphone))
+                    })
+                    && !local
+                        .track_publications()
+                        .values()
+                        .any(|p| p.source() == TrackSource::Microphone)
+                {
+                    let fresh = LocalAudioTrack::create_audio_track("mic", track.rtc_source());
+                    if track.is_muted() {
+                        fresh.mute();
+                    }
+                    let result = publish_mic(local, fresh).await;
+                    let line = format!(
+                        "{} restoring missing microphone {}: {result:?}",
+                        local.identity(),
+                        track.sid()
+                    );
+                    eprintln!("{line}");
+                    note(line);
+                }
+            }
             RoomEvent::Disconnected { reason } => {
                 note(format!("disconnected: {reason:?}"));
                 break format!("{reason:?}");
@@ -767,6 +851,33 @@ mod tests {
     }
 
     #[test]
+    fn loud_counts_new_audio_above_the_threshold_not_the_running_peak() {
+        let mut r = Received {
+            live: true,
+            subscription: 1,
+            ..Default::default()
+        };
+        r.record(0, 0, 7000);
+        let start = r.clone();
+        for peak in [0, 1000, 1001] {
+            r.record(0, 0, peak);
+        }
+        assert_eq!(r.frames, 4);
+        assert_eq!(r.peak, 7000);
+        assert_eq!(r.loud, 2);
+        assert_eq!(r.loud_since(&start), 1);
+        let mut next = Received {
+            live: true,
+            subscription: 2,
+            ..Default::default()
+        };
+        next.record(0, 0, 0);
+        assert_eq!(next.loud_since(&r), 0);
+        next.record(0, 0, 7000);
+        assert_eq!(next.loud_since(&r), 1);
+    }
+
+    #[test]
     fn fresh_frames_restart_at_zero_on_resubscribe_and_exclude_flush_frames() {
         let mut r = Received {
             live: true,
@@ -776,17 +887,17 @@ mod tests {
         };
         let start = r.clone();
         r.record(2, 2, 0);
-        assert!(!r.advanced(&start, 1));
+        assert_eq!(r.frames_since(&start), 0);
         r.record(320, 240, 0);
-        assert!(r.advanced(&start, 1));
+        assert_eq!(r.frames_since(&start), 1);
 
         let mut next = Received {
             live: true,
             subscription: 2,
             ..Default::default()
         };
-        assert!(!next.advanced(&start, 1));
+        assert_eq!(next.frames_since(&start), 0);
         next.record(320, 240, 0);
-        assert!(next.advanced(&start, 1));
+        assert_eq!(next.frames_since(&start), 1);
     }
 }
