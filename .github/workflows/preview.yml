@@ -2,31 +2,101 @@ name: Preview packages
 on:
   push:
     branches: [preview]
-  workflow_dispatch:
+
+concurrency: ripcord-preview
 
 permissions:
   contents: read
 
 jobs:
   windows:
+    if: github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
+    environment: preview
     runs-on: windows-2025
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-      - run: ./scripts/desktop-windows.ps1 -Preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: |
+          if (!$env:RIPCORD_PREVIEW_URL) { throw 'Missing Preview URL' }
+          ./scripts/desktop-windows.ps1 -Preview
+        env:
+          RIPCORD_PREVIEW_URL: ${{ secrets.RIPCORD_PREVIEW_URL }}
+      - shell: bash
+        run: bash scripts/preview/seal.sh target/release/Ripcord\ Preview-*-windows-x64.zip windows-x64.zip.cms
+        env:
+          PREVIEW_RECIPIENT: ${{ vars.PREVIEW_RECIPIENT }}
       - run: cargo test --locked --release -p ripcord-desktop --features preview --lib
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ripcord-preview-windows-x64
-          path: target/release/Ripcord Preview-*-windows-x64.zip
+          path: windows-x64.zip.cms
+          archive: false
           if-no-files-found: error
 
+  macos:
+    if: github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
+    environment: preview
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: |
+          rustup toolchain install
+          brew install bash openssl@3
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build and seal the ad hoc signed Apple Silicon DMG
+        env:
+          RIPCORD_PREVIEW_URL: ${{ secrets.RIPCORD_PREVIEW_URL }}
+          PREVIEW_RECIPIENT: ${{ vars.PREVIEW_RECIPIENT }}
+        run: |
+          scripts/desktop-app.sh --preview --dmg
+          app='target/release/Ripcord Preview.app'
+          codesign --verify --strict --deep "$app"
+          lipo "$app/Contents/MacOS/ripcord-desktop" -verify_arch arm64
+          test "$(cat "$app/Contents/Resources/server.txt")" = "${RIPCORD_PREVIEW_URL:?}"
+          bash scripts/preview/seal.sh target/release/Ripcord\ Preview-*.dmg macos-arm64.dmg.cms
+          rm -r "$app"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: macos-arm64.dmg.cms
+          archive: false
+          if-no-files-found: error
+
+  ios:
+    if: github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
+    environment: preview
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: |
+          rustup toolchain install
+          brew install bash xcodegen
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: ios/build-xcframework.sh --device
+      - run: xcodegen generate --spec ios/preview.yml
+      - name: Archive Preview and upload to internal TestFlight when configured
+        run: bash scripts/preview/ios.sh
+        env:
+          RIPCORD_PREVIEW_URL: ${{ secrets.RIPCORD_PREVIEW_URL }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          GH_TOKEN: ${{ github.token }}
+
   server:
+    if: github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -37,20 +107,43 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker buildx build --load --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag "$IMAGE" .
-      - name: Check the preview port configuration
-        run: |
-          docker run -d --name preview -e RIPCORD_RTC_IP=127.0.0.1 -e RIPCORD_RTC_PORT=41000 -p 127.0.0.1:4992:4991 "$IMAGE"
-          # Docker can accept and reset a connection before the server is listening.
-          curl --retry 15 --retry-all-errors --retry-delay 1 -fsS http://127.0.0.1:4992/healthz
-          docker stop preview
+      - name: Verify Preview upgrade and rollback on loopback
+        # The container writes root-owned SQLite files into the disposable bind mount.
+        run: sudo bash scripts/preview/e2e.sh "$IMAGE"
       - run: docker save "$IMAGE" | gzip > ripcord-preview-amd64.tar.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ripcord-preview-server-amd64
           path: ripcord-preview-amd64.tar.gz
+          archive: false
+          if-no-files-found: error
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - run: docker push "$IMAGE"
+
+  publish:
+    needs: [windows, macos, ios, server]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
+      # Tycho can fetch release assets anonymously and check their bytes against
+      # the successful Actions run. It needs neither a GitHub token nor an inbound port.
+      - name: Refresh the encrypted Preview downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          test "$(gh api "repos/$GH_REPO/git/ref/heads/preview" --jq .object.sha)" = "$GITHUB_SHA" || exit 0
+          files=(windows-x64.zip.cms macos-arm64.dmg.cms ripcord-preview-amd64.tar.gz)
+          if gh release view preview-packages >/dev/null 2>&1; then
+            gh release upload preview-packages "${files[@]}" --clobber
+          else
+            gh release create preview-packages "${files[@]}" --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title 'Preview packages' --notes 'Rolling Preview build. Desktop downloads are encrypted for the private deployment.'
+          fi

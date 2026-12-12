@@ -21,3 +21,7 @@ scripts/desktop-app.sh  # build and open the macOS app; --dmg for a disk image
 ```
 
 CI (`.github/workflows/ci.yml`) runs on every pull request and push to `main`: check.sh and the native and Docker end-to-end suites on Linux without the desktop crate, and the full gate on macOS with the desktop app and the iOS UI tests.
+
+## Preview
+
+Push trusted commits to `preview` for the [private Preview deployment](docs/preview.md). GitHub Actions builds all three clients and the server. Tycho downloads verified packages over outbound HTTPS. No developer Mac or inbound connection is required.

@@ -27,6 +27,9 @@ try {
     Remove-Item -Recurse -Force $stage, $zip -ErrorAction SilentlyContinue
     New-Item -ItemType Directory $stage | Out-Null
     Copy-Item (Join-Path $out "ripcord-desktop.exe") (Join-Path $stage "$name.exe")
+    if ($Preview -and $env:RIPCORD_PREVIEW_URL) {
+        [IO.File]::WriteAllText((Join-Path $stage "server.txt"), $env:RIPCORD_PREVIEW_URL)
+    }
     Compress-Archive -Path $stage -DestinationPath $zip
     Remove-Item -Recurse -Force $stage
     Write-Output $zip
