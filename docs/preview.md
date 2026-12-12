@@ -2,7 +2,7 @@
 
 Push trusted changes to `preview`. GitHub Actions builds the Windows x64 ZIP, ad hoc signed Apple Silicon DMG, iOS device archive and Linux amd64 server. Only the owner's pushes and reruns can publish. No Mac needs to stay awake.
 
-The `preview-packages` prerelease is a rolling download mirror. The image is generic. Both desktop clients include `server.txt`, so the runners encrypt them with Tycho's public certificate before uploading. The signed iOS app goes only to internal TestFlight. Never publish the decrypted downloads, archive, server address or private keys.
+After the builds pass, the deploy job connects to Tycho over Tailscale and streams three Actions artifacts. No release mirror, registry login, SSH key or polling job is required. The image is generic. Both desktop clients include `server.txt`, so the runners encrypt them with Tycho's public certificate before uploading. The signed iOS app goes only to internal TestFlight. Never publish the decrypted downloads, archive, server address or private keys.
 
 ## Configure GitHub
 
@@ -10,16 +10,28 @@ Restrict the `preview` environment to the `preview` branch. Set secret `RIPCORD_
 
 For TestFlight, add environment secrets `ASC_PRIVATE_KEY` (the complete .p8 file), `ASC_KEY_ID` and `ASC_ISSUER_ID` for an App Store Connect team key with automatic signing and upload access. Without the key the workflow verifies an unsigned device archive and warns instead of uploading. The workflow run number is the build number. Avoid rerunning an upload Apple already accepted. Only `io.github.jonocairns.ripcord.preview` can be exported, for internal testing only. Check processing in [App Store Connect](https://appstoreconnect.apple.com/apps/6846299752/testflight/ios). Enable automatic distribution for the internal Ripcord Preview group or add builds to it manually.
 
-## Tycho pulls over HTTPS
+## Give the deploy job access to one port
 
-Unraid runs `bash /boot/config/ripcord-preview/pull.sh` every five minutes via `/boot/config/plugins/dynamix/ripcord-preview.cron`. This uses public GitHub API metadata and release assets, with no SSH or registry credentials in CI. It requires the existing Preview bridge container and data bind. The installed directory contains reviewed copies of `pull.sh` and `tycho.sh`, the private LAN IPv4 in `ip`, and a dedicated RSA key and certificate (`recipient.key` and `recipient.pem`). Keep the key on Tycho. After changing these scripts, review and copy them to Tycho separately. A push never replaces the root scripts.
+1. Define `tag:ripcord-preview-ci` in [Tailscale access controls](https://login.tailscale.com/admin/acls) with admins as owners. Grant it only TCP 9492 on Tycho's Tailscale IPv4. Check for overlapping wildcard rules: grants add together. Do not grant SSH, subnet routes or access to the app. Store that IPv4 as `TYCHO_TS_IP` in GitHub's `preview` environment secrets.
+2. Create a [GitHub OpenID Connect credential](https://login.tailscale.com/admin/settings/trust-credentials) with only `auth_keys` write for that tag. Set the subject to `repo:jonocairns@182836/ripcord-rs@1493314007:environment:preview` and custom claim `workflow_ref` to `jonocairns/ripcord-rs/.github/workflows/preview.yml@refs/heads/preview`. GitHub uses immutable IDs for this repository.
+3. Save the non-secret client ID and audience as `TS_CLIENT_ID` and `TS_AUDIENCE` in the `preview` environment variables. The runner joins temporarily and logs out after deployment.
 
-Tycho compares every download with the SHA-256 digest of the matching raw Actions artifact from the successful push at the branch head. It verifies the image tag, ID and revision, checks the LAN bindings, backs up the stopped server's data and starts the replacement. An unhealthy `/healthz` or failed database check triggers rollback. The previous container stays stopped after a successful upgrade.
+## Configure Tycho once
+
+Keep reviewed copies of `receive.sh` and `tycho.sh` in `/boot/config/ripcord-preview/` with the private LAN IPv4 in `ip` and the dedicated RSA key and certificate (`recipient.key` and `recipient.pem`). Keep the key on Tycho. A push cannot replace the installed scripts. The existing Preview bridge container and data bind must be present.
+
+On Unraid, add this loopback entry to `/etc/inetd.conf` at boot via `/boot/config/go`. Reload `inetd` with `kill -HUP "$(cat /run/inetd.pid)"` after adding it. Enable Tailscale Serve once with `tailscale serve --bg --tcp=9492 --proxy-protocol=1 tcp://127.0.0.1:9492`. Never enable Funnel.
+
+```text
+127.0.0.1:9492 stream tcp nowait root /bin/bash bash /boot/config/ripcord-preview/receive.sh
+```
+
+The receiver checks the Tailscale peer's tag and the active owner deploy job at the branch head. It reads the exact file sizes and SHA-256 digests from GitHub. Only verified artifacts reach decryption or Docker. Tycho verifies the image tag, ID and revision, checks the LAN bindings, backs up the stopped server's data and starts the replacement. The job succeeds only after Tycho confirms the running revision and `/healthz` including the database. An unhealthy replacement triggers rollback. The previous container stays stopped after a successful upgrade.
 
 The private ZIP, DMG and `revision` are in `/mnt/cache/appdata/ripcord-preview-deploy/latest/`. Copy them from a trusted machine with `scp 'tycho:/mnt/cache/appdata/ripcord-preview-deploy/latest/Ripcord-Preview-*' .`. No download port is exposed.
 
 ## Recover a failed deployment
 
-Check Unraid's syslog for `ripcord-preview`. Network and download failures retry. Once a swap begins, a failed revision pauses until the next push or removal of `/mnt/cache/appdata/ripcord-preview-deploy/attempt` after fixing the cause. Run the installed pull script to check immediately. An identical healthy image requires no restart.
+Check the `deploy` job and Unraid's syslog for `ripcord-preview`. Fix the cause and rerun only the failed job while its commit is still the branch head. An identical healthy image requires no restart. Do not rerun a successful TestFlight upload.
 
-For manual rollback, pause the cron entry, stop and rename the failed `ripcord-preview`, rename `ripcord-preview-previous` back to `ripcord-preview`, start it and verify `/healthz`. Restore `/mnt/cache/appdata/ripcord-preview.backup.tgz` only with Preview stopped. Keep the current data separately to avoid losing new writes. Run `update_cron` after changing the cron file.
+For manual rollback, wait for any active deploy to finish, stop and rename the failed `ripcord-preview`, rename `ripcord-preview-previous` back to `ripcord-preview`, start it and verify `/healthz`. Restore `/mnt/cache/appdata/ripcord-preview.backup.tgz` only with Preview stopped. Keep the current data separately to avoid losing new writes.

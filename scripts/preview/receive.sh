@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
-# Run locally on Unraid. Only the pinned scripts under /boot run as root.
+# inetd connects stdin and stdout to Tailscale Serve. Keep all logs on Tycho.
 set -euo pipefail
 umask 077
+exec 3<&0 4>&1 </dev/null > >(logger -t ripcord-preview) 2>&1
+trap 'echo "Preview deployment failed at line $LINENO"' ERR
+# Only the loopback proxy supplies this header. Check its peer before calling GitHub.
+read -r -t 5 -n 108 proxy proto peer _ <&3
+[[ $proxy == PROXY && $proto == TCP4 && $peer =~ ^100\.[0-9.]+$ ]]
+/usr/local/sbin/tailscale whois --json "$peer" | jq -e 'any(.Node.Tags[]?; . == "tag:ripcord-preview-ci")' >/dev/null
+
 config=/boot/config/ripcord-preview
 state=/mnt/cache/appdata/ripcord-preview-deploy
 repo=jonocairns/ripcord-rs
 ip=$(cat "$config/ip")
-test -d "$state" || exit 0 # array offline
-exec 8>/var/lock/ripcord-preview-pull.lock
-flock -n 8 || exit 0
+test -d "$state"
+exec 8>/var/lock/ripcord-preview-receive.lock
+flock -n 8
 
 api() {
   curl -fsS --max-time 30 "https://api.github.com/repos/$repo/$1"
@@ -18,27 +25,24 @@ head_sha() {
 }
 
 sha=$(head_sha)
-for marker in "$state/latest/revision" "$state/attempt"; do
-  if [[ -f $marker && $(cat "$marker") == "$sha" ]]; then exit 0; fi
-done
 run=$(api "actions/workflows/preview.yml/runs?event=push&branch=preview&head_sha=$sha&per_page=1" |
-  jq -r --arg sha "$sha" --arg repo "$repo" '.workflow_runs[0] | select(
-    .conclusion == "success" and .head_sha == $sha and .head_repository.full_name == $repo and
+  jq -er --arg sha "$sha" --arg repo "$repo" '.workflow_runs[0] | select(
+    .status == "in_progress" and .head_sha == $sha and .head_repository.full_name == $repo and
     .actor.login == "jonocairns" and .triggering_actor.login == "jonocairns") | .id')
-[[ $run =~ ^[0-9]+$ ]] || exit 0
+api "actions/runs/$run/jobs" | jq -e 'any(.jobs[]; .name == "deploy" and .status == "in_progress")' >/dev/null
 artifacts=$(api "actions/runs/$run/artifacts")
 work=$(mktemp -d "$state/staging.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 mkdir packages
 
-# The rolling prerelease is only a transport. Match every byte to the current
-# push's immutable Actions artifact before decrypting anything or using Docker.
+# Only GitHub supplies lengths and digests. The peer sends no commands, paths or metadata.
 server=ripcord-preview-amd64.tar.gz
 for file in windows-x64.zip.cms macos-arm64.dmg.cms "$server"; do
-  digest=$(jq -er --arg file "$file" '.artifacts[] | select(.name == $file and .expired == false) | .digest' <<<"$artifacts")
+  artifact=$(jq -ce --arg file "$file" '.artifacts[] | select(.name == $file and .expired == false)' <<<"$artifacts")
+  digest=$(jq -er '.digest' <<<"$artifact")
   [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
-  curl --proto '=https' --retry 2 --max-time 600 -fsSL -o "$file" "https://github.com/$repo/releases/download/preview-packages/$file"
+  timeout 300 head -c "$(jq -er '.size_in_bytes' <<<"$artifact")" <&3 >"$file"
   echo "${digest#sha256:}  $file" | sha256sum -c -
 done
 for file in windows-x64.zip macos-arm64.dmg; do
@@ -60,12 +64,11 @@ tar -xzOf "$server" "$config_blob" >image.json
 echo "$image  image.json" | sha256sum -c -
 jq -e --arg sha "$sha" '.architecture == "amd64" and .os == "linux" and
   .config.Labels["org.opencontainers.image.revision"] == $sha' image.json >/dev/null
-test "$(head_sha)" = "$sha" || exit 0
+test "$(head_sha)" = "$sha"
 docker load -i "$server"
-echo "$sha" >"$state/attempt"
 bash "$config/tycho.sh" "$ip" "$sha" "sha256:$image"
 echo "$sha" >packages/revision
 rm -rf "$state/previous"
 if [[ -d $state/latest ]]; then mv "$state/latest" "$state/previous"; fi
 mv packages "$state/latest"
-rm "$state/attempt"
+echo "healthy $sha" >&4

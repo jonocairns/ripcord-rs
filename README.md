@@ -24,4 +24,4 @@ CI (`.github/workflows/ci.yml`) runs on every pull request and push to `main`: c
 
 ## Preview
 
-Push trusted commits to `preview` for the [private Preview deployment](docs/preview.md). GitHub Actions builds all three clients and the server. Tycho downloads verified packages over outbound HTTPS. No developer Mac or inbound connection is required.
+Push trusted commits to `preview` for the [private Preview deployment](docs/preview.md). GitHub Actions builds all three clients and the server, sends the desktop packages and image to Tycho over Tailscale, and waits for the running revision and database health check. Preview stays LAN-only.
