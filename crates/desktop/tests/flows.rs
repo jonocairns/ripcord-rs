@@ -426,6 +426,15 @@ fn an_owner_opens_every_admin_page() {
     h.wait_until("the new invite", |cx| {
         cx.update(|_, cx| !s.read(cx).invites.is_empty())
     });
+
+    // All seven owner tabs used to push Close outside a narrow window.
+    h.cx.simulate_resize(gpui::size(gpui::px(760.), gpui::px(660.)));
+    h.cx.run_until_parked();
+    h.cx.simulate_click(
+        gpui::point(gpui::px(728.), gpui::px(24.)),
+        Default::default(),
+    );
+    assert!(h.cx.update(|_, cx| chat.read(cx).settings.is_none()));
 }
 
 #[test]

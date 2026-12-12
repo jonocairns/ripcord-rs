@@ -13,11 +13,11 @@ use gpui::{
     Styled as _, StyledImage as _, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     notification::Notification,
     radio::{Radio, RadioGroup},
     v_flex,
@@ -47,7 +47,7 @@ use ripcord_client::{
 };
 
 use crate::{
-    chat::{ChatView, call, call_renewing, local_date, role_tag, upload_file},
+    chat::{ChatView, call, call_renewing, local_date, profile_header, role_tag, upload_file},
     media::{audio, capture, ptt},
     net,
     voice::{Prefs, Voice},
@@ -175,17 +175,33 @@ fn value(input: &Entity<InputState>, cx: &gpui::App) -> String {
 
 fn heading(text: impl Into<SharedString>) -> impl IntoElement {
     div()
-        .pt_2()
-        .text_lg()
+        .text_base()
         .font_weight(FontWeight::SEMIBOLD)
         .child(text.into())
 }
 
+fn section(title: &'static str, cx: &gpui::App) -> impl IntoElement {
+    div()
+        .mt_1()
+        .border_t_1()
+        .border_color(cx.theme().border)
+        .pt_4()
+        .child(heading(title))
+}
+
 fn field(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
+    labelled_input(label, Input::new(input))
+}
+
+fn inline_field(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
+    div().flex_1().min_w_0().child(field(label, input))
+}
+
+fn labelled_input(label: &'static str, input: Input) -> impl IntoElement {
     v_flex()
         .gap_1()
-        .child(div().text_sm().child(label))
-        .child(Input::new(input).aria_label(label))
+        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
+        .child(input.aria_label(label))
 }
 
 impl SettingsView {
@@ -199,7 +215,7 @@ impl SettingsView {
     ) -> Self {
         let inputs = Inputs {
             name: input("Display name", false, window, cx),
-            bio: input("About me", false, window, cx),
+            bio: input("A short bio for your profile", false, window, cx),
             banner: input("#5865f2", false, window, cx),
             current_password: input("Current password", true, window, cx),
             new_password: input("New password", true, window, cx),
@@ -219,6 +235,12 @@ impl SettingsView {
             emoji_name: input("party_parrot", false, window, cx),
             push_to_talk: input("Control+Space", false, window, cx),
         };
+        cx.subscribe(&inputs.banner, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         if let Some(me) = state.my_member() {
             let (name, bio, banner) = (
                 me.name.clone(),
@@ -415,18 +437,17 @@ impl SettingsView {
                 .into_iter()
         };
         v_flex()
-            .max_w(px(560.))
             .gap_3()
             .child(heading("Microphone"))
             .child(choices("voice-input", &prefs.input, names(inputs), cx, |p, v| {
                 p.input = v
             }))
-            .child(heading("Speakers"))
+            .child(section("Speakers", cx))
             .child(choices("voice-output", &prefs.output, names(outputs), cx, |p, v| {
                 p.output = v
             }))
             .when(capture::SUPPORTED, |page| {
-                page.child(heading("Camera")).child(choices(
+                page.child(section("Camera", cx)).child(choices(
                     "voice-camera",
                     &prefs.camera,
                     cameras.iter().map(|c| (c.id.clone(), c.name.clone())),
@@ -435,20 +456,24 @@ impl SettingsView {
                 ))
             })
             .when(ptt::SUPPORTED, |page| {
-                page.child(heading("Push to talk"))
+                page.child(section("Push to talk", cx))
                     .child(
                         div()
                             .text_sm()
                             .text_color(theme.muted_foreground)
                             .child("Hold the key to speak while muted, even with Ripcord in the background. Clear it to turn push to talk off."),
                     )
-                    .child(field("Key, such as Control+Space or F13", &self.inputs.push_to_talk))
                     .child(
-                        Button::new("save-push-to-talk")
-                            .self_start()
-                            .primary()
-                            .label("Save key")
-                            .on_click(cx.listener(|this, _, window, cx| this.save_push_to_talk(window, cx))),
+                        h_flex()
+                            .items_end()
+                            .gap_2()
+                            .child(inline_field("Key, such as Control+Space or F13", &self.inputs.push_to_talk))
+                            .child(
+                                Button::new("save-push-to-talk")
+                                    .primary()
+                                    .label("Save key")
+                                    .on_click(cx.listener(|this, _, window, cx| this.save_push_to_talk(window, cx))),
+                            ),
                     )
             })
             .into_any_element()
@@ -1083,12 +1108,14 @@ fn swap_with_neighbour(ids: &mut [i64], id: i64, by: isize) -> bool {
 impl SettingsView {
     fn render_account(&self, cx: &Context<Self>) -> gpui::AnyElement {
         let theme = cx.theme();
-        let status = self.state.my_member().map(|m| m.status);
+        let me = self.state.my_member();
+        let status = me.map(|m| m.status);
         let status_button = |id: &'static str, label: &'static str, value: PresenceStatus| {
             Button::new(id)
+                .ghost()
+                .toggled(status == Some(value))
                 .label(label)
-                .when(status == Some(value), |b| b.primary())
-                .when(status != Some(value), |b| b.outline())
+                .when(status == Some(value), |b| b.bg(theme.accent))
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.set_status(value, window, cx)),
                 )
@@ -1140,6 +1167,7 @@ impl SettingsView {
                 .child(field("Authenticator code", &self.inputs.totp_code))
                 .child(
                     Button::new("confirm-totp")
+                        .self_start()
                         .primary()
                         .label("Turn on 2FA")
                         .on_click(cx.listener(|this, _, window, cx| this.confirm_totp(window, cx))),
@@ -1150,6 +1178,7 @@ impl SettingsView {
                 .child(field("Password", &self.inputs.totp_password))
                 .child(
                     Button::new("start-totp")
+                        .self_start()
                         .outline()
                         .label("Set up two-factor sign-in")
                         .on_click(cx.listener(|this, _, window, cx| this.start_totp(window, cx))),
@@ -1157,54 +1186,98 @@ impl SettingsView {
         };
         v_flex()
             .gap_3()
-            .child(heading("Profile"))
-            .child(field("Display name", &self.inputs.name))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
+                    .when_some(me, |el, member| {
+                        el.child(profile_header(member, &self.origin, cx))
+                    })
+                    .child(
+                        h_flex()
+                            .id("status")
+                            .role(gpui::Role::Group)
+                            .aria_label("Status")
+                            .rounded_lg()
+                            .p_0p5()
+                            .bg(theme.sidebar)
+                            .child(status_button(
+                                "status-online",
+                                "Online",
+                                PresenceStatus::Online,
+                            ))
+                            .child(status_button("status-away", "Away", PresenceStatus::Away)),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(self.image_row(
+                        "avatar",
+                        me.and_then(|m| m.avatar.as_ref()),
+                        cx,
+                        Self::upload_image::<SetAvatar>,
+                        |this, window, cx| this.set_image::<SetAvatar>(None, window, cx),
+                    ))
+                    .child(self.image_row(
+                        "banner",
+                        me.and_then(|m| m.banner.as_ref()),
+                        cx,
+                        Self::upload_image::<SetBanner>,
+                        |this, window, cx| this.set_image::<SetBanner>(None, window, cx),
+                    )),
+            )
+            .child(section("Profile", cx))
+            .child(
+                h_flex()
+                    .items_end()
+                    .gap_3()
+                    .child(inline_field("Display name", &self.inputs.name))
+                    .child(div().w(px(140.)).child(labelled_input(
+                        "Banner colour",
+                        Input::new(&self.inputs.banner).when_some(
+                            crate::parse_color(&value(&self.inputs.banner, cx)),
+                            |input, color| {
+                                input.suffix(
+                                    div()
+                                        .size(px(18.))
+                                        .rounded_sm()
+                                        .bg(color)
+                                        .border_1()
+                                        .border_color(theme.border),
+                                )
+                            },
+                        ),
+                    ))),
+            )
             .child(field("About me", &self.inputs.bio))
-            .child(field("Banner colour", &self.inputs.banner))
             .child(
                 Button::new("save-profile")
+                    .self_start()
                     .primary()
                     .label("Save profile")
                     .on_click(cx.listener(|this, _, window, cx| this.save_profile(window, cx))),
             )
-            .child(heading("Pictures"))
-            .child(self.image_row(
-                "avatar",
-                "Avatar",
-                self.state.my_member().and_then(|m| m.avatar.as_ref()),
-                cx,
-                Self::upload_image::<SetAvatar>,
-                |this, window, cx| this.set_image::<SetAvatar>(None, window, cx),
-            ))
-            .child(self.image_row(
-                "banner",
-                "Banner",
-                self.state.my_member().and_then(|m| m.banner.as_ref()),
-                cx,
-                Self::upload_image::<SetBanner>,
-                |this, window, cx| this.set_image::<SetBanner>(None, window, cx),
-            ))
-            .child(heading("Status"))
+            .child(section("Password", cx))
             .child(
                 h_flex()
-                    .gap_2()
-                    .child(status_button(
-                        "status-online",
-                        "Online",
-                        PresenceStatus::Online,
+                    .gap_3()
+                    .child(inline_field(
+                        "Current password",
+                        &self.inputs.current_password,
                     ))
-                    .child(status_button("status-away", "Away", PresenceStatus::Away)),
+                    .child(inline_field("New password", &self.inputs.new_password)),
             )
-            .child(heading("Password"))
-            .child(field("Current password", &self.inputs.current_password))
-            .child(field("New password", &self.inputs.new_password))
             .child(
                 Button::new("change-password")
+                    .self_start()
                     .outline()
                     .label("Change password")
                     .on_click(cx.listener(|this, _, window, cx| this.change_password(window, cx))),
             )
-            .child(heading("Two-factor sign-in"))
+            .child(section("Two-factor sign-in", cx))
             .child(totp)
             .when(!self.recovery_codes.is_empty(), |el| {
                 el.child(
@@ -1223,9 +1296,10 @@ impl SettingsView {
                         .child(self.recovery_codes.join("  ")),
                 )
             })
-            .child(heading("Session"))
+            .child(section("Session", cx))
             .child(
                 Button::new("sign-out")
+                    .self_start()
                     .danger()
                     .label("Sign out")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1241,16 +1315,25 @@ impl SettingsView {
         let allow_new_users = server.allow_new_users;
         v_flex()
             .gap_3()
-            .child(heading(server.name.clone()))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(heading(server.name.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("Version {}", server.version)),
+                    ),
+            )
             .when_some(server.description.clone(), |el, d| {
                 el.child(div().text_sm().child(d))
             })
-            .child(div().text_sm().child(format!("Version {}", server.version)))
             .when(can_manage, |el| {
-                el.child(heading("Settings"))
+                el.child(section("Server settings", cx))
                     .child(self.image_row(
                         "logo",
-                        "Logo",
                         server.logo.as_ref(),
                         cx,
                         Self::upload_image::<SetServerLogo>,
@@ -1297,10 +1380,11 @@ impl SettingsView {
                     )
             })
             .when(!self.state.is_owner(), |el| {
-                el.child(heading("Claim ownership"))
+                el.child(section("Claim ownership", cx))
                     .child(field("Secret token", &self.inputs.claim_token))
                     .child(
                         Button::new("claim")
+                            .self_start()
                             .outline()
                             .label("Claim")
                             .on_click(cx.listener(|this, _, window, cx| this.claim(window, cx))),
@@ -1325,13 +1409,15 @@ impl SettingsView {
                 rows.push(
                     h_flex()
                         .id(("admin-category", category_id as u64))
-                        .gap_1()
+                        .flex_wrap()
                         .pt_2()
                         .child(
                             div()
-                                .flex_1()
+                                .w_full()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(name.to_uppercase()),
+                                .child(name),
                         )
                         .when(manage_categories, |el| {
                             el.child(small_button(
@@ -1393,24 +1479,31 @@ impl SettingsView {
                     continue;
                 };
                 let selected = self.channel == Some(channel_id);
-                let sigil = if channel.kind == ChannelKind::Text {
-                    "#"
+                let (icon, kind) = if channel.kind == ChannelKind::Text {
+                    (gpui_kit_assets::IconName::Hash, "Text")
                 } else {
-                    "🔊"
+                    (gpui_kit_assets::IconName::Volume2, "Voice")
                 };
                 rows.push(
                     h_flex()
                         .id(("admin-channel", channel_id as u64))
                         .role(gpui::Role::ListItem)
-                        .aria_label(SharedString::from(format!("{sigil}{}", channel.name)))
+                        .aria_label(SharedString::from(format!(
+                            "{kind} channel {}",
+                            channel.name
+                        )))
                         .aria_selected(selected)
                         .gap_1()
                         .pl_3()
                         .rounded_md()
                         .when(selected, |el| el.bg(theme.accent))
+                        .when(!selected, |el| el.hover(|style| style.bg(theme.secondary)))
                         .child(
-                            div()
+                            h_flex()
                                 .flex_1()
+                                .min_w_0()
+                                .gap_2()
+                                .text_sm()
                                 .cursor_pointer()
                                 .on_mouse_down(
                                     gpui::MouseButton::Left,
@@ -1418,11 +1511,11 @@ impl SettingsView {
                                         this.edit_channel(channel_id, window, cx)
                                     }),
                                 )
-                                .child(format!(
-                                    "{sigil} {}{}",
-                                    channel.name,
-                                    if channel.private { " 🔒" } else { "" }
-                                )),
+                                .child(icon)
+                                .child(div().truncate().child(channel.name.clone()))
+                                .when(channel.private, |el| {
+                                    el.child(gpui_kit_assets::IconName::Lock)
+                                }),
                         )
                         .when(manage_channels && channel.category_id.is_some(), |el| {
                             el.child(small_button(
@@ -1448,10 +1541,12 @@ impl SettingsView {
         }
         h_flex()
             .items_start()
+            .flex_wrap()
             .gap_4()
             .child(
                 v_flex()
                     .w(px(320.))
+                    .max_w_full()
                     .gap_1()
                     .child(heading("Channels"))
                     .child(field(
@@ -1540,6 +1635,7 @@ impl SettingsView {
         });
         v_flex()
             .flex_1()
+            .min_w(px(320.))
             .gap_2()
             .child(heading(format!("Edit #{}", channel.name)))
             .when(manage_channels, |el| {
@@ -1641,6 +1737,7 @@ impl SettingsView {
                 .rounded_md()
                 .cursor_pointer()
                 .when(selected, |el| el.bg(theme.accent))
+                .when(!selected, |el| el.hover(|style| style.bg(theme.secondary)))
                 .on_click(cx.listener(move |this, _, window, cx| this.edit_role(id, window, cx)))
                 .child(role_tag(&role.name, &role.color))
                 .when(role.is_default, |el| {
@@ -1656,6 +1753,7 @@ impl SettingsView {
                 let is_default = role.is_default;
                 v_flex()
                     .flex_1()
+                    .min_w(px(320.))
                     .gap_2()
                     .child(heading(format!("Edit {}", role.name)))
                     .child(field("Name", &self.inputs.role_name))
@@ -1684,6 +1782,7 @@ impl SettingsView {
                     )
                     .child(
                         h_flex()
+                            .flex_wrap()
                             .gap_2()
                             .child(
                                 Button::new("save-role")
@@ -1717,6 +1816,7 @@ impl SettingsView {
             });
         h_flex()
             .items_start()
+            .flex_wrap()
             .gap_4()
             .child(
                 v_flex()
@@ -1790,6 +1890,7 @@ impl SettingsView {
             ))
             .child(
                 Button::new("create-invite")
+                    .self_start()
                     .primary()
                     .label("Create invite")
                     .on_click(cx.listener(|this, _, window, cx| this.create_invite(window, cx))),
@@ -1804,39 +1905,38 @@ impl SettingsView {
     fn image_row(
         &self,
         id: &'static str,
-        label: &'static str,
         current: Option<&FileRef>,
         cx: &Context<Self>,
         upload: fn(&mut Self, &mut Window, &mut Context<Self>),
         remove: fn(&mut Self, &mut Window, &mut Context<Self>),
     ) -> impl IntoElement {
+        let action = if current.is_some() {
+            "Replace"
+        } else {
+            "Upload"
+        };
         h_flex()
-            .gap_3()
-            .child(div().w(px(120.)).text_sm().child(label))
-            .child(match current {
-                Some(file) => img(self.file_url(file))
-                    .flex_none()
-                    .size(px(48.))
-                    .rounded_md()
-                    .object_fit(gpui::ObjectFit::Cover)
-                    .into_any_element(),
-                None => div()
-                    .flex_none()
-                    .size(px(48.))
-                    .rounded_md()
-                    .bg(cx.theme().muted)
-                    .into_any_element(),
+            .gap_1()
+            .when_some(current.filter(|_| id != "avatar"), |row, file| {
+                row.child(
+                    img(self.file_url(file))
+                        .flex_none()
+                        .size(px(32.))
+                        .rounded_md()
+                        .object_fit(gpui::ObjectFit::Cover),
+                )
             })
             .child(
                 Button::new(SharedString::from(format!("upload-{id}")))
                     .outline()
-                    .label("Upload")
+                    .label(format!("{action} {id}"))
                     .on_click(cx.listener(move |this, _, window, cx| upload(this, window, cx))),
             )
             .when(current.is_some(), |el| {
                 el.child(
                     Button::new(SharedString::from(format!("remove-{id}")))
                         .ghost()
+                        .accessibility_label(format!("Remove {id}"))
                         .label("Remove")
                         .on_click(cx.listener(move |this, _, window, cx| remove(this, window, cx))),
                 )
@@ -1898,6 +1998,7 @@ impl SettingsView {
             .child(field("Name: 2 to 32 of a-z, 0-9 and _", &self.inputs.emoji_name))
             .child(
                 Button::new("create-emoji")
+                    .self_start()
                     .primary()
                     .label("Upload emoji")
                     .on_click(cx.listener(|this, _, window, cx| this.create_emoji(window, cx))),
@@ -1928,14 +2029,22 @@ fn small_button(
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let page = self.page;
+        let compact = window.viewport_size().width < px(840.);
         let nav = self.pages().into_iter().map(|p| {
             Button::new(SharedString::from(format!("page-{}", p.label())))
-                .label(p.label())
-                .when(p == page, |b| b.primary())
-                .when(p != page, |b| b.ghost())
+                .ghost()
+                .compact()
+                .when(compact, |b| b.small())
+                .toggled(p == page)
+                .label(if compact && p == Page::Account {
+                    "Account"
+                } else {
+                    p.label()
+                })
+                .when(p == page, |b| b.bg(theme.accent))
                 .on_click(cx.listener(move |this, _, window, cx| this.open(p, window, cx)))
         });
         let content = match page {
@@ -1954,29 +2063,47 @@ impl Render for SettingsView {
             .bg(theme.background)
             .child(
                 h_flex()
-                    .h(px(48.))
-                    .px_4()
+                    .min_h(px(48.))
+                    .flex_none()
+                    .py(px(7.))
+                    .pl_3()
+                    .pr_4()
                     .gap_1()
                     .border_b_1()
                     .border_color(theme.border)
-                    .children(nav)
-                    .child(div().flex_1())
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .flex_wrap()
+                            .when(!compact, |el| el.gap_1())
+                            .children(nav),
+                    )
                     .child(
                         Button::new("close-settings")
                             .ghost()
-                            .label("Close")
+                            .icon(gpui_component::IconName::Close)
+                            .accessibility_label("Close settings")
+                            .tooltip("Close settings")
                             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                     ),
             )
             .child(
                 div()
-                    .id("settings-page")
+                    .id(page.label())
                     .role(gpui::Role::Group)
                     .aria_label(page.label())
                     .flex_1()
                     .overflow_y_scroll()
                     .p_6()
-                    .child(div().max_w(px(900.)).child(content)),
+                    .child(
+                        div()
+                            .max_w(px(match page {
+                                Page::Channels | Page::Roles | Page::Invites | Page::Emoji => 900.,
+                                _ => 600.,
+                            }))
+                            .child(content),
+                    ),
             )
     }
 }

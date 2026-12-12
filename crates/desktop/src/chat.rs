@@ -205,6 +205,51 @@ pub fn member_avatar(
     }
 }
 
+/// The saved identity as it appears in both My account and member profiles.
+pub(crate) fn profile_header(member: &Member, origin: &str, cx: &gpui::App) -> gpui::Div {
+    let theme = cx.theme();
+    h_flex()
+        .min_w_0()
+        .gap_3()
+        .child(member_avatar(
+            Some(member),
+            &member.name,
+            member.id,
+            origin,
+            52.,
+        ))
+        .child(
+            v_flex()
+                .min_w_0()
+                .child(
+                    div()
+                        .truncate()
+                        .text_xl()
+                        .font_weight(FontWeight::BOLD)
+                        .child(member.name.clone()),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            div()
+                                .size(px(8.))
+                                .rounded_full()
+                                .bg(presence_color(member.status, cx)),
+                        )
+                        .child(presence_label(member.status))
+                        .when(member.banned, |el| {
+                            el.child(div().text_color(theme.danger).child("Banned"))
+                        })
+                        .child("·")
+                        .child(format!("Member since {}", local_date(member.created_at))),
+                ),
+        )
+}
+
 /// A stable hue per user. Light names on the dark chat surface, dark
 /// backgrounds behind white initials, even for yellows and blues.
 pub fn user_color(id: i64) -> Hsla {
@@ -681,10 +726,13 @@ impl ChatView {
                 view.read(cx)
                     .render_profile(user_id, &chat, &reason, &new_password, cx)
             });
-            dialog.w(px(440.)).children(content.map(|content| {
-                // Dialogs render outside the window's image cache.
-                div().image_cache(thumbnails.clone()).child(content)
-            }))
+            dialog
+                .centered()
+                .w(px(440.))
+                .children(content.map(|content| {
+                    // Dialogs render outside the window's image cache.
+                    div().image_cache(thumbnails.clone()).child(content)
+                }))
         });
     }
 
@@ -734,136 +782,114 @@ impl ChatView {
                 })
         };
 
+        let section = |title: &'static str| {
+            div()
+                .border_t_1()
+                .border_color(theme.border)
+                .pt_3()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title)
+        };
+        let banner_color = member.banner_color.as_deref().and_then(parse_color);
         v_flex()
             .gap_3()
-            .child(
-                div()
-                    .h(px(96.))
-                    .rounded_md()
-                    .overflow_hidden()
-                    .bg(member
-                        .banner_color
-                        .as_deref()
-                        .and_then(parse_color)
-                        .unwrap_or(theme.accent))
-                    .when_some(member.banner.as_ref(), |el, banner| {
-                        el.child(
-                            img(format!("{}{}", self.server_url, banner.path()))
-                                .size_full()
-                                .object_fit(gpui::ObjectFit::Cover),
-                        )
-                    }),
-            )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(member_avatar(
-                        Some(member),
-                        &member.name,
-                        member.id,
-                        &self.server_url,
-                        48.,
-                    ))
-                    .child(
-                        v_flex()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(member.name.clone()),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child(
-                                        div()
-                                            .size(px(8.))
-                                            .rounded_full()
-                                            .bg(presence_color(member.status, cx)),
-                                    )
-                                    .child(presence_label(member.status))
-                                    .when(member.banned, |el| el.child("· banned")),
-                            ),
-                    ),
-            )
-            .when_some(member.bio.clone(), |el, bio| {
-                el.child(div().text_sm().child(bio))
-            })
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("Member since {}", local_date(member.created_at))),
-            )
-            .child(
-                h_flex().flex_wrap().gap_1().children(
-                    roles
-                        .iter()
-                        .filter(|r| member.role_ids.contains(&r.id))
-                        .map(|r| role_tag(&r.name, &r.color)),
-                ),
-            )
-            .when(can_moderate, |el| {
+            .child(profile_header(member, &self.server_url, cx).pr_6())
+            .when(member.banner.is_some() || banner_color.is_some(), |el| {
                 el.child(
                     div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Roles"),
-                )
-                .child(
-                    h_flex().flex_wrap().gap_3().children(
-                        roles
-                            .iter()
-                            .filter(|r| member.role_ids.contains(&r.id) || can_grant(state, r))
-                            .map(|role| {
-                                let has = member.role_ids.contains(&role.id);
-                                let chat = chat.clone();
-                                let role_id = role.id;
-                                Checkbox::new(("role", role.id as u64))
-                                    .label(role.name.clone())
-                                    .checked(has)
-                                    .on_click(move |checked, window, cx| {
-                                        chat.update(cx, |this, cx| {
-                                            this.set_role(user_id, role_id, *checked, window, cx)
-                                        })
-                                        .ok();
-                                    })
-                            }),
-                    ),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Moderation"),
-                )
-                .child(Input::new(reason).aria_label("Reason"))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .when(member.status != PresenceStatus::Offline, |el| {
-                            el.child(action("kick", "Kick", false, Action::Kick))
-                        })
-                        .child(if member.banned {
-                            action("unban", "Unban", false, Action::Unban)
-                        } else {
-                            action("ban", "Ban", true, Action::Ban)
+                        .h(px(if member.banner.is_some() { 96. } else { 8. }))
+                        .rounded_md()
+                        .overflow_hidden()
+                        .bg(banner_color.unwrap_or(theme.accent))
+                        .when_some(member.banner.as_ref(), |el, banner| {
+                            el.child(
+                                img(format!("{}{}", self.server_url, banner.path()))
+                                    .size_full()
+                                    .object_fit(gpui::ObjectFit::Cover),
+                            )
                         }),
                 )
             })
-            .when(owner_only, |el| {
-                el.child(Input::new(new_password).aria_label("New password"))
+            .when_some(member.bio.clone(), |el, bio| {
+                el.child(div().text_sm().child(bio))
+            })
+            .when(!can_moderate && !member.role_ids.is_empty(), |el| {
+                el.child(
+                    h_flex().flex_wrap().gap_1p5().children(
+                        roles
+                            .iter()
+                            .filter(|r| member.role_ids.contains(&r.id))
+                            .map(|r| role_tag(&r.name, &r.color)),
+                    ),
+                )
+            })
+            .when(can_moderate, |el| {
+                el.child(section("Roles"))
+                    .child(
+                        h_flex().flex_wrap().gap_3().children(
+                            roles
+                                .iter()
+                                .filter(|r| member.role_ids.contains(&r.id) || can_grant(state, r))
+                                .map(|role| {
+                                    let has = member.role_ids.contains(&role.id);
+                                    let chat = chat.clone();
+                                    let role_id = role.id;
+                                    Checkbox::new(("role", role.id as u64))
+                                        .label(role.name.clone())
+                                        .checked(has)
+                                        .on_click(move |checked, window, cx| {
+                                            chat.update(cx, |this, cx| {
+                                                this.set_role(
+                                                    user_id, role_id, *checked, window, cx,
+                                                )
+                                            })
+                                            .ok();
+                                        })
+                                }),
+                        ),
+                    )
+                    .child(section("Moderation"))
                     .child(
                         h_flex()
                             .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(reason).aria_label("Reason")),
+                            )
+                            .when(member.status != PresenceStatus::Offline, |el| {
+                                el.child(action("kick", "Kick", false, Action::Kick))
+                            })
+                            .child(if member.banned {
+                                action("unban", "Unban", false, Action::Unban)
+                            } else {
+                                action("ban", "Ban", true, Action::Ban)
+                            }),
+                    )
+            })
+            .when(owner_only, |el| {
+                el.child(section("Account access"))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(new_password).aria_label("New password")),
+                            )
                             .child(action(
                                 "reset-password",
                                 "Reset password",
                                 false,
                                 Action::ResetPassword,
-                            ))
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
                             .child(action("reset-2fa", "Reset 2FA", false, Action::ResetTotp))
                             .child(action("delete", "Delete user", true, Action::Delete)),
                     )
