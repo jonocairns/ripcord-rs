@@ -1,8 +1,8 @@
 # Preview deployments
 
-Push trusted changes to `preview`. GitHub Actions builds the Windows x64 ZIP, ad hoc signed Apple Silicon DMG, iOS device archive and Linux amd64 server. Only the owner's pushes and reruns can publish. No Mac needs to stay awake.
+Push trusted changes to `preview`. GitHub Actions builds the Windows x64 ZIP, ad hoc signed Apple Silicon DMG, iOS device archive and Linux amd64 server. The GitHub branch ruleset restricts creating, updating and deleting `refs/heads/preview` to the repository owner. The workflow also checks who pushed or requested a rerun. No Mac needs to stay awake.
 
-After the builds pass, the deploy job connects to Tycho over Tailscale and streams three Actions artifacts. No release mirror, registry login, SSH key or polling job is required. The image is generic. Both desktop clients include `server.txt`, so the runners encrypt them with Tycho's public certificate before uploading. The signed iOS app goes only to internal TestFlight. Never publish the decrypted downloads, archive, server address or private keys.
+After the builds pass, the deploy job connects to Tycho over Tailscale and streams three Actions artifacts. GitHub retains them for one day. No release mirror, registry login, SSH key or polling job is required. The image is generic. Both desktop clients include `server.txt`, so the runners encrypt them with Tycho's public certificate before uploading. The signed iOS app goes only to internal TestFlight. Never publish the decrypted downloads, archive, server address or private keys.
 
 ## Configure GitHub
 
@@ -28,7 +28,9 @@ On Unraid, add this loopback entry to `/etc/inetd.conf` at boot via `/boot/confi
 127.0.0.1:9492 stream tcp nowait root /bin/bash bash /boot/config/ripcord-preview/receive.sh
 ```
 
-The receiver checks the Tailscale peer's tag and the active owner deploy job at the branch head. It reads the exact file sizes and SHA-256 digests from GitHub. Only verified artifacts reach decryption or Docker. Tycho verifies the image tag, ID and revision, checks the LAN bindings, backs up the stopped server's data and starts the replacement. The job succeeds only after Tycho confirms the running revision and `/healthz` including the database. An unhealthy replacement triggers rollback. The previous container stays stopped after a successful upgrade.
+The receiver checks the Tailscale peer's tag and the active deploy job at the branch head. It checks GitHub's numeric IDs for the repository, pusher and rerun actor as well as their names. It reads the exact file sizes and SHA-256 digests from GitHub. Only verified artifacts reach decryption or Docker.
+
+Tycho verifies the image tag, ID and revision, checks the LAN bindings, backs up the stopped server's data and starts the replacement with all Linux capabilities dropped and privilege escalation disabled. The job succeeds only after Tycho confirms the running revision and `/healthz` including the database. An unhealthy replacement triggers rollback. The previous container stays stopped after a successful upgrade.
 
 The private ZIP, DMG and `revision` are in `/mnt/cache/appdata/ripcord-preview-deploy/latest/`. Copy them from a trusted machine with `scp 'tycho:/mnt/cache/appdata/ripcord-preview-deploy/latest/Ripcord-Preview-*' .`. No download port is exposed.
 
@@ -36,4 +38,6 @@ The private ZIP, DMG and `revision` are in `/mnt/cache/appdata/ripcord-preview-d
 
 Check the `deploy` job and Unraid's syslog for `ripcord-preview`. Fix the cause and rerun only the failed job while its commit is still the branch head. An identical healthy image requires no restart. Do not rerun a successful TestFlight upload.
 
-For manual rollback, wait for any active deploy to finish, stop and rename the failed `ripcord-preview`, rename `ripcord-preview-previous` back to `ripcord-preview`, start it and verify `/healthz`. Restore `/mnt/cache/appdata/ripcord-preview.backup.tgz` only with Preview stopped. Keep the current data separately to avoid losing new writes.
+For manual rollback, wait for any active deploy to finish, stop and rename the failed `ripcord-preview`, rename `ripcord-preview-previous` back to `ripcord-preview`, start it and verify `/healthz`.
+
+Container rollback keeps the current data. For manual data recovery, Tycho keeps the last two pre-swap snapshots in `/mnt/cache/appdata/`: `ripcord-preview.backup.tgz` (newest) and `ripcord-preview.backup.previous.tgz` (one swap earlier). Each attempted swap rotates them, even if the new container fails. Stop Preview and save the current data separately before restoring either snapshot.

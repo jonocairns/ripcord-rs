@@ -33,6 +33,7 @@ jobs:
         with:
           path: windows-x64.zip.cms
           archive: false
+          retention-days: 1
           if-no-files-found: error
 
   macos:
@@ -66,6 +67,7 @@ jobs:
         with:
           path: macos-arm64.dmg.cms
           archive: false
+          retention-days: 1
           if-no-files-found: error
 
   ios:
@@ -132,10 +134,12 @@ jobs:
         with:
           path: ripcord-preview-amd64.tar.gz
           archive: false
+          retention-days: 1
           if-no-files-found: error
 
   deploy:
     needs: [windows, macos, ios, server]
+    if: github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
     environment: preview
     runs-on: ubuntu-24.04
     timeout-minutes: 20

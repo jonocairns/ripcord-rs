@@ -28,6 +28,8 @@ sha=$(head_sha)
 run=$(api "actions/workflows/preview.yml/runs?event=push&branch=preview&head_sha=$sha&per_page=1" |
   jq -er --arg sha "$sha" --arg repo "$repo" '.workflow_runs[0] | select(
     .status == "in_progress" and .head_sha == $sha and .head_repository.full_name == $repo and
+    .repository.id == 1493314007 and .head_repository.id == .repository.id and
+    .actor.id == 182836 and .triggering_actor.id == .actor.id and
     .actor.login == "jonocairns" and .triggering_actor.login == "jonocairns") | .id')
 api "actions/runs/$run/jobs" | jq -e 'any(.jobs[]; .name == "deploy" and .status == "in_progress")' >/dev/null
 artifacts=$(api "actions/runs/$run/artifacts")

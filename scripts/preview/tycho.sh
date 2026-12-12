@@ -41,6 +41,7 @@ fi
 
 old_image=$(docker inspect -f '{{.Image}}' "$old")
 candidate=$(docker create --pull=never --name "$name-next" --network bridge --restart unless-stopped \
+  --security-opt no-new-privileges --cap-drop ALL \
   -v "$data:$mount" -e "RIPCORD_RTC_IP=$ip" -e RIPCORD_RTC_PORT=41000 \
   -p "$ip:4992:4991" -p "$ip:41000:41000/tcp" -p "$ip:41000:41000/udp" "$image")
 
@@ -68,6 +69,9 @@ fi
 docker stop "$old"
 # Snapshot SQLite (including WAL) and uploads while no process can write them.
 tar -C "$data" -czf "$data.backup.new" .
+if [[ -f $data.backup.tgz ]]; then
+  mv "$data.backup.tgz" "$data.backup.previous.tgz"
+fi
 mv "$data.backup.new" "$data.backup.tgz"
 docker rename "$old" "$name-previous"
 docker rename "$candidate" "$name"

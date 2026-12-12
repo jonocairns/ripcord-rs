@@ -39,13 +39,21 @@ test "$(docker inspect -f '{{.State.Running}}' "$name")" = true
 bash "$work/swap.sh" "$ip" "$revision" "$image"
 current=$(docker inspect -f '{{.Id}}' "$name")
 test "$(docker inspect -f '{{.Image}}' "$name")" = "$image"
+docker exec "$current" cat /proc/1/status | awk '
+  /^CapBnd:/ { empty = $2 ~ /^0+$/ }
+  /^NoNewPrivs:/ { restricted = $2 == 1 }
+  END { exit !(empty && restricted) }'
 test "$(tar -xOf "$work/data.backup.tgz" ./upload)" = keep
 bash "$work/swap.sh" "$ip" "$revision" "$image"
 test "$(docker inspect -f '{{.Id}}' "$name")" = "$current"
+test ! -e "$work/data.backup.previous.tgz"
+echo updated >"$work/data/upload"
 docker tag "$name:bad" "$tag"
 if bash "$work/swap.sh" "$ip" bad "$(docker image inspect -f '{{.Id}}' "$tag")"; then exit 1; fi
 test "$(docker inspect -f '{{.Id}}' "$name")" = "$current"
 test "$(docker image inspect -f '{{.Id}}' "$tag")" = "$image"
-test "$(cat "$work/data/upload")" = keep
+test "$(tar -xOf "$work/data.backup.previous.tgz" ./upload)" = keep
+test "$(tar -xOf "$work/data.backup.tgz" ./upload)" = updated
+test "$(cat "$work/data/upload")" = updated
 curl -fsS http://127.0.0.1:4992/healthz | jq -e '.checks.db == true'
 echo 'Preview upgrade, repeat and failed update rollback passed'
