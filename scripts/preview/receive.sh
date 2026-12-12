@@ -21,11 +21,11 @@ api() {
   curl -fsS --max-time 30 "https://api.github.com/repos/$repo/$1"
 }
 head_sha() {
-  api git/ref/heads/preview | jq -er '.object.sha | select(test("^[a-f0-9]{40}$"))'
+  api git/ref/heads/main | jq -er '.object.sha | select(test("^[a-f0-9]{40}$"))'
 }
 
 sha=$(head_sha)
-run=$(api "actions/workflows/preview.yml/runs?event=push&branch=preview&head_sha=$sha&per_page=1" |
+run=$(api "actions/workflows/preview.yml/runs?event=push&branch=main&head_sha=$sha&per_page=1" |
   jq -er --arg sha "$sha" --arg repo "$repo" '.workflow_runs[0] | select(
     .status == "in_progress" and .head_sha == $sha and .head_repository.full_name == $repo and
     .repository.id == 1493314007 and .head_repository.id == .repository.id and

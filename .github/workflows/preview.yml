@@ -1,7 +1,7 @@
 name: Preview packages
 on:
   push:
-    branches: [preview]
+    branches: [main]
 
 concurrency: ripcord-preview
 
@@ -9,7 +9,11 @@ permissions:
   contents: read
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   windows:
+    needs: ci
     if: github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
     environment: preview
     runs-on: windows-2025
@@ -37,6 +41,7 @@ jobs:
           if-no-files-found: error
 
   macos:
+    needs: ci
     if: github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
     environment: preview
     runs-on: macos-26
@@ -71,6 +76,7 @@ jobs:
           if-no-files-found: error
 
   ios:
+    needs: ci
     if: github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
     environment: preview
     runs-on: macos-26
@@ -118,6 +124,7 @@ jobs:
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
 
   server:
+    needs: ci
     if: github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -166,7 +173,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TYCHO_TS_IP: ${{ secrets.TYCHO_TS_IP }}
         run: |
-          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/preview" --jq .object.sha)
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
           test "$head" = "$GITHUB_SHA" || exit 0
           exec 3<>"/dev/tcp/${TYCHO_TS_IP:?}/9492"
           cat windows-x64.zip.cms macos-arm64.dmg.cms ripcord-preview-amd64.tar.gz >&3

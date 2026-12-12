@@ -1,21 +1,23 @@
 # Preview deployments
 
-Push trusted changes to `preview`. GitHub Actions builds the Windows x64 ZIP, ad hoc signed Apple Silicon DMG, iOS device archive and Linux amd64 server. The GitHub branch ruleset restricts creating, updating and deleting `refs/heads/preview` to the repository owner. The workflow also checks who pushed or requested a rerun. No Mac needs to stay awake.
+Push trusted changes to `main`. The Preview packages workflow first runs `ci.yml` for that commit without passing deployment secrets. Only after both Linux and macOS pass does it build the Windows x64 ZIP, ad hoc signed Apple Silicon DMG, iOS device archive and Linux amd64 server. Pull requests and manual CI runs only run checks. No Mac needs to stay awake.
+
+The GitHub branch ruleset restricts creating, updating and deleting `refs/heads/main` to the repository owner. The workflow also checks who pushed or requested a rerun. Runs are serialized. If a newer push overtakes a run, the old run skips the iOS upload and server transfer when it sees the new branch head.
 
 After the builds pass, the deploy job connects to Tycho over Tailscale and streams three Actions artifacts. GitHub retains them for one day. No release mirror, registry login, SSH key or polling job is required. The image is generic. Both desktop clients include `server.txt`, so the runners encrypt them with Tycho's public certificate before uploading. The signed iOS app goes only to internal TestFlight. Never publish the decrypted downloads, archive, server address or private keys.
 
 ## Configure GitHub
 
-Restrict the `preview` environment to the `preview` branch. Set secret `RIPCORD_PREVIEW_URL` to the LAN HTTP URL including port 4992, variable `PREVIEW_RECIPIENT` to the PEM certificate from Tycho, and variable `APPLE_TEAM_ID` to the signing team ID.
+Restrict the `preview` environment to the `main` branch. Set secret `RIPCORD_PREVIEW_URL` to the LAN HTTP URL including port 4992, variable `PREVIEW_RECIPIENT` to the PEM certificate from Tycho, and variable `APPLE_TEAM_ID` to the signing team ID.
 
-For TestFlight, add environment secrets `ASC_PRIVATE_KEY` (the complete .p8 file), `ASC_KEY_ID` and `ASC_ISSUER_ID` for an App Store Connect team key with signing, upload and tester group access. Apple team keys apply across apps. Restrict who can push to `preview`. Without the key the workflow verifies an unsigned device archive and warns instead of uploading.
+For TestFlight, add environment secrets `ASC_PRIVATE_KEY` (the complete .p8 file), `ASC_KEY_ID` and `ASC_ISSUER_ID` for an App Store Connect team key with signing, upload and tester group access. Apple team keys apply across apps. Without the key the workflow verifies an unsigned device archive and warns instead of uploading.
 
 The `ios` job uploads only `io.github.jonocairns.ripcord.preview` for internal testing, using the workflow run number as the build number. The separate `testflight` job waits up to 30 minutes for [Apple to process that build](https://appstoreconnect.apple.com/apps/6846299752/testflight/ios) and adds it to the existing Ripcord Preview group. If processing takes longer, rerun only `testflight`. Do not repeat an upload Apple already accepted.
 
 ## Give the deploy job access to one port
 
 1. Define `tag:ripcord-preview-ci` in [Tailscale access controls](https://login.tailscale.com/admin/acls) with admins as owners. Grant it only TCP 9492 on Tycho's Tailscale IPv4. Check for overlapping wildcard rules: grants add together. Do not grant SSH, subnet routes or access to the app. Store that IPv4 as `TYCHO_TS_IP` in GitHub's `preview` environment secrets.
-2. Create a [GitHub OpenID Connect credential](https://login.tailscale.com/admin/settings/trust-credentials) with only `auth_keys` write for that tag. Set the subject to `repo:jonocairns@182836/ripcord-rs@1493314007:environment:preview` and custom claim `workflow_ref` to `jonocairns/ripcord-rs/.github/workflows/preview.yml@refs/heads/preview`. GitHub uses immutable IDs for this repository.
+2. Create a [GitHub OpenID Connect credential](https://login.tailscale.com/admin/settings/trust-credentials) with only `auth_keys` write for that tag. Set the subject to `repo:jonocairns@182836/ripcord-rs@1493314007:environment:preview` and custom claim `workflow_ref` to `jonocairns/ripcord-rs/.github/workflows/preview.yml@refs/heads/main`. GitHub uses immutable IDs for this repository.
 3. Save the non-secret client ID and audience as `TS_CLIENT_ID` and `TS_AUDIENCE` in the `preview` environment variables. The runner joins temporarily and logs out after deployment.
 
 ## Configure Tycho once

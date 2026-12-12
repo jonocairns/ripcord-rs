@@ -24,4 +24,4 @@ CI (`.github/workflows/ci.yml`) runs on every pull request and push to `main`: c
 
 ## Preview
 
-Push trusted commits to `preview` for the [private Preview deployment](docs/preview.md). GitHub Actions builds all three clients and the server, sends the desktop packages and image to Tycho over Tailscale, and waits for the running revision and database health check. Preview stays LAN-only.
+Each owner push to `main` starts the [private Preview deployment](docs/preview.md). Once Linux and macOS CI pass for that commit, GitHub Actions builds all three clients and the server, sends iOS to internal TestFlight and delivers the desktop packages and image to Tycho over Tailscale. Preview stays LAN-only. Pull requests and manual CI runs never deploy.

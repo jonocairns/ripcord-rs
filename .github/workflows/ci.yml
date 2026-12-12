@@ -9,8 +9,7 @@ name: CI
 
 on:
   pull_request:
-  push:
-    branches: [main]
+  workflow_call: # preview.yml runs these checks on pushes to main.
   workflow_dispatch:
 
 concurrency:
