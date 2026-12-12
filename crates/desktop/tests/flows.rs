@@ -302,6 +302,22 @@ fn sign_in_pick_a_channel_and_see_presence() {
         h.cx.update(|_, cx| settings.read(cx).pages()),
         [Page::Account, Page::Voice, Page::Server]
     );
+    assert!(h.cx.debug_bounds("page-Roles").is_none());
+    // Escape still works after switching away from a focused field.
+    let name = h.cx.update(|_, cx| settings.read(cx).inputs.name.clone());
+    h.cx.update(|window, cx| name.update(cx, |i, cx| i.focus(window, cx)));
+    h.cx.run_until_parked();
+    let overview = h.cx.debug_bounds("page-Overview").unwrap().center();
+    h.cx.simulate_click(overview, Default::default());
+    h.cx.run_until_parked();
+    assert_eq!(h.cx.update(|_, cx| settings.read(cx).page), Page::Server);
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    assert!(h.cx.update(|_, cx| chat.read(cx).settings.is_none()));
+    assert_eq!(
+        h.cx.update(|_, cx| chat.read(cx).selected),
+        Some(text_channels[1])
+    );
 
     // Signing out forgets the session and returns to sign-in.
     h.cx.update(|_, cx| chat.update(cx, |chat, cx| chat.sign_out(cx)));
@@ -395,11 +411,36 @@ fn an_owner_opens_every_admin_page() {
             Page::Emoji
         ]
     );
-    for page in pages {
-        h.cx.update(|window, cx| settings.update(cx, |s, cx| s.open(page, window, cx)));
+    h.cx.simulate_resize(gpui::size(gpui::px(580.), gpui::px(660.)));
+    let name = h.cx.update(|_, cx| settings.read(cx).inputs.name.clone());
+    let saved_name =
+        h.cx.update(|_, cx| chat.read(cx).state.my_member().unwrap().name.clone());
+    h.cx.update(|window, cx| {
+        name.update(cx, |input, cx| input.set_value("Draft", window, cx));
+    });
+    h.cx.run_until_parked();
+    for (selector, page) in [
+        ("page-Voice & video", Page::Voice),
+        ("page-Overview", Page::Server),
+        ("page-Channels", Page::Channels),
+        ("page-Roles", Page::Roles),
+        ("page-Invites", Page::Invites),
+        ("page-Emoji", Page::Emoji),
+        ("page-My account", Page::Account),
+    ] {
+        let target = h.cx.debug_bounds(selector).unwrap().center();
+        h.cx.simulate_click(target, Default::default());
         h.cx.run_until_parked();
         assert_eq!(h.cx.update(|_, cx| settings.read(cx).page), page);
     }
+    assert_eq!(h.cx.update(|_, cx| name.read(cx).value()), "Draft");
+    let cancel = h.cx.debug_bounds("cancel-profile").unwrap().center();
+    h.cx.simulate_click(cancel, Default::default());
+    h.cx.run_until_parked();
+    assert_eq!(
+        h.cx.update(|_, cx| name.read(cx).value().to_string()),
+        saved_name
+    );
 
     // Banning bob through his profile actions shows him as banned; unbanning
     // brings him back.
@@ -443,13 +484,12 @@ fn an_owner_opens_every_admin_page() {
         cx.update(|_, cx| !s.read(cx).invites.is_empty())
     });
 
-    // All seven owner tabs used to push Close outside a narrow window.
-    h.cx.simulate_resize(gpui::size(gpui::px(760.), gpui::px(660.)));
+    // Back remains reachable even when the sidebar needs to scroll.
+    h.cx.simulate_resize(gpui::size(gpui::px(580.), gpui::px(360.)));
     h.cx.run_until_parked();
-    h.cx.simulate_click(
-        gpui::point(gpui::px(728.), gpui::px(24.)),
-        Default::default(),
-    );
+    let back = h.cx.debug_bounds("back-to-chat").unwrap().center();
+    h.cx.simulate_click(back, Default::default());
+    h.cx.run_until_parked();
     assert!(h.cx.update(|_, cx| chat.read(cx).settings.is_none()));
 }
 

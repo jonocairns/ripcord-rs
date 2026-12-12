@@ -17,11 +17,12 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
     notification::Notification,
     radio::{Radio, RadioGroup},
     v_flex,
 };
+use gpui_kit_assets::IconName;
 use ripcord_client::{
     Client, State,
     protocol::{
@@ -47,7 +48,10 @@ use ripcord_client::{
 };
 
 use crate::{
-    chat::{ChatView, call, call_renewing, local_date, profile_card, role_tag, upload_file},
+    chat::{
+        ChatView, call, call_renewing, local_date, profile_card, profile_cover, role_tag,
+        upload_file,
+    },
     media::{audio, capture, ptt},
     net,
     voice::{Prefs, Voice},
@@ -69,25 +73,37 @@ impl Page {
         match self {
             Page::Account => "My account",
             Page::Voice => "Voice & video",
-            Page::Server => "Server",
+            Page::Server => "Overview",
             Page::Channels => "Channels",
             Page::Roles => "Roles",
             Page::Invites => "Invites",
             Page::Emoji => "Emoji",
         }
     }
+
+    fn icon(self) -> IconName {
+        match self {
+            Page::Account => IconName::UserRound,
+            Page::Voice => IconName::Mic,
+            Page::Server => IconName::Server,
+            Page::Channels => IconName::Hash,
+            Page::Roles => IconName::Shield,
+            Page::Invites => IconName::Link2,
+            Page::Emoji => IconName::FaceSlightlySmiling,
+        }
+    }
 }
 
 pub struct Inputs {
     pub name: Entity<InputState>,
-    pub bio: Entity<InputState>,
+    pub bio: Entity<TextareaState>,
     pub banner: Entity<InputState>,
     pub current_password: Entity<InputState>,
     pub new_password: Entity<InputState>,
     pub totp_password: Entity<InputState>,
     pub totp_code: Entity<InputState>,
     pub server_name: Entity<InputState>,
-    pub server_description: Entity<InputState>,
+    pub server_description: Entity<TextareaState>,
     pub server_password: Entity<InputState>,
     pub claim_token: Entity<InputState>,
     /// The name for a new category or channel, or a category rename.
@@ -102,6 +118,36 @@ pub struct Inputs {
     pub emoji_name: Entity<InputState>,
     /// A push-to-talk keybind, such as `Control+Space`.
     pub push_to_talk: Entity<InputState>,
+}
+
+impl Inputs {
+    fn reset_profile(&self, state: &State, window: &mut Window, cx: &mut gpui::App) {
+        if let Some(me) = state.my_member() {
+            self.name
+                .update(cx, |i, cx| i.set_value(me.name.clone(), window, cx));
+            self.bio.update(cx, |i, cx| {
+                i.set_value(me.bio.clone().unwrap_or_default(), window, cx)
+            });
+            self.banner.update(cx, |i, cx| {
+                i.set_value(me.banner_color.clone().unwrap_or_default(), window, cx)
+            });
+        }
+    }
+
+    fn reset_server(&self, state: &State, window: &mut Window, cx: &mut gpui::App) {
+        self.server_name.update(cx, |i, cx| {
+            i.set_value(state.server.name.clone(), window, cx)
+        });
+        self.server_description.update(cx, |i, cx| {
+            i.set_value(
+                state.server.description.clone().unwrap_or_default(),
+                window,
+                cx,
+            )
+        });
+        self.server_password
+            .update(cx, |i, cx| i.set_value("", window, cx));
+    }
 }
 
 fn input(
@@ -124,6 +170,8 @@ pub struct SettingsView {
     origin: String,
     state: Arc<State>,
     chat: WeakEntity<ChatView>,
+    focus: gpui::FocusHandle,
+    editing_image: Option<&'static str>,
     pub page: Page,
     pub inputs: Inputs,
     /// `Me::totp_enabled` holds until the next `ready`, so enrolment here
@@ -190,18 +238,18 @@ fn section(title: &'static str, cx: &gpui::App) -> impl IntoElement {
 }
 
 fn field(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
-    labelled_input(label, Input::new(input))
+    labelled_input(label, Input::new(input).aria_label(label))
 }
 
 fn inline_field(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
     div().flex_1().min_w_0().child(field(label, input))
 }
 
-fn labelled_input(label: &'static str, input: Input) -> impl IntoElement {
+fn labelled_input(label: &'static str, input: impl IntoElement) -> impl IntoElement {
     v_flex()
         .gap_1()
         .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
-        .child(input.aria_label(label))
+        .child(input)
 }
 
 impl SettingsView {
@@ -215,14 +263,22 @@ impl SettingsView {
     ) -> Self {
         let inputs = Inputs {
             name: input("Display name", false, window, cx),
-            bio: input("A short bio for your profile", false, window, cx),
+            bio: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(3, 5)
+                    .placeholder("A short bio for your profile")
+            }),
             banner: input("#5865f2", false, window, cx),
             current_password: input("Current password", true, window, cx),
             new_password: input("New password", true, window, cx),
             totp_password: input("Password", true, window, cx),
             totp_code: input("123456", false, window, cx),
             server_name: input("Server name", false, window, cx),
-            server_description: input("Description", false, window, cx),
+            server_description: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(3, 5)
+                    .placeholder("Description")
+            }),
             server_password: input("New join password", true, window, cx),
             claim_token: input("Secret token from the server log", true, window, cx),
             new_name: input("Name", false, window, cx),
@@ -235,7 +291,14 @@ impl SettingsView {
             emoji_name: input("party_parrot", false, window, cx),
             push_to_talk: input("Control+Space", false, window, cx),
         };
-        for input in [&inputs.name, &inputs.bio, &inputs.banner] {
+        inputs.reset_profile(&state, window, cx);
+        inputs.reset_server(&state, window, cx);
+        for input in [
+            &inputs.name,
+            &inputs.banner,
+            &inputs.server_name,
+            &inputs.server_password,
+        ] {
             cx.subscribe(input, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -243,31 +306,19 @@ impl SettingsView {
             })
             .detach();
         }
-        if let Some(me) = state.my_member() {
-            let (name, bio, banner) = (
-                me.name.clone(),
-                me.bio.clone().unwrap_or_default(),
-                me.banner_color.clone().unwrap_or_default(),
-            );
-            inputs
-                .name
-                .update(cx, |i, cx| i.set_value(name, window, cx));
-            inputs.bio.update(cx, |i, cx| i.set_value(bio, window, cx));
-            inputs
-                .banner
-                .update(cx, |i, cx| i.set_value(banner, window, cx));
+        for input in [&inputs.bio, &inputs.server_description] {
+            cx.subscribe(input, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            })
+            .detach();
         }
-        let (server_name, description) = (
-            state.server.name.clone(),
-            state.server.description.clone().unwrap_or_default(),
-        );
-        inputs
-            .server_name
-            .update(cx, |i, cx| i.set_value(server_name, window, cx));
-        inputs
-            .server_description
-            .update(cx, |i, cx| i.set_value(description, window, cx));
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         Self {
+            focus,
+            editing_image: None,
             totp_enabled: state.me.totp_enabled,
             client,
             origin,
@@ -298,6 +349,9 @@ impl SettingsView {
             self.role = None;
         }
         self.state = state;
+        if !self.pages().contains(&self.page) {
+            self.page = Page::Account;
+        }
         cx.notify();
     }
 
@@ -324,6 +378,7 @@ impl SettingsView {
     }
 
     pub fn open(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
         self.page = page;
         if page == Page::Invites {
             call::<ListInvites, _>(
@@ -560,7 +615,7 @@ impl SettingsView {
         let banner = value(&self.inputs.banner, cx);
         UpdateProfileParams {
             name: (!name.is_empty()).then_some(name),
-            bio: Some(value(&self.inputs.bio, cx)),
+            bio: Some(self.inputs.bio.read(cx).value().trim().to_owned()),
             banner_color: (!banner.is_empty()).then_some(banner),
         }
     }
@@ -681,7 +736,14 @@ impl SettingsView {
         let password = self.inputs.server_password.read(cx).value().to_string();
         let params = UpdateServerSettingsParams {
             name: Some(value(&self.inputs.server_name, cx)),
-            description: Some(value(&self.inputs.server_description, cx)),
+            description: Some(
+                self.inputs
+                    .server_description
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_owned(),
+            ),
             password: (!password.is_empty()).then_some(password),
             allow_new_users: None,
         };
@@ -1112,7 +1174,7 @@ fn swap_with_neighbour(ids: &mut [i64], id: i64, by: isize) -> bool {
 }
 
 impl SettingsView {
-    fn render_account(&self, cx: &Context<Self>) -> gpui::AnyElement {
+    fn render_account(&self, stacked: bool, cx: &Context<Self>) -> gpui::AnyElement {
         let theme = cx.theme();
         let me = self.state.my_member();
         let status = me.map(|m| m.status);
@@ -1134,6 +1196,8 @@ impl SettingsView {
                 .child(field("Authenticator code", &self.inputs.totp_code))
                 .child(
                     h_flex()
+                        .justify_end()
+                        .flex_wrap()
                         .gap_2()
                         .child(
                             Button::new("regenerate-codes")
@@ -1173,7 +1237,7 @@ impl SettingsView {
                 .child(field("Authenticator code", &self.inputs.totp_code))
                 .child(
                     Button::new("confirm-totp")
-                        .self_start()
+                        .self_end()
                         .primary()
                         .label("Turn on 2FA")
                         .on_click(cx.listener(|this, _, window, cx| this.confirm_totp(window, cx))),
@@ -1184,63 +1248,66 @@ impl SettingsView {
                 .child(field("Password", &self.inputs.totp_password))
                 .child(
                     Button::new("start-totp")
-                        .self_start()
+                        .self_end()
                         .outline()
                         .label("Set up two-factor sign-in")
                         .on_click(cx.listener(|this, _, window, cx| this.start_totp(window, cx))),
                 )
         };
+        let changes = self.profile_changes(cx);
+        let dirty = me.is_some_and(|m| {
+            changes.name.as_deref() != Some(m.name.as_str())
+                || changes.bio.as_deref().unwrap_or_default()
+                    != m.bio.as_deref().unwrap_or_default()
+                || changes.banner_color != m.banner_color
+        });
+        let colour = changes.banner_color.as_deref().and_then(crate::parse_color);
+        // An omitted colour keeps the saved colour on the server.
+        let invalid_colour = colour.is_none()
+            && (changes.banner_color.is_some() || me.is_some_and(|m| m.banner_color.is_some()));
         let editor = v_flex()
             .min_w_0()
-            .flex_1()
-            .flex_basis(px(354.))
             .gap_3()
-            .child(
-                h_flex().justify_between().child(heading("Profile")).child(
-                    h_flex()
-                        .id("status")
-                        .role(gpui::Role::Group)
-                        .aria_label("Status")
-                        .rounded_lg()
-                        .p_0p5()
-                        .bg(theme.sidebar)
-                        .child(status_button(
-                            "status-online",
-                            "Online",
-                            PresenceStatus::Online,
-                        ))
-                        .child(status_button("status-away", "Away", PresenceStatus::Away)),
-                ),
-            )
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(self.image_row(
-                        "avatar",
-                        me.and_then(|m| m.avatar.as_ref()),
-                        cx,
-                        Self::upload_image::<SetAvatar>,
-                        |this, window, cx| this.set_image::<SetAvatar>(None, window, cx),
-                    ))
-                    .child(self.image_row(
-                        "banner",
-                        me.and_then(|m| m.banner.as_ref()),
-                        cx,
-                        Self::upload_image::<SetBanner>,
-                        |this, window, cx| this.set_image::<SetBanner>(None, window, cx),
-                    )),
-            )
-            .child(
-                h_flex()
-                    .items_end()
-                    .gap_3()
-                    .child(inline_field("Display name", &self.inputs.name))
-                    .child(div().w(px(140.)).child(labelled_input(
+            .when(!stacked, |el| el.flex_1().gap_4())
+            .child(heading("Profile"))
+            .when_some(self.editing_image, |el, image| {
+                el.child(
+                    v_flex()
+                        .gap_2()
+                        .when(image == "avatar", |el| {
+                            el.child(self.image_row(
+                                "avatar",
+                                me.and_then(|m| m.avatar.as_ref()),
+                                cx,
+                                Self::upload_image::<SetAvatar>,
+                                |this, window, cx| this.set_image::<SetAvatar>(None, window, cx),
+                            ))
+                        })
+                        .when(image == "banner", |el| {
+                            el.child(self.image_row(
+                                "banner",
+                                me.and_then(|m| m.banner.as_ref()),
+                                cx,
+                                Self::upload_image::<SetBanner>,
+                                |this, window, cx| this.set_image::<SetBanner>(None, window, cx),
+                            ))
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Image uploads and removals apply immediately."),
+                        ),
+                )
+            })
+            .when(
+                self.editing_image == Some("banner") || invalid_colour,
+                |el| {
+                    el.child(labelled_input(
                         "Banner colour",
-                        Input::new(&self.inputs.banner).when_some(
-                            crate::parse_color(&value(&self.inputs.banner, cx)),
-                            |input, color| {
+                        Input::new(&self.inputs.banner)
+                            .aria_label("Banner colour")
+                            .when_some(colour, |input, color| {
                                 input.suffix(
                                     div()
                                         .size(px(18.))
@@ -1249,39 +1316,143 @@ impl SettingsView {
                                         .border_1()
                                         .border_color(theme.border),
                                 )
-                            },
-                        ),
-                    ))),
+                            }),
+                    ))
+                    .when(invalid_colour, |el| {
+                        el.child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.danger)
+                                .child("Use a hex colour like #5865f2."),
+                        )
+                    })
+                },
             )
-            .child(field("About me", &self.inputs.bio))
-            .child(
-                Button::new("save-profile")
-                    .self_start()
-                    .primary()
-                    .label("Save profile")
-                    .on_click(cx.listener(|this, _, window, cx| this.save_profile(window, cx))),
-            );
-        v_flex()
-            .gap_3()
+            .child(field("Display name", &self.inputs.name))
+            .child(labelled_input(
+                "About me",
+                Textarea::new(&self.inputs.bio).aria_label("About me"),
+            ))
             .child(
                 h_flex()
+                    .justify_between()
+                    .child(
+                        v_flex().text_sm().child("Status").child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Updates immediately"),
+                        ),
+                    )
+                    .child(
+                        h_flex()
+                            .id("status")
+                            .role(gpui::Role::Group)
+                            .aria_label("Status")
+                            .rounded_lg()
+                            .p_0p5()
+                            .bg(theme.sidebar)
+                            .child(status_button(
+                                "status-online",
+                                "Online",
+                                PresenceStatus::Online,
+                            ))
+                            .child(status_button("status-away", "Away", PresenceStatus::Away)),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("cancel-profile")
+                            .outline()
+                            .min_w(px(84.))
+                            .label("Cancel")
+                            .debug_selector(|| "cancel-profile".into())
+                            .disabled(!dirty)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.focus.focus(window, cx);
+                                this.inputs.reset_profile(&this.state, window, cx);
+                                this.editing_image = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("save-profile")
+                            .primary()
+                            .min_w(px(102.))
+                            .label("Save profile")
+                            .disabled(!dirty || invalid_colour || changes.name.is_none())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.save_profile(window, cx)),
+                            ),
+                    ),
+            );
+        let preview = me.map(|member| {
+            let mut preview = member.clone();
+            if let Some(name) = changes.name {
+                preview.name = name;
+            }
+            preview.bio = changes.bio;
+            preview.banner_color = changes.banner_color.or(preview.banner_color);
+            let card = if stacked {
+                profile_cover(&preview, &self.origin, cx).pb_2().child(
+                    div()
+                        .absolute()
+                        .left(px(96.))
+                        .right_3()
+                        .top(px(94.))
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(preview.name.clone()),
+                )
+            } else {
+                profile_card(&preview, &self.state, &self.origin, cx)
+            };
+            let edit = |image: &'static str| {
+                Button::new(image)
+                    .absolute()
+                    .small()
+                    .ghost()
+                    .bg(theme.sidebar.opacity(0.9))
+                    .toggled(self.editing_image == Some(image))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus.focus(window, cx);
+                        this.editing_image = (this.editing_image != Some(image)).then_some(image);
+                        cx.notify();
+                    }))
+            };
+            card.relative()
+                .child(
+                    edit("avatar")
+                        .size(px(28.))
+                        .rounded_full()
+                        .left(px(58.))
+                        .top(px(94.))
+                        .icon(IconName::Camera)
+                        .accessibility_label("Edit avatar")
+                        .tooltip("Edit avatar"),
+                )
+                .child(
+                    edit("banner")
+                        .top_2p5()
+                        .right_2p5()
+                        .icon(IconName::Image)
+                        .label("Banner"),
+                )
+        });
+        v_flex()
+            .gap_3()
+            .child(if stacked {
+                v_flex().gap_3().children(preview).child(editor)
+            } else {
+                h_flex()
                     .items_start()
-                    .flex_wrap()
                     .gap_6()
                     .child(editor)
-                    .when_some(me, |row, member| {
-                        let changes = self.profile_changes(cx);
-                        let mut preview = member.clone();
-                        if let Some(name) = changes.name {
-                            preview.name = name;
-                        }
-                        preview.bio = changes.bio;
-                        preview.banner_color = changes.banner_color.or(preview.banner_color);
-                        row.child(
-                            profile_card(&preview, &self.state, &self.origin, cx).max_w_full(),
-                        )
-                    }),
-            )
+                    .children(preview)
+            })
             .child(section("Password", cx))
             .child(
                 h_flex()
@@ -1294,7 +1465,7 @@ impl SettingsView {
             )
             .child(
                 Button::new("change-password")
-                    .self_start()
+                    .self_end()
                     .outline()
                     .label("Change password")
                     .on_click(cx.listener(|this, _, window, cx| this.change_password(window, cx))),
@@ -1335,6 +1506,10 @@ impl SettingsView {
         let can_manage = self.state.has_permission(Permission::ManageSettings);
         let server = &self.state.server;
         let allow_new_users = server.allow_new_users;
+        let dirty = value(&self.inputs.server_name, cx) != server.name
+            || self.inputs.server_description.read(cx).value().trim()
+                != server.description.as_deref().unwrap_or_default()
+            || !self.inputs.server_password.read(cx).value().is_empty();
         v_flex()
             .gap_3()
             .child(
@@ -1362,11 +1537,39 @@ impl SettingsView {
                         |this, window, cx| this.set_image::<SetServerLogo>(None, window, cx),
                     ))
                     .child(field("Server name", &self.inputs.server_name))
-                    .child(field("Description", &self.inputs.server_description))
+                    .child(labelled_input(
+                        "Description",
+                        Textarea::new(&self.inputs.server_description).aria_label("Description"),
+                    ))
                     .child(field(
                         "Join password (leave empty to keep)",
                         &self.inputs.server_password,
                     ))
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("cancel-server")
+                                    .outline()
+                                    .min_w(px(84.))
+                                    .label("Cancel")
+                                    .disabled(!dirty)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.inputs.reset_server(&this.state, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("save-server")
+                                    .primary()
+                                    .label("Save changes")
+                                    .disabled(!dirty)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_server(window, cx)
+                                    })),
+                            ),
+                    )
+                    .child(section("Access", cx))
                     .child(
                         Checkbox::new("allow-new-users")
                             .label("Anyone can register without an invite")
@@ -1379,34 +1582,28 @@ impl SettingsView {
                                 this.update_server(params, window, cx)
                             })),
                     )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(Button::new("save-server").primary().label("Save").on_click(
-                                cx.listener(|this, _, window, cx| this.save_server(window, cx)),
-                            ))
-                            .when(server.has_password, |el| {
-                                el.child(
-                                    Button::new("remove-join-password")
-                                        .outline()
-                                        .label("Remove join password")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            let params = UpdateServerSettingsParams {
-                                                password: Some(String::new()),
-                                                ..Default::default()
-                                            };
-                                            this.update_server(params, window, cx)
-                                        })),
-                                )
-                            }),
-                    )
+                    .when(server.has_password, |el| {
+                        el.child(
+                            Button::new("remove-join-password")
+                                .self_start()
+                                .outline()
+                                .label("Remove join password")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let params = UpdateServerSettingsParams {
+                                        password: Some(String::new()),
+                                        ..Default::default()
+                                    };
+                                    this.update_server(params, window, cx)
+                                })),
+                        )
+                    })
             })
             .when(!self.state.is_owner(), |el| {
                 el.child(section("Claim ownership", cx))
                     .child(field("Secret token", &self.inputs.claim_token))
                     .child(
                         Button::new("claim")
-                            .self_start()
+                            .self_end()
                             .outline()
                             .label("Claim")
                             .on_click(cx.listener(|this, _, window, cx| this.claim(window, cx))),
@@ -1678,21 +1875,22 @@ impl SettingsView {
                     )
                     .child(
                         h_flex()
+                            .justify_between()
                             .gap_2()
-                            .child(
-                                Button::new("save-channel")
-                                    .primary()
-                                    .label("Save channel")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.save_channel(channel_id, window, cx)
-                                    })),
-                            )
                             .child(
                                 Button::new("delete-channel")
                                     .danger()
                                     .label("Delete channel")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.delete_channel(channel_id, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("save-channel")
+                                    .primary()
+                                    .label("Save channel")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.save_channel(channel_id, window, cx)
                                     })),
                             ),
                     )
@@ -1805,15 +2003,19 @@ impl SettingsView {
                     .child(
                         h_flex()
                             .flex_wrap()
+                            .justify_end()
                             .gap_2()
-                            .child(
-                                Button::new("save-role")
-                                    .primary()
-                                    .label("Save role")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.save_role(window, cx)
-                                    })),
-                            )
+                            .when(deletable, |el| {
+                                el.child(
+                                    Button::new("delete-role")
+                                        .danger()
+                                        .label("Delete role")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.delete_role(id, window, cx)
+                                        })),
+                                )
+                            })
+                            .child(div().flex_1())
                             .when(!is_default && id != OWNER_ROLE_ID, |el| {
                                 el.child(
                                     Button::new("default-role")
@@ -1824,16 +2026,14 @@ impl SettingsView {
                                         })),
                                 )
                             })
-                            .when(deletable, |el| {
-                                el.child(
-                                    Button::new("delete-role")
-                                        .danger()
-                                        .label("Delete role")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.delete_role(id, window, cx)
-                                        })),
-                                )
-                            }),
+                            .child(
+                                Button::new("save-role")
+                                    .primary()
+                                    .label("Save role")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_role(window, cx)
+                                    })),
+                            ),
                     )
             });
         h_flex()
@@ -1912,7 +2112,7 @@ impl SettingsView {
             ))
             .child(
                 Button::new("create-invite")
-                    .self_start()
+                    .self_end()
                     .primary()
                     .label("Create invite")
                     .on_click(cx.listener(|this, _, window, cx| this.create_invite(window, cx))),
@@ -2023,7 +2223,7 @@ impl SettingsView {
             .child(field("Name: 2 to 32 of a-z, 0-9 and _", &self.inputs.emoji_name))
             .child(
                 Button::new("create-emoji")
-                    .self_start()
+                    .self_end()
                     .primary()
                     .label("Upload emoji")
                     .on_click(cx.listener(|this, _, window, cx| this.create_emoji(window, cx))),
@@ -2053,27 +2253,108 @@ fn small_button(
         .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
 }
 
+impl SettingsView {
+    fn navigation(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let mut nav = v_flex()
+            .id("settings-navigation")
+            .role(gpui::Role::Navigation)
+            .aria_label("Settings")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_2()
+            .gap_0p5();
+        for page in self.pages() {
+            if matches!(page, Page::Account | Page::Server) {
+                nav = nav.child(
+                    div()
+                        .px_2p5()
+                        .pt_2()
+                        .when(page == Page::Server, |el| el.mt_2())
+                        .pb_1()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.muted_foreground)
+                        .child(if page == Page::Account {
+                            "Personal"
+                        } else {
+                            "Server"
+                        }),
+                );
+            }
+            let selected = self.page == page;
+            nav = nav.child(
+                Button::new(SharedString::from(format!("page-{}", page.label())))
+                    .ghost()
+                    .h(px(35.))
+                    .debug_selector(move || format!("page-{}", page.label()))
+                    .accessibility_label(page.label())
+                    .toggled(selected)
+                    .when(selected, |b| b.bg(theme.accent))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .text_color(if selected {
+                                        theme.primary_hover
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(page.icon()),
+                            )
+                            .child(
+                                div()
+                                    .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
+                                    .child(page.label()),
+                            ),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| this.open(page, window, cx))),
+            );
+        }
+        nav
+    }
+}
+
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let page = self.page;
-        let compact = window.viewport_size().width < px(840.);
-        let nav = self.pages().into_iter().map(|p| {
-            Button::new(SharedString::from(format!("page-{}", p.label())))
-                .ghost()
-                .compact()
-                .when(compact, |b| b.small())
-                .toggled(p == page)
-                .label(if compact && p == Page::Account {
-                    "Account"
-                } else {
-                    p.label()
-                })
-                .when(p == page, |b| b.bg(theme.accent))
-                .on_click(cx.listener(move |this, _, window, cx| this.open(p, window, cx)))
-        });
+        let compact = window.viewport_size().width < px(740.);
+        let chat = self.chat.upgrade().unwrap();
+        let chat = chat.read(cx);
+        let in_voice = chat.voice.read(cx).channel_id.is_some();
+        let header = || {
+            h_flex()
+                .h(px(48.))
+                .flex_none()
+                .border_b_1()
+                .border_color(theme.border)
+        };
+        let sidebar = v_flex()
+            .w(px(if compact && !in_voice { 188. } else { 240. }))
+            .h_full()
+            .flex_none()
+            .bg(theme.sidebar)
+            .border_r_1()
+            .border_color(theme.border)
+            .child(
+                header().px_2().child(
+                    Button::new("close-settings")
+                        .debug_selector(|| "back-to-chat".into())
+                        .ghost()
+                        .icon(IconName::ArrowLeft)
+                        .label("Back to chat")
+                        .tooltip("Back to chat (Esc)")
+                        .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                ),
+            )
+            .child(self.navigation(cx))
+            .child(chat.render_voice_panel(window, cx));
         let content = match page {
-            Page::Account => self.render_account(cx),
+            Page::Account => self.render_account(window.viewport_size().width < px(990.), cx),
             Page::Voice => self.render_voice(cx),
             Page::Server => self.render_server(cx),
             Page::Channels => self.render_channels(cx),
@@ -2081,36 +2362,26 @@ impl Render for SettingsView {
             Page::Invites => self.render_invites(cx),
             Page::Emoji => self.render_emoji(cx),
         };
-        v_flex()
+        let main = v_flex()
             .flex_1()
             .h_full()
             .min_w_0()
-            .bg(theme.background)
             .child(
-                h_flex()
-                    .min_h(px(48.))
-                    .flex_none()
-                    .py(px(7.))
-                    .pl_3()
-                    .pr_4()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(theme.border)
+                header()
+                    .px_4()
+                    .gap_2()
+                    .text_sm()
+                    .when(!compact, |el| {
+                        el.px_6()
+                            .text_color(theme.muted_foreground)
+                            .child("Settings")
+                            .child(IconName::ChevronRight)
+                    })
                     .child(
-                        h_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .flex_wrap()
-                            .when(!compact, |el| el.gap_1())
-                            .children(nav),
-                    )
-                    .child(
-                        Button::new("close-settings")
-                            .ghost()
-                            .icon(gpui_component::IconName::Close)
-                            .accessibility_label("Close settings")
-                            .tooltip("Close settings")
-                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                        div()
+                            .text_color(theme.foreground)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(page.label()),
                     ),
             )
             .child(
@@ -2121,6 +2392,7 @@ impl Render for SettingsView {
                     .flex_1()
                     .overflow_y_scroll()
                     .p_6()
+                    .when(compact, |el| el.p_4())
                     .child(
                         div()
                             .max_w(px(match page {
@@ -2130,6 +2402,18 @@ impl Render for SettingsView {
                             }))
                             .child(content),
                     ),
+            );
+        h_flex()
+            .size_full()
+            .track_focus(&self.focus)
+            .key_context("Settings")
+            .capture_action(
+                cx.listener(|this, _: &gpui_component::input::Escape, window, cx| {
+                    this.close(window, cx);
+                    cx.stop_propagation();
+                }),
             )
+            .child(sidebar)
+            .child(main)
     }
 }

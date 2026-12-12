@@ -206,13 +206,7 @@ pub fn member_avatar(
     }
 }
 
-/// Shared by the member popover and the live preview in My account.
-pub(crate) fn profile_card(
-    member: &Member,
-    state: &ripcord_client::State,
-    origin: &str,
-    cx: &gpui::App,
-) -> gpui::Div {
+pub(crate) fn profile_cover(member: &Member, origin: &str, cx: &gpui::App) -> gpui::Div {
     static DUSK: std::sync::LazyLock<Arc<gpui::Image>> = std::sync::LazyLock::new(|| {
         Arc::new(gpui::Image::from_bytes(
             gpui::ImageFormat::Png,
@@ -268,9 +262,7 @@ pub(crate) fn profile_card(
                 .border(px(3.))
                 .bg(presence_color(member.status, cx)),
         );
-    let roles = member.role_ids.iter().filter_map(|id| state.roles.get(id));
     v_flex()
-        .w(px(324.))
         .flex_none()
         .rounded_xl()
         .overflow_hidden()
@@ -278,63 +270,74 @@ pub(crate) fn profile_card(
         .text_color(theme.foreground)
         .child(banner)
         .child(avatar)
-        .child(
-            v_flex()
-                .gap_3()
-                .px_4()
-                .pt_1p5()
-                .pb_4()
-                .child(
-                    v_flex()
+}
+
+/// Shared by the member popover and the live preview in My account.
+pub(crate) fn profile_card(
+    member: &Member,
+    state: &ripcord_client::State,
+    origin: &str,
+    cx: &gpui::App,
+) -> gpui::Div {
+    let theme = cx.theme();
+    let roles = member.role_ids.iter().filter_map(|id| state.roles.get(id));
+    profile_cover(member, origin, cx).w(px(324.)).child(
+        v_flex()
+            .gap_3()
+            .px_4()
+            .pt_1p5()
+            .pb_4()
+            .child(
+                v_flex()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::BOLD)
+                            .child(member.name.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(presence_label(member.status))
+                            .when(member.banned, |el| {
+                                el.child(div().text_color(theme.danger).child("Banned"))
+                            }),
+                    ),
+            )
+            .when_some(
+                member.bio.as_ref().filter(|bio| !bio.trim().is_empty()),
+                |el, bio| el.child(div().text_sm().child(bio.clone())),
+            )
+            .when(!member.role_ids.is_empty(), |el| {
+                el.child(h_flex().flex_wrap().gap_1p5().children(roles.map(|role| {
+                    h_flex()
+                        .max_w_full()
+                        .gap_1p5()
+                        .rounded_md()
+                        .bg(theme.secondary)
+                        .px_2()
+                        .py_0p5()
                         .child(
                             div()
-                                .text_xl()
-                                .font_weight(FontWeight::BOLD)
-                                .child(member.name.clone()),
+                                .size(px(7.))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(parse_color(&role.color).unwrap_or(theme.muted_foreground)),
                         )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child(presence_label(member.status))
-                                .when(member.banned, |el| {
-                                    el.child(div().text_color(theme.danger).child("Banned"))
-                                }),
-                        ),
-                )
-                .when_some(
-                    member.bio.as_ref().filter(|bio| !bio.trim().is_empty()),
-                    |el, bio| el.child(div().text_sm().child(bio.clone())),
-                )
-                .when(!member.role_ids.is_empty(), |el| {
-                    el.child(h_flex().flex_wrap().gap_1p5().children(roles.map(|role| {
-                        h_flex()
-                            .max_w_full()
-                            .gap_1p5()
-                            .rounded_md()
-                            .bg(theme.secondary)
-                            .px_2()
-                            .py_0p5()
-                            .child(
-                                div()
-                                    .size(px(7.))
-                                    .flex_none()
-                                    .rounded_full()
-                                    .bg(parse_color(&role.color).unwrap_or(theme.muted_foreground)),
-                            )
-                            .child(div().text_xs().truncate().child(role.name.clone()))
-                    })))
-                })
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(gpui_component::Icon::new(IconName::CalendarDays).size_3p5())
-                        .child(format!("Member since {}", local_date(member.created_at))),
-                ),
-        )
+                        .child(div().text_xs().truncate().child(role.name.clone()))
+                })))
+            })
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(gpui_component::Icon::new(IconName::CalendarDays).size_3p5())
+                    .child(format!("Member since {}", local_date(member.created_at))),
+            ),
+    )
 }
 
 fn profile_header(member: &Member, origin: &str, cx: &gpui::App) -> gpui::Div {
@@ -1439,7 +1442,7 @@ impl ChatView {
     }
 
     /// Media controls belong to the call, audio controls to the local user.
-    fn render_voice_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_voice_panel(&self, window: &Window, cx: &gpui::App) -> impl IntoElement {
         let theme = cx.theme();
         let voice = self.voice.read(cx);
         let me = self.state.my_member();
@@ -1529,15 +1532,14 @@ impl ChatView {
                             )
                             .when(sharing, |b| b.primary().bg(theme.primary))
                             .disabled(!connected || !allowed.screen || !capture::SUPPORTED)
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.voice.update(cx, |voice, cx| {
-                                        if sharing {
-                                            voice.stop_sharing(cx)
-                                        } else {
-                                            voice.open_share_picker(window, cx)
-                                        }
-                                    })
+                            .on_click(window.listener_for(
+                                &self.voice,
+                                move |voice, _, window, cx| {
+                                    if sharing {
+                                        voice.stop_sharing(cx)
+                                    } else {
+                                        voice.open_share_picker(window, cx)
+                                    }
                                 },
                             )),
                         )
@@ -1557,20 +1559,19 @@ impl ChatView {
                             )
                             .when(camera, |b| b.primary().bg(theme.primary))
                             .disabled(!connected || !allowed.camera || !capture::SUPPORTED)
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.voice
-                                        .update(cx, |voice, cx| voice.set_camera(!camera, cx))
-                                },
-                            )),
+                            .on_click(
+                                window.listener_for(&self.voice, move |voice, _, _, cx| {
+                                    voice.set_camera(!camera, cx)
+                                }),
+                            ),
                         )
                         .child(
                             control("voice-leave", "Leave voice", IconName::PhoneOff)
                                 .danger()
                                 .bg(theme.danger)
                                 .text_color(theme.sidebar)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.voice.update(cx, |voice, cx| drop(voice.leave(cx)))
+                                .on_click(window.listener_for(&self.voice, |voice, _, _, cx| {
+                                    drop(voice.leave(cx))
                                 })),
                         ),
                 )
@@ -1609,12 +1610,11 @@ impl ChatView {
                             )
                             .when(muted, |b| b.danger().bg(theme.danger.opacity(0.2)))
                             .disabled(!allowed.mic)
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.voice
-                                        .update(cx, |voice, cx| voice.set_muted(!muted, cx))
-                                },
-                            )),
+                            .on_click(
+                                window.listener_for(&self.voice, move |voice, _, _, cx| {
+                                    voice.set_muted(!muted, cx)
+                                }),
+                            ),
                         )
                         .child(
                             control(
@@ -1627,12 +1627,11 @@ impl ChatView {
                                 },
                             )
                             .when(deafened, |b| b.danger().bg(theme.danger.opacity(0.2)))
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.voice
-                                        .update(cx, |voice, cx| voice.set_deafened(!deafened, cx))
-                                },
-                            )),
+                            .on_click(
+                                window.listener_for(&self.voice, move |voice, _, _, cx| {
+                                    voice.set_deafened(!deafened, cx)
+                                }),
+                            ),
                         )
                     }),
             )
@@ -1790,9 +1789,6 @@ impl ChatView {
     }
 
     fn render_main(&self, compact: bool, window: &Window, cx: &Context<Self>) -> gpui::AnyElement {
-        if let Some(settings) = &self.settings {
-            return settings.clone().into_any_element();
-        }
         let theme = cx.theme();
         let channel = self.selected.and_then(|id| self.state.channels.get(&id));
         v_flex()
@@ -2091,6 +2087,14 @@ impl Render for ChatView {
             return self.render_must_change_password(cx).into_any_element();
         }
         let theme = cx.theme();
+        let layout = h_flex()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .image_cache(self.thumbnails.clone());
+        if let Some(settings) = &self.settings {
+            return layout.child(settings.clone()).into_any_element();
+        }
         // Keep at least 440 px for a message, its avatar and a 360 px preview.
         let compact = window.viewport_size().width < px(900.);
         let server = &self.state.server;
@@ -2167,17 +2171,12 @@ impl Render for ChatView {
                     .flex()
                     .child(self.render_channels(cx)),
             )
-            .child(self.render_voice_panel(cx));
+            .child(self.render_voice_panel(window, cx));
 
-        h_flex()
-            .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            // Every image in the window loads through the thumbnail cache.
-            .image_cache(self.thumbnails.clone())
+        layout
             .child(sidebar)
             .child(self.render_main(compact, window, cx))
-            .when(!compact && self.settings.is_none(), |el| {
+            .when(!compact, |el| {
                 el.child(
                     div()
                         .w(px(220.))

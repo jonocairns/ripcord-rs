@@ -26,6 +26,14 @@ gpui_kit_assets::icon_assets!(
         Lock,
         Check,
         Settings,
+        ArrowLeft,
+        ChevronRight,
+        UserRound,
+        Server,
+        Link2,
+        FaceSlightlySmiling,
+        Camera,
+        Image,
         Users,
         CalendarDays,
         Pencil,
@@ -69,6 +77,11 @@ impl gpui::AssetSource for Assets {
 /// Sets up gpui-component, the theme, and the network runtime.
 pub fn init(cx: &mut App) {
     gpui_component::init(cx);
+    cx.bind_keys([gpui::KeyBinding::new(
+        "escape",
+        gpui_component::input::Escape,
+        Some("Settings"),
+    )]);
     Theme::change(ThemeMode::Dark, None, cx);
     // Match the sidebar, conversation and raised surfaces in iOS's RipcordTheme.
     Theme::update(cx, |theme| {
