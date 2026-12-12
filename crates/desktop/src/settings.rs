@@ -19,6 +19,7 @@ use gpui_component::{
     h_flex,
     input::{Input, InputState},
     notification::Notification,
+    radio::{Radio, RadioGroup},
     v_flex,
 };
 use ripcord_client::{
@@ -390,23 +391,21 @@ impl SettingsView {
             cx: &Context<SettingsView>,
             set: fn(&mut Prefs, Option<String>),
         ) -> impl IntoElement {
-            let options = std::iter::once((None, "System default".to_string()))
-                .chain(devices.map(|(value, name)| (Some(value), name)));
-            v_flex()
-                .id(id)
-                .role(gpui::Role::List)
-                .aria_label(id)
-                .gap_1()
-                .children(options.enumerate().map(|(ix, (value, name))| {
-                    let picked = &value == current;
-                    Button::new((id, ix))
-                        .label(name)
-                        .when(picked, |b| b.primary())
-                        .when(!picked, |b| b.ghost())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let value = value.clone();
-                            this.set_voice_prefs(|p| set(p, value), window, cx)
-                        }))
+            let (values, labels): (Vec<_>, Vec<_>) =
+                std::iter::once((None, "System default".to_string()))
+                    .chain(devices.map(|(value, name)| (Some(value), name)))
+                    .unzip();
+            RadioGroup::vertical(id)
+                .flex_none()
+                .selected_index(values.iter().position(|value| value == current))
+                .children(
+                    labels
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ix, name)| Radio::new((id, ix)).label(name)),
+                )
+                .on_change(cx.listener(move |this, ix: &usize, window, cx| {
+                    this.set_voice_prefs(|p| set(p, values[*ix].clone()), window, cx)
                 }))
         }
         let names = |list: &Vec<String>| {
@@ -416,6 +415,7 @@ impl SettingsView {
                 .into_iter()
         };
         v_flex()
+            .max_w(px(560.))
             .gap_3()
             .child(heading("Microphone"))
             .child(choices("voice-input", &prefs.input, names(inputs), cx, |p, v| {
@@ -440,11 +440,12 @@ impl SettingsView {
                         div()
                             .text_sm()
                             .text_color(theme.muted_foreground)
-                            .child("While muted, holding this key sends your voice, even when Ripcord is in the background. Leave it empty to turn push to talk off."),
+                            .child("Hold the key to speak while muted, even with Ripcord in the background. Clear it to turn push to talk off."),
                     )
                     .child(field("Key, such as Control+Space or F13", &self.inputs.push_to_talk))
                     .child(
                         Button::new("save-push-to-talk")
+                            .self_start()
                             .primary()
                             .label("Save key")
                             .on_click(cx.listener(|this, _, window, cx| this.save_push_to_talk(window, cx))),

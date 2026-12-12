@@ -19,10 +19,65 @@ pub mod voice;
 use gpui::App;
 use gpui_component::{Theme, ThemeMode};
 
+gpui_kit_assets::icon_assets!(
+    ChatIcons,
+    [
+        Hash,
+        Lock,
+        Volume2,
+        MicOff,
+        Headphones,
+        HeadphoneOff,
+        ScreenShare,
+        Video,
+        VideoOff,
+        PhoneOff
+    ]
+);
+
+/// Add the chat and call icons without embedding the full Lucide catalog.
+pub struct Assets;
+
+impl gpui::AssetSource for Assets {
+    fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        match ChatIcons.load(path)? {
+            Some(bytes) => Ok(Some(bytes)),
+            None => gpui_kit_assets::Assets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<gpui::SharedString>> {
+        let mut paths = gpui_kit_assets::Assets.list(path)?;
+        paths.extend(ChatIcons.list(path)?);
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+}
+
 /// Sets up gpui-component, the theme, and the network runtime.
 pub fn init(cx: &mut App) {
     gpui_component::init(cx);
     Theme::change(ThemeMode::Dark, None, cx);
+    // Match the sidebar, conversation and raised surfaces in iOS's RipcordTheme.
+    Theme::update(cx, |theme| {
+        let colors = &mut theme.colors;
+        colors.sidebar = gpui::rgb(0x0e0d14).into();
+        colors.background = gpui::rgb(0x16151d).into();
+        colors.popover = gpui::rgb(0x1e1c25).into();
+        colors.secondary = gpui::rgb(0x282531).into();
+        colors.border = gpui::rgb(0x373342).into();
+        colors.accent = gpui::rgb(0x393052).into();
+        colors.primary = gpui::rgb(0xa684ff).into();
+        colors.primary_hover = gpui::rgb(0xb69aff).into();
+        colors.primary_active = gpui::rgb(0x9672f2).into();
+        colors.primary_foreground = colors.sidebar;
+        colors.button_primary = colors.primary;
+        colors.button_primary_hover = colors.primary_hover;
+        colors.button_primary_active = colors.primary_active;
+        colors.button_primary_foreground = colors.primary_foreground;
+        colors.success = gpui::rgb(0x49c290).into();
+    });
     net::init(cx);
 }
 

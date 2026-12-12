@@ -21,6 +21,7 @@ use gpui_component::{
     tag::Tag,
     v_flex,
 };
+use gpui_kit_assets::IconName;
 use livekit::prelude::TrackSource;
 use ripcord_client::{
     Auth, Client, Status,
@@ -892,7 +893,7 @@ impl ChatView {
         let chat = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, cx| {
             let chat = chat.clone();
-            dialog.title(title.clone()).w(px(400.)).child(
+            dialog.centered().title(title.clone()).w(px(400.)).child(
                 v_flex()
                     .gap_4()
                     .child(
@@ -1020,7 +1021,7 @@ impl ChatView {
             let id = channel.id;
             let selected = self.selected == Some(id);
             let text = channel.kind == ChannelKind::Text;
-            let sigil = if text { "#" } else { "🔊" };
+            let sigil = if text { "#" } else { "Voice channel, " };
             let unread = self
                 .state
                 .read_states
@@ -1063,7 +1064,11 @@ impl ChatView {
                             this.open_channel(id, text, window, cx)
                         }
                     }))
-                    .child(div().w(px(22.)).flex_none().child(sigil))
+                    .child(div().w(px(22.)).flex_none().child(if text {
+                        IconName::Hash
+                    } else {
+                        IconName::Volume2
+                    }))
                     .child(
                         div()
                             .flex_1()
@@ -1230,20 +1235,20 @@ impl ChatView {
         let sharing = voice.read(|s| s.sharing.is_some()).unwrap_or(false);
         let camera = voice.read(|s| s.camera.is_some()).unwrap_or(false);
         let (muted, deafened) = (voice.mic_muted, voice.deafened);
-        let toggle = |id: &'static str, label: &'static str, on: bool| {
+        let toggle = |id: &'static str, label: &'static str, icon: IconName, on: bool| {
             Button::new(id)
-                .compact()
-                .small()
-                .label(label)
-                .when(on, |b| b.danger())
-                .when(!on, |b| b.ghost())
+                .icon(icon)
+                .accessibility_label(label)
+                .tooltip(label)
+                .when(on, |b| b.primary())
         };
         Some(
             v_flex()
                 .id("voice-panel")
                 .role(gpui::Role::Group)
                 .aria_label("Voice")
-                .p_2()
+                .p_3()
+                .bg(theme.background)
                 .gap_1()
                 .border_t_1()
                 .border_color(theme.border)
@@ -1267,24 +1272,40 @@ impl ChatView {
                         .text_xs()
                         .truncate()
                         .text_color(theme.muted_foreground)
-                        .child(format!("🔊 {channel}")),
+                        .child(channel),
                 )
                 .child(
                     h_flex()
-                        .flex_wrap()
-                        .gap_1()
+                        .mt_1()
+                        .justify_between()
                         .child(
-                            toggle("voice-mute", if muted { "Unmute" } else { "Mute" }, muted)
-                                .disabled(!allowed.mic)
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                            toggle(
+                                "voice-mute",
+                                if muted { "Unmute" } else { "Mute" },
+                                if muted {
+                                    IconName::MicOff
+                                } else {
+                                    IconName::Mic
+                                },
+                                muted,
+                            )
+                            .disabled(!allowed.mic)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
                                     this.voice
                                         .update(cx, |voice, cx| voice.set_muted(!muted, cx))
-                                })),
+                                },
+                            )),
                         )
                         .child(
                             toggle(
                                 "voice-deafen",
                                 if deafened { "Undeafen" } else { "Deafen" },
+                                if deafened {
+                                    IconName::HeadphoneOff
+                                } else {
+                                    IconName::Headphones
+                                },
                                 deafened,
                             )
                             .on_click(cx.listener(
@@ -1298,6 +1319,7 @@ impl ChatView {
                             toggle(
                                 "voice-share",
                                 if sharing { "Stop share" } else { "Share" },
+                                IconName::ScreenShare,
                                 sharing,
                             )
                             .disabled(!connected || !allowed.screen || !capture::SUPPORTED)
@@ -1317,6 +1339,11 @@ impl ChatView {
                             toggle(
                                 "voice-camera",
                                 if camera { "Camera off" } else { "Camera" },
+                                if camera {
+                                    IconName::Video
+                                } else {
+                                    IconName::VideoOff
+                                },
                                 camera,
                             )
                             .disabled(!connected || !allowed.camera || !capture::SUPPORTED)
@@ -1329,10 +1356,10 @@ impl ChatView {
                         )
                         .child(
                             Button::new("voice-leave")
-                                .compact()
-                                .small()
                                 .danger()
-                                .label("Leave")
+                                .icon(IconName::PhoneOff)
+                                .accessibility_label("Leave")
+                                .tooltip("Leave voice")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.voice.update(cx, |voice, cx| drop(voice.leave(cx)))
                                 })),
@@ -1367,6 +1394,7 @@ impl ChatView {
                 .role(gpui::Role::Group)
                 .aria_label("Watching")
                 .flex_1()
+                .flex_grow(1.6)
                 .min_h(px(200.))
                 .border_b_1()
                 .border_color(theme.border)
@@ -1693,6 +1721,7 @@ impl Render for ChatView {
         let my_status = me.map_or(PresenceStatus::Online, |m| m.status);
         let sidebar = v_flex()
             .w(px(240.))
+            .flex_none()
             .h_full()
             .bg(theme.sidebar)
             .border_r_1()

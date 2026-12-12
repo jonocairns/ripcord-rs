@@ -125,7 +125,7 @@ fn main() {
     );
 
     gpui_platform::application()
-        .with_assets(gpui_kit_assets::Assets)
+        .with_assets(ripcord_desktop::Assets)
         .run(move |cx| {
             ripcord_desktop::init(cx);
             let bounds = Bounds::centered(None, size(px(width), px(height)), cx);

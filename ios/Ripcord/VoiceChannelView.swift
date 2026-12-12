@@ -40,27 +40,32 @@ struct VoiceChannelView: View {
     }
 
     private func content(_ voice: VoiceModel, channel: Channel) -> some View {
-        ScrollView {
+        let seats = members
+        let smallCall = voice.channelId == channelId && voice.watching == nil && seats.count <= 2
+        let minimumWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 250 : 150
+        return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if voice.channelId != channelId {
                     invitation(voice, channel: channel)
                 } else if let watching = voice.watching {
                     watched(voice, userId: watching)
                 }
-                Text(members.count == 1 ? "1 in this channel" : "\(members.count) in this channel")
-                    .textCase(.uppercase).font(.caption.weight(.semibold)).tracking(0.8)
+                Text("\(seats.count) in this channel")
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(RipcordTheme.muted)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("voiceMemberCount")
                 LazyVGrid(
                     columns: [
                         GridItem(
-                            .adaptive(minimum: dynamicTypeSize.isAccessibilitySize ? 250 : 150),
+                            .adaptive(minimum: smallCall || seats.count == 1 ? 320 : minimumWidth),
                             spacing: 12, alignment: .top)
                     ], spacing: 12
                 ) {
-                    ForEach(members, id: \.userId) { member in
+                    ForEach(seats, id: \.userId) { member in
                         tile(member, voice: voice)
+                            .frame(maxWidth: .infinity, minHeight: smallCall ? 250 : 204)
+                            .background(RipcordTheme.surface, in: RoundedRectangle(cornerRadius: 20))
                     }
                 }
                 if let error = voice.errorMessage {
@@ -175,16 +180,6 @@ struct VoiceChannelView: View {
                 }
                 Text(mine ? "\(name) (you)" : name)
                     .font(.subheadline.weight(.medium)).multilineTextAlignment(.center)
-                HStack(spacing: 8) {
-                    if micMuted {
-                        Image(systemName: "mic.slash.fill").foregroundStyle(RipcordTheme.danger)
-                            .accessibilityLabel("Microphone muted")
-                    }
-                    if deafened {
-                        Image(systemName: "headphones.slash").foregroundStyle(RipcordTheme.danger)
-                            .accessibilityLabel("Deafened")
-                    }
-                }
             }
             .accessibilityElement(children: .combine)
             .accessibilityValue(speaking ? "Speaking" : "Not speaking")
@@ -197,7 +192,10 @@ struct VoiceChannelView: View {
                         voice.watch(member.userId)
                     }
                 } label: {
-                    Text(voice.watching == member.userId ? "Watching" : "Watch live")
+                    Label(
+                        voice.watching == member.userId ? "Watching" : "Watch live",
+                        systemImage: "rectangle.on.rectangle"
+                    )
                         .font(.caption.weight(.semibold)).foregroundStyle(RipcordTheme.liveScreen)
                         .padding(.horizontal, 10).padding(.vertical, 7)
                         .background(RipcordTheme.liveScreen.opacity(0.15), in: Capsule())
@@ -209,11 +207,26 @@ struct VoiceChannelView: View {
                 .accessibilityIdentifier("watch-\(name)")
             } else if sharing {
                 Text("Sharing screen").font(.caption).foregroundStyle(RipcordTheme.liveScreen)
+            } else if voice.channelId == channelId && !micMuted && !deafened {
+                Label(
+                    speaking ? "Speaking" : "Listening",
+                    systemImage: speaking ? "waveform" : "headphones"
+                )
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(speaking ? RipcordTheme.online : RipcordTheme.muted)
+                    .frame(minHeight: 44)
+            }
+            if micMuted || deafened {
+                Label(
+                    deafened ? "Deafened" : "Muted",
+                    systemImage: deafened ? "headphones.slash" : "mic.slash.fill"
+                )
+                .font(.caption.weight(.medium))
+                .foregroundStyle(RipcordTheme.danger)
+                .frame(minHeight: sharing ? 0 : 44)
             }
         }
         .padding(16)
-        .frame(maxWidth: .infinity, minHeight: 170, alignment: .top)
-        .background(RipcordTheme.surface, in: RoundedRectangle(cornerRadius: 16))
     }
 
     /// The watched share's decoded size and frame count, for VoiceOver and

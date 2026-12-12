@@ -612,7 +612,7 @@ impl MessageList {
                 ))
             });
         let preview: String = message.content.chars().take(200).collect();
-        h_flex()
+        let row = h_flex()
             .id(("message", id as u64))
             .group("message-row")
             .role(gpui::Role::ListItem)
@@ -644,8 +644,54 @@ impl MessageList {
                         el.child(h_flex().flex_wrap().gap_1().mt_1().children(reaction_chips))
                     }),
             )
-            .child(toolbar)
-            .into_any_element()
+            .child(toolbar);
+        if ix == 0
+            && self.next_cursor.is_none()
+            && !self.loading
+            && let Some(channel) = state.channels.get(&message.channel_id)
+        {
+            return v_flex()
+                .child(
+                    v_flex()
+                        .m_4()
+                        .gap_2()
+                        .pb_4()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .size(px(52.))
+                                .rounded_full()
+                                .bg(theme.accent)
+                                .justify_center()
+                                .text_2xl()
+                                .text_color(theme.primary)
+                                .child(if channel.private {
+                                    gpui_kit_assets::IconName::Lock
+                                } else {
+                                    gpui_kit_assets::IconName::Hash
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_2xl()
+                                .font_weight(FontWeight::BOLD)
+                                .child(channel.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(format!(
+                                    "Conversation started {}",
+                                    crate::chat::local_date(message.created_at)
+                                )),
+                        ),
+                )
+                .child(row)
+                .into_any_element();
+        }
+        row.into_any_element()
     }
 }
 

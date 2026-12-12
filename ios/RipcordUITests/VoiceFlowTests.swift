@@ -35,6 +35,7 @@ final class VoiceFlowTests: RipcordUITestCase {
         app.buttons["channel-General Voice"].tap()
         let join = app.buttons["joinVoice"]
         XCTAssertTrue(join.waitForExistence(timeout: 10), app.debugDescription)
+        capture("voice-preview")
         join.tap()
 
         // In the call with the peer, and hearing it: the speaking value
