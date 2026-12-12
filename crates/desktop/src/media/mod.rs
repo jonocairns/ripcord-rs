@@ -57,8 +57,8 @@ use objc2_core_foundation::CFRetained;
 #[cfg(target_os = "macos")]
 use objc2_core_video::CVPixelBuffer;
 use tokio::{
-    sync::{mpsc, watch},
-    task::JoinHandle,
+    sync::{mpsc, oneshot, watch},
+    task::{JoinHandle, JoinSet},
 };
 
 use audio::{Audio, Devices, PcmSender};
@@ -263,8 +263,8 @@ unsafe impl Send for Frame {}
 pub struct Frame(pub Arc<gpui::RenderImage>);
 
 impl Frame {
-    /// Takes over a decoded buffer: no copy on macOS, where libwebrtc decodes
-    /// with VideoToolbox into a CVPixelBuffer.
+    /// VideoToolbox decodes straight into a CVPixelBuffer. After a reconnect
+    /// the negotiated codec can change to VP8 and deliver software frames.
     #[cfg(target_os = "macos")]
     fn new(buffer: &dyn VideoBuffer) -> Option<Frame> {
         // get_cv_pixel_buffer goes through libwebrtc's Objective-C bridge,
@@ -278,7 +278,71 @@ impl Frame {
                 // SAFETY: a valid CVPixelBuffer owned by the frame; retain
                 // takes our own reference.
                 .map(|ptr| Frame(unsafe { CFRetained::retain(ptr) }))
+                .or_else(|| Self::software(buffer))
         })
+    }
+
+    /// GPUI's Metal surface requires full-range NV12 backed by an IOSurface.
+    #[cfg(target_os = "macos")]
+    fn software(buffer: &dyn VideoBuffer) -> Option<Frame> {
+        use livekit::webrtc::native::yuv_helper::i420_to_nv12;
+        use objc2_core_foundation::{CFDictionary, CFType};
+        use objc2_core_video::*;
+
+        let (width, height) = (buffer.width(), buffer.height());
+        let i420 = buffer.to_i420();
+        let (y, u, v) = i420.data();
+        let (sy, su, sv) = i420.strides();
+        // SAFETY: CoreVideo creates a retained, exclusively owned buffer.
+        // The two disjoint planes are writable only while locked, with their
+        // respective strides and heights supplied by CoreVideo.
+        unsafe {
+            let attributes = CFDictionary::from_slices(
+                &[kCVPixelBufferIOSurfacePropertiesKey],
+                &[&*CFDictionary::<CFType, CFType>::empty()],
+            );
+            let mut raw = std::ptr::null_mut();
+            if CVPixelBufferCreate(
+                None,
+                width as usize,
+                height as usize,
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                Some(attributes.as_opaque()),
+                NonNull::from(&mut raw),
+            ) != kCVReturnSuccess
+            {
+                return None;
+            }
+            let image = CFRetained::from_raw(NonNull::new(raw)?);
+            let flags = CVPixelBufferLockFlags::empty();
+            if CVPixelBufferLockBaseAddress(&image, flags) != kCVReturnSuccess {
+                return None;
+            }
+            let plane = |i| {
+                let ptr = CVPixelBufferGetBaseAddressOfPlane(&image, i).cast::<u8>();
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(&image, i);
+                let len = stride * CVPixelBufferGetHeightOfPlane(&image, i);
+                (std::slice::from_raw_parts_mut(ptr, len), stride as u32)
+            };
+            let (luma, sl) = plane(0);
+            let (chroma, sc) = plane(1);
+            i420_to_nv12(
+                y,
+                sy,
+                u,
+                su,
+                v,
+                sv,
+                luma,
+                sl,
+                chroma,
+                sc,
+                width as i32,
+                height as i32,
+            );
+            CVPixelBufferUnlockBaseAddress(&image, flags);
+            Some(Frame(image))
+        }
     }
 
     /// Converts a decoded buffer to BGRA, the byte order GPUI's images use.
@@ -342,8 +406,21 @@ pub enum Cmd {
     Devices(Devices),
 }
 
+enum Request {
+    Control(Cmd),
+    Restore {
+        url: String,
+        token: String,
+        allowed: Allowed,
+        restored: bool,
+        done: oneshot::Sender<Result<()>>,
+    },
+    Resume,
+}
+
 struct Shared {
     snapshot: Mutex<Snapshot>,
+    playback: Arc<Mutex<audio::Playback>>,
     changed: watch::Sender<()>,
     /// Wakes on each new frame of the watched video, apart from `changed`,
     /// so the UI redraws only the video.
@@ -368,7 +445,7 @@ pub struct Join {
 
 /// A connected voice session. Dropping it leaves the room.
 pub struct Session {
-    cmds: mpsc::UnboundedSender<Cmd>,
+    cmds: mpsc::UnboundedSender<Request>,
     shared: Arc<Shared>,
     task: JoinHandle<()>,
     pub identity: String,
@@ -399,6 +476,7 @@ impl Session {
         let room = Arc::new(room);
         let identity = room.local_participant().identity().to_string();
         let shared = Arc::new(Shared {
+            playback: Arc::default(),
             snapshot: Mutex::new(Snapshot {
                 allowed: join.allowed,
                 ..Default::default()
@@ -414,9 +492,11 @@ impl Session {
             screen: None,
             camera: None,
             allowed: join.allowed,
+            paused: false,
             transmit: join.transmitting,
             deafened: join.deafened,
             devices: join.devices,
+            watch: None,
             watched: None,
             last_frames: HashMap::new(),
             lost: Arc::default(),
@@ -429,7 +509,7 @@ impl Session {
             worker.room.close().await.ok();
             return Err(error);
         }
-        worker.sync_remote();
+        worker.sync_remote(false);
         let (cmds, cmd_rx) = mpsc::unbounded_channel();
         let task = tokio::spawn(worker.run(events, cmd_rx, ended_rx));
         Ok(Session {
@@ -441,11 +521,39 @@ impl Session {
     }
 
     pub fn send(&self, cmd: Cmd) {
-        let _ = self.cmds.send(cmd);
+        let _ = self.cmds.send(Request::Control(cmd));
+    }
+
+    /// Keeps the worker (including capture and watch selection) for the
+    /// same call. Only the room may need replacing after a seat restore.
+    pub(crate) fn restore(
+        &self,
+        url: String,
+        token: String,
+        allowed: Allowed,
+        restored: bool,
+    ) -> oneshot::Receiver<Result<()>> {
+        let (done, rx) = oneshot::channel();
+        let _ = self.cmds.send(Request::Restore {
+            url,
+            token,
+            allowed,
+            restored,
+            done,
+        });
+        rx
+    }
+
+    pub(crate) fn resume(&self) {
+        let _ = self.cmds.send(Request::Resume);
     }
 
     pub fn read<T>(&self, f: impl FnOnce(&Snapshot) -> T) -> T {
         f(&self.shared.snapshot.lock().unwrap())
+    }
+
+    pub fn fake_playback(&self) -> audio::Playback {
+        *self.shared.playback.lock().unwrap()
     }
 
     /// Clears the problem the UI has shown.
@@ -476,14 +584,66 @@ enum Kind {
     Camera,
 }
 
+struct ShareAudio {
+    track: LocalAudioTrack,
+    publication: LocalTrackPublication,
+    tx: PcmSender,
+}
+
 /// A published video track and, for a screen, its audio track.
 struct Video {
     preset: Preset,
     source: NativeVideoSource,
     track: LocalVideoTrack,
     publication: LocalTrackPublication,
-    audio: Option<(LocalTrackPublication, PcmSender)>,
+    audio: Option<ShareAudio>,
     capture: Option<Capture>,
+}
+
+impl Video {
+    fn mute(&self) {
+        // The SDK may have detached the publication to republish it.
+        self.track.mute();
+        if let Some(audio) = &self.audio {
+            audio.track.mute();
+        }
+    }
+
+    /// Never reopen a window, display or default device by id on recovery:
+    /// it may now refer to something else. Keep the running sources, but
+    /// give the new connection its own tracks and WebRTC IDs.
+    async fn republish(&mut self, participant: &LocalParticipant) -> Result<()> {
+        self.track =
+            LocalVideoTrack::create_video_track(&self.track.name(), self.track.rtc_source());
+        self.track.mute();
+        self.publication = participant
+            .publish_track(
+                LocalTrack::Video(self.track.clone()),
+                self.publication.publish_options(),
+            )
+            .await?;
+        if let Some(audio) = &mut self.audio {
+            audio.track =
+                LocalAudioTrack::create_audio_track(&audio.track.name(), audio.track.rtc_source());
+            audio.track.mute();
+            audio.publication = participant
+                .publish_track(
+                    LocalTrack::Audio(audio.track.clone()),
+                    audio.publication.publish_options(),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn resume(&self) {
+        if self.capture.is_some() {
+            self.publication.unmute();
+            if let Some(audio) = &self.audio {
+                audio.publication.unmute();
+            }
+        }
+    }
 }
 
 struct Worker {
@@ -495,10 +655,14 @@ struct Worker {
     screen: Option<Video>,
     camera: Option<Video>,
     allowed: Allowed,
+    /// Replacement tracks stay muted until Voice confirms the seat.
+    paused: bool,
     /// What the UI wants: sending the mic, and deafened.
     transmit: bool,
     deafened: bool,
     devices: Devices,
+    /// Watch the same participant and source even if LiveKit replaces its SID.
+    watch: Option<(String, TrackSource)>,
     watched: Option<RemoteVideoTrack>,
     /// Counter readings per track sid at the last stats tick.
     last_frames: HashMap<TrackSid, (u64, u64, u64)>,
@@ -534,17 +698,56 @@ impl Worker {
     async fn run(
         mut self,
         mut events: mpsc::UnboundedReceiver<RoomEvent>,
-        mut cmds: mpsc::UnboundedReceiver<Cmd>,
+        mut cmds: mpsc::UnboundedReceiver<Request>,
         mut ended: mpsc::UnboundedReceiver<Kind>,
     ) {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
+        let mut replacement = JoinSet::new();
         loop {
             tokio::select! {
                 cmd = cmds.recv() => match cmd {
-                    Some(cmd) => self.command(cmd).await,
+                    _ if cmds.is_closed() => break,
+                    Some(Request::Control(cmd)) => self.command(cmd).await,
+                    Some(Request::Restore { url, token, allowed, restored, done }) => {
+                        if restored && self.room.connection_state() != ConnectionState::Disconnected {
+                            if allowed != self.allowed {
+                                self.permissions_changed(allowed).await;
+                            }
+                            let _ = done.send(Ok(()));
+                        } else {
+                            self.prepare_replacement(allowed).await;
+                            // Keep processing stops and capture-end callbacks
+                            // while the new connection is in flight.
+                            let old = self.room.clone();
+                            replacement.spawn(async move {
+                                let _ = old.close().await;
+                                let connected = Room::connect(&url, &token, room_options()).await;
+                                (connected, done)
+                            });
+                        }
+                    }
+                    Some(Request::Resume) if self.paused => {
+                        self.paused = false;
+                        self.apply_audio();
+                        for video in [&self.camera, &self.screen].into_iter().flatten() {
+                            video.resume();
+                        }
+                    }
+                    Some(Request::Resume) => (),
                     None => break,
                 },
-                Some(event) = events.recv() => self.event(event).await,
+                Some(result) = replacement.join_next() => {
+                    let (connected, done) = result.expect("connecting to voice");
+                    let result = match connected {
+                        Ok((room, new_events)) => {
+                            events = new_events;
+                            self.replace_room(room).await
+                        }
+                        Err(error) => Err(error.into()),
+                    };
+                    let _ = done.send(result);
+                }
+                Some(event) = events.recv(), if replacement.is_empty() => self.event(event).await,
                 Some(kind) = ended.recv() => {
                     self.stop_video(kind).await;
                     let what = match kind {
@@ -572,6 +775,59 @@ impl Worker {
         }
         self.audio = None;
         let _ = self.room.close().await;
+    }
+
+    async fn prepare_replacement(&mut self, allowed: Allowed) {
+        self.paused = true;
+        self.apply_audio();
+        for video in [&self.camera, &self.screen].into_iter().flatten() {
+            video.mute();
+        }
+        self.stop_revoked_video(allowed).await;
+        self.allowed = allowed;
+        self.audio = None;
+        self.mic = None;
+        self.watched = None;
+        self.last_frames.clear();
+        for (_, task) in self.tasks.drain() {
+            task.abort();
+        }
+        self.shared.update(|s| {
+            s.allowed = allowed;
+            s.speaking.clear();
+            s.videos.clear();
+            s.watching = None;
+            s.frame = None;
+            s.watched_fps = 0.0;
+        });
+    }
+
+    async fn replace_room(&mut self, room: Room) -> Result<()> {
+        let participant = room.local_participant();
+        if room.name() != self.room.name()
+            || participant.identity() != self.room.local_participant().identity()
+        {
+            let _ = room.close().await;
+            anyhow::bail!("the voice channel or caller changed");
+        }
+        self.room = Arc::new(room);
+        self.shared.update(|s| s.ended = None);
+        // Publish muted. Voice confirms the call is still current and sends
+        // the latest controls after any stops queued during publication.
+        self.open_audio().await?;
+        self.sync_remote(false);
+        for kind in [Kind::Screen, Kind::Camera] {
+            let Some(video) = self.slot(kind) else {
+                continue;
+            };
+            if video.capture.is_none() {
+                *self.slot(kind) = None;
+            } else if let Err(error) = video.republish(&participant).await {
+                self.unpublish(kind).await;
+                self.problem(format!("Could not resume {kind:?}: {error:#}"));
+            }
+        }
+        Ok(())
     }
 
     /// Keeps `task` as the one task for track `sid`.
@@ -606,6 +862,9 @@ impl Worker {
         self.audio = None;
         if self.allowed.mic && self.mic.is_none() {
             let (track, tx) = audio::pcm_track("microphone");
+            if self.paused || !self.transmit || self.deafened {
+                track.mute();
+            }
             let publication = self
                 .room
                 .local_participant()
@@ -621,8 +880,10 @@ impl Worker {
         }
         let mic = self.mic.as_ref().map(|(_, tx)| tx.clone());
         let (devices, lost) = (self.devices.clone(), self.lost.clone());
+        let playback = self.shared.playback.clone();
         let opened =
-            tokio::task::spawn_blocking(move || Audio::start(mic, &devices, lost)).await??;
+            tokio::task::spawn_blocking(move || Audio::start(mic, &devices, lost, playback))
+                .await??;
         self.audio = Some(opened);
         self.apply_audio();
         // Tracks subscribed before a reopen play through the new mixer.
@@ -671,7 +932,7 @@ impl Worker {
 
     /// Applies mute and deafen to the devices and the mic publication.
     fn apply_audio(&self) {
-        let transmitting = self.transmit && !self.deafened && self.allowed.mic;
+        let transmitting = !self.paused && self.transmit && !self.deafened && self.allowed.mic;
         if let Some(audio) = &self.audio {
             audio.set_transmitting(transmitting);
             audio.set_deafened(self.deafened);
@@ -694,7 +955,6 @@ impl Worker {
             Cmd::Deafen(on) => {
                 self.deafened = on;
                 self.apply_audio();
-                self.sync_remote();
             }
             Cmd::Share(Some((source, preset))) => {
                 if let Err(error) = self.start_share(source, preset).await {
@@ -709,12 +969,12 @@ impl Worker {
             }
             Cmd::Camera(None) => self.stop_video(Kind::Camera).await,
             Cmd::Watch(sid) => {
-                self.shared.update(|s| {
-                    s.watching = sid;
-                    s.frame = None;
-                    s.watched_fps = 0.0;
+                self.watch = sid.and_then(|sid| {
+                    let snapshot = self.shared.snapshot.lock().unwrap();
+                    let video = snapshot.videos.iter().find(|v| v.sid == sid)?;
+                    Some((video.identity.clone(), video.source))
                 });
-                self.sync_remote();
+                self.sync_remote(false);
             }
             Cmd::Devices(devices) => {
                 self.devices = devices;
@@ -752,6 +1012,7 @@ impl Worker {
             "publishing video"
         );
         let participant = self.room.local_participant();
+        track.mute();
         let publication = participant
             .publish_track(
                 LocalTrack::Video(track.clone()),
@@ -772,22 +1033,30 @@ impl Worker {
                 },
             )
             .await?;
-        // Published muted until capture starts, so viewers never see the
-        // source's black keepalive frame as a share.
-        publication.mute();
         let audio = if kind == Kind::Screen && self.allowed.screen_audio {
             let (audio_track, tx) = audio::pcm_track("screen-audio");
+            audio_track.mute();
             let audio_publication = participant
                 .publish_track(
-                    LocalTrack::Audio(audio_track),
+                    LocalTrack::Audio(audio_track.clone()),
                     TrackPublishOptions {
                         source: TrackSource::ScreenshareAudio,
                         ..Default::default()
                     },
                 )
-                .await?;
-            audio_publication.mute();
-            Some((audio_publication, tx))
+                .await;
+            let audio_publication = match audio_publication {
+                Ok(p) => p,
+                Err(error) => {
+                    let _ = participant.unpublish_track(&publication.sid()).await;
+                    return Err(error.into());
+                }
+            };
+            Some(ShareAudio {
+                track: audio_track,
+                publication: audio_publication,
+                tx,
+            })
         } else {
             None
         };
@@ -807,7 +1076,7 @@ impl Worker {
         let fired = AtomicBool::new(false);
         Sink::new(
             video.source.clone(),
-            video.audio.as_ref().map(|(_, tx)| tx.clone()),
+            video.audio.as_ref().map(|audio| audio.tx.clone()),
             move || {
                 if !fired.swap(true, Ordering::Relaxed) {
                     let _ = ended_tx.send(kind);
@@ -818,52 +1087,39 @@ impl Worker {
 
     async fn start_share(&mut self, source: ShareSource, preset: Preset) -> Result<()> {
         anyhow::ensure!(self.allowed.screen, "you may not share your screen here");
+        self.stop_video(Kind::Screen).await;
+        anyhow::ensure!(!self.paused, "voice is reconnecting, please try again");
         self.ensure_video(Kind::Screen, preset).await?;
-        let video = self.screen.as_mut().expect("published above");
-        // Switching sources: the old capture stops before the new one feeds
-        // the same track.
-        if let Some(old) = video.capture.take() {
-            old.stop().await;
-        }
         let video = self.screen.as_ref().expect("published above");
         let sink = self.sink(Kind::Screen, video);
         let capture = Capture::screen(source, preset, video.audio.is_some(), sink).await?;
         let video = self.screen.as_mut().expect("published above");
         video.capture = Some(capture);
-        video.publication.unmute();
-        if let Some((audio, _)) = &video.audio {
-            audio.unmute();
-        }
+        video.resume();
         self.shared.update(|s| s.sharing = Some((source, preset)));
         Ok(())
     }
 
     async fn start_camera(&mut self, id: String) -> Result<()> {
         anyhow::ensure!(self.allowed.camera, "you may not use your camera here");
+        self.stop_video(Kind::Camera).await;
+        anyhow::ensure!(!self.paused, "voice is reconnecting, please try again");
         self.ensure_video(Kind::Camera, CAMERA).await?;
-        let video = self.camera.as_mut().expect("published above");
-        if let Some(old) = video.capture.take() {
-            old.stop().await;
-        }
         let video = self.camera.as_ref().expect("published above");
         let sink = self.sink(Kind::Camera, video);
         let capture = Capture::camera(id.clone(), CAMERA, sink).await?;
         let video = self.camera.as_mut().expect("published above");
         video.capture = Some(capture);
-        video.publication.unmute();
+        video.resume();
         self.shared.update(|s| s.camera = Some(id));
         Ok(())
     }
 
-    /// Stops capture, then mutes the track, which stays published.
     async fn stop_video(&mut self, kind: Kind) {
         if let Some(video) = self.slot(kind) {
+            video.mute();
             if let Some(capture) = video.capture.take() {
                 capture.stop().await;
-            }
-            video.publication.mute();
-            if let Some((audio, _)) = &video.audio {
-                audio.mute();
             }
         }
         self.shared.update(|s| match kind {
@@ -874,26 +1130,66 @@ impl Worker {
 
     /// Stops capture and unpublishes, for a revoke or a preset change.
     async fn unpublish(&mut self, kind: Kind) {
-        let Some(mut video) = self.slot(kind).take() else {
+        self.stop_video(kind).await;
+        let Some(video) = self.slot(kind).take() else {
             return;
         };
-        if let Some(capture) = video.capture.take() {
-            capture.stop().await;
-        }
         let participant = self.room.local_participant();
         let _ = participant.unpublish_track(&video.publication.sid()).await;
-        if let Some((audio, _)) = &video.audio {
-            let _ = participant.unpublish_track(&audio.sid()).await;
+        if let Some(audio) = &video.audio {
+            let _ = participant.unpublish_track(&audio.publication.sid()).await;
         }
         self.last_frames.remove(&video.track.sid());
-        self.shared.update(|s| match kind {
-            Kind::Screen => s.sharing = None,
-            Kind::Camera => s.camera = None,
-        });
     }
 
     async fn event(&mut self, event: RoomEvent) {
+        let reconnected = matches!(event, RoomEvent::Reconnected);
         match event {
+            RoomEvent::LocalTrackRepublished {
+                previous_sid,
+                publication,
+                ..
+            } => {
+                self.last_frames.remove(&previous_sid);
+                let slot = match publication.source() {
+                    TrackSource::Microphone => self
+                        .mic
+                        .as_mut()
+                        .map(|(p, _)| (p, self.transmit && !self.deafened && self.allowed.mic)),
+                    TrackSource::Camera => self
+                        .camera
+                        .as_mut()
+                        .map(|v| (&mut v.publication, v.capture.is_some())),
+                    TrackSource::Screenshare => self
+                        .screen
+                        .as_mut()
+                        .map(|v| (&mut v.publication, v.capture.is_some())),
+                    TrackSource::ScreenshareAudio => self.screen.as_mut().and_then(|v| {
+                        v.audio
+                            .as_mut()
+                            .map(|a| (&mut a.publication, v.capture.is_some()))
+                    }),
+                    TrackSource::Unknown => None,
+                };
+                if let Some((old, active)) = slot.filter(|(p, _)| p.sid() == previous_sid) {
+                    *old = publication;
+                    // A stop or mute during the SDK's unpublish/publish gap
+                    // couldn't reach the detached publication.
+                    if active && !self.paused {
+                        old.unmute()
+                    } else {
+                        old.mute()
+                    }
+                } else {
+                    // A revoke or preset change raced the republish.
+                    publication.mute();
+                    let _ = self
+                        .room
+                        .local_participant()
+                        .unpublish_track(&publication.sid())
+                        .await;
+                }
+            }
             RoomEvent::TrackSubscribed {
                 track: RemoteTrack::Audio(track),
                 ..
@@ -912,8 +1208,16 @@ impl Worker {
             }
             RoomEvent::TrackUnsubscribed { track, .. } => {
                 let sid = track.sid();
+                self.last_frames.remove(&sid);
                 if let Some(task) = self.tasks.remove(&sid) {
                     task.abort();
+                }
+                if self.watched.as_ref().is_some_and(|t| t.sid() == sid) {
+                    self.watched = None;
+                    self.shared.update(|s| {
+                        s.frame = None;
+                        s.watched_fps = 0.0;
+                    });
                 }
                 if let Some(audio) = &self.audio {
                     audio.forget(&sid);
@@ -947,15 +1251,10 @@ impl Worker {
             }
             _ => {}
         }
-        self.sync_remote();
+        self.sync_remote(reconnected);
     }
 
-    /// Unpublishes revoked sources: LiveKit stops forwarding them, but the
-    /// SDK would republish them on its next full reconnect. A regranted mic
-    /// publishes again; regranted video publishes on its next use.
-    async fn permissions_changed(&mut self, allowed: Allowed) {
-        let before = std::mem::replace(&mut self.allowed, allowed);
-        tracing::info!(?before, ?allowed, "publish permissions changed");
+    async fn stop_revoked_video(&mut self, allowed: Allowed) {
         if !allowed.screen
             || (!allowed.screen_audio && self.screen.as_ref().is_some_and(|v| v.audio.is_some()))
         {
@@ -964,7 +1263,16 @@ impl Worker {
         if !allowed.camera {
             self.unpublish(Kind::Camera).await;
         }
+    }
+
+    /// Unpublishes revoked sources: LiveKit stops forwarding them, but the
+    /// SDK would republish them on its next full reconnect. A regranted mic
+    /// publishes again; regranted video publishes on its next use.
+    async fn permissions_changed(&mut self, allowed: Allowed) {
+        let before = std::mem::replace(&mut self.allowed, allowed);
+        tracing::info!(?before, ?allowed, "publish permissions changed");
         if !allowed.mic {
+            self.apply_audio();
             if let Some((mic, _)) = self.mic.take() {
                 let _ = self
                     .room
@@ -972,8 +1280,10 @@ impl Worker {
                     .unpublish_track(&mic.sid())
                     .await;
             }
-            self.apply_audio();
-        } else if !before.mic
+        }
+        self.stop_revoked_video(allowed).await;
+        if allowed.mic
+            && !before.mic
             && let Err(error) = self.open_audio().await
         {
             self.problem(format!("Could not open the microphone: {error:#}"));
@@ -981,18 +1291,20 @@ impl Worker {
         self.shared.update(|s| s.allowed = allowed);
     }
 
-    /// Lists the remote videos and subscribes to exactly what is wanted:
-    /// microphones unless deafened, and the watched video with its audio.
-    fn sync_remote(&mut self) {
-        let watching = self.shared.snapshot.lock().unwrap().watching.clone();
+    /// Deafen drains audio through the silent mixer. Unsubscribing and
+    /// immediately resubscribing can lose the receiver in LiveKit.
+    fn sync_remote(&mut self, reconnected: bool) {
+        let mut watching = None;
         let mut videos = Vec::new();
-        let mut watched_identity = None;
         let participants = self.room.remote_participants();
         for participant in participants.values() {
+            let identity = participant.identity();
             for publication in participant.track_publications().values() {
                 if publication.kind() == TrackKind::Video {
-                    if watching.as_ref() == Some(&publication.sid()) {
-                        watched_identity = Some(participant.identity());
+                    if self.watch.as_ref().is_some_and(|(who, source)| {
+                        who == identity.as_str() && *source == publication.source()
+                    }) {
+                        watching = Some(publication.sid());
                     }
                     if !publication.is_muted() {
                         videos.push(RemoteVideo {
@@ -1005,14 +1317,19 @@ impl Worker {
             }
         }
         for participant in participants.values() {
-            let watched_screen = watched_identity.as_ref() == Some(&participant.identity());
+            let watched_screen = watching.is_some()
+                && self.watch.as_ref().is_some_and(|(who, source)| {
+                    who == participant.identity().as_str() && *source == TrackSource::Screenshare
+                });
             for publication in participant.track_publications().values() {
                 let wanted = match publication.source() {
-                    TrackSource::Microphone => !self.deafened,
-                    TrackSource::ScreenshareAudio => watched_screen && !self.deafened,
+                    TrackSource::Microphone => true,
+                    TrackSource::ScreenshareAudio => watched_screen,
                     _ => watching.as_ref() == Some(&publication.sid()),
                 };
-                if publication.is_desired() != wanted {
+                // Desired survives a reconnect even when the SFU lost the
+                // subscription. Reassert it once, not on every room event.
+                if publication.is_desired() != wanted || (reconnected && wanted) {
                     tracing::debug!(sid = publication.sid().as_str(), source = ?publication.source(), wanted, "subscription");
                     publication.set_subscribed(wanted);
                 }
@@ -1022,14 +1339,19 @@ impl Worker {
         let watched_live = watching
             .as_ref()
             .is_some_and(|sid| videos.iter().any(|v| &v.sid == sid));
-        if !watched_live {
-            self.watched = None;
-        }
         // Wakes the UI only on a real change, since this runs after every
         // room event.
         let mut snapshot = self.shared.snapshot.lock().unwrap();
+        let switched = snapshot.watching != watching;
+        if switched {
+            if let Some(old) = self.watched.take() {
+                self.last_frames.remove(&old.sid());
+            }
+            snapshot.watching = watching;
+        }
         // A watched share that stopped shows nothing until it restarts.
-        let clear = !watched_live && (snapshot.frame.is_some() || snapshot.watched_fps != 0.0);
+        let clear = switched
+            || (!watched_live && (snapshot.frame.is_some() || snapshot.watched_fps != 0.0));
         let changed = clear || snapshot.videos != videos;
         snapshot.videos = videos;
         if clear {
@@ -1126,11 +1448,17 @@ fn render(track: RemoteVideoTrack, shared: Arc<Shared>) -> tokio::task::AbortHan
         let sid = track.sid();
         let mut stream = NativeVideoStream::new(track.rtc_track());
         while let Some(frame) = stream.next().await {
-            if shared.snapshot.lock().unwrap().watching.as_ref() != Some(&sid) {
-                break;
-            }
-            if let Some(frame) = Frame::new(&*frame.buffer) {
-                shared.snapshot.lock().unwrap().frame = Some(frame);
+            if frame.buffer.width() > 2
+                && let Some(frame) = Frame::new(&*frame.buffer)
+            {
+                let mut snapshot = shared.snapshot.lock().unwrap();
+                if snapshot.watching.as_ref() != Some(&sid) {
+                    break;
+                }
+                if !snapshot.videos.iter().any(|v| v.sid == sid) {
+                    continue;
+                }
+                snapshot.frame = Some(frame);
                 shared.frames.send_replace(());
             }
         }

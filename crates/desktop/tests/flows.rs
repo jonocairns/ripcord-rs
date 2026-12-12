@@ -699,10 +699,7 @@ impl OwnServer {
 
 impl Drop for OwnServer {
     fn drop(&mut self) {
-        if let Some(child) = &mut self.child {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.stop();
     }
 }
 
@@ -1318,4 +1315,269 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     app_cx.quit();
     seated(false, "the seat to go on quit");
     rt.block_on(walt.close());
+}
+
+/// Cut only the desktop's WebSocket and LiveKit signalling. The other peer
+/// stays on the server directly; no host network settings change.
+async fn signalling_proxy(port: u16) -> (String, tokio::sync::watch::Sender<bool>) {
+    use tokio::net::{TcpListener, TcpStream};
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", proxy.local_addr().unwrap());
+    let (online, status) = tokio::sync::watch::channel(true);
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = proxy.accept().await {
+            let mut connection = status.clone();
+            if !*connection.borrow_and_update() {
+                continue;
+            }
+            tokio::spawn(async move {
+                if let Ok(mut server) = TcpStream::connect(("127.0.0.1", port)).await {
+                    tokio::select! {
+                        _ = connection.changed() => (),
+                        _ = tokio::io::copy_bidirectional(&mut server, &mut client) => (),
+                    }
+                }
+            });
+        }
+    });
+    (url, online)
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn voice_recovers_after_signalling_loss_and_server_restart() {
+    recovery_call(false);
+}
+
+#[test]
+#[ignore = "needs a server and waits out the 60 s seat grace period"]
+fn voice_recovers_after_seat_expiry() {
+    recovery_call(true);
+}
+
+fn recovery_call(expire_seat: bool) {
+    assert_eq!(std::env::var("RIPCORD_FAKE_AUDIO").as_deref(), Ok("1"));
+    let mut server = OwnServer::start();
+    let rt = tokio();
+    let (url, online) = rt.block_on(signalling_proxy(server.port));
+    let mut h = open_app();
+    h.sign_in_at(&url, &unique("vera"));
+    let chat = h.chat_view();
+    let (voice, client, me, channel) = h.cx.update(|_, cx| {
+        let chat = chat.read(cx);
+        let channel = chat
+            .ordered_channels()
+            .into_iter()
+            .find(|c| c.kind == ChannelKind::Voice)
+            .unwrap();
+        (
+            chat.voice.clone(),
+            chat.client.clone(),
+            chat.state.me.id,
+            channel.id,
+        )
+    });
+    h.cx.update(|window, cx| voice.update(cx, |v, cx| v.join(channel, window, cx)));
+    h.wait_until("desktop joined", |cx| {
+        cx.update(|_, cx| voice.read(cx).session.is_some())
+    });
+    let direct = server.url();
+    let auth = Auth::new(&direct);
+    let tokens = register(&auth, &rt, &unique("walt"));
+    let peer = || {
+        let (conn, _, events) = rt.block_on(auth.connect(&tokens.token)).unwrap();
+        let (peer, _) = rt
+            .block_on(Peer::join(
+                &conn,
+                &direct,
+                channel,
+                Media {
+                    mic: Some(330.0),
+                    screen: Some((320, 180)),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        (peer, conn, events)
+    };
+    let (walt, conn, events) = peer();
+    h.wait_until("remote share listed", |cx| {
+        cx.update(|_, cx| {
+            voice
+                .read(cx)
+                .video_of(walt.user_id, TrackSource::Screenshare)
+                .is_some()
+        })
+    });
+    h.cx.update(|_, cx| {
+        voice.update(cx, |v, cx| {
+            v.share_preset = ripcord_desktop::media::Preset {
+                name: "180p30",
+                width: 320,
+                height: 180,
+                fps: 30,
+            };
+            v.share(ShareSource::Synthetic, cx);
+            v.prefs.camera = Some("ripcord:synthetic".into());
+            v.set_camera(true, cx);
+            v.watch(v.video_of(walt.user_id, TrackSource::Screenshare), cx);
+        })
+    });
+    let check = |h: &mut Harness, peer: &Peer| {
+        h.wait_until("both video flags on the server", |cx| {
+            cx.update(|_, cx| {
+                chat.read(cx)
+                    .state
+                    .my_voice()
+                    .is_some_and(|s| s.state.sharing_screen && s.state.webcam_enabled)
+            })
+        });
+        for source in [
+            TrackSource::Camera,
+            TrackSource::Screenshare,
+            TrackSource::ScreenshareAudio,
+            TrackSource::Microphone,
+        ] {
+            let received = rt
+                .block_on(peer.wait_more_frames(me, source, 12, WAIT))
+                .unwrap();
+            match source {
+                TrackSource::Camera => assert_eq!((received.width, received.height), (1280, 720)),
+                TrackSource::Screenshare => {
+                    assert_eq!((received.width, received.height), (320, 180))
+                }
+                _ => assert!(received.peak > 1000),
+            }
+        }
+        let (before, mut frames) = h.cx.update(|_, cx| {
+            let session = voice.read(cx).session.as_ref().unwrap();
+            (session.fake_playback().loud, session.subscribe_frames())
+        });
+        h.wait_until("fresh incoming audio", |cx| {
+            cx.update(|_, cx| {
+                voice
+                    .read(cx)
+                    .session
+                    .as_ref()
+                    .unwrap()
+                    .fake_playback()
+                    .loud
+                    > before + 40
+            })
+        });
+        let mut fresh = 0;
+        h.wait_until("fresh watched frames", |cx| {
+            cx.update(|_, cx| {
+                let v = voice.read(cx);
+                if frames.has_changed().unwrap() && v.stage.read(cx).frame.is_some() {
+                    frames.borrow_and_update();
+                    fresh += 1;
+                }
+                fresh >= 10
+            })
+        });
+    };
+    check(&mut h, &walt);
+    // A changed preference must never redirect the active camera during
+    // recovery. Only the original capture is still valid.
+    h.cx.update(|_, cx| voice.update(cx, |v, _| v.prefs.camera = Some("\0".into())));
+    // Repeated disconnects within 30 s retain the client's backoff, up
+    // to 30 s plus jitter. Keep the media deadlines separate and short.
+    let reconnect = |h: &mut Harness, generation| {
+        let start = Instant::now();
+        while client.generation() == generation {
+            h.cx.run_until_parked();
+            assert!(
+                start.elapsed() < Duration::from_secs(40),
+                "no new connection"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        h.wait_until("seat restored", |cx| {
+            cx.update(|_, cx| !voice.read(cx).joining && client.state().my_voice().is_some())
+        });
+    };
+    let generation = client.generation();
+    online.send_replace(false);
+    h.wait_until("desktop disconnected", |_| {
+        client.status() != Status::Connected
+    });
+    std::thread::sleep(Duration::from_secs(if expire_seat { 65 } else { 3 }));
+    online.send_replace(true);
+    reconnect(&mut h, generation);
+    check(&mut h, &walt);
+    if expire_seat {
+        h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
+        h.wait_until("seat released", |_| client.state().my_voice().is_none());
+        rt.block_on(walt.close());
+        return;
+    }
+
+    // A new seat and new publication SIDs, even for the same callers.
+    let generation = client.generation();
+    rt.block_on(walt.close());
+    drop((conn, events));
+    server.stop();
+    h.wait_until("server offline", |_| client.status() != Status::Connected);
+    server.run();
+    reconnect(&mut h, generation);
+    let (walt, conn, events) = peer();
+    check(&mut h, &walt);
+
+    // Stop while offline. The caller and channel are unchanged, but the
+    // earlier media choices no longer apply to the replacement room.
+    let generation = client.generation();
+    rt.block_on(walt.close());
+    drop((conn, events));
+    server.stop();
+    h.wait_until("server offline", |_| client.status() != Status::Connected);
+    h.cx.update(|_, cx| {
+        voice.update(cx, |v, cx| {
+            v.stop_sharing(cx);
+            v.set_camera(false, cx);
+            v.watch(None, cx);
+            v.set_muted(true, cx);
+        })
+    });
+    server.run();
+    reconnect(&mut h, generation);
+    h.wait_until("new muted seat", |_| {
+        client.state().my_voice().is_some_and(|s| s.state.mic_muted)
+    });
+    let (walt, _conn, _events) = peer();
+    let before = h.cx.update(|_, cx| {
+        voice
+            .read(cx)
+            .session
+            .as_ref()
+            .unwrap()
+            .fake_playback()
+            .loud
+    });
+    h.wait_until("hearing the other participant while muted", |cx| {
+        cx.update(|_, cx| {
+            let v = voice.read(cx);
+            v.video_of(walt.user_id, TrackSource::Screenshare).is_some()
+                && v.session.as_ref().unwrap().fake_playback().loud > before + 100
+        })
+    });
+    assert!(h.cx.update(|_, cx| {
+        voice
+            .read(cx)
+            .read(|s| {
+                s.camera.is_none()
+                    && s.sharing.is_none()
+                    && s.watching.is_none()
+                    && s.frame.is_none()
+            })
+            .unwrap()
+    }));
+    assert_eq!(walt.received(me, TrackSource::Camera).frames, 0);
+    assert_eq!(walt.received(me, TrackSource::Screenshare).frames, 0);
+    assert_eq!(walt.received(me, TrackSource::ScreenshareAudio).frames, 0);
+    assert!(walt.received(me, TrackSource::Microphone).peak < 1000);
+    h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
+    h.wait_until("seat released", |_| client.state().my_voice().is_none());
+    rt.block_on(walt.close());
+    server.stop();
 }

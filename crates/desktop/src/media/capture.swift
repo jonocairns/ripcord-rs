@@ -87,6 +87,7 @@ private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
     let targetFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
     var stream: SCStream?
     var timer: DispatchSourceTimer?
+    var audioTimer: DispatchSourceTimer?
     var pool: CVPixelBufferPool?
     var tick = 0
 
@@ -105,8 +106,8 @@ private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
             // Only this window reaches the share, and audio comes from its app.
             filter = SCContentFilter(desktopIndependentWindow: window)
         } else {
-            guard let display = content.displays.first(where: { $0.displayID == id }) ?? content.displays.first else {
-                throw fail("No display can be shared. Is the screen locked?")
+            guard let display = content.displays.first(where: { $0.displayID == id }) else {
+                throw fail("That display is no longer available.")
             }
             filter = SCContentFilter(display: display, excludingWindows: [])
         }
@@ -137,7 +138,7 @@ private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
 
     /// A moving box and stripes on a gradient, drawn into pooled NV12 buffers
     /// on a timer, for tests and runs without Screen Recording or a display.
-    func startSynthetic(width: Int, height: Int, fps: Int) {
+    func startSynthetic(width: Int, height: Int, fps: Int, audio: Bool) {
         let attributes: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: pixelFormat,
             kCVPixelBufferWidthKey: width,
@@ -150,6 +151,18 @@ private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
         timer.setEventHandler { [weak self] in self?.drawSyntheticFrame(width: width, height: height) }
         timer.resume()
         self.timer = timer
+        if audio {
+            // Six complete cycles per 10 ms chunk, distinct from the fake mic.
+            let tone = (0..<480).map { Float(sin(Double($0) * .pi / 40) * 0.3) }
+            let sound = DispatchSource.makeTimerSource(queue: videoQueue)
+            sound.schedule(deadline: .now(), repeating: .milliseconds(10))
+            sound.setEventHandler { [weak self] in
+                guard let self, !self.stopped else { return }
+                self.onAudio(self.ctx, tone, tone.count)
+            }
+            sound.resume()
+            audioTimer = sound
+        }
     }
 
     private func drawSyntheticFrame(width: Int, height: Int) {
@@ -184,6 +197,7 @@ private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
             self.stream = nil
         }
         timer?.cancel()
+        audioTimer?.cancel()
         // Drain both queues so no callback runs after Rust frees `ctx`.
         videoQueue.sync {}
         audioQueue.sync {}
@@ -291,9 +305,8 @@ private final class CameraCapture: Capture, AVCaptureVideoDataOutputSampleBuffer
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
             throw fail("Ripcord needs camera access in System Settings, Privacy & Security, Camera.")
         }
-        guard let device = (uniqueID.isEmpty ? nil : AVCaptureDevice(uniqueID: uniqueID))
-            ?? AVCaptureDevice.default(for: .video)
-        else { throw fail("No camera is connected.") }
+        guard let device = uniqueID.isEmpty ? AVCaptureDevice.default(for: .video) : AVCaptureDevice(uniqueID: uniqueID)
+        else { throw fail("That camera is no longer available.") }
         let input = try AVCaptureDeviceInput(device: device)
         session.beginConfiguration()
         guard session.canAddInput(input) else { throw fail("The camera is in use.") }
@@ -388,7 +401,7 @@ public func rcCaptureStart(
 ) -> UnsafeMutableRawPointer? {
     let capture = ScreenCapture(ctx: ctx, fps: Int(fps), onVideo: onVideo, onAudio: onAudio, onEnded: onEnded)
     if kind == kindSynthetic {
-        capture.startSynthetic(width: Int(width), height: Int(height), fps: Int(fps))
+        capture.startSynthetic(width: Int(width), height: Int(height), fps: Int(fps), audio: audio)
         return Unmanaged.passRetained(capture).toOpaque()
     }
     let result = blocking {

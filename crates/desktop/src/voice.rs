@@ -124,6 +124,8 @@ pub struct Voice {
     allowed: Allowed,
     /// The client's generation when the session connected.
     generation: u64,
+    /// A leave and rejoin of the same channel is a different call.
+    call_id: u64,
     pub share_preset: Preset,
     pub stage: Entity<Stage>,
     ptt: Option<PushToTalk>,
@@ -151,6 +153,7 @@ impl Voice {
             sent: None,
             allowed: Allowed::default(),
             generation: 0,
+            call_id: 0,
             share_preset: media::P1080_60,
             stage: cx.new(|_| Stage::default()),
             ptt: None,
@@ -223,6 +226,7 @@ impl Voice {
         }
         // The server moves the seat; only the old media needs to go.
         self.drop_session(cx);
+        let call_id = self.call_id;
         self.channel_id = Some(channel_id);
         self.joining = true;
         self.seated = false;
@@ -240,13 +244,18 @@ impl Voice {
         });
         cx.spawn_in(window, async move |this, cx| {
             let joined = joined.await;
-            this.update_in(cx, |this, window, cx| match joined {
-                Ok(output) => this.connect_media(output, window, cx),
-                Err(message) => {
-                    this.joining = false;
-                    this.channel_id = None;
-                    this.problem(format!("Could not join voice: {message}"), cx);
-                    cx.notify();
+            this.update_in(cx, |this, window, cx| {
+                if this.call_id != call_id {
+                    return;
+                }
+                match joined {
+                    Ok(output) => this.connect_media(output, window, cx),
+                    Err(message) => {
+                        this.joining = false;
+                        this.channel_id = None;
+                        this.problem(format!("Could not join voice: {message}"), cx);
+                        cx.notify();
+                    }
                 }
             })
             .ok();
@@ -262,7 +271,8 @@ impl Voice {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let channel_id = output.channel_id;
+        let call_id = self.call_id;
+        let generation = self.client.generation();
         let join = Join {
             allowed: allowed(&output.sources),
             transmitting: false,
@@ -270,31 +280,25 @@ impl Voice {
             devices: self.prefs.devices(),
         };
         let url = media::livekit_url(&self.origin);
-        let client = self.client.clone();
         let connected = net::spawn(cx, async move {
-            match Session::connect(&url, &output.token, join).await {
-                Ok(session) => Ok(session),
-                Err(error) => {
-                    // Without media the seat would sit there for nothing.
-                    client.request::<VoiceLeave>(Empty {}).await.ok();
-                    Err(format!("{error:#}"))
-                }
-            }
+            Session::connect(&url, &output.token, join).await
         });
         cx.spawn_in(window, async move |this, cx| {
             let connected = connected.await;
             this.update_in(cx, |this, window, cx| {
+                if this.call_id != call_id {
+                    return;
+                }
                 this.joining = false;
                 match connected {
-                    // Left or moved on while connecting.
-                    Ok(session) if this.channel_id != Some(channel_id) => {
-                        drop(net::spawn(cx, session.leave()));
-                    }
                     Ok(session) => this.attach(session, window, cx),
                     Err(message) => {
-                        this.channel_id = None;
-                        this.problem(format!("Could not connect to voice: {message}"), cx);
+                        drop(this.leave(cx));
+                        this.problem(format!("Could not connect to voice: {message:#}"), cx);
                     }
+                }
+                if this.client.generation() != generation {
+                    this.reconnected(window, cx);
                 }
                 let state = this.client.state();
                 this.state_changed(&state, cx);
@@ -363,15 +367,12 @@ impl Voice {
             let rejoining = self.joining
                 || self.client.status() != Status::Connected
                 || self.client.generation() != self.generation;
-            if rejoining {
-                self.drop_session(cx);
-            } else {
+            if !rejoining {
                 let reason = session.read(|s| s.ended.clone()).unwrap_or_default();
                 self.problem(format!("Voice disconnected ({reason})."), cx);
                 drop(self.leave(cx));
+                return;
             }
-            cx.notify();
-            return;
         }
         let (watching, fps) = session.read(|s| (s.watching.clone(), s.watched_fps));
         let frame_cleared = session.read(|s| s.frame.is_none());
@@ -488,6 +489,7 @@ impl Voice {
 
     /// Stops the media session without telling the server.
     fn drop_session(&mut self, cx: &mut Context<Self>) {
+        self.call_id += 1;
         self.ptt = None;
         self._ptt_events = None;
         self.ptt_held = false;
@@ -531,6 +533,8 @@ impl Voice {
         let (Some(channel_id), false) = (self.channel_id, self.joining) else {
             return;
         };
+        let call_id = self.call_id;
+        let generation = self.client.generation();
         self.joining = true;
         self.seated = false;
         let params = VoiceJoinParams {
@@ -544,25 +548,28 @@ impl Voice {
         });
         cx.spawn_in(window, async move |this, cx| {
             let restored = restored.await;
-            this.update_in(cx, |this, window, cx| {
+            let Ok(Some(media)) = this.update_in(cx, |this, window, cx| {
+                if this.call_id != call_id {
+                    return None;
+                }
+                if generation != this.client.generation()
+                    || this.client.status() != Status::Connected
+                {
+                    this.joining = false;
+                    if generation != this.client.generation() {
+                        this.reconnected(window, cx);
+                    }
+                    return None;
+                }
                 match restored {
-                    Ok(output) if this.channel_id != Some(channel_id) => {
-                        let _ = output;
-                        this.joining = false;
-                    }
-                    Ok(output) if output.restored && this.session.is_some() => {
-                        this.joining = false;
-                        // The kept session belongs to this connection now, so
-                        // a later LiveKit end while connected leaves.
-                        this.generation = this.client.generation();
-                        this.sent = None;
-                        this.apply_audio(cx);
-                        let state = this.client.state();
-                        this.state_changed(&state, cx);
-                    }
                     Ok(output) => {
-                        this.drop_session(cx);
-                        this.connect_media(output, window, cx);
+                        let session = this.session.as_ref()?;
+                        return Some(session.restore(
+                            media::livekit_url(&this.origin),
+                            output.token,
+                            allowed(&output.sources),
+                            output.restored,
+                        ));
                     }
                     Err(Error::Api(body)) if body.code == ErrorCode::Conflict => {
                         this.joining = false;
@@ -577,6 +584,38 @@ impl Voice {
                         this.problem(format!("Could not rejoin voice: {}", describe(&error)), cx);
                     }
                 }
+                cx.notify();
+                None
+            }) else {
+                return;
+            };
+            let result = media.await.unwrap_or_else(|e| Err(e.into()));
+            this.update_in(cx, |this, window, cx| {
+                if this.call_id != call_id {
+                    return;
+                }
+                this.joining = false;
+                if generation != this.client.generation() {
+                    this.reconnected(window, cx);
+                    return;
+                }
+                if this.client.status() != Status::Connected {
+                    return;
+                }
+                if let Err(error) = result {
+                    this.problem(format!("Could not reconnect to voice: {error:#}"), cx);
+                    drop(this.leave(cx));
+                    return;
+                }
+                this.generation = generation;
+                this.seated = true;
+                this.state_changed(&this.client.state(), cx);
+                this.sent = None;
+                this.apply_audio(cx);
+                if let Some(session) = &this.session {
+                    session.resume();
+                }
+                this.session_changed(cx);
                 cx.notify();
             })
             .ok();

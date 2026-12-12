@@ -101,13 +101,22 @@ struct Flags {
     deafened: AtomicBool,
 }
 
+/// Ten-millisecond chunks at the fake speakers, after jitter buffering,
+/// mixing and deafen. `loud` excludes comfort noise and silence.
+#[derive(Default, Debug, Copy, Clone)]
+pub struct Playback {
+    pub chunks: u64,
+    pub nonzero: u64,
+    pub loud: u64,
+}
+
 pub struct Audio {
     mixer: Mixer,
     flags: Arc<Flags>,
     /// The mic track's sender; `None` for a listen-only session.
     mic: Option<PcmSender>,
     apm: Arc<Mutex<AudioProcessingModule>>,
-    fake: bool,
+    fake: Option<Arc<Mutex<Playback>>>,
     /// Signalled when a stream fails, such as when its device goes away.
     lost: Arc<tokio::sync::Notify>,
     /// The devices open now.
@@ -123,6 +132,7 @@ impl Audio {
         mic: Option<PcmSender>,
         devices: &Devices,
         lost: Arc<tokio::sync::Notify>,
+        playback: Arc<Mutex<Playback>>,
     ) -> Result<Audio> {
         let fake = std::env::var_os("RIPCORD_FAKE_AUDIO").is_some_and(|v| v == "1");
         let apm = Arc::new(Mutex::new(AudioProcessingModule::new(
@@ -134,7 +144,7 @@ impl Audio {
             flags: Arc::default(),
             mic,
             apm,
-            fake,
+            fake: fake.then_some(playback),
             lost,
             opened: (None, None),
             _running: running,
@@ -157,7 +167,7 @@ impl Audio {
 
     /// Whether a device left on the system default is no longer the default.
     pub fn default_changed(&self, devices: &Devices) -> bool {
-        if self.fake {
+        if self.fake.is_some() {
             return false;
         }
         let host = cpal::default_host();
@@ -170,10 +180,14 @@ impl Audio {
 
     /// Opens the streams, returning the device names.
     fn open(&self, devices: &Devices, stop: std::sync::mpsc::Receiver<()>) -> Result<Names> {
-        if self.fake {
-            if let Some(mic) = self.mic.clone() {
-                spawn_tone(mic, self.flags.clone(), stop);
-            }
+        if let Some(playback) = &self.fake {
+            spawn_fake_devices(
+                self.mic.clone(),
+                self.flags.clone(),
+                self.mixer.clone(),
+                playback.clone(),
+                stop,
+            );
             return Ok((None, None));
         }
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -240,8 +254,14 @@ impl Audio {
     }
 }
 
-/// A 440 Hz tone in place of the mic, sent while transmitting.
-fn spawn_tone(mic: PcmSender, flags: Arc<Flags>, stop: std::sync::mpsc::Receiver<()>) {
+/// A 440 Hz tone in place of the mic, and a metered speaker sink.
+fn spawn_fake_devices(
+    mic: Option<PcmSender>,
+    flags: Arc<Flags>,
+    mixer: Mixer,
+    playback: Arc<Mutex<Playback>>,
+    stop: std::sync::mpsc::Receiver<()>,
+) {
     tokio::spawn(async move {
         let mut phase = 0f64;
         let step = 2.0 * std::f64::consts::PI * 440.0 / RATE as f64;
@@ -254,6 +274,15 @@ fn spawn_tone(mic: PcmSender, flags: Arc<Flags>, stop: std::sync::mpsc::Receiver
             ) {
                 return;
             }
+            let output = mix(&mixer, flags.deafened.load(Ordering::Relaxed));
+            let peak = output.iter().map(|s| s.saturating_abs()).max().unwrap();
+            {
+                let mut meter = playback.lock().unwrap();
+                meter.chunks += 1;
+                meter.nonzero += u64::from(peak != 0);
+                meter.loud += u64::from(peak > 1000);
+            }
+            let Some(mic) = &mic else { continue };
             let chunk: Vec<i16> = (0..CHUNK)
                 .map(|_| {
                     phase += step;

@@ -228,6 +228,7 @@ impl Capture {
         sink: Sink,
     ) -> Result<Capture> {
         let (kind, id) = match source {
+            ShareSource::Window(0) => return Err(anyhow!("Invalid window id")),
             ShareSource::Display(id) => (0, id),
             ShareSource::Window(id) => (1, id),
             ShareSource::Synthetic => (2, 0),
@@ -254,7 +255,10 @@ impl Capture {
 
     /// Starts the camera `id` (empty for the system default).
     pub async fn camera(id: String, preset: Preset, sink: Sink) -> Result<Capture> {
-        let id = CString::new(id).unwrap_or_default();
+        if id == "ripcord:synthetic" {
+            return Self::screen(ShareSource::Synthetic, preset, false, sink).await;
+        }
+        let id = CString::new(id)?;
         Self::start(sink, move |ctx, error| unsafe {
             // SAFETY: as in Capture::screen.
             rc_camera_start(

@@ -31,7 +31,9 @@ use livekit_api::{
 };
 use livekit_protocol::ParticipantPermission;
 use objc2::rc::autoreleasepool;
-use ripcord_desktop::media::{Allowed, Cmd, Join, P1080_60, Session, ShareSource, audio::Devices};
+use ripcord_desktop::media::{
+    Allowed, Cmd, Join, P1080_60, Preset, Session, ShareSource, audio::Devices,
+};
 
 const ROOM: &str = "media-test";
 const WAIT: Duration = Duration::from_secs(20);
@@ -61,14 +63,14 @@ fn free_port() -> u16 {
     }
 }
 
-fn start_livekit() -> LiveKit {
+fn start_livekit(port: u16) -> LiveKit {
     let bin = std::env::var("RIPCORD_LIVEKIT_BIN").unwrap_or_else(|_| {
         format!(
             "{}/.cache/rc-livekit/livekit-server-1.14.0",
             std::env::var("HOME").unwrap()
         )
     });
-    let (port, rtc) = (free_port(), free_port());
+    let rtc = free_port();
     let config = format!(
         "port: {port}\nbind_addresses: [\"127.0.0.1\"]\nrtc:\n  tcp_port: {rtc}\n  udp_port: {rtc}\n  use_external_ip: false\n  node_ip: 127.0.0.1\nkeys:\n  devkey: {SECRET}\nlogging:\n  level: warn\n"
     );
@@ -99,20 +101,16 @@ fn token(identity: &str) -> String {
         .unwrap()
 }
 
-/// What the viewer decoded, by publisher identity and source.
+/// What the viewer decoded from one publication.
 #[derive(Default, Clone, Copy, Debug)]
 struct Received {
     frames: u64,
+    width: u32,
     /// Audio frames with a sample above -30 dBFS.
     loud: u64,
 }
 
-/// Keyed by `identity/source`, since `TrackSource` is not `Hash`.
-type Counts = Arc<Mutex<HashMap<String, Received>>>;
-
-fn key(identity: &str, source: TrackSource) -> String {
-    format!("{identity}/{source:?}")
-}
+type Counts = Arc<Mutex<HashMap<TrackSid, Received>>>;
 
 /// The other participant: subscribes to everything, counts what it decodes,
 /// and publishes a tone and a small screen share for the desktop.
@@ -122,32 +120,42 @@ struct Viewer {
 }
 
 impl Viewer {
-    async fn join(url: &str) -> Viewer {
+    async fn join(url: &str, video_codec: VideoCodec, audio: TrackSource) -> Viewer {
         let mut options = RoomOptions::default();
         options.single_peer_connection = false;
         let (room, mut events) = Room::connect(url, &token("viewer"), options).await.unwrap();
         let counts = Counts::default();
         let listen_counts = counts.clone();
         tokio::spawn(async move {
+            let mut readers = HashMap::new();
             while let Some(event) = events.recv().await {
-                if let RoomEvent::TrackSubscribed {
-                    track,
-                    publication,
-                    participant,
-                } = event
-                {
-                    let key = key(participant.identity().as_str(), publication.source());
-                    spawn_counter(listen_counts.clone(), key, track);
+                match event {
+                    RoomEvent::TrackSubscribed { track, .. } => {
+                        let sid = track.sid();
+                        let task = spawn_counter(listen_counts.clone(), sid.clone(), track);
+                        if let Some(previous) = readers.insert(sid, task) {
+                            previous.abort();
+                        }
+                    }
+                    RoomEvent::TrackUnsubscribed { track, .. } => {
+                        if let Some(reader) = readers.remove(&track.sid()) {
+                            reader.abort();
+                        }
+                    }
+                    _ => {}
                 }
+            }
+            for reader in readers.into_values() {
+                reader.abort();
             }
         });
         let room = Arc::new(room);
-        let (tone, tx) = ripcord_desktop::media::audio::pcm_track("viewer-mic");
+        let (tone, tx) = ripcord_desktop::media::audio::pcm_track("viewer-tone");
         room.local_participant()
             .publish_track(
                 LocalTrack::Audio(tone),
                 TrackPublishOptions {
-                    source: TrackSource::Microphone,
+                    source: audio,
                     ..Default::default()
                 },
             )
@@ -169,10 +177,12 @@ impl Viewer {
                 }
             }
         });
+        const WIDTH: u32 = 320;
+        const HEIGHT: u32 = 180;
         let source = NativeVideoSource::new(
             VideoResolution {
-                width: 640,
-                height: 360,
+                width: WIDTH,
+                height: HEIGHT,
             },
             true,
         );
@@ -185,9 +195,9 @@ impl Viewer {
                 LocalTrack::Video(screen),
                 TrackPublishOptions {
                     source: TrackSource::Screenshare,
-                    video_codec: VideoCodec::H264,
+                    video_codec,
                     simulcast: false,
-                    // The SDK's default for a 360p screen share is about
+                    // The SDK's default for a small screen share is about
                     // 5 fps, below what the watch check expects.
                     video_encoding: Some(VideoEncoding {
                         max_bitrate: 1_000_000,
@@ -198,32 +208,32 @@ impl Viewer {
             )
             .await
             .unwrap();
-        std::thread::spawn(move || {
-            let mut n = 0u32;
+        tokio::spawn(async move {
+            // Move a bright stripe over grey. Bulk fills keep even a debug
+            // build on a small CI runner ahead of the 30 fps encoder.
+            let mut tick = tokio::time::interval(Duration::from_millis(33));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut row = 0;
             loop {
-                n = n.wrapping_add(1);
-                let mut buffer = I420Buffer::new(640, 360);
+                tick.tick().await;
+                let mut buffer = I420Buffer::new(WIDTH, HEIGHT);
                 let (y, u, v) = buffer.data_mut();
-                for (i, p) in y.iter_mut().enumerate() {
-                    *p = ((i as u32 + n * 7) % 220) as u8 + 16;
-                }
+                y.fill(64);
+                y[row * WIDTH as usize..(row + 16) * WIDTH as usize].fill(220);
+                row = (row + 3) % (HEIGHT as usize - 16);
                 u.fill(128);
                 v.fill(128);
                 autoreleasepool(|_| {
                     source.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buffer))
                 });
-                std::thread::sleep(Duration::from_millis(33));
             }
         });
         Viewer { room, counts }
     }
 
     fn received(&self, source: TrackSource) -> Received {
-        self.counts
-            .lock()
-            .unwrap()
-            .get(&key("desktop", source))
-            .copied()
+        self.publication(source)
+            .and_then(|(sid, _)| self.counts.lock().unwrap().get(&sid).copied())
             .unwrap_or_default()
     }
 
@@ -249,7 +259,7 @@ impl Viewer {
     }
 }
 
-fn spawn_counter(counts: Counts, key: String, track: RemoteTrack) {
+fn spawn_counter(counts: Counts, key: TrackSid, track: RemoteTrack) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         match track {
             RemoteTrack::Audio(track) => {
@@ -265,17 +275,19 @@ fn spawn_counter(counts: Counts, key: String, track: RemoteTrack) {
             RemoteTrack::Video(track) => {
                 let mut stream = NativeVideoStream::new(track.rtc_track());
                 while let Some(frame) = stream.next().await {
+                    let width = frame.buffer.width();
                     autoreleasepool(|_| drop(frame));
-                    counts
-                        .lock()
-                        .unwrap()
-                        .entry(key.clone())
-                        .or_default()
-                        .frames += 1;
+                    if width <= 2 {
+                        continue;
+                    }
+                    let mut counts = counts.lock().unwrap();
+                    let r = counts.entry(key.clone()).or_default();
+                    r.frames += 1;
+                    r.width = width;
                 }
             }
         }
-    });
+    })
 }
 
 async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -301,163 +313,338 @@ async fn loud_in_a_second(viewer: &Viewer) -> u64 {
     viewer.received(TrackSource::Microphone).loud - before
 }
 
-#[test]
-#[ignore = "needs livekit-server; run by scripts/e2e.sh"]
-fn mic_mute_deafen_share_watch_and_revoke() {
-    // SAFETY: set before any thread of this test reads the environment.
-    unsafe { std::env::set_var("RIPCORD_FAKE_AUDIO", "1") };
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
-    let livekit = start_livekit();
+async fn call(codec: VideoCodec, audio: TrackSource) -> (LiveKit, Viewer, Session) {
+    assert_eq!(std::env::var("RIPCORD_FAKE_AUDIO").as_deref(), Ok("1"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
+    let livekit = start_livekit(free_port());
     let url = format!("ws://127.0.0.1:{}", livekit.port);
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(async {
-        let viewer = Viewer::join(&url).await;
-        let join = Join {
-            allowed: Allowed::ALL,
-            transmitting: true,
-            deafened: false,
-            devices: Devices::default(),
-        };
-        let session = Session::connect(&url, &token("desktop"), join)
-            .await
-            .unwrap();
+    let viewer = Viewer::join(&url, codec, audio).await;
+    let join = Join {
+        allowed: Allowed::ALL,
+        transmitting: true,
+        deafened: false,
+        devices: Devices::default(),
+    };
+    let session = Session::connect(&url, &token("desktop"), join)
+        .await
+        .unwrap();
+    (livekit, viewer, session)
+}
 
-        // The mic reaches the other participant, and their speech shows as
-        // speaking.
-        wait_until("the desktop's mic to sound at the viewer", || {
-            viewer.received(TrackSource::Microphone).loud > 50
-        })
-        .await;
-        wait_until("the viewer to show as speaking", || {
-            session.read(|s| s.speaking.contains("viewer"))
-        })
-        .await;
+async fn watch(session: &Session, viewer: &Viewer) {
+    let theirs = viewer.own_screen_sid();
+    wait_until("the viewer's share to be listed", || {
+        session.read(|s| s.videos.iter().any(|v| v.sid == theirs))
+    })
+    .await;
+    session.send(Cmd::Watch(Some(theirs)));
+    watched_frames(session, viewer).await;
+}
 
-        // Mute and deafen both silence the mic and mute its publication.
-        for (mute, unmute) in [
-            (Cmd::Transmit(false), Cmd::Transmit(true)),
-            (Cmd::Deafen(true), Cmd::Deafen(false)),
-        ] {
-            session.send(mute);
-            wait_until("the mic to show muted", || {
-                viewer
-                    .publication(TrackSource::Microphone)
-                    .is_some_and(|(_, muted)| muted)
-            })
-            .await;
-            assert_eq!(loud_in_a_second(&viewer).await, 0, "the mic is silent");
-            session.send(unmute);
-            wait_until("the mic to show unmuted", || {
-                viewer
-                    .publication(TrackSource::Microphone)
-                    .is_some_and(|(_, muted)| !muted)
-            })
-            .await;
-            assert!(loud_in_a_second(&viewer).await > 50, "the mic is back");
+async fn watched_frames(session: &Session, viewer: &Viewer) {
+    let sid = viewer.own_screen_sid();
+    let mut frames = session.subscribe_frames();
+    tokio::time::timeout(WAIT, async {
+        for _ in 0..15 {
+            frames.changed().await.unwrap();
+            assert!(session.read(|s| {
+                s.watching.as_ref() == Some(&sid)
+                    && s.frame
+                        .as_ref()
+                        .is_some_and(|f| objc2_core_video::CVPixelBufferGetWidth(&f.0) == 320)
+            }));
         }
+    })
+    .await
+    .expect("fresh decoded frames on the desktop");
+}
 
-        // Changing devices reopens them without republishing the mic, which
-        // would leave a transceiver behind each time.
-        let (mic_sid, _) = viewer.publication(TrackSource::Microphone).unwrap();
-        session.send(Cmd::Devices(Devices::default()));
-        assert!(loud_in_a_second(&viewer).await > 50, "the mic is back");
-        assert_eq!(
-            viewer.publication(TrackSource::Microphone).unwrap().0,
-            mic_sid,
-            "the mic stays one published track"
-        );
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs livekit-server; run by scripts/e2e.sh"]
+async fn mic_mute_deafen_share_watch_and_revoke() {
+    let (livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
 
-        // A share reaches the viewer; stopping mutes it and starting again
-        // reuses the same published track.
-        session.send(Cmd::Share(Some((ShareSource::Synthetic, P1080_60))));
-        wait_frames(&viewer, TrackSource::Screenshare, 60, "the share's frames").await;
-        let (sid, muted) = viewer.publication(TrackSource::Screenshare).unwrap();
-        assert!(!muted);
-        assert!(session.read(|s| s.sharing.is_some()));
-        session.send(Cmd::Share(None));
-        wait_until("the share to show stopped", || {
+    // The mic reaches the other participant, and their speech shows as
+    // speaking.
+    wait_until("the desktop's mic to sound at the viewer", || {
+        viewer.received(TrackSource::Microphone).loud > 50
+    })
+    .await;
+    wait_until("the viewer to show as speaking", || {
+        session.read(|s| s.speaking.contains("viewer"))
+    })
+    .await;
+
+    // Mute and deafen both silence the mic and mute its publication.
+    for (mute, unmute, deafen) in [
+        (Cmd::Transmit(false), Cmd::Transmit(true), false),
+        (Cmd::Deafen(true), Cmd::Deafen(false), true),
+        (Cmd::Deafen(true), Cmd::Deafen(false), true),
+    ] {
+        session.send(mute);
+        wait_until("the mic to show muted", || {
             viewer
-                .publication(TrackSource::Screenshare)
+                .publication(TrackSource::Microphone)
                 .is_some_and(|(_, muted)| muted)
         })
         .await;
-        assert!(session.read(|s| s.sharing.is_none()));
-        session.send(Cmd::Share(Some((ShareSource::Synthetic, P1080_60))));
-        wait_until("the share to show started", || {
+        let before = session.fake_playback();
+        assert_eq!(loud_in_a_second(&viewer).await, 0, "the mic is silent");
+        let after = session.fake_playback();
+        assert!(after.chunks - before.chunks > 100);
+        if deafen {
+            assert_eq!(
+                after.nonzero, before.nonzero,
+                "silent speakers while deafened"
+            );
+        } else {
+            assert!(
+                after.loud - before.loud > 50,
+                "muting still plays the viewer"
+            );
+        }
+        session.send(unmute);
+        wait_until("the mic to show unmuted", || {
             viewer
-                .publication(TrackSource::Screenshare)
+                .publication(TrackSource::Microphone)
                 .is_some_and(|(_, muted)| !muted)
         })
         .await;
-        wait_frames(
-            &viewer,
-            TrackSource::Screenshare,
-            30,
-            "frames after a restart",
-        )
-        .await;
-        assert_eq!(
-            viewer.publication(TrackSource::Screenshare).unwrap().0,
-            sid,
-            "the share stays one published track"
+        assert!(loud_in_a_second(&viewer).await > 50, "the mic is back");
+        let played = session.fake_playback().loud - after.loud;
+        eprintln!(
+            "deafen={deafen}: {} of {} speaker chunks nonzero while muted, {played} loud after",
+            after.nonzero - before.nonzero,
+            after.chunks - before.chunks
         );
-
-        // Watching the viewer's share decodes it into frames for the UI.
-        let theirs = viewer.own_screen_sid();
-        wait_until("the viewer's share to be listed", || {
-            session.read(|s| s.videos.iter().any(|v| v.sid == theirs))
-        })
-        .await;
-        session.send(Cmd::Watch(Some(theirs)));
-        wait_until("decoded frames of the watched share", || {
-            session.read(|s| s.frame.is_some() && s.watched_fps > 10.0)
-        })
-        .await;
-        session.send(Cmd::Watch(None));
-        wait_until("the watched frame to clear", || {
-            session.read(|s| s.frame.is_none())
-        })
-        .await;
-
-        // Revoking screen sharing unpublishes the share and its audio.
-        let rooms = RoomClient::with_api_key(
-            &format!("http://127.0.0.1:{}", livekit.port),
-            "devkey",
-            SECRET,
+        assert!(
+            played > 50,
+            "only {played} loud chunks after unmute/undeafen"
         );
-        rooms
-            .update_participant(
-                ROOM,
-                "desktop",
-                UpdateParticipantOptions {
-                    permission: Some(ParticipantPermission {
-                        can_subscribe: true,
-                        can_publish: true,
-                        can_publish_sources: vec![2], // microphone only
-                        ..Default::default()
-                    }),
+    }
+
+    // Changing devices reopens them without republishing the mic, which
+    // would leave a transceiver behind each time.
+    let (mic_sid, _) = viewer.publication(TrackSource::Microphone).unwrap();
+    session.send(Cmd::Devices(Devices::default()));
+    assert!(loud_in_a_second(&viewer).await > 50, "the mic is back");
+    assert_eq!(
+        viewer.publication(TrackSource::Microphone).unwrap().0,
+        mic_sid,
+        "the mic stays one published track"
+    );
+
+    // A share reaches the viewer; stopping mutes it and starting again
+    // reuses the same published track.
+    session.send(Cmd::Share(Some((ShareSource::Synthetic, P1080_60))));
+    wait_frames(&viewer, TrackSource::Screenshare, 60, "the share's frames").await;
+    let (sid, muted) = viewer.publication(TrackSource::Screenshare).unwrap();
+    assert!(!muted);
+    assert!(session.read(|s| s.sharing.is_some()));
+    session.send(Cmd::Share(None));
+    wait_until("the share to show stopped", || {
+        viewer
+            .publication(TrackSource::Screenshare)
+            .is_some_and(|(_, muted)| muted)
+    })
+    .await;
+    assert!(session.read(|s| s.sharing.is_none()));
+    session.send(Cmd::Share(Some((ShareSource::Synthetic, P1080_60))));
+    wait_until("the share to show started", || {
+        viewer
+            .publication(TrackSource::Screenshare)
+            .is_some_and(|(_, muted)| !muted)
+    })
+    .await;
+    wait_frames(
+        &viewer,
+        TrackSource::Screenshare,
+        30,
+        "frames after a restart",
+    )
+    .await;
+    assert_eq!(
+        viewer.publication(TrackSource::Screenshare).unwrap().0,
+        sid,
+        "the share stays one published track"
+    );
+
+    // Revoking screen sharing unpublishes the share and its audio.
+    let rooms = RoomClient::with_api_key(
+        &format!("http://127.0.0.1:{}", livekit.port),
+        "devkey",
+        SECRET,
+    );
+    rooms
+        .update_participant(
+            ROOM,
+            "desktop",
+            UpdateParticipantOptions {
+                permission: Some(ParticipantPermission {
+                    can_subscribe: true,
+                    can_publish: true,
+                    can_publish_sources: vec![2], // microphone only
                     ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        wait_until("the revoked share to be unpublished", || {
-            viewer.publication(TrackSource::Screenshare).is_none()
-                && viewer.publication(TrackSource::ScreenshareAudio).is_none()
-        })
-        .await;
-        assert!(session.read(|s| !s.allowed.screen && s.sharing.is_none()));
-        assert!(viewer.publication(TrackSource::Microphone).is_some());
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    wait_until("the revoked share to be unpublished", || {
+        viewer.publication(TrackSource::Screenshare).is_none()
+            && viewer.publication(TrackSource::ScreenshareAudio).is_none()
+            && session.read(|s| !s.allowed.screen && s.sharing.is_none())
+    })
+    .await;
+    assert!(viewer.publication(TrackSource::Microphone).is_some());
 
-        session.leave().await;
-        wait_until("the desktop to leave", || {
-            viewer.room.remote_participants().is_empty()
+    // Measure decode separately from the 1080p60 encoder on slow CI VMs.
+    // The restart test also watches while publishing both video sources.
+    watch(&session, &viewer).await;
+    wait_until("decoded frames of the watched share", || {
+        session.read(|s| s.frame.is_some() && s.watched_fps > 10.0)
+    })
+    .await;
+    session.send(Cmd::Watch(None));
+    wait_until("the watched frame to clear", || {
+        session.read(|s| s.frame.is_none())
+    })
+    .await;
+
+    // A regrant must not start capture. A subsequent explicit start works.
+    rooms
+        .update_participant(
+            ROOM,
+            "desktop",
+            UpdateParticipantOptions {
+                permission: Some(ParticipantPermission {
+                    can_subscribe: true,
+                    can_publish: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    wait_until("video regranted", || {
+        session.read(|s| s.allowed == Allowed::ALL)
+    })
+    .await;
+    assert!(session.read(|s| s.sharing.is_none() && s.camera.is_none()));
+    assert!(viewer.publication(TrackSource::Screenshare).is_none());
+    video(&session, true);
+    live_video(&viewer).await;
+    session.leave().await;
+    wait_until("the desktop to leave", || {
+        viewer.room.remote_participants().is_empty()
+    })
+    .await;
+    viewer.room.close().await.ok();
+}
+
+const SMALL: Preset = Preset {
+    width: 320,
+    height: 180,
+    fps: 30,
+    name: "180p30",
+};
+
+fn video(session: &Session, on: bool) {
+    session.send(Cmd::Share(on.then_some((ShareSource::Synthetic, SMALL))));
+    session.send(Cmd::Camera(on.then(|| "ripcord:synthetic".into())));
+}
+
+async fn live_video(viewer: &Viewer) {
+    for (source, width) in [(TrackSource::Camera, 1280), (TrackSource::Screenshare, 320)] {
+        wait_frames(viewer, source, 12, &format!("fresh {source:?} frames")).await;
+        assert_eq!(viewer.received(source).width, width);
+    }
+    let before = viewer.received(TrackSource::ScreenshareAudio).loud;
+    wait_until("fresh screen audio", || {
+        viewer.received(TrackSource::ScreenshareAudio).loud > before + 30
+    })
+    .await;
+}
+
+async fn stopped(viewer: &Viewer) {
+    for source in [
+        TrackSource::Camera,
+        TrackSource::Screenshare,
+        TrackSource::ScreenshareAudio,
+    ] {
+        wait_until(&format!("muted {source:?}"), || {
+            viewer.publication(source).is_some_and(|(_, muted)| muted)
         })
         .await;
-        viewer.room.close().await.ok();
-    });
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs livekit-server; run by scripts/e2e.sh"]
+async fn failed_source_switches_stop_video_and_share_audio() {
+    let (_livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
+    video(&session, true);
+    live_video(&viewer).await;
+    session.send(Cmd::Camera(Some("\0".into())));
+    wait_until("failed camera switch", || session.take_problem().is_some()).await;
+    assert!(session.read(|s| s.camera.is_none() && s.sharing.is_some()));
+    session.send(Cmd::Share(Some((ShareSource::Window(0), SMALL))));
+    wait_until("failed screen switch", || session.take_problem().is_some()).await;
+    assert!(session.read(|s| s.sharing.is_none()));
+    stopped(&viewer).await;
+    session.leave().await;
+    viewer.room.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs livekit-server; run by scripts/e2e.sh"]
+async fn livekit_restart_preserves_media_and_controls() {
+    // Software frames are possible after renegotiation even when both
+    // publishers initially requested H.264. The viewer sends only screen
+    // audio, so a live microphone can't mask a lost watch subscription.
+    let (mut livekit, viewer, session) = call(VideoCodec::VP8, TrackSource::ScreenshareAudio).await;
+    video(&session, true);
+    live_video(&viewer).await;
+    assert_eq!(session.fake_playback().loud, 0);
+    watch(&session, &viewer).await;
+    for active in [true, false] {
+        let old = viewer.publication(TrackSource::Microphone).unwrap().0;
+        let port = livekit.port;
+        drop(livekit);
+        livekit = start_livekit(port);
+        wait_until("republished microphone", || {
+            viewer
+                .publication(TrackSource::Microphone)
+                .is_some_and(|(sid, muted)| sid != old && muted != active)
+        })
+        .await;
+        if !active {
+            stopped(&viewer).await;
+            assert_eq!(loud_in_a_second(&viewer).await, 0);
+            session.send(Cmd::Transmit(true));
+            video(&session, true);
+        }
+        live_video(&viewer).await;
+        let before = session.fake_playback().loud;
+        assert!(loud_in_a_second(&viewer).await > 50);
+        assert!(session.fake_playback().loud - before > 50);
+        session.send(Cmd::Transmit(false));
+        video(&session, false);
+        stopped(&viewer).await;
+        watched_frames(&session, &viewer).await;
+    }
+    session.send(Cmd::Watch(None));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = session.fake_playback();
+    wait_until("another half second of playback", || {
+        session.fake_playback().chunks >= before.chunks + 50
+    })
+    .await;
+    assert_eq!(session.fake_playback().loud, before.loud);
+    session.leave().await;
+    viewer.room.close().await.unwrap();
 }
