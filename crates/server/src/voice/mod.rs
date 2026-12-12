@@ -49,19 +49,26 @@ pub const GRACE: Duration = Duration::from_secs(60);
 /// How long a kick blocks `voice.restoreOrJoin`.
 pub const KICK_BLOCK: Duration = Duration::from_secs(60);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Connection {
+    Open(ConnId),
+    /// Only this connection's timer may expire the seat. A restore keeps
+    /// the seat's incarnation but a later disconnect has a different id.
+    Grace(ConnId),
+}
+
 #[derive(Debug, Clone)]
 struct Seat {
     channel_id: i64,
     state: VoiceState,
     sources: Vec<VoiceSource>,
-    /// `None` while the seat waits out its grace period.
-    conn: Option<ConnId>,
+    conn: Connection,
     /// The `clientInstanceId` of the connection that took the seat. Another
     /// connection with the same id may restore it while `conn` is still
     /// open, as after a network drop the server has not noticed yet.
     instance: Option<String>,
-    /// Changes whenever the seat is taken anew, so a stale grace timer or
-    /// LiveKit call leaves a newer seat alone.
+    /// Changes on join, not restore, so permission and video updates in
+    /// flight still apply to the same seat.
     incarnation: u64,
     /// The published camera and screen tracks by LiveKit track id, each with
     /// whether it is muted. `webcam_enabled` and `sharing_screen` mean an
@@ -75,6 +82,10 @@ struct Seat {
 type Video = HashMap<String, (VoiceSource, bool)>;
 
 impl Seat {
+    fn held_elsewhere(&self, conn: ConnId) -> bool {
+        matches!(self.conn, Connection::Open(id) if id != conn)
+    }
+
     /// Sets the state's video flags from `video`; true if they changed.
     fn sync_video(&mut self) -> bool {
         let live = |source| self.video.values().any(|&(s, muted)| s == source && !muted);
@@ -233,14 +244,14 @@ impl Voice {
             }
             Some(seat)
                 if restore
-                    && seat.conn.is_some_and(|c| c != conn)
+                    && seat.held_elsewhere(conn)
                     && (instance.is_none() || seat.instance.as_deref() != instance) =>
             {
                 return Err(TakeError::HeldElsewhere);
             }
             Some(seat) if restore => {
                 restored = true;
-                seat.conn = Some(conn);
+                seat.conn = Connection::Open(conn);
                 seat.instance = instance.map(str::to_string);
                 seat.sources = sources.clone();
                 let before = seat.state;
@@ -277,7 +288,7 @@ impl Voice {
                         ..Default::default()
                     },
                     sources: sources.clone(),
-                    conn: Some(conn),
+                    conn: Connection::Open(conn),
                     instance: instance.map(str::to_string),
                     incarnation: self.next_incarnation.fetch_add(1, Ordering::Relaxed),
                     video,
@@ -420,7 +431,7 @@ pub async fn leave(state: &AppState, user_id: i64, conn: ConnId) -> bool {
     let mut had_seat = false;
     let removed = state.voice.remove_if(user_id, |seat| {
         had_seat = true;
-        seat.conn.is_none_or(|c| c == conn)
+        !seat.held_elsewhere(conn)
     });
     if let Some(channel_id) = removed {
         send_left(state, channel_id, user_id).await;
@@ -480,7 +491,7 @@ pub async fn disconnected(state: &SharedState, conn: ConnId, user_id: i64, code:
         let _lock = state.visibility.read().await;
         if let Some(channel_id) = state
             .voice
-            .remove_if(user_id, |seat| seat.conn == Some(conn))
+            .remove_if(user_id, |seat| seat.conn == Connection::Open(conn))
         {
             send_left(state, channel_id, user_id).await;
             state
@@ -491,22 +502,25 @@ pub async fn disconnected(state: &SharedState, conn: ConnId, user_id: i64, code:
         }
         return;
     }
-    let incarnation = {
+    {
         let mut seats = state.voice.seats();
-        let Some(seat) = seats.get_mut(&user_id).filter(|s| s.conn == Some(conn)) else {
+        let Some(seat) = seats
+            .get_mut(&user_id)
+            .filter(|s| s.conn == Connection::Open(conn))
+        else {
             return;
         };
-        seat.conn = None;
-        seat.incarnation
-    };
+        seat.conn = Connection::Grace(conn);
+    }
     tracing::info!(user_id, "voice seat waiting for a reconnect");
     let state = state.clone();
     tokio::spawn(async move {
         tokio::time::sleep(GRACE).await;
         let _lock = state.visibility.read().await;
-        if let Some(channel_id) = state.voice.remove_if(user_id, |seat| {
-            seat.conn.is_none() && seat.incarnation == incarnation
-        }) {
+        if let Some(channel_id) = state
+            .voice
+            .remove_if(user_id, |seat| seat.conn == Connection::Grace(conn))
+        {
             tracing::info!(user_id, channel_id, "voice seat grace expired");
             send_left(&state, channel_id, user_id).await;
             state
@@ -854,6 +868,52 @@ mod tests {
         }]
     }
 
+    #[tokio::test]
+    async fn restored_connection_gets_its_own_grace_period() -> anyhow::Result<()> {
+        let config = crate::config::Config {
+            data_dir: std::env::temp_dir().join(format!("rc-grace-{}", uuid::Uuid::now_v7())),
+            listen: "127.0.0.1:0".parse()?,
+            login_attempts_per_minute: 5,
+            idle_timeout: Duration::from_secs(60),
+            trusted_proxies: vec![],
+        };
+        std::fs::create_dir(&config.data_dir)?;
+        let db = crate::db::Db::open(&config.db_path()).await?;
+        crate::seed::seed_if_empty(&db).await?;
+        let state = AppState::new(&config, db).await?;
+        let take = |conn, restore| {
+            state
+                .voice
+                .take(7, conn, None, 5, vec![], true, false, restore)
+                .unwrap_or_else(|_| panic!("connection {conn} could not take the seat"))
+        };
+
+        tokio::time::pause();
+        assert!(!take(1, false).restored);
+        let incarnation = state.voice.seats()[&7].incarnation;
+        disconnected(&state, 1, 7, None).await;
+        tokio::time::sleep(Duration::from_secs(24)).await;
+        assert!(take(2, true).restored);
+        assert_eq!(state.voice.seats()[&7].incarnation, incarnation);
+        disconnected(&state, 2, 7, None).await;
+
+        // The first timer fired 36 seconds into this outage.
+        tokio::time::sleep(GRACE - Duration::from_secs(1)).await;
+        assert!(
+            !state.voice.is_empty(),
+            "first timer evicted the restored seat"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            state.voice.is_empty(),
+            "second timer did not expire the seat"
+        );
+        tokio::time::resume();
+        state.db.close().await;
+        std::fs::remove_dir_all(config.data_dir)?;
+        Ok(())
+    }
+
     #[test]
     fn only_unmuted_tracks_count_as_sharing() {
         use livekit_protocol::{TrackInfo, TrackSource};
@@ -867,7 +927,7 @@ mod tests {
             channel_id: 5,
             state: VoiceState::default(),
             sources: vec![],
-            conn: None,
+            conn: Connection::Open(1),
             instance: None,
             incarnation: 1,
             video: Video::new(),
