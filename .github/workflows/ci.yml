@@ -1,12 +1,11 @@
 name: CI
 
-# Linux runs on every pull request: fmt, clippy and unit tests, then the
-# end-to-end suite against a native server and against the Docker image.
-# It skips the GPUI desktop crate, which only builds its full app on macOS.
+# Linux runs fmt, clippy and unit tests, then the end-to-end suite against a
+# native server and against the Docker image. It skips the GPUI desktop crate,
+# which only builds its full app on macOS.
 #
-# macOS runs the full gate (desktop included, plus the iOS UI tests) on pushes
-# to main and on demand from the Actions tab, because macOS minutes cost ten
-# times Linux minutes on a private repository.
+# macOS runs the full gate: the same checks with the desktop crate, the
+# desktop flows, and the iOS UI tests on a simulator.
 
 on:
   pull_request:
@@ -28,8 +27,6 @@ env:
 
 jobs:
   linux:
-    # A manual run is for the macOS gate; Linux already runs on every push.
-    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -56,7 +53,6 @@ jobs:
       - run: scripts/e2e.sh --docker
 
   macos:
-    if: github.event_name != 'pull_request'
     runs-on: macos-26
     timeout-minutes: 150
     steps:

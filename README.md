@@ -20,4 +20,4 @@ scripts/e2e.sh --docker # also the suite against the Docker image
 scripts/desktop-app.sh  # build and open the macOS app; --dmg for a disk image
 ```
 
-CI (`.github/workflows/ci.yml`) runs check.sh and the native and Docker end-to-end suites on Linux for every pull request, without the desktop crate. The full gate on macOS, with the desktop app and the iOS UI tests, runs on pushes to `main` and from the Actions tab.
+CI (`.github/workflows/ci.yml`) runs on every pull request and push to `main`: check.sh and the native and Docker end-to-end suites on Linux without the desktop crate, and the full gate on macOS with the desktop app and the iOS UI tests.
