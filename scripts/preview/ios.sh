@@ -39,3 +39,4 @@ plutil -insert manageAppVersionAndBuildNumber -bool NO "$options"
 plutil -insert testFlightInternalTestingOnly -bool YES "$options"
 xcodebuild -exportArchive -archivePath "$archive" -exportOptionsPlist "$options" \
   -exportPath "$RUNNER_TEMP/upload" "${auth[@]}"
+echo "uploaded_version=$(value CFBundleShortVersionString)" >> "$GITHUB_OUTPUT"

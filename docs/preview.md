@@ -8,7 +8,9 @@ After the builds pass, the deploy job connects to Tycho over Tailscale and strea
 
 Restrict the `preview` environment to the `preview` branch. Set secret `RIPCORD_PREVIEW_URL` to the LAN HTTP URL including port 4992, variable `PREVIEW_RECIPIENT` to the PEM certificate from Tycho, and variable `APPLE_TEAM_ID` to the signing team ID.
 
-For TestFlight, add environment secrets `ASC_PRIVATE_KEY` (the complete .p8 file), `ASC_KEY_ID` and `ASC_ISSUER_ID` for an App Store Connect team key with automatic signing and upload access. Without the key the workflow verifies an unsigned device archive and warns instead of uploading. The workflow run number is the build number. Avoid rerunning an upload Apple already accepted. Only `io.github.jonocairns.ripcord.preview` can be exported, for internal testing only. Check processing in [App Store Connect](https://appstoreconnect.apple.com/apps/6846299752/testflight/ios). Enable automatic distribution for the internal Ripcord Preview group or add builds to it manually.
+For TestFlight, add environment secrets `ASC_PRIVATE_KEY` (the complete .p8 file), `ASC_KEY_ID` and `ASC_ISSUER_ID` for an App Store Connect team key with signing, upload and tester group access. Apple team keys apply across apps. Restrict who can push to `preview`. Without the key the workflow verifies an unsigned device archive and warns instead of uploading.
+
+The `ios` job uploads only `io.github.jonocairns.ripcord.preview` for internal testing, using the workflow run number as the build number. The separate `testflight` job waits up to 30 minutes for [Apple to process that build](https://appstoreconnect.apple.com/apps/6846299752/testflight/ios) and adds it to the existing Ripcord Preview group. If processing takes longer, rerun only `testflight`. Do not repeat an upload Apple already accepted.
 
 ## Give the deploy job access to one port
 
