@@ -185,6 +185,9 @@ final class VoiceFlowTests: RipcordUITestCase {
         let video = element("screenVideo")
         await waitForValue(video, "Waiting for video")
         XCTAssertFalse(watch.exists)
+        // Keep the replacement muted past the old 15-second watch timeout.
+        try await Task.sleep(for: .seconds(20))
+        XCTAssertTrue(video.exists, "lost the watch while the publisher was reconnecting")
         try peer.write(contentsOf: unmute)
         try await assertVideoFlowing()
 

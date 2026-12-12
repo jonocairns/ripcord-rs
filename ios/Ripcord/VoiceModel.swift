@@ -424,14 +424,14 @@ final class VoiceModel {
 
     private func tick() {
         guard let room else { return }
-        // After a restart the publisher can rejoin later than we do. Give
-        // it time to republish, but don't wait on a departed user forever.
+        // Desktop can back off for 36 seconds before rejoining. Allow time
+        // to republish after that, counting only while we're connected.
         if let watching, !sharers.contains(watching), !restoring,
             room.connectionState == .connected, client.status() == .connected
         {
             let since = missingShareSince ?? .now
             missingShareSince = since
-            if .now - since >= .seconds(15) { stopWatching() }
+            if .now - since >= .seconds(45) { stopWatching() }
         } else {
             missingShareSince = nil
         }
