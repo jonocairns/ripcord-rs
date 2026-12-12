@@ -1191,8 +1191,9 @@ impl SettingsView {
                 )
         };
         let editor = v_flex()
-            .min_w(px(354.))
+            .min_w_0()
             .flex_1()
+            .flex_basis(px(354.))
             .gap_3()
             .child(
                 h_flex().justify_between().child(heading("Profile")).child(
@@ -1276,7 +1277,9 @@ impl SettingsView {
                         }
                         preview.bio = changes.bio;
                         preview.banner_color = changes.banner_color.or(preview.banner_color);
-                        row.child(profile_card(&preview, &self.state, &self.origin, cx))
+                        row.child(
+                            profile_card(&preview, &self.state, &self.origin, cx).max_w_full(),
+                        )
                     }),
             )
             .child(section("Password", cx))
