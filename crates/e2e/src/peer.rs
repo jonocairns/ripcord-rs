@@ -74,16 +74,73 @@ impl Default for Media {
     }
 }
 
-/// What one subscriber decoded from one publisher's track.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// What one subscriber decoded during the latest subscription to a source.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Received {
+    pub sid: Option<TrackSid>,
+    /// A reconnect can subscribe to the same publication again.
+    pub subscription: u64,
     pub frames: u64,
+    /// LiveKit sends tiny blank video frames to flush the decoder on close.
+    blank_frames: u64,
     pub width: u32,
     pub height: u32,
     /// The loudest audio sample so far.
     pub peak: i16,
     /// The track is currently subscribed.
     pub live: bool,
+}
+
+impl Received {
+    fn record(&mut self, width: u32, height: u32, peak: i16) {
+        if !self.live {
+            return;
+        }
+        self.frames += 1;
+        if (width, height) == (2, 2) {
+            self.blank_frames += 1;
+        }
+        self.width = width;
+        self.height = height;
+        self.peak = self.peak.max(peak);
+    }
+
+    fn advanced(&self, start: &Self, count: u64) -> bool {
+        let before = if self.subscription == start.subscription {
+            start.frames - start.blank_frames
+        } else {
+            0
+        };
+        self.live && self.frames - self.blank_frames >= before + count
+    }
+}
+
+/// A native stream may keep delivering frames when WebRTC reuses its
+/// receiver. Give each task its own counters even while cancellation races
+/// with the last frame of a previous subscription.
+struct Reader {
+    received: Arc<Mutex<Received>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Reader {
+    fn snapshot(&self) -> Received {
+        self.received.lock().unwrap().clone()
+    }
+
+    fn unsubscribe(&self, sid: &TrackSid) {
+        let mut received = self.received.lock().unwrap();
+        if received.sid.as_ref() == Some(sid) {
+            received.live = false;
+            self.task.abort();
+        }
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// A publisher's user id and the source of their track, as LiveKit numbers
@@ -112,7 +169,7 @@ fn source_of(code: i32) -> TrackSource {
 
 #[derive(Default)]
 struct Shared {
-    received: Mutex<HashMap<Key, Received>>,
+    readers: Mutex<HashMap<Key, Reader>>,
     log: Mutex<Vec<String>>,
     /// Keep a revoked source's publication instead of unpublishing it, as a
     /// misbehaving client would, so a test can check the server alone.
@@ -137,12 +194,14 @@ pub struct Peer {
     pub user_id: i64,
     room: Arc<Room>,
     shared: Arc<Shared>,
-    /// One track per source, published once and muted between uses, as the
-    /// clients do. A revoke unpublishes it and a regrant republishes the
-    /// same track.
+    listener: tokio::task::JoinHandle<()>,
     mic: Option<LocalAudioTrack>,
-    screen: Option<LocalVideoTrack>,
-    camera: Option<LocalVideoTrack>,
+    /// Mute between uses, but after unpublish make a fresh track on the
+    /// same generator. Reusing the track makes WebRTC rewrite its ID in
+    /// SDP. With two pending videos LiveKit can then attach both to one SID
+    /// and reject the second as a duplicate layer.
+    screen: Option<NativeVideoSource>,
+    camera: Option<NativeVideoSource>,
     /// Set while the screen or camera is muted: its generator stops making
     /// frames, as a client stops capture.
     screen_paused: Arc<AtomicBool>,
@@ -204,24 +263,21 @@ impl Peer {
             LocalAudioTrack::create_audio_track("mic", RtcAudioSource::Native(source))
         });
         let (screen_paused, camera_paused): (Arc<AtomicBool>, Arc<AtomicBool>) = Default::default();
-        let video = |name: &str, (width, height): (u32, u32), paused: &Arc<AtomicBool>| {
+        let video = |(width, height): (u32, u32), paused: &Arc<AtomicBool>| {
             let source = NativeVideoSource::new(VideoResolution { width, height }, true);
             spawn_video(source.clone(), width, height, stop.clone(), paused.clone());
-            LocalVideoTrack::create_video_track(name, RtcVideoSource::Native(source))
+            source
         };
-        let screen = media
-            .screen
-            .map(|size| video("screen", size, &screen_paused));
-        let camera = media
-            .camera
-            .map(|size| video("camera", size, &camera_paused));
+        let screen = media.screen.map(|size| video(size, &screen_paused));
+        let camera = media.camera.map(|size| video(size, &camera_paused));
         let (disconnected_tx, disconnected) = watch::channel(None);
         let shared = Arc::new(Shared::default());
-        tokio::spawn(listen(events, shared.clone(), disconnected_tx));
+        let listener = tokio::spawn(listen(events, shared.clone(), disconnected_tx));
         let peer = Peer {
             user_id: user_id_of(&joined.identity).context("identity")?,
             room: Arc::new(room),
             shared,
+            listener,
             mic,
             screen,
             camera,
@@ -254,7 +310,8 @@ impl Peer {
     }
 
     pub async fn publish_screen(&self) -> Result<()> {
-        let track = self.screen.clone().context("this peer has no screen")?;
+        let source = self.screen.clone().context("this peer has no screen")?;
+        let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(source));
         let options = TrackPublishOptions {
             source: TrackSource::Screenshare,
             video_codec: self.codec,
@@ -269,7 +326,8 @@ impl Peer {
     }
 
     pub async fn publish_camera(&self) -> Result<()> {
-        let track = self.camera.clone().context("this peer has no camera")?;
+        let source = self.camera.clone().context("this peer has no camera")?;
+        let track = LocalVideoTrack::create_video_track("camera", RtcVideoSource::Native(source));
         let options = TrackPublishOptions {
             source: TrackSource::Camera,
             video_codec: self.codec,
@@ -336,6 +394,19 @@ impl Peer {
         self.shared.keep_revoked.store(true, Ordering::SeqCst);
     }
 
+    /// The publication SID and the WebRTC ID sent in the publish request.
+    pub fn video_ids(&self, source: TrackSource) -> Result<(TrackSid, String)> {
+        let track = self
+            .room
+            .local_participant()
+            .track_publications()
+            .into_values()
+            .find(|p| p.source() == source)
+            .and_then(|p| p.track())
+            .with_context(|| format!("user {} has no published {source:?}", self.user_id))?;
+        Ok((track.sid(), track.rtc_track().id()))
+    }
+
     /// The sources this peer is publishing.
     pub fn publishing(&self) -> Vec<TrackSource> {
         self.room
@@ -349,23 +420,23 @@ impl Peer {
     /// What this peer decoded from `publisher`'s `source` track.
     pub fn received(&self, publisher: i64, source: TrackSource) -> Received {
         self.shared
-            .received
+            .readers
             .lock()
             .unwrap()
             .get(&(publisher, code(source)))
-            .copied()
+            .map(Reader::snapshot)
             .unwrap_or_default()
     }
 
-    /// Everything decoded so far, by publisher and source.
+    /// The latest subscription by publisher and source.
     pub fn all_received(&self) -> Vec<(i64, TrackSource, Received)> {
         let mut all: Vec<_> = self
             .shared
-            .received
+            .readers
             .lock()
             .unwrap()
             .iter()
-            .map(|(&(user, source), r)| (user, source, *r))
+            .map(|(&(user, source), r)| (user, source, r.snapshot()))
             .collect();
         all.sort_by_key(|(user, source, _)| (*user, *source));
         all.into_iter()
@@ -390,9 +461,28 @@ impl Peer {
                 return Ok(received);
             }
             if Instant::now() > deadline {
+                let remote: Vec<_> = self
+                    .room
+                    .remote_participants()
+                    .into_values()
+                    .filter(|p| user_id_of(p.identity().as_str()) == Some(publisher))
+                    .flat_map(|p| p.track_publications().into_values())
+                    .filter(|p| p.source() == source)
+                    .map(|p| {
+                        format!(
+                            "{} desired={} subscribed={} muted={}",
+                            p.sid(),
+                            p.is_desired(),
+                            p.is_subscribed(),
+                            p.is_muted()
+                        )
+                    })
+                    .collect();
+                let log = self.shared.log.lock().unwrap();
                 bail!(
-                    "user {} waited {within:?} for {what} from user {publisher}'s {source:?}; has {received:?}",
-                    self.user_id
+                    "user {} waited {within:?} for {what} from user {publisher}'s {source:?}; has {received:?}; remote publications {remote:?}; recent events {:?}",
+                    self.user_id,
+                    &log[log.len().saturating_sub(8)..]
                 );
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -407,10 +497,14 @@ impl Peer {
         count: u64,
         within: Duration,
     ) -> Result<Received> {
-        let start = self.received(publisher, source).frames;
-        self.wait_received(publisher, source, within, "frames", |r| {
-            r.frames >= start + count
-        })
+        let start = self.received(publisher, source);
+        self.wait_received(
+            publisher,
+            source,
+            within,
+            &format!("{count} more frames"),
+            |r| r.advanced(&start, count),
+        )
         .await
     }
 
@@ -442,6 +536,7 @@ impl Peer {
 impl Drop for Peer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.listener.abort();
     }
 }
 
@@ -451,8 +546,17 @@ async fn listen(
     disconnected: watch::Sender<Option<String>>,
 ) {
     let note = |line: String| shared.log.lock().unwrap().push(line);
-    while let Some(event) = events.recv().await {
+    let mut subscription = 0;
+    let reason = loop {
+        let Some(event) = events.recv().await else {
+            break "event stream ended".into();
+        };
         match event {
+            RoomEvent::TrackSubscriptionFailed {
+                track_sid, error, ..
+            } => {
+                note(format!("subscription failed {track_sid}: {error:?}"));
+            }
             RoomEvent::TrackSubscribed {
                 track,
                 publication,
@@ -461,11 +565,11 @@ async fn listen(
                 let Some(publisher) = user_id_of(participant.identity().as_str()) else {
                     continue;
                 };
-                spawn_reader(
-                    shared.clone(),
-                    (publisher, code(publication.source())),
-                    track,
-                );
+                let key = (publisher, code(publication.source()));
+                note(format!("subscribed {key:?} {}", publication.sid()));
+                subscription += 1;
+                let reader = spawn_reader(track, subscription);
+                shared.readers.lock().unwrap().insert(key, reader);
             }
             RoomEvent::TrackUnsubscribed {
                 publication,
@@ -474,8 +578,8 @@ async fn listen(
             } => {
                 if let Some(publisher) = user_id_of(participant.identity().as_str()) {
                     let key = (publisher, code(publication.source()));
-                    if let Some(r) = shared.received.lock().unwrap().get_mut(&key) {
-                        r.live = false;
+                    if let Some(reader) = shared.readers.lock().unwrap().get(&key) {
+                        reader.unsubscribe(&publication.sid());
                     }
                     note(format!("unsubscribed {key:?}"));
                 }
@@ -506,30 +610,26 @@ async fn listen(
             RoomEvent::Reconnected => note("reconnected".into()),
             RoomEvent::Disconnected { reason } => {
                 note(format!("disconnected: {reason:?}"));
-                disconnected.send_replace(Some(format!("{reason:?}")));
-                return;
+                break format!("{reason:?}");
             }
             _ => {}
         }
-    }
-    disconnected.send_replace(Some("event stream ended".into()));
+    };
+    shared.readers.lock().unwrap().clear();
+    disconnected.send_replace(Some(reason));
 }
 
-fn spawn_reader(shared: Arc<Shared>, key: Key, track: RemoteTrack) {
-    {
-        let mut received = shared.received.lock().unwrap();
-        received.entry(key).or_default().live = true;
-    }
-    tokio::spawn(async move {
+fn spawn_reader(track: RemoteTrack, subscription: u64) -> Reader {
+    let received = Arc::new(Mutex::new(Received {
+        sid: Some(track.sid()),
+        subscription,
+        live: true,
+        ..Default::default()
+    }));
+    let counters = received.clone();
+    let task = tokio::spawn(async move {
         let record = |width: u32, height: u32, peak: i16| {
-            let mut received = shared.received.lock().unwrap();
-            let r = received.entry(key).or_default();
-            r.frames += 1;
-            if width > 0 {
-                r.width = width;
-                r.height = height;
-            }
-            r.peak = r.peak.max(peak);
+            counters.lock().unwrap().record(width, height, peak);
         };
         match track {
             RemoteTrack::Video(track) => {
@@ -554,6 +654,7 @@ fn spawn_reader(shared: Arc<Shared>, key: Key, track: RemoteTrack) {
             }
         }
     });
+    Reader { received, task }
 }
 
 /// Feeds a 48 kHz mono sine wave in 10 ms frames; the source paces the loop.
@@ -630,4 +731,62 @@ fn spawn_video(
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_the_current_unsubscribe_stops_the_reader() {
+        let sid: TrackSid = "TR_current".to_string().try_into().unwrap();
+        let mut reader = Reader {
+            received: Arc::new(Mutex::new(Received {
+                sid: Some(sid.clone()),
+                live: true,
+                ..Default::default()
+            })),
+            task: tokio::spawn(std::future::pending()),
+        };
+        reader.unsubscribe(&"TR_old".to_string().try_into().unwrap());
+        reader.received.lock().unwrap().record(640, 360, 0);
+        assert!(reader.snapshot().live);
+        assert_eq!(reader.snapshot().frames, 1);
+
+        reader.unsubscribe(&sid);
+        reader.received.lock().unwrap().record(2, 2, 0);
+        assert!(!reader.snapshot().live);
+        assert_eq!(reader.snapshot().frames, 1);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut reader.task)
+                .await
+                .unwrap()
+                .unwrap_err()
+                .is_cancelled()
+        );
+    }
+
+    #[test]
+    fn fresh_frames_restart_at_zero_on_resubscribe_and_exclude_flush_frames() {
+        let mut r = Received {
+            live: true,
+            subscription: 1,
+            frames: 100,
+            ..Default::default()
+        };
+        let start = r.clone();
+        r.record(2, 2, 0);
+        assert!(!r.advanced(&start, 1));
+        r.record(320, 240, 0);
+        assert!(r.advanced(&start, 1));
+
+        let mut next = Received {
+            live: true,
+            subscription: 2,
+            ..Default::default()
+        };
+        assert!(!next.advanced(&start, 1));
+        next.record(320, 240, 0);
+        assert!(next.advanced(&start, 1));
+    }
 }

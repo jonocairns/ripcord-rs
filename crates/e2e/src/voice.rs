@@ -501,22 +501,18 @@ pub async fn revoke_share(env: &Env) -> Result<()> {
         .await?;
 
     set_override(&owner, channel.id, sue, &all).await?;
-    // The grant arrives through LiveKit's signalling; retry the publish
-    // until it has.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while let Err(error) = sharer_peer.publish_screen().await {
-        if Instant::now() > deadline {
-            bail!("the regranted share could not publish: {error:#}");
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    sharer_peer
+        .publish_screen()
+        .await
+        .context("republishing the regranted share")?;
+    let (sid, _) = sharer_peer.video_ids(TrackSource::Screenshare)?;
     watcher_peer
         .wait_received(
             sue,
             TrackSource::Screenshare,
             MEDIA_WAIT,
-            "frames after the regrant",
-            |r| r.live && r.frames > 0,
+            &format!("frames after the regrant of {sid}"),
+            |r| r.live && r.sid.as_ref() == Some(&sid) && r.frames > 0,
         )
         .await?;
     watcher_peer
@@ -528,7 +524,7 @@ pub async fn revoke_share(env: &Env) -> Result<()> {
     // sharing, and unmuting it shares again.
     sharer_peer.set_muted(TrackSource::Screenshare, true);
     voice_state(&mut watcher_events, sue, |m| !m.state.sharing_screen).await?;
-    let muted = frames_during(&watcher_peer, sue, Duration::from_secs(2)).await;
+    let muted = frames_during(&watcher_peer, sue, Duration::from_secs(2)).await?;
     ensure(muted <= 3, format!("a muted share sent {muted} frames"))?;
     sharer_peer.set_muted(TrackSource::Screenshare, false);
     voice_state(&mut watcher_events, sue, |m| m.state.sharing_screen).await?;
@@ -552,7 +548,7 @@ pub async fn revoke_share(env: &Env) -> Result<()> {
         )
         .await?;
     sharer_peer.set_muted(TrackSource::Screenshare, false);
-    let after = frames_during(&watcher_peer, sue, Duration::from_secs(3)).await;
+    let after = frames_during(&watcher_peer, sue, Duration::from_secs(3)).await?;
     ensure(
         after == 0 && !watcher_peer.received(sue, TrackSource::Screenshare).live,
         format!("an unmute after the revoke delivered {after} frames"),
@@ -596,12 +592,20 @@ async fn livekit_heap_mb(debug_url: &str) -> Result<f64> {
     Ok(least)
 }
 
-/// Waits for `count` more frames of both the screen and the camera.
-async fn both_flowing(watcher: &Peer, publisher: i64, count: u64) -> Result<()> {
-    for source in [TrackSource::Screenshare, TrackSource::Camera] {
-        watcher
-            .wait_more_frames(publisher, source, count, Duration::from_secs(5))
-            .await?;
+const VIDEO: [TrackSource; 2] = [TrackSource::Screenshare, TrackSource::Camera];
+
+/// Waits for `count` more frames from each current publication.
+async fn both_flowing(watcher: &Peer, publisher: &Peer, count: u64) -> Result<()> {
+    for source in VIDEO {
+        let (sid, cid) = publisher.video_ids(source)?;
+        let received = watcher
+            .wait_more_frames(publisher.user_id, source, count, Duration::from_secs(5))
+            .await
+            .with_context(|| format!("expected {source:?} {sid} (WebRTC {cid})"))?;
+        ensure(
+            received.sid.as_ref() == Some(&sid),
+            format!("expected {source:?} {sid}, decoded {received:?}"),
+        )?;
     }
     Ok(())
 }
@@ -636,7 +640,7 @@ pub async fn video_churn_stays_flat(env: &Env) -> Result<()> {
     };
     let (vic_peer, _) = Peer::join(&vic, &env.url, channel.id, media).await?;
     let (wil_peer, _) = Peer::join(&wil, &env.url, channel.id, TONE).await?;
-    both_flowing(&wil_peer, vic_id, 15).await?;
+    both_flowing(&wil_peer, &vic_peer, 15).await?;
     vic_peer
         .wait_received(wil_id, TrackSource::Microphone, MEDIA_WAIT, "audio", |r| {
             r.frames >= 50
@@ -671,7 +675,7 @@ pub async fn video_churn_stays_flat(env: &Env) -> Result<()> {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
-        both_flowing(&wil_peer, vic_id, 5).await
+        both_flowing(&wil_peer, &vic_peer, 5).await
     };
     // Muted video reads as off; unmuted as on again.
     vic_peer.set_muted(TrackSource::Screenshare, true);
@@ -695,16 +699,18 @@ pub async fn video_churn_stays_flat(env: &Env) -> Result<()> {
     for _ in 0..MUTES {
         mute_cycle().await?;
     }
-    for _ in 0..REVOKES {
+    for round in 1..=REVOKES {
+        let previous = VIDEO.map(|source| vic_peer.video_ids(source));
         // Revoking SHARE_SCREEN and WEBCAM stops both; the peer unpublishes
         // them, as the clients do.
         set_override(&owner, channel.id, vic_id, &[ViewChannel, Join, Speak]).await?;
-        for source in [TrackSource::Screenshare, TrackSource::Camera] {
+        for source in VIDEO {
             wil_peer
                 .wait_received(vic_id, source, Duration::from_secs(3), "the revoke", |r| {
                     !r.live
                 })
-                .await?;
+                .await
+                .with_context(|| format!("revoke {round}"))?;
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         while vic_peer
@@ -714,32 +720,44 @@ pub async fn video_churn_stays_flat(env: &Env) -> Result<()> {
         {
             ensure(
                 Instant::now() < deadline,
-                "the peer did not unpublish its revoked video",
+                format!(
+                    "revoke {round}: still publishing {:?}",
+                    vic_peer.publishing()
+                ),
             )?;
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         set_override(&owner, channel.id, vic_id, &all).await?;
-        // The grant arrives through LiveKit's signalling; retry until it has.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let screen_refused = !vic_peer.publishing().contains(&TrackSource::Screenshare)
-                && vic_peer.publish_screen().await.is_err();
-            let camera_refused = !vic_peer.publishing().contains(&TrackSource::Camera)
-                && vic_peer.publish_camera().await.is_err();
-            if !screen_refused && !camera_refused {
-                break;
-            }
-            if Instant::now() > deadline {
-                bail!("the regranted video could not republish");
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        for source in [TrackSource::Screenshare, TrackSource::Camera] {
+        vic_peer
+            .publish_screen()
+            .await
+            .with_context(|| format!("regrant {round}: publishing screen"))?;
+        vic_peer
+            .publish_camera()
+            .await
+            .with_context(|| format!("regrant {round}: publishing camera"))?;
+        for (source, old) in VIDEO.into_iter().zip(previous) {
+            let (old_sid, old_cid) = old?;
+            let (sid, cid) = vic_peer.video_ids(source)?;
+            ensure(
+                sid != old_sid && cid != old_cid,
+                format!(
+                    "regrant {round}: {source:?} reused an ID: {old_sid}/{old_cid} -> {sid}/{cid}"
+                ),
+            )?;
             wil_peer
-                .wait_received(vic_id, source, MEDIA_WAIT, "the republish", |r| r.live)
+                .wait_received(
+                    vic_id,
+                    source,
+                    MEDIA_WAIT,
+                    &format!("regrant {round}: {sid} (WebRTC {cid})"),
+                    |r| r.live && r.sid.as_ref() == Some(&sid),
+                )
                 .await?;
         }
-        both_flowing(&wil_peer, vic_id, 10).await?;
+        both_flowing(&wil_peer, &vic_peer, 10)
+            .await
+            .with_context(|| format!("regrant {round}"))?;
     }
 
     let after = livekit_heap_mb(&env.livekit_debug_url).await?;
@@ -760,12 +778,17 @@ pub async fn video_churn_stays_flat(env: &Env) -> Result<()> {
 }
 
 /// The screen-share frames `peer` decodes from `publisher` over `span`.
-async fn frames_during(peer: &Peer, publisher: i64, span: Duration) -> u64 {
+async fn frames_during(peer: &Peer, publisher: i64, span: Duration) -> Result<u64> {
     // Let frames already in flight land first.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let start = peer.received(publisher, TrackSource::Screenshare).frames;
+    let start = peer.received(publisher, TrackSource::Screenshare);
     tokio::time::sleep(span).await;
-    peer.received(publisher, TrackSource::Screenshare).frames - start
+    let end = peer.received(publisher, TrackSource::Screenshare);
+    ensure(
+        start.subscription == end.subscription,
+        format!("share changed: {start:?} -> {end:?}"),
+    )?;
+    Ok(end.frames - start.frames)
 }
 
 /// A dropped WebSocket keeps the seat and the media; another open connection
