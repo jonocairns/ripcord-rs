@@ -161,8 +161,9 @@ impl RipcordApp {
             &view,
             window,
             move |this, _, signed_out: &SignedOut, window, cx| {
-                // A profile dialog would outlive the session it acts on.
+                // A profile dialog or members sheet would outlive its session.
                 window.close_dialog(cx);
+                window.close_sheet(cx);
                 this.show_connect(Some(server_url.clone()), signed_out.0.clone(), window, cx)
             },
         ));

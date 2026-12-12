@@ -14,7 +14,7 @@ use gpui::{
     Styled as _, Subscription, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, h_flex,
+    ActiveTheme as _, Sizable as _, h_flex,
     input::{
         Escape, IndentInline, InlineToken, InputContent, InputEvent, MoveDown, MoveUp, Textarea,
         TextareaState,
@@ -39,6 +39,7 @@ pub struct Candidate {
 
 pub struct Composer {
     pub input: Entity<TextareaState>,
+    inline: bool,
     state: Arc<State>,
     /// The server's HTTP origin, for custom emoji images.
     origin: String,
@@ -81,16 +82,24 @@ impl Composer {
                         this.submit(window, cx);
                     }
                 }
+                InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 _ => {}
             });
         Self {
             input,
+            inline: false,
             state,
             origin,
             completion: None,
             selected: 0,
             _subscription,
         }
+    }
+
+    /// The chat bar draws its own focus border around the input and buttons.
+    pub fn inline(mut self) -> Self {
+        self.inline = true;
+        self
     }
 
     pub fn set_state(&mut self, state: Arc<State>) {
@@ -372,7 +381,14 @@ impl Render for Composer {
                 }
             }))
             .children(menu)
-            .child(Textarea::new(&self.input).aria_label("Message composer"))
+            .child(
+                Textarea::new(&self.input)
+                    .when(self.inline, |field| {
+                        field.small().text_sm().appearance(false)
+                    })
+                    .disabled(!self.input.read(cx).is_editable())
+                    .aria_label("Message composer"),
+            )
     }
 }
 

@@ -10,7 +10,7 @@ use std::{
 };
 
 use gpui::{AppContext as _, Entity, TestAppContext, TestDispatcher, VisualTestContext};
-use gpui_component::Root;
+use gpui_component::{Root, WindowExt as _};
 use livekit::prelude::TrackSource;
 use ripcord_client::{
     Auth, Client, Status,
@@ -723,6 +723,23 @@ fn attach_edit_react_delete_page_back_and_read() {
         h.cx.run_until_parked();
     };
 
+    // At a narrow width, opening Members must not replace the draft.
+    h.cx.simulate_accessibility_activation();
+    h.cx.simulate_resize(gpui::size(gpui::px(760.), gpui::px(660.)));
+    let composer = h.cx.update(|_, cx| chat.read(cx).composer.clone());
+    let input = h.cx.update(|_, cx| composer.read(cx).input.clone());
+    h.cx.update(|window, cx| input.update(cx, |i, cx| i.focus(window, cx)));
+    h.cx.simulate_input("look");
+    draw(&mut h);
+    h.cx.simulate_click(
+        gpui::point(gpui::px(728.), gpui::px(24.)),
+        Default::default(),
+    );
+    assert!(h.cx.update(|window, cx| window.has_active_sheet(cx)));
+    h.cx.simulate_keystrokes("escape");
+    assert!(!h.cx.update(|window, cx| window.has_active_sheet(cx)));
+    assert_eq!(h.cx.update(|_, cx| composer.read(cx).wire(cx)), "look");
+
     // Attach a small PNG and send it: the row has the file, and the image
     // loads once, through the thumbnail cache.
     let png = h._dir.0.join("dot.png");
@@ -744,7 +761,23 @@ fn attach_edit_react_delete_page_back_and_read() {
         cx.update(|_, cx| c.read(cx).pending.len() == 1)
     });
     assert_ne!(client.tokens().refresh_token, before.refresh_token);
-    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.send("look".into(), window, cx)));
+    // The next control after the text field sends both the draft and the file.
+    h.cx.update(|window, cx| input.update(cx, |i, cx| i.focus(window, cx)));
+    draw(&mut h);
+    h.cx.simulate_keystrokes("tab");
+    draw(&mut h);
+    let tree: serde_json::Value = h
+        .cx
+        .update(|window, _| serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap());
+    let focus = tree["gpui_focus"].as_str().unwrap();
+    assert_eq!(tree["nodes"][focus]["aria"]["label"], "Send message");
+    let keystroke = gpui::Keystroke::parse("enter").unwrap();
+    h.cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    h.cx.simulate_event(gpui::KeyUpEvent { keystroke });
     let l = list.clone();
     h.wait_until("the attachment message", |cx| {
         cx.update(|_, cx| {
