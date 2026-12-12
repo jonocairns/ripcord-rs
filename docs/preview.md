@@ -38,7 +38,9 @@ The private ZIP, DMG and `revision` are in `/mnt/cache/appdata/ripcord-preview-d
 
 ## Recover a failed deployment
 
-Check the `deploy` job and Unraid's syslog for `ripcord-preview`. Fix the cause and rerun only the failed job while its commit is still the branch head. An identical healthy image requires no restart. Do not rerun a successful TestFlight upload.
+Only retry the current head of `main`. Rerunning an older workflow can displace a queued push. If a CI check failed transiently, use **Re-run failed jobs** on the Preview packages run. The builds stay blocked until CI passes.
+
+For a failed transfer, check the `deploy` job and Unraid's syslog for `ripcord-preview`. Fix the cause and rerun just `deploy` while the artifacts are available. An identical healthy image requires no restart. After the one-day retention window, push a new commit to `main` for fresh packages and a new TestFlight build number. Never rerun a successful TestFlight upload.
 
 For manual rollback, wait for any active deploy to finish, stop and rename the failed `ripcord-preview`, rename `ripcord-preview-previous` back to `ripcord-preview`, start it and verify `/healthz`.
 
