@@ -63,8 +63,12 @@ jobs:
         run: |
           rustup toolchain install
           rustup target add aarch64-apple-ios-sim aarch64-apple-ios
-      - name: Install xcodegen
-        run: brew install xcodegen
+      # The scripts need bash 5, which the Nix shell provides locally; macOS
+      # ships bash 3.2.
+      - name: Install bash 5 and xcodegen
+        run: |
+          brew install bash xcodegen
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@v2
       - run: scripts/check.sh
       - run: scripts/e2e.sh --ios
