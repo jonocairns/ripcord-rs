@@ -131,10 +131,12 @@ jobs:
           oauth-client-id: ${{ vars.TS_CLIENT_ID }}
           audience: ${{ vars.TS_AUDIENCE }}
           tags: tag:ripcord-preview-ci
-          args: --accept-routes=false --accept-dns=false --shields-up
+          args: --accept-dns=false --shields-up
           ping: ${{ secrets.TYCHO_TS_IP }}
           use-cache: 'false'
           log-mode: quiet
+      # The action passes --accept-routes on login. Tailscale rejects duplicate flags.
+      - run: sudo tailscale set --accept-routes=false
       - name: Send Preview to Tycho and wait for the deployed revision and database check
         env:
           GH_TOKEN: ${{ github.token }}

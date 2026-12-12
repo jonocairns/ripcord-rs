@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installed on Tycho alongside pull.sh. Never execute a script from the download.
+# Installed on Tycho alongside receive.sh. Never execute a script from the download.
 set -euo pipefail
 umask 077
 ip=$1 revision=$2 image=$3
