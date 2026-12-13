@@ -669,12 +669,18 @@ impl Voice {
 
     pub fn set_prefs(&mut self, prefs: Prefs, window: &mut Window, cx: &mut Context<Self>) {
         let devices_changed = prefs.devices() != self.prefs.devices();
+        let camera_changed = prefs.camera != self.prefs.camera;
         let ptt_changed = prefs.push_to_talk != self.prefs.push_to_talk;
         self.prefs = prefs;
         self.prefs.save(&self.dir);
         if let Some(session) = &self.session {
             if devices_changed {
                 session.send(Cmd::Devices(self.prefs.devices()));
+            }
+            if camera_changed {
+                session.send(Cmd::SwitchCamera(
+                    self.prefs.camera.clone().unwrap_or_default(),
+                ));
             }
             if ptt_changed {
                 self.start_ptt(window, cx);
