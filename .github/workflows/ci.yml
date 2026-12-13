@@ -4,12 +4,15 @@ name: CI
 # native server and against the Docker image. It skips the GPUI desktop crate,
 # which only builds its full app on macOS.
 #
-# macOS runs the full gate: the same checks with the desktop crate, the
-# desktop flows, and the iOS UI tests on a simulator.
+# macOS includes desktop checks and flows. Each iOS shard owns a runner,
+# simulator, server, database, proxy and voice peer.
 
 on:
   pull_request:
   workflow_call: # preview.yml runs these checks on pushes to main.
+    outputs:
+      full_ci:
+        value: ${{ jobs.full-ci.outputs.passed }}
   workflow_dispatch:
     inputs:
       windows_only:
@@ -30,7 +33,47 @@ env:
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
 jobs:
+  select:
+    runs-on: ubuntu-24.04
+    outputs:
+      windows: ${{ steps.jobs.outputs.windows }}
+      linux: ${{ steps.jobs.outputs.linux }}
+      macos: ${{ steps.jobs.outputs.macos }}
+      ios: ${{ steps.jobs.outputs.ios }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: jobs
+        env:
+          WINDOWS_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_only }}
+        run: |
+          windows=true linux=true macos=true ios=true
+          if [[ $WINDOWS_ONLY == true ]]; then
+            linux=false macos=false ios=false
+          elif [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            # Compare the tested merge with its base. Treat renames as both
+            # paths, and fall back to all jobs on missing or ambiguous input.
+            if git diff --no-renames --name-only -z HEAD^1 HEAD > "$RUNNER_TEMP/paths" && [[ -s $RUNNER_TEMP/paths ]]; then
+              windows=false linux=false macos=false ios=false
+              while IFS= read -r -d '' path; do
+                case "$path" in
+                  docs/*.md|README.md) ;;
+                  ios/Ripcord/*.swift|ios/RipcordTests/*.swift|ios/RipcordUITests/*.swift|ios/project.yml|scripts/e2e-ios.sh) ios=true ;;
+                  crates/desktop/src/*.rs|crates/desktop/tests/*.rs) windows=true macos=true ;;
+                  # Rust fixtures also embed iOS assets.
+                  *) windows=true linux=true macos=true ios=true; break ;;
+                esac
+              done < "$RUNNER_TEMP/paths"
+            fi
+          fi
+          printf 'windows=%s\nlinux=%s\nmacos=%s\nios=%s\n' "$windows" "$linux" "$macos" "$ios" | tee -a "$GITHUB_OUTPUT"
+
   windows:
+    needs: select
+    if: needs.select.outputs.windows == 'true'
     runs-on: windows-2025
     timeout-minutes: 90
     steps:
@@ -53,7 +96,8 @@ jobs:
           cargo test --locked -p ripcord-desktop --test media -- --ignored --test-threads 1 --nocapture
 
   linux:
-    if: github.event_name != 'workflow_dispatch' || !inputs.windows_only
+    needs: select
+    if: needs.select.outputs.linux == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -80,26 +124,55 @@ jobs:
       - run: scripts/e2e.sh --docker
 
   macos:
-    if: github.event_name != 'workflow_dispatch' || !inputs.windows_only
+    needs: select
+    if: needs.select.outputs.macos == 'true'
     runs-on: macos-26
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
-      - name: Install Rust and the iOS targets
-        run: |
-          rustup toolchain install
-          rustup target add aarch64-apple-ios-sim aarch64-apple-ios
+      - run: rustup toolchain install
       # The scripts need bash 5, which the Nix shell provides locally; macOS
       # ships bash 3.2.
+      - name: Install bash 5
+        run: |
+          brew install bash
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: scripts/check.sh
+      - run: scripts/e2e.sh
+      - name: Disk left
+        if: always()
+        run: df -h /
+
+  ios:
+    needs: select
+    if: needs.select.outputs.ios == 'true'
+    runs-on: macos-26
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [voice, rest]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
       - name: Install bash 5 and xcodegen
         run: |
           brew install bash xcodegen
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: ios-simulator
           cache-on-failure: true
-      - run: scripts/check.sh
-      - run: scripts/e2e.sh --ios
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ios/build/SourcePackages
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ios/project.yml') }}
+      - run: scripts/e2e-ios.sh
+        env:
+          RIPCORD_IOS_SHARD: ${{ matrix.shard }}
       # xcodebuild -quiet only names the test. Keep the failing assertion
       # without dumping the simulator's UI hierarchy or uploading screenshots.
       - name: Show iOS test failures
@@ -113,3 +186,23 @@ jobs:
       - name: Disk left
         if: always()
         run: df -h /
+
+  # A reusable workflow can succeed with skipped jobs. Preview requires
+  # positive evidence that every platform (including both shards) passed.
+  full-ci:
+    needs: [select, windows, linux, macos, ios]
+    if: >-
+      !cancelled() && (github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && !inputs.windows_only))
+    runs-on: ubuntu-24.04
+    outputs:
+      passed: ${{ steps.gate.outputs.passed }}
+    steps:
+      - id: gate
+        run: |
+          test '${{ needs.select.result }}' = success
+          test '${{ needs.windows.result }}' = success
+          test '${{ needs.linux.result }}' = success
+          test '${{ needs.macos.result }}' = success
+          test '${{ needs.ios.result }}' = success
+          echo 'passed=true' >> "$GITHUB_OUTPUT"

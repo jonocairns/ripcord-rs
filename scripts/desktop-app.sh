@@ -32,10 +32,12 @@ name=Ripcord
 icon=icon
 open_app=1
 dmg=0
+prebuilt=0
 envs=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --preview) name="Ripcord Preview" icon=preview ;;
+    --prebuilt) prebuilt=1 ;;
     --release) profile=release ;;
     --dmg) profile=release dmg=1 open_app=0 ;;
     --no-open) open_app=0 ;;
@@ -45,10 +47,12 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-flags=()
-[ "$profile" = release ] && flags=(--release)
-if [ "$icon" = preview ]; then flags+=(--features preview); fi
-cargo build --locked "${flags[@]}" -p ripcord-desktop --bin ripcord-desktop
+if [ "$prebuilt" = 0 ]; then
+  flags=()
+  [ "$profile" = release ] && flags=(--release)
+  if [ "$icon" = preview ]; then flags+=(--features preview); fi
+  cargo build --locked "${flags[@]}" -p ripcord-desktop --bin ripcord-desktop
+fi
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/desktop/Cargo.toml | head -n 1)
 id=com.ripcord.desktop
@@ -61,12 +65,15 @@ app="$out/$name.app"
 # build.rs links the media dylib through @rpath, with one rpath to its build
 # dir and one to Contents/Frameworks. The bundle keeps only the second.
 media_dir=$(otool -l "$bin" | awk '$1 == "path" && $2 ~ /\/out$/ { print $2 }' | head -n 1)
-[ -f "$media_dir/libripcordmedia.dylib" ] || { echo "no libripcordmedia.dylib next to $bin" >&2; exit 1; }
+media="$media_dir/libripcordmedia.dylib"
+# Preview stages the dylib beside the executable on a different runner.
+if [ "$prebuilt" = 1 ]; then media="$out/libripcordmedia.dylib"; fi
+[ -f "$media" ] || { echo "no libripcordmedia.dylib next to $bin" >&2; exit 1; }
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
 cp "$bin" "$app/Contents/MacOS/ripcord-desktop"
-cp "$media_dir/libripcordmedia.dylib" "$app/Contents/Frameworks/"
+cp "$media" "$app/Contents/Frameworks/"
 # /usr/bin tools, not Nix's cctools: these must match Apple's codesign.
 /usr/bin/install_name_tool -delete_rpath "$media_dir" "$app/Contents/MacOS/ripcord-desktop" 2>/dev/null
 # The Nix shell links its own libiconv, which other Macs lack. The system's

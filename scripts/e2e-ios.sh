@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# The iOS end-to-end tests. Builds the server, starts it on a fresh data dir,
+# The iOS end-to-end tests. Build the app and tests before starting the
+# server and media peer. Each CI shard gets a fresh data dir and simulator.
+# RIPCORD_IOS_SHARD=voice runs VoiceFlowTests; rest runs everything else.
+# By default run the entire scheme in one invocation. The script
 # seeds it with crates/e2e's ripcord-ios-fixture (an Owner, a second member,
 # a private channel in a second category, and a custom emoji and a post with
 # attachments and reactions, behind a proxy the reconnect test can cut), seats ripcord-voice-peer in General Voice with a tone and a
-# generated screen share, builds the XCFramework, generates the Xcode project, and
+# generated screen share, and
 # runs the app's unit tests (RipcordTests) and UI tests (RipcordUITests) on
 # an iPhone simulator against the server, then cleans up. Xcode's build
 # output stays in ios/build. The default simulator is the iPhone 17 Pro
@@ -22,6 +25,23 @@ if [ -z "${IN_NIX_SHELL:-}" ] && command -v nix >/dev/null; then
 fi
 
 cd "$rust_dir"
+filter=()
+case "${RIPCORD_IOS_SHARD:-all}" in
+  all) ;;
+  voice) filter=(-only-testing:RipcordUITests/VoiceFlowTests) ;;
+  rest) filter=(-skip-testing:RipcordUITests/VoiceFlowTests) ;;
+  *) echo 'RIPCORD_IOS_SHARD must be all, voice or rest' >&2; exit 2 ;;
+esac
+
+stage() {
+  if [ -n "${current_stage:-}" ]; then
+    echo "iOS: $current_stage took $((SECONDS - started))s"
+  fi
+  current_stage=$1
+  started=$SECONDS
+  echo "iOS: $current_stage"
+}
+
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$rust_dir")}"
 ios="$rust_dir/ios"
 xcodegen=$(PATH="$PATH:/opt/homebrew/bin" command -v xcodegen) || {
@@ -43,6 +63,7 @@ simulator="${RIPCORD_IOS_SIMULATOR_ID:-$(awk '/^-- /{ios265 = $0 == "-- iOS 26.5
 shut_down_simulator=true
 [ -n "${RIPCORD_IOS_SIMULATOR_ID:-}" ] && shut_down_simulator=false
 
+stage 'build server, fixture and peer'
 cargo build --locked --bin ripcord-server --bin ripcord-ios-fixture --bin ripcord-voice-peer
 
 # The server supervises the pinned livekit-server on free media ports, as in
@@ -95,6 +116,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+stage 'wait for heavy-run lock'
 mkdir -p "$(dirname "$lock")"
 # The owner file names the holder and holds a `pid=<pid>` line. A lock whose
 # holder died without releasing it, such as after `kill -9`, is removed.
@@ -111,8 +133,23 @@ done
 took_lock=true
 printf 'ios e2e-ios.sh %s %s\npid=%s\n' "$$" "$(date)" "$$" >"$lock/owner"
 
+stage 'start simulator'
+if $shut_down_simulator; then
+  xcode xcrun simctl shutdown "$simulator" >/dev/null 2>&1 || true
+  xcode xcrun simctl boot "$simulator"
+fi
+stage 'build XCFramework'
 ios/build-xcframework.sh
+stage 'generate project and build for testing'
+xcode "$xcodegen" generate --quiet --spec "$ios/project.yml"
+args=(-project "$ios/Ripcord.xcodeproj" -scheme Ripcord -destination "id=$simulator"
+  -derivedDataPath "$ios/build/DerivedData"
+  -clonedSourcePackagesDirPath "$ios/build/SourcePackages" -quiet)
+xcode xcodebuild build-for-testing "${args[@]}"
+stage 'wait for simulator readiness'
+xcode xcrun simctl bootstatus "$simulator" -b >/dev/null
 
+stage 'start server, seed fixture and join peer'
 mkdir -p "$work/data"
 RIPCORD_DATA_DIR="$work/data" RIPCORD_HOST=127.0.0.1 RIPCORD_PORT=0 \
   RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE=1000 RUST_LOG=info,ripcord_server::voice::livekit=error,livekit=warn \
@@ -161,21 +198,12 @@ for _ in $(seq 300); do
 done
 grep -q '"event":"joined"' "$work/peer.out" || { echo "the voice peer did not join" >&2; exit 1; }
 
-xcode "$xcodegen" generate --quiet --spec "$ios/project.yml"
-
-# A simulator still finishing its boot refuses app launches ("Busy, failed
-# preflight checks"), so start the script's own simulator fresh and wait
-# until it is fully up.
-if $shut_down_simulator; then xcode xcrun simctl shutdown "$simulator" >/dev/null 2>&1 || true; fi
-xcode xcrun simctl bootstatus "$simulator" -b >/dev/null
+stage "test ${RIPCORD_IOS_SHARD:-all}"
 # xcodebuild passes TEST_RUNNER_-prefixed variables to the tests without the
 # prefix.
 xcode TEST_RUNNER_RIPCORD_SERVER_URL="$url" "${fixture_env[@]}" \
   TEST_RUNNER_RIPCORD_SYNTHETIC_AUDIO=1 \
   TEST_RUNNER_RIPCORD_CONTROL_DIR="$work/control" \
-  TEST_RUNNER_RIPCORD_SCREENSHOT_DIR="${RIPCORD_IOS_SCREENSHOT_DIR:-}" xcodebuild test \
-  -project "$ios/Ripcord.xcodeproj" -scheme Ripcord -destination "id=$simulator" \
-  -derivedDataPath "$ios/build/DerivedData" \
-  -clonedSourcePackagesDirPath "$ios/build/SourcePackages" \
-  -quiet
-echo "iOS tests passed against $url"
+  TEST_RUNNER_RIPCORD_SCREENSHOT_DIR="${RIPCORD_IOS_SCREENSHOT_DIR:-}" \
+  xcodebuild test-without-building "${args[@]}" "${filter[@]}"
+stage "tests passed against $url"
