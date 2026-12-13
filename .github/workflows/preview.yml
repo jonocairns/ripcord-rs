@@ -12,10 +12,10 @@ jobs:
   ci:
     uses: ./.github/workflows/ci.yml
 
-  windows:
-    needs: ci
-    if: github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
-    environment: preview
+  # These intermediates are public. Only stage the named compiler outputs,
+  # never a configured bundle, signing material or the Cargo target tree.
+  build-windows:
+    if: &owner github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
     runs-on: windows-2025
     timeout-minutes: 90
     steps:
@@ -23,16 +23,52 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --release --locked -p ripcord-desktop --bin ripcord-desktop --features preview
+      - name: Compile the release tests for the packaging runner
+        run: |
+          $messages = cargo test --locked --release -p ripcord-desktop --features preview --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { throw 'Release test build failed' }
+          $tests = $messages | ConvertFrom-Json | Where-Object { $_.profile.test -and $_.executable }
+          if (@($tests).Count -ne 1) { throw 'Expected one desktop library test executable' }
+          Copy-Item $tests.executable target/release/desktop-tests.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-build-${{ github.run_attempt }}
+          path: |
+            target/release/ripcord-desktop.exe
+            target/release/desktop-tests.exe
+          retention-days: 1
+          if-no-files-found: error
+        id: upload
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+
+  windows:
+    needs: [ci, build-windows]
+    if: &release >-
+      success() && needs.ci.result == 'success' && needs.ci.outputs.full_ci == 'true' &&
+      github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
+    environment: preview
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-windows.outputs.artifact }}
+          merge-multiple: true
+          path: target/release
+      - run: ../../target/release/desktop-tests.exe
+        working-directory: crates/desktop
       - run: |
           if (!$env:RIPCORD_PREVIEW_URL) { throw 'Missing Preview URL' }
-          ./scripts/desktop-windows.ps1 -Preview
+          ./scripts/desktop-windows.ps1 -Preview -Prebuilt
         env:
           RIPCORD_PREVIEW_URL: ${{ secrets.RIPCORD_PREVIEW_URL }}
       - shell: bash
         run: bash scripts/preview/seal.sh target/release/Ripcord\ Preview-*-windows-x64.zip windows-x64.zip.cms
         env:
           PREVIEW_RECIPIENT: ${{ vars.PREVIEW_RECIPIENT }}
-      - run: cargo test --locked --release -p ripcord-desktop --features preview --lib
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: windows-x64.zip.cms
@@ -40,28 +76,53 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  macos:
-    needs: ci
-    if: github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
-    environment: preview
+  build-macos:
+    if: *owner
     runs-on: macos-26
     timeout-minutes: 90
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --release --locked -p ripcord-desktop --bin ripcord-desktop --features preview
+      - run: |
+          media=$(otool -l target/release/ripcord-desktop | awk '$1 == "path" && $2 ~ /\/out$/ { print $2 }')
+          tar -czf macos-build.tar.gz -C "$GITHUB_WORKSPACE/target/release" ripcord-desktop -C "${media:?}" libripcordmedia.dylib
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: macos-build.tar.gz
+          archive: false
+          retention-days: 1
+          if-no-files-found: error
+
+  macos:
+    needs: [ci, build-macos]
+    if: *release
+    environment: preview
+    runs-on: macos-26
+    timeout-minutes: 30
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: |
-          rustup toolchain install
           brew install bash openssl@3
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-macos.outputs.artifact }}
+          merge-multiple: true
+      - run: mkdir -p target/release && tar -xzf macos-build.tar.gz -C target/release
       - name: Build and seal the ad hoc signed Apple Silicon DMG
         env:
           RIPCORD_PREVIEW_URL: ${{ secrets.RIPCORD_PREVIEW_URL }}
           PREVIEW_RECIPIENT: ${{ vars.PREVIEW_RECIPIENT }}
         run: |
-          scripts/desktop-app.sh --preview --dmg
+          scripts/desktop-app.sh --preview --dmg --prebuilt
           app='target/release/Ripcord Preview.app'
           codesign --verify --strict --deep "$app"
           lipo "$app/Contents/MacOS/ripcord-desktop" -verify_arch arm64
@@ -75,14 +136,12 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  ios:
-    needs: ci
-    if: github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
-    environment: preview
+  build-ios:
+    if: *owner
     runs-on: macos-26
     timeout-minutes: 90
     outputs:
-      uploaded_version: ${{ steps.archive.outputs.uploaded_version }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -90,10 +149,37 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: |
           rustup toolchain install
-          brew install bash xcodegen
+          brew install bash
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: ios/build-xcframework.sh --device
+      - run: tar -czf ios-build.tar.gz ios/build/RipcordFFI.xcframework ios/build/generated
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ios-build.tar.gz
+          archive: false
+          retention-days: 1
+          if-no-files-found: error
+
+  ios:
+    needs: [ci, build-ios]
+    if: *release
+    environment: preview
+    runs-on: macos-26
+    timeout-minutes: 90
+    outputs:
+      uploaded_version: ${{ steps.archive.outputs.uploaded_version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-ios.outputs.artifact }}
+          merge-multiple: true
+      - run: |
+          brew install bash xcodegen
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          tar -xzf ios-build.tar.gz
       - run: xcodegen generate --spec ios/preview.yml
       - name: Archive Preview and upload to internal TestFlight when configured
         id: archive
@@ -108,8 +194,10 @@ jobs:
 
   # Retry distribution without uploading the same build twice or delaying Tycho.
   testflight:
-    needs: ios
-    if: needs.ios.outputs.uploaded_version != '' && github.triggering_actor == 'jonocairns'
+    needs: [ci, ios]
+    if: >-
+      success() && needs.ci.result == 'success' && needs.ci.outputs.full_ci == 'true' &&
+      needs.ios.outputs.uploaded_version != '' && github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
     environment: preview
     runs-on: macos-26
     timeout-minutes: 35
@@ -123,9 +211,8 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
 
-  server:
-    needs: ci
-    if: github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
+  build-server:
+    if: *owner
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -133,9 +220,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: docker buildx build --load --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag "$IMAGE" .
-      - name: Verify Preview upgrade and rollback on loopback
-        # The container writes root-owned SQLite files into the disposable bind mount.
-        run: sudo bash scripts/preview/e2e.sh "$IMAGE"
       - run: docker save "$IMAGE" | gzip > ripcord-preview-amd64.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -144,9 +228,24 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  server:
+    needs: [ci, build-server]
+    if: *release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ripcord-preview-amd64.tar.gz
+      - run: docker load -i ripcord-preview-amd64.tar.gz
+      - name: Verify Preview upgrade and rollback on loopback
+        # The container writes root-owned SQLite files into the disposable bind mount.
+        run: sudo bash scripts/preview/e2e.sh ghcr.io/jonocairns/ripcord-rs:preview
+
   deploy:
-    needs: [windows, macos, ios, server]
-    if: github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
+    needs: [ci, windows, macos, ios, server]
+    if: *release
     environment: preview
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -156,6 +255,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: '{windows-x64.zip.cms,macos-arm64.dmg.cms,ripcord-preview-amd64.tar.gz}'
           merge-multiple: true
       - uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
         with:

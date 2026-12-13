@@ -6,16 +6,18 @@
 # static C runtime, as the prebuilt libwebrtc does, so the zip needs no
 # Visual C++ redistributable. Unproven: nothing here has run on Windows yet.
 # See docs/c4-desktop-packaging.md.
-param([switch]$Preview)
+param([switch]$Preview, [switch]$Prebuilt)
 $ErrorActionPreference = "Stop"
 
 $rust = Split-Path -Parent $PSScriptRoot
 Push-Location $rust
 try {
     $name = if ($Preview) { "Ripcord Preview" } else { "Ripcord" }
-    $flags = if ($Preview) { @("--features", "preview") } else { @() }
-    cargo build --release --locked -p ripcord-desktop --bin ripcord-desktop @flags
-    if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+    if (!$Prebuilt) {
+        $flags = if ($Preview) { @("--features", "preview") } else { @() }
+        cargo build --release --locked -p ripcord-desktop --bin ripcord-desktop @flags
+        if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+    }
 
     $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $rust "target" }
     $out = Join-Path $target "release"
