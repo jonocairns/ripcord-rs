@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     os::windows::io::{FromRawHandle, OwnedHandle},
     sync::{
         Arc, Mutex, OnceLock,
@@ -11,13 +12,17 @@ use windows::{
     Foundation::TypedEventHandler,
     Graphics::Capture::{GraphicsCaptureItem, GraphicsCaptureSession},
     Win32::{
-        Foundation::{HWND, LPARAM, RECT},
+        Foundation::{ERROR_NO_MORE_FILES, HWND, LPARAM, RECT},
         Graphics::{
             Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
             Gdi::{EnumDisplayMonitors, HDC, HMONITOR},
         },
         System::{
             Com::CoIncrementMTAUsage,
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
+            },
             Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
             WinRT::Graphics::Capture::IGraphicsCaptureItemInterop,
         },
@@ -26,12 +31,12 @@ use windows::{
             IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
         },
     },
-    core::{BOOL, factory},
+    core::{BOOL, HRESULT, Owned, factory},
 };
 
 use super::{ShareSource, Source};
 
-pub(super) struct Target {
+pub(in super::super) struct Target {
     pub item: GraphicsCaptureItem,
     closed: Arc<AtomicBool>,
     closed_token: i64,
@@ -46,7 +51,7 @@ impl Target {
         Ok(())
     }
 
-    pub fn pid(&self) -> Option<u32> {
+    pub fn audio_pid(&self) -> Option<u32> {
         self.owner.as_ref().map(|(pid, _)| *pid)
     }
 }
@@ -67,7 +72,7 @@ static PICKER: Mutex<Picker> = Mutex::new(Picker {
     entries: Vec::new(),
 });
 
-pub(super) fn lookup(source: ShareSource) -> Option<Arc<Target>> {
+pub(in super::super) fn lookup(source: ShareSource) -> Option<Arc<Target>> {
     PICKER
         .lock()
         .ok()?
@@ -125,6 +130,55 @@ fn window_target(
     }
 }
 
+// WASAPI includes descendants. The desktop shell would expose unrelated
+// applications, and a launcher above Ripcord would send the call back to itself.
+fn exclude_launchers(parents: &mut HashMap<u32, u32>, mut pid: u32, shells: &[u32]) {
+    while let Some(parent) = parents.remove(&pid) {
+        pid = parent;
+    }
+    for shell in shells {
+        parents.remove(shell);
+    }
+}
+
+fn audio_candidates() -> Result<HashMap<u32, u32>> {
+    let mut parents = HashMap::new();
+    let mut shells = Vec::new();
+    let mut shell = 0;
+    unsafe {
+        GetWindowThreadProcessId(GetShellWindow(), Some(&mut shell));
+        ensure!(shell != 0, "Could not identify the desktop shell");
+        shells.push(shell);
+        let snapshot = Owned::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        Process32FirstW(*snapshot, &mut entry)?;
+        loop {
+            parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+            // Explorer can host folder windows in a separate process.
+            let exe = entry.szExeFile.split(|c| *c == 0).next().unwrap();
+            if String::from_utf16_lossy(exe).eq_ignore_ascii_case("explorer.exe") {
+                shells.push(entry.th32ProcessID);
+            }
+            if let Err(error) = Process32NextW(*snapshot, &mut entry) {
+                ensure!(
+                    error.code() == HRESULT::from_win32(ERROR_NO_MORE_FILES.0),
+                    error
+                );
+                break;
+            }
+        }
+    }
+    ensure!(
+        parents.contains_key(&std::process::id()),
+        "Missing process ancestry"
+    );
+    exclude_launchers(&mut parents, std::process::id(), &shells);
+    Ok(parents)
+}
+
 pub(super) fn enumerate() -> Result<Vec<Source>> {
     // Picker objects outlive the blocking pool thread's RoUninitialize. Keep
     // one process-wide MTA reference for the process-wide picker.
@@ -158,12 +212,14 @@ pub(super) fn enumerate() -> Result<Vec<Source>> {
         window_target(&interop, hwnd).map(|(item, pid, owner)| (item, Some((pid, owner))))
     });
 
+    // Unknown ownership is video-only, never a request for system audio.
+    let candidates = audio_candidates().unwrap_or_default();
     let mut picker = PICKER.lock().unwrap();
     picker.entries.clear();
     let mut sources = Vec::new();
     for (item, owner) in displays.chain(windows) {
         let Ok(size) = item.Size() else { continue };
-        let name = if owner.is_none() {
+        let mut name = if owner.is_none() {
             format!(
                 "Screen {} ({}×{})",
                 sources.len() + 1,
@@ -197,6 +253,10 @@ pub(super) fn enumerate() -> Result<Vec<Source>> {
         } else {
             ShareSource::Display(picker.last)
         };
+        let owner = owner.filter(|(pid, _)| candidates.contains_key(pid));
+        if matches!(source, ShareSource::Window(_)) && owner.is_none() {
+            name.push_str(" (video only)");
+        }
         picker.entries.push((
             source,
             Arc::new(Target {
@@ -215,6 +275,13 @@ pub(super) fn enumerate() -> Result<Vec<Source>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_audio_excludes_the_shell_and_all_launchers_but_not_siblings() {
+        let mut parents = HashMap::from([(1, 0), (2, 1), (3, 2), (4, 2), (5, 1)]);
+        exclude_launchers(&mut parents, 3, &[1, 5]);
+        assert_eq!(parents, HashMap::from([(4, 2)]));
+    }
 
     #[test]
     #[ignore = "requires an interactive Windows desktop with a capturable monitor"]

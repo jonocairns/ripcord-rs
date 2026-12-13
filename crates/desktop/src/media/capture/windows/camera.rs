@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use livekit::webrtc::video_frame::I420Buffer;
 use windows::{
     Win32::{Foundation::E_ACCESSDENIED, Media::MediaFoundation::*, System::Com::*},
-    core::{Error as WinError, GUID, HRESULT, Ref, Result as WinResult, implement},
+    core::{Error as WinError, GUID, HRESULT, Interface, Ref, Result as WinResult, implement},
 };
 
 use super::{Camera, Preset, Worker};
@@ -125,6 +125,44 @@ pub(super) fn run(worker: &mut Worker, id: String, preset: Preset) -> Result<()>
     result
 }
 
+// Select a native mode before asking the video processor for I420. Otherwise
+// it can upscale the camera's first mode (often VGA) even on a 720p camera.
+fn select_mode(reader: &IMFSourceReader, preset: Preset) -> Result<()> {
+    let mut modes = Vec::new();
+    for index in 0.. {
+        let mode = match unsafe { reader.GetNativeMediaType(VIDEO, index) } {
+            Ok(mode) => mode,
+            Err(e) if e.code() == MF_E_NO_MORE_TYPES => break,
+            Err(e) => return Err(e.into()),
+        };
+        let (Ok(size), Ok(rate)) = (unsafe {
+            (
+                mode.GetUINT64(&MF_MT_FRAME_SIZE),
+                mode.GetUINT64(&MF_MT_FRAME_RATE),
+            )
+        }) else {
+            continue;
+        };
+        let (width, height) = ((size >> 32) as u32, size as u32);
+        let (num, den) = ((rate >> 32) as u32, rate as u32);
+        if num == 0 || den == 0 {
+            continue;
+        }
+        let fps = (f64::from(num) / f64::from(den)).round() as u32;
+        let distance = width.abs_diff(preset.width) + height.abs_diff(preset.height);
+        modes.push(((fps < preset.fps, distance, fps.abs_diff(preset.fps)), mode));
+    }
+    // Some drivers omit frame rates. In that case keep their default mode.
+    if let Some((_, mode)) = modes.into_iter().min_by_key(|(rank, _)| *rank) {
+        unsafe {
+            reader
+                .cast::<IMFSourceReaderEx>()?
+                .SetNativeMediaType(VIDEO, &mode)?
+        };
+    }
+    Ok(())
+}
+
 fn capture(worker: &mut Worker, preset: Preset, source: &IMFMediaSource) -> Result<()> {
     let (sender, receiver) = mpsc::channel();
     let callback: IMFSourceReaderCallback = Callback { sender, preset }.into();
@@ -136,11 +174,11 @@ fn capture(worker: &mut Worker, preset: Preset, source: &IMFMediaSource) -> Resu
         // The activation object shuts the source down after the reader drops.
         attrs.SetUINT32(&MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, 1)?;
         let reader = MFCreateSourceReaderFromMediaSource(source, &attrs)?;
+        select_mode(&reader, preset).context("Could not select a camera format")?;
         let output = MFCreateMediaType()?;
         output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_I420)?;
         output.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
-        output.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(preset.fps) << 32) | 1)?;
         reader
             .SetCurrentMediaType(VIDEO, None, &output)
             .context("Camera cannot deliver the requested video format")?;
@@ -183,7 +221,7 @@ fn capture(worker: &mut Worker, preset: Preset, source: &IMFMediaSource) -> Resu
         }
         if let Some(buffer) = frame {
             if starting {
-                worker.ready(None)?;
+                worker.ready()?;
                 starting = false;
             }
             worker.video(buffer);

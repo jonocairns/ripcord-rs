@@ -10,6 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+pub(super) use picker::lookup;
 use windows::{
     Foundation::TypedEventHandler,
     Graphics::{Capture::Direct3D11CaptureFramePool, DirectX::DirectXPixelFormat},
@@ -39,9 +40,8 @@ pub fn list_sources() -> Option<Vec<Source>> {
     picker::enumerate().ok()
 }
 
-pub(super) fn run(worker: &mut Worker, source: ShareSource, preset: Preset) -> Result<()> {
+pub(super) fn run(worker: &mut Worker, target: &picker::Target, preset: Preset) -> Result<()> {
     let _apartment = Apartment::enter()?;
-    let target = picker::lookup(source).context("That source has expired. Choose it again.")?;
     target.check_open()?;
     let mut size = target.item.Size()?;
     ensure!(
@@ -68,24 +68,29 @@ pub(super) fn run(worker: &mut Worker, source: ShareSource, preset: Preset) -> R
         let mut ready = false;
         let interval = Duration::from_secs_f64(1.0 / f64::from(preset.fps));
         let mut due = started;
+        let mut latest = None;
         while !worker.stopped() {
             target.check_open()?;
             ensure!(
                 ready || started.elapsed() < Duration::from_secs(5),
                 "Windows delivered no capture frame"
             );
-            match events.recv_timeout(Duration::from_millis(100)) {
+            // Drain on each wake so a fast source doesn't fill the pool. Keep
+            // the last frame for the next deadline even if updates then stop.
+            let wait = if latest.is_some() {
+                due.saturating_duration_since(Instant::now())
+            } else {
+                Duration::from_millis(100)
+            };
+            match events.recv_timeout(wait) {
                 Ok(()) => (),
+                Err(mpsc::RecvTimeoutError::Timeout) if latest.is_some() => (),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     gpu.check_device()?;
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Capture frame pool closed"),
             }
-            // Pace before acquiring: keep the most recent update even if the
-            // source becomes idle immediately afterward.
-            std::thread::sleep(due.saturating_duration_since(Instant::now()));
-            let mut latest = None;
             for _ in 0..2 {
                 match pool.TryGetNextFrame() {
                     Ok(frame) => latest = Some(frame),
@@ -94,7 +99,10 @@ pub(super) fn run(worker: &mut Worker, source: ShareSource, preset: Preset) -> R
                     Err(e) => return Err(e.into()),
                 }
             }
-            let Some(frame) = latest else { continue };
+            if Instant::now() < due {
+                continue;
+            }
+            let Some(frame) = latest.take() else { continue };
             let content = frame.ContentSize()?;
             if content.Width < 1 || content.Height < 1 {
                 continue;
@@ -116,7 +124,7 @@ pub(super) fn run(worker: &mut Worker, source: ShareSource, preset: Preset) -> R
             }
             target.check_open()?;
             if !ready {
-                worker.ready(target.pid())?;
+                worker.ready()?;
                 ready = true;
             }
             worker.video(buffer);

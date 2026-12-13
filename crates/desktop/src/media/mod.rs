@@ -665,9 +665,11 @@ impl Video {
     }
 
     fn resume(&self) {
-        if self.capture.as_ref().is_some_and(|c| c.sink.active()) {
+        if let Some(capture) = self.capture.as_ref().filter(|c| c.sink.active()) {
             self.publication.unmute();
-            if let Some(audio) = &self.audio {
+            if let Some(audio) = &self.audio
+                && capture.sink.audio.is_some()
+            {
                 audio.publication.unmute();
             }
         }
@@ -1033,7 +1035,10 @@ impl Worker {
                 self.apply_audio();
             }
             Cmd::Share(Some((source, preset))) => {
-                if let Err(error) = self.start_share(source, preset, stop.unwrap()).await {
+                let stop = stop.unwrap();
+                if let Err(error) = self.start_share(source, preset, stop.clone()).await
+                    && !stop.has_changed().unwrap_or(true)
+                {
                     self.problem(format!("Could not share: {error:#}"));
                 }
             }
@@ -1045,7 +1050,10 @@ impl Worker {
                     .and_then(|v| v.capture.as_ref())
                     .is_some_and(|c| c.sink.active()) => {}
             Cmd::Camera(Some(id)) | Cmd::SwitchCamera(id) => {
-                if let Err(error) = self.start_camera(id, stop.unwrap()).await {
+                let stop = stop.unwrap();
+                if let Err(error) = self.start_camera(id, stop.clone()).await
+                    && !stop.has_changed().unwrap_or(true)
+                {
                     self.problem(format!("Could not start the camera: {error:#}"));
                 }
             }

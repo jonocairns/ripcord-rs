@@ -179,7 +179,7 @@ fn stream(
     process: Option<&Owned<HANDLE>>,
 ) -> Result<()> {
     check_alive(process)?;
-    worker.ready(None)?;
+    worker.ready()?;
     let mut packets = Packets::default();
     while !worker.stopped() {
         check_alive(process)?;

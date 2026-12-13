@@ -21,16 +21,16 @@ pub use display::list_sources;
 
 struct Worker {
     sink: Arc<Sink>,
-    started: Option<oneshot::Sender<Result<Option<u32>>>>,
+    started: Option<oneshot::Sender<Result<()>>>,
 }
 
 impl Worker {
-    fn ready(&mut self, pid: Option<u32>) -> Result<()> {
+    fn ready(&mut self) -> Result<()> {
         ensure!(!self.stopped(), "Capture cancelled");
         self.started
             .take()
             .unwrap()
-            .send(Ok(pid))
+            .send(Ok(()))
             .map_err(|_| anyhow!("Capture cancelled"))
     }
 
@@ -72,7 +72,7 @@ impl Capture {
     async fn start(
         &mut self,
         run: impl FnOnce(&mut Worker) -> Result<()> + Send + 'static,
-    ) -> Result<Option<u32>> {
+    ) -> Result<()> {
         let (started, ready) = oneshot::channel();
         let (done, finished) = oneshot::channel();
         let mut worker = Worker {
@@ -109,28 +109,30 @@ impl Capture {
         source: ShareSource,
         preset: Preset,
         with_audio: bool,
-        sink: Sink,
+        mut sink: Sink,
     ) -> Result<Self> {
-        let mut capture = Self::new(sink);
         if source == ShareSource::Synthetic {
+            let mut capture = Self::new(sink);
             capture
                 .start(move |worker| synthetic(worker, preset, with_audio))
                 .await?;
-        } else {
-            let pid = capture
-                .start(move |worker| display::run(worker, source, preset))
-                .await?;
-            if with_audio {
-                // Never interpret an unresolved window as a request for the system mix.
-                ensure!(
-                    matches!(
-                        (source, pid),
-                        (ShareSource::Window(_), Some(1..)) | (ShareSource::Display(_), None)
-                    ),
-                    "Could not identify the audio source"
-                );
-                capture.start(move |worker| audio::run(worker, pid)).await?;
-            }
+            return Ok(capture);
+        }
+        let target =
+            display::lookup(source).context("That source has expired. Choose it again.")?;
+        let pid = target.audio_pid();
+        // A missing PID means system audio only for an explicit display share.
+        if matches!(source, ShareSource::Window(_)) && pid.is_none() {
+            sink.audio = None;
+        }
+        let mut capture = Self::new(sink);
+        let video = target.clone();
+        capture
+            .start(move |worker| display::run(worker, &video, preset))
+            .await?;
+        if with_audio && capture.sink.audio.is_some() {
+            // Keep the picker target's process handle pinned until WASAPI is ready.
+            capture.start(move |worker| audio::run(worker, pid)).await?;
         }
         Ok(capture)
     }
@@ -182,7 +184,7 @@ fn synthetic(worker: &mut Worker, preset: Preset, audio: bool) -> Result<()> {
     let mut video_due = Instant::now();
     let mut audio_due = video_due;
     let mut row = 0;
-    worker.ready(None)?;
+    worker.ready()?;
     while !worker.stopped() {
         let now = Instant::now();
         if audio && now >= audio_due {
@@ -232,7 +234,7 @@ mod tests {
         let (close, closed) = std::sync::mpsc::channel();
         capture
             .start(move |video| {
-                video.ready(Some(42))?;
+                video.ready()?;
                 closed.recv()?;
                 Ok(())
             })
@@ -241,7 +243,7 @@ mod tests {
         let (done, stopped) = oneshot::channel();
         capture
             .start(move |audio| {
-                audio.ready(None)?;
+                audio.ready()?;
                 while !audio.stopped() {
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -271,7 +273,7 @@ mod tests {
         let start = capture.start(move |worker| {
             stop.send_replace(());
             driver.recv()?;
-            late.send(worker.ready(None).is_err()).unwrap();
+            late.send(worker.ready().is_err()).unwrap();
             Ok(())
         });
         assert!(
