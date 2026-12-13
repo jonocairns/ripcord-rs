@@ -283,10 +283,11 @@ final class SessionModel {
             return
         }
         self.status = status
-        state = client.state()
+        let snapshot = client.state()
+        state = snapshot
         save(SavedSession(serverURL: clientURL, tokens: client.tokens()))
         // A reconnect takes the voice seat back.
-        voice?.connectionChanged(status)
+        voice?.connectionChanged(status, state: snapshot)
         // The server does not replay the events missed while reconnecting.
         if let chat, chat.generation != client.generation() {
             Task { await chat.reload() }

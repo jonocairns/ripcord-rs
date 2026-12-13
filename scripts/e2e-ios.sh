@@ -171,6 +171,7 @@ xcode xcrun simctl bootstatus "$simulator" -b >/dev/null
 # xcodebuild passes TEST_RUNNER_-prefixed variables to the tests without the
 # prefix.
 xcode TEST_RUNNER_RIPCORD_SERVER_URL="$url" "${fixture_env[@]}" \
+  TEST_RUNNER_RIPCORD_SYNTHETIC_AUDIO=1 \
   TEST_RUNNER_RIPCORD_CONTROL_DIR="$work/control" \
   TEST_RUNNER_RIPCORD_SCREENSHOT_DIR="${RIPCORD_IOS_SCREENSHOT_DIR:-}" xcodebuild test \
   -project "$ios/Ripcord.xcodeproj" -scheme Ripcord -destination "id=$simulator" \

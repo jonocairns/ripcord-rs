@@ -24,3 +24,10 @@ targets:
         MARKETING_VERSION: 0.1.0
         CODE_SIGN_STYLE: Automatic
         CODE_SIGNING_ALLOWED: YES
+  VoiceWidget:
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.jonocairns.ripcord.preview.VoiceWidget
+        MARKETING_VERSION: 0.1.0
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGNING_ALLOWED: YES

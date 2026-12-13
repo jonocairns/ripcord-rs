@@ -60,6 +60,8 @@ final class VoiceModel {
     /// The client generation the seat was last taken at.
     @ObservationIgnored private var generation: UInt64 = 0
     @ObservationIgnored private var restoring = false
+    @ObservationIgnored let activity = VoiceActivity()
+    @ObservationIgnored private var channelName = "Voice"
     /// The subscription asked of each remote publication. Keyed by the
     /// object: a full LiveKit reconnect makes new publications with the same
     /// sids, which start unsubscribed. Holding the publication keeps its
@@ -149,6 +151,7 @@ final class VoiceModel {
             muteIntent.toggle()
         }
         InteractionSounds.play(muteIntent ? .mute : .unmute)
+        updateActivity()
         Task { await applyMicrophone() }
     }
 
@@ -188,8 +191,11 @@ final class VoiceModel {
 
     /// Takes the seat back after the Ripcord connection reconnected, and the
     /// media back after LiveKit's session ended while the seat lasted.
-    func connectionChanged(_ status: ConnectionStatus) {
-        guard status == .connected, let channelId else { return }
+    func connectionChanged(_ status: ConnectionStatus, state: ClientState) {
+        guard let channelId else { return }
+        channelName = state.channels.first { $0.id == channelId }?.name ?? "Voice"
+        updateActivity()
+        guard status == .connected else { return }
         confirmWatch()
         if watching != nil,
             !client.hasChannelPermission(channelId: channelId, permission: .joinVoiceChannels)
@@ -210,7 +216,11 @@ final class VoiceModel {
     private func recover() async {
         guard let channelId, !restoring else { return }
         restoring = true
-        defer { restoring = false }
+        updateActivity()
+        defer {
+            restoring = false
+            updateActivity()
+        }
         do {
             let joined = try await client.voiceRestoreOrJoin(
                 channelId: channelId, micMuted: micMuted, soundMuted: deafened)
@@ -283,6 +293,7 @@ final class VoiceModel {
         // Left while connecting.
         guard self.room === room else { return }
         channelId = joined.channelId
+        channelName = client.state().channels.first { $0.id == joined.channelId }?.name ?? "Voice"
         startTicker()
         sync()
         await applyMicrophone()
@@ -296,6 +307,7 @@ final class VoiceModel {
     /// End the call before suspending so an in-flight restore can't resume it.
     private func clearCall() {
         channelId = nil
+        activity.end()
         sources = []
         pendingWatch.publisher = nil
         watching = nil
@@ -347,9 +359,17 @@ final class VoiceModel {
         }
     }
 
+    private func updateActivity() {
+        guard channelId != nil else { return }
+        let reconnecting = restoring || room?.connectionState != .connected
+            || client.status() != .connected || client.generation() != generation
+        activity.show(.init(channel: channelName, reconnecting: reconnecting, muted: micMuted))
+    }
+
     /// Reads the room again: who shares, what to subscribe to, and the
     /// meters and frame counter on what arrives.
     fileprivate func sync() {
+        updateActivity()
         guard let room, channelId != nil else { return }
         var remotes: [(userId: Int64, publication: RemoteTrackPublication)] = []
         for participant in room.remoteParticipants.values {
@@ -486,6 +506,7 @@ final class VoiceModel {
             canPublish: permissions.canPublish, publishable: permissions.canPublishSources)
         guard granted != sources else { return }
         sources = granted
+        updateActivity()
         // The initial grant arrives before the publisher exists. connect()
         // applies it once the new room can actually publish.
         guard room.connectionState != .connecting else { return }

@@ -5,6 +5,10 @@ struct RipcordApp: App {
     @State private var session = SessionModel()
     @Environment(\.scenePhase) private var scenePhase
 
+    init() {
+        VoiceActivity.endPreviousCalls()
+    }
+
     var body: some Scene {
         WindowGroup {
             ContentView(session: session)
@@ -19,7 +23,10 @@ struct RipcordApp: App {
                 // A session that could not connect tries again when the user
                 // comes back to the app.
                 .onChange(of: scenePhase) { _, phase in
-                    if phase == .active { Task { await session.retry() } }
+                    if phase == .active {
+                        session.voice?.activity.startIfNeeded()
+                        Task { await session.retry() }
+                    }
                 }
         }
     }
