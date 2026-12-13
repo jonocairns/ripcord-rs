@@ -1,0 +1,130 @@
+//! Windows Graphics Capture. Picker entries hold the OS capture object, not a
+//! reusable HWND/HMONITOR. The worker never reopens a source by handle or name.
+
+mod gpu;
+mod picker;
+
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use windows::{
+    Foundation::TypedEventHandler,
+    Graphics::{Capture::Direct3D11CaptureFramePool, DirectX::DirectXPixelFormat},
+    Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+};
+
+use super::{Preset, ShareSource, Source, Worker};
+
+struct Apartment;
+
+impl Apartment {
+    fn enter() -> Result<Self> {
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;
+        Ok(Self)
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        // Both entry points keep this guard on the calling thread.
+        unsafe { RoUninitialize() };
+    }
+}
+
+pub fn list_sources() -> Option<Vec<Source>> {
+    let _apartment = Apartment::enter().ok()?;
+    picker::enumerate().ok()
+}
+
+pub(super) fn run(worker: &mut Worker, source: ShareSource, preset: Preset) -> Result<()> {
+    let _apartment = Apartment::enter()?;
+    let target = picker::lookup(source).context("That source has expired. Choose it again.")?;
+    target.check_open()?;
+    let mut size = target.item.Size()?;
+    ensure!(
+        size.Width > 0 && size.Height > 0,
+        "Source has no capture area"
+    );
+
+    let mut gpu = gpu::Readback::new()?;
+    let format = DirectXPixelFormat::B8G8R8A8UIntNormalized;
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&gpu.device, format, 2, size)?;
+    let session = pool.CreateCaptureSession(&target.item)?;
+    // Only notifications cross threads. Neither the event handler nor WGC can
+    // queue an unbounded number of frames while libwebrtc is busy.
+    let (wake, events) = mpsc::sync_channel(1);
+    pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
+        let _ = wake.try_send(());
+        Ok(())
+    }))?;
+    let result = (|| -> Result<()> {
+        session
+            .StartCapture()
+            .context("Windows refused to start capture")?;
+        let started = Instant::now();
+        let mut ready = false;
+        let interval = Duration::from_secs_f64(1.0 / f64::from(preset.fps));
+        let mut due = started;
+        while !worker.stopped() {
+            target.check_open()?;
+            ensure!(
+                ready || started.elapsed() < Duration::from_secs(5),
+                "Windows delivered no capture frame"
+            );
+            match events.recv_timeout(Duration::from_millis(100)) {
+                Ok(()) => (),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    gpu.check_device()?;
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Capture frame pool closed"),
+            }
+            // Pace before acquiring: keep the most recent update even if the
+            // source becomes idle immediately afterward.
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            let mut latest = None;
+            for _ in 0..2 {
+                match pool.TryGetNextFrame() {
+                    Ok(frame) => latest = Some(frame),
+                    // A successful null interface (empty pool) in windows-rs.
+                    Err(e) if e.code().is_ok() => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let Some(frame) = latest else { continue };
+            let content = frame.ContentSize()?;
+            if content.Width < 1 || content.Height < 1 {
+                continue;
+            }
+            if content != size {
+                // A growing frame is clipped; a shrinking frame has undefined
+                // pixels outside ContentSize. Never publish the transition.
+                drop(frame);
+                pool.Recreate(&gpu.device, format, 2, content)?;
+                size = content;
+                continue;
+            }
+            let now = Instant::now();
+            due = (due + interval).max(now + interval / 2);
+            let buffer = gpu.convert(&frame, content, preset)?;
+            drop(frame);
+            if worker.stopped() {
+                break;
+            }
+            target.check_open()?;
+            if !ready {
+                worker.ready(target.pid())?;
+                ready = true;
+            }
+            worker.video(buffer);
+        }
+        Ok(())
+    })();
+    // Explicitly stop WGC before releasing the device, also on startup errors.
+    let _ = session.Close();
+    let _ = pool.Close();
+    result
+}
