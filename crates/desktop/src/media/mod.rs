@@ -1273,9 +1273,11 @@ impl Worker {
                         .as_mut()
                         .map(|v| (&mut v.publication, v.capture.is_some())),
                     TrackSource::ScreenshareAudio => self.screen.as_mut().and_then(|v| {
-                        v.audio
-                            .as_mut()
-                            .map(|a| (&mut a.publication, v.capture.is_some()))
+                        let active = v
+                            .capture
+                            .as_ref()
+                            .is_some_and(|c| c.sink.active() && c.sink.audio.is_some());
+                        v.audio.as_mut().map(|a| (&mut a.publication, active))
                     }),
                     TrackSource::Unknown => None,
                 };
