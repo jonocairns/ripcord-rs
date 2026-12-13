@@ -317,22 +317,43 @@ async fn wait_frames(viewer: &Viewer, source: TrackSource, more: u64, what: &str
 /// Measure both tracks after the subscriber has decoded the new preset.
 /// Compare share audio to the independently clocked mic in the same room:
 /// a slow video producer must not starve the co-located audio worker.
-async fn sample_share(viewer: &Viewer, width: u32, height: u32) {
-    let screen = || viewer.received(TrackSource::Screenshare);
-    let audio = || viewer.received(TrackSource::ScreenshareAudio).loud;
-    let mic = || viewer.received(TrackSource::Microphone).loud;
+async fn sample_share(viewer: &Viewer, width: u32, height: u32, previous: Option<&TrackSid>) {
+    // Preset changes replace both publications, but the viewer may briefly see
+    // both audio tracks. Measure one set of SIDs for the entire interval.
+    let mut tracks = None;
     wait_until("the requested resolution and share audio", || {
-        let r = screen();
-        (r.width, r.height) == (width, height) && audio() >= 30
+        let Some((video, false)) = viewer.publication(TrackSource::Screenshare) else {
+            return false;
+        };
+        let Some((audio, false)) = viewer.publication(TrackSource::ScreenshareAudio) else {
+            return false;
+        };
+        let counts = viewer.counts.lock().unwrap();
+        if Some(&audio) == previous
+            || !counts.get(&audio).is_some_and(|r| r.loud >= 30)
+            || !counts
+                .get(&video)
+                .is_some_and(|r| (r.width, r.height) == (width, height))
+        {
+            return false;
+        }
+        tracks = Some((video, audio));
+        true
     })
     .await;
-    let (v0, a0, m0) = (screen().frames, audio(), mic());
+    let (video, audio) = tracks.unwrap();
+    let (mic, _) = viewer.publication(TrackSource::Microphone).unwrap();
+    let sample = || {
+        let counts = viewer.counts.lock().unwrap();
+        (counts[&video], counts[&audio].loud, counts[&mic].loud)
+    };
+    let (v0, a0, m0) = sample();
     let start = Instant::now();
     tokio::time::sleep(Duration::from_secs(3)).await;
-    let r = screen();
-    let frames = r.frames - v0;
+    let (r, a1, m1) = sample();
+    let frames = r.frames - v0.frames;
     let fps = frames as f64 / start.elapsed().as_secs_f64();
-    let (a, m) = (audio() - a0, mic() - m0);
+    let (a, m) = (a1 - a0, m1 - m0);
     eprintln!("{width}x{height}: {fps:.1} decoded fps, loud chunks: share={a}, mic={m}");
     assert_eq!((r.width, r.height), (width, height));
     assert!(frames > 1, "share stalled");
@@ -482,7 +503,7 @@ async fn mic_mute_deafen_share_watch_and_revoke() {
     // reuses the same published track.
     session.send(Cmd::Share(Some((ShareSource::Synthetic, P1080_60))));
     wait_frames(&viewer, TrackSource::Screenshare, 60, "the share's frames").await;
-    sample_share(&viewer, 1920, 1080).await;
+    sample_share(&viewer, 1920, 1080, None).await;
     let (sid, muted) = viewer.publication(TrackSource::Screenshare).unwrap();
     assert!(!muted);
     assert!(session.read(|s| s.sharing.is_some()));
@@ -514,8 +535,9 @@ async fn mic_mute_deafen_share_watch_and_revoke() {
         "the share stays one published track"
     );
 
+    let (old_audio, _) = viewer.publication(TrackSource::ScreenshareAudio).unwrap();
     session.send(Cmd::Share(Some((ShareSource::Synthetic, P1440_30))));
-    sample_share(&viewer, 2560, 1440).await;
+    sample_share(&viewer, 2560, 1440, Some(&old_audio)).await;
 
     // Revoking screen sharing unpublishes the share and its audio.
     let rooms = RoomClient::with_api_key(
@@ -631,10 +653,20 @@ async fn stopped(viewer: &Viewer) {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs livekit-server; run by scripts/e2e.sh"]
-async fn failed_source_switches_stop_video_and_share_audio() {
+async fn switching_active_sources_and_stopping_on_failure() {
     let (_livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
     video(&session, true);
     live_video(&viewer).await;
+    session.send(Cmd::SwitchCamera("ripcord:synthetic".into()));
+    wait_frames(
+        &viewer,
+        TrackSource::Camera,
+        30,
+        "camera frames after switching",
+    )
+    .await;
+    assert!(session.read(|s| s.camera.as_deref() == Some("ripcord:synthetic")));
+    assert_eq!(session.take_problem(), None);
     session.send(Cmd::SwitchCamera("\0".into()));
     wait_until("failed camera switch", || session.take_problem().is_some()).await;
     assert!(session.read(|s| s.camera.is_none() && s.sharing.is_some()));
