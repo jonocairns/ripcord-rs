@@ -1,6 +1,6 @@
 # Preview deployments
 
-Push trusted changes to `main`. The Preview packages workflow first runs `ci.yml` for that commit without passing deployment secrets. Only after both Linux and macOS pass does it build the Windows x64 ZIP, ad hoc signed Apple Silicon DMG, iOS device archive and Linux amd64 server. Pull requests and manual CI runs only run checks. No Mac needs to stay awake.
+Push trusted changes to `main`. Preview compiles the desktop binaries, iOS Rust framework and generic server image alongside `ci.yml`, without deployment secrets. These intermediate Actions artifacts are public and contain no server address. Only after Windows, Linux, macOS and both iOS shards pass can Preview run release checks, configure and seal desktop packages, sign the iOS archive, upload to TestFlight or deploy. Pull requests and manual CI runs only run checks. No Mac needs to stay awake.
 
 The GitHub branch ruleset restricts creating, updating and deleting `refs/heads/main` to the repository owner. The workflow also checks who pushed or requested a rerun. Runs are serialized. If a newer push overtakes a run, the old run skips the iOS upload and server transfer when it sees the new branch head.
 

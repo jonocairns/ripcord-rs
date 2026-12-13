@@ -20,8 +20,10 @@ scripts/e2e.sh --docker # also the suite against the Docker image
 scripts/desktop-app.sh  # build and open the macOS app; --dmg for a disk image
 ```
 
-CI (`.github/workflows/ci.yml`) runs on every pull request and push to `main`: check.sh and the native and Docker end-to-end suites on Linux without the desktop crate, desktop unit and synthetic LiveKit media tests on Windows, and the full gate on macOS with the desktop app and the iOS UI tests.
+CI runs the full suite on every push to `main` and on manual runs unless you select Windows only. Linux runs `check.sh` and native and Docker end-to-end tests without the desktop crate. Windows runs desktop unit and LiveKit media tests. macOS runs `check.sh` and the native suite including desktop flows. Two separate iOS simulators run `VoiceFlowTests` and everything else, including unit tests.
+
+Pull requests can skip unrelated jobs for documentation, desktop Rust sources and tests, and iOS Swift sources, tests and test setup. Shared code, assets and unrecognised paths run the full suite.
 
 ## Preview
 
-Each owner push to `main` starts the [private Preview deployment](docs/preview.md). Once CI passes for that commit, GitHub Actions builds all three clients and the server, sends iOS to internal TestFlight and delivers the desktop packages and image to Tycho over Tailscale. Preview stays LAN-only. Pull requests and manual CI runs never deploy.
+Each owner push to `main` starts the [private Preview deployment](docs/preview.md). GitHub Actions compiles the desktop clients, iOS Rust framework and server alongside CI. Only after the full suite passes can it run release checks, configure and sign packages, send iOS to internal TestFlight and deliver the desktop packages and image to Tycho over Tailscale. Preview stays LAN-only. Pull requests and manual CI runs never deploy.
