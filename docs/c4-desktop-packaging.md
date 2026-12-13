@@ -100,7 +100,7 @@ The media layer was macOS-only. Voice audio (cpal, the LiveKit SDK and its echo 
 
 | Part | macOS | Windows and Linux now |
 | --- | --- | --- |
-| Screen, window and camera capture | ScreenCaptureKit and AVFoundation in `capture.swift` | `capture::SUPPORTED` is false; Share and Camera are disabled, the camera picker is hidden in Settings, and starting one fails with a message |
+| Screen, window and camera capture | ScreenCaptureKit and AVFoundation in `capture.swift` | [Windows Graphics Capture and Media Foundation](windows-capture.md); Linux keeps Share and Camera disabled |
 | Drawing a watched video | GPUI's `surface` from the decoded CVPixelBuffer, no copy | libwebrtc converts each frame to BGRA and the stage draws it as an image, dropping the last one from the sprite atlas |
 | Global push-to-talk | `CGEventSourceKeyState` polling | `ptt::SUPPORTED` is false; Settings hides the key, and a saved keybind is refused with "Global push-to-talk works only on macOS for now." |
 | Memory stats log | `proc_pid_rusage` | Not logged |
@@ -114,8 +114,8 @@ Nothing below has run on real hardware:
 - **Screen readers.** NVDA and Narrator on Windows, Orca on Linux through AT-SPI. GPUI builds the AccessKit tree there, but no one has listened to it.
 - **Fonts.** CJK and color emoji fallback depend on the fonts installed; only Noto CJK under Xvfb was seen.
 - **Audio backends.** cpal uses WASAPI on Windows and ALSA on Linux (PipeWire and PulseAudio through their ALSA plug-ins). Device latency, and so the echo canceller's stream delay, needs checking on each. Only the fake tone ran on Linux.
-- **Capture.** Windows needs DXGI or WGC capture, and Linux the xdg-desktop-portal ScreenCast with PipeWire on Wayland or `DesktopCapturer` on X11. Cameras need Media Foundation and V4L2. None exist yet.
-- **Per-app audio.** v2.8's sidecar did WASAPI process loopback on Windows and PulseAudio or PipeWire capture on Linux; none of it is ported.
+- **Capture.** Windows needs hardware checks for display changes, game windows and webcam switching. Linux still needs screen capture and V4L2.
+- **Per-app audio.** Windows uses WASAPI process loopback in-process. Verify isolation on real devices. Linux still needs PulseAudio or PipeWire capture.
 - **Hardware encode.** The LiveKit Rust SDK has no Windows hardware encoder ([livekit/rust-sdks#835](https://github.com/livekit/rust-sdks/issues/835)), and on Linux only NVIDIA and VAAPI, untested. Shares would encode in software.
 - **Global push-to-talk.** Windows needs a low-level keyboard hook or raw input, X11 can poll or use XInput2, and Wayland offers no global key access to ordinary apps, only the GlobalShortcuts portal.
 - **The session's location on Windows.** It is saved under `%APPDATA%\Ripcord`, which no one has checked on Windows.

@@ -56,7 +56,7 @@ The test content matters. A first version never restored its noise rows, so afte
 ## Other known gaps
 
 - Each unpublish leaves a transceiver in the publisher's peer connection until the room closes (livekit 0.13). The app unpublishes only on a revoke or a preset change, so this rarely grows.
-- Capture and global push-to-talk are macOS-only, and the zero-copy video stage too; elsewhere watched video is drawn as images. See [c4-desktop-packaging.md](c4-desktop-packaging.md#unproven-on-windows-and-linux).
+- Capture runs on macOS and [Windows](windows-capture.md). Global push-to-talk and the zero-copy video stage are macOS-only; elsewhere watched video is drawn as images. See [c4-desktop-packaging.md](c4-desktop-packaging.md#unproven-on-windows-and-linux).
 
 ## Tests
 
