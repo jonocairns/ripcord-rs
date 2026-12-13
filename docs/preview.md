@@ -10,7 +10,20 @@ After the builds pass, the deploy job connects to Tycho over Tailscale and strea
 
 Restrict the `preview` environment to the `main` branch. Set secret `RIPCORD_PREVIEW_URL` to the LAN HTTP URL including port 4992, variable `PREVIEW_RECIPIENT` to the PEM certificate from Tycho, and variable `APPLE_TEAM_ID` to the signing team ID.
 
-For TestFlight, add environment secrets `ASC_PRIVATE_KEY` (the complete .p8 file), `ASC_KEY_ID` and `ASC_ISSUER_ID` for an App Store Connect team key with signing, upload and tester group access. Apple team keys apply across apps. Without the key the workflow verifies an unsigned device archive and warns instead of uploading.
+For TestFlight, add environment secrets `ASC_PRIVATE_KEY` (the complete .p8 file), `ASC_KEY_ID` and `ASC_ISSUER_ID` for an App Store Connect team key with upload and tester group access. Apple team keys apply across apps. The key authenticates uploads. It does not sign the app.
+
+Use one reusable **Apple Distribution** identity for both targets. In [Apple Developer](https://developer.apple.com/account/resources/certificates/list), use an existing certificate whose private key you hold, or create one using a CSR from Keychain Access. Export the identity with its private key as a password-protected `.p12`. Create two **App Store Connect** provisioning profiles with that same certificate, one for `io.github.jonocairns.ripcord.preview` and one for `io.github.jonocairns.ripcord.preview.VoiceWidget`. Register the explicit widget ID first if missing.
+
+From the repo on a trusted Mac, use your own paths outside the checkout. Enter the export password at the hidden prompt. Keep the files and password out of Git, artifacts and logs.
+
+```sh
+gh secret set -e preview DISTRIBUTION_P12_PASSWORD
+base64 -i ~/Downloads/Distribution.p12 | gh secret set -e preview DISTRIBUTION_P12_BASE64
+base64 -i ~/Downloads/Preview.mobileprovision | gh secret set -e preview APP_PROFILE_BASE64
+base64 -i ~/Downloads/VoiceWidget.mobileprovision | gh secret set -e preview WIDGET_PROFILE_BASE64
+```
+
+The hosted runner imports the identity into a temporary keychain and selects each profile by UUID for archive and export. Refresh the profiles before expiry and replace both when changing certificates. No project edits are needed for rotation. With no Apple secrets the workflow verifies an unsigned device archive and warns. A partial configuration fails before archiving.
 
 The `ios` job uploads only `io.github.jonocairns.ripcord.preview` for internal testing, using the workflow run number as the build number. The separate `testflight` job waits up to 30 minutes for [Apple to process that build](https://appstoreconnect.apple.com/apps/6846299752/testflight/ios) and adds it to the existing Ripcord Preview group. If processing takes longer, rerun only `testflight`. Do not repeat an upload Apple already accepted.
 
