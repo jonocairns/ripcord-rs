@@ -697,10 +697,15 @@ impl Voice {
             let sources = sources.await;
             cx.update(|window, cx| match sources {
                 None => window.push_notification(
-                    Notification::error(
-                        "Ripcord needs Screen Recording permission: System Settings, Privacy & Security, Screen & System Audio Recording.",
-                    ),
+                    Notification::error(if cfg!(windows) {
+                        "Windows could not list capture sources. Check screen capture access in Windows Settings."
+                    } else {
+                        "Ripcord needs Screen Recording permission: System Settings, Privacy & Security, Screen & System Audio Recording."
+                    }),
                     cx,
+                ),
+                Some(sources) if sources.is_empty() => window.push_notification(
+                    Notification::error("No screens or windows are available to share."), cx,
                 ),
                 Some(sources) => open_picker(voice, sources, window, cx),
             })

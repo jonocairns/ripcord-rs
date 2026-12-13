@@ -589,12 +589,25 @@ async fn failed_source_switches_stop_video_and_share_audio() {
     let (_livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
     video(&session, true);
     live_video(&viewer).await;
-    session.send(Cmd::Camera(Some("\0".into())));
+    session.send(Cmd::SwitchCamera("\0".into()));
     wait_until("failed camera switch", || session.take_problem().is_some()).await;
     assert!(session.read(|s| s.camera.is_none() && s.sharing.is_some()));
+    // A preference change after failure is not permission to start again.
+    session.send(Cmd::SwitchCamera("ripcord:synthetic".into()));
     session.send(Cmd::Share(Some((ShareSource::Window(0), SMALL))));
     wait_until("failed screen switch", || session.take_problem().is_some()).await;
-    assert!(session.read(|s| s.sharing.is_none()));
+    assert!(session.read(|s| s.camera.is_none() && s.sharing.is_none()));
+    stopped(&viewer).await;
+    video(&session, true);
+    live_video(&viewer).await;
+    session.send(Cmd::Camera(None));
+    session.send(Cmd::SwitchCamera("ripcord:synthetic".into()));
+    session.send(Cmd::Share(None));
+    wait_until("both stops to finish", || {
+        session.read(|s| s.sharing.is_none())
+    })
+    .await;
+    assert!(session.read(|s| s.camera.is_none()));
     stopped(&viewer).await;
     session.leave().await;
     viewer.room.close().await.unwrap();

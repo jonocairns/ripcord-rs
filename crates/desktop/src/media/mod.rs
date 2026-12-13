@@ -18,8 +18,8 @@
 //! - Every per-frame CVPixelBuffer call runs in an autorelease pool.
 //! - Only the watched video is subscribed, so nothing else decodes.
 //!
-//! Capture is macOS-only for now (ScreenCaptureKit and AVFoundation). On
-//! macOS a watched video is drawn with GPUI's `surface`; elsewhere each frame
+//! Capture runs on macOS and Windows. On macOS a watched video is drawn
+//! with GPUI's `surface`; elsewhere each frame
 //! is converted to BGRA and drawn as an image. See
 //! docs/c4-desktop-packaging.md for what Windows and Linux still lack.
 
@@ -31,10 +31,7 @@ pub mod ptt;
 use std::ptr::NonNull;
 use std::{
     collections::{HashMap, HashSet},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
 
@@ -44,6 +41,7 @@ use livekit::{
     options::{DegradationPreference, TrackPublishOptions, VideoCodec, VideoEncoding},
     prelude::*,
     webrtc::{
+        audio_source::{AudioSourceOptions, RtcAudioSource, native::NativeAudioSource},
         stats::RtcStats,
         video_frame::VideoBuffer,
         video_source::{RtcVideoSource, VideoResolution, native::NativeVideoSource},
@@ -221,9 +219,9 @@ pub fn bitrate_kbps(profile: Profile, preset: Preset) -> (u32, u32) {
 /// What a screen share captures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShareSource {
-    /// A display by CoreGraphics id, with the system's audio except Ripcord's.
+    /// A display from the picker, with the system's audio except Ripcord's.
     Display(u32),
-    /// A window by window-server id, with its app's audio.
+    /// A window from the picker, with its app's audio.
     Window(u32),
     /// A generated test pattern, for tests and machines without capture.
     Synthetic,
@@ -402,12 +400,14 @@ pub enum Cmd {
     Share(Option<(ShareSource, Preset)>),
     /// Turns the camera on with a device id (empty for the default), or off.
     Camera(Option<String>),
+    /// A settings change can switch a running camera but never turn it on.
+    SwitchCamera(String),
     Watch(Option<TrackSid>),
     Devices(Devices),
 }
 
 enum Request {
-    Control(Cmd),
+    Control(Cmd, Option<watch::Receiver<()>>),
     SignallingLost,
     Restore {
         url: String,
@@ -447,6 +447,8 @@ pub struct Join {
 /// A connected voice session. Dropping it leaves the room.
 pub struct Session {
     cmds: mpsc::UnboundedSender<Request>,
+    stop_camera: watch::Sender<()>,
+    stop_share: watch::Sender<()>,
     shared: Arc<Shared>,
     task: JoinHandle<()>,
     pub identity: String,
@@ -516,6 +518,8 @@ impl Session {
         let task = tokio::spawn(worker.run(events, cmd_rx, ended_rx));
         Ok(Session {
             cmds,
+            stop_camera: watch::Sender::new(()),
+            stop_share: watch::Sender::new(()),
             shared,
             task,
             identity,
@@ -523,7 +527,23 @@ impl Session {
     }
 
     pub fn send(&self, cmd: Cmd) {
-        let _ = self.cmds.send(Request::Control(cmd));
+        // Stop delivery immediately even when the worker is awaiting a
+        // driver or a publish. Only starts requested after Stop get a new
+        // subscription. Dropping the session invalidates both subscriptions.
+        let stop = match cmd {
+            Cmd::Camera(Some(_)) | Cmd::SwitchCamera(_) => Some(self.stop_camera.subscribe()),
+            Cmd::Share(Some(_)) => Some(self.stop_share.subscribe()),
+            Cmd::Camera(None) => {
+                self.stop_camera.send_replace(());
+                None
+            }
+            Cmd::Share(None) => {
+                self.stop_share.send_replace(());
+                None
+            }
+            _ => None,
+        };
+        let _ = self.cmds.send(Request::Control(cmd, stop));
     }
 
     pub(crate) fn signalling_lost(&self) {
@@ -579,6 +599,8 @@ impl Session {
 
     /// Stops capture and leaves the room, waiting until both are done.
     pub async fn leave(self) {
+        drop(self.stop_camera);
+        drop(self.stop_share);
         drop(self.cmds);
         let _ = self.task.await;
     }
@@ -593,7 +615,7 @@ enum Kind {
 struct ShareAudio {
     track: LocalAudioTrack,
     publication: LocalTrackPublication,
-    tx: PcmSender,
+    source: NativeAudioSource,
 }
 
 /// A published video track and, for a screen, its audio track.
@@ -643,7 +665,7 @@ impl Video {
     }
 
     fn resume(&self) {
-        if self.capture.as_ref().is_some_and(|c| c.sink.current(false)) {
+        if self.capture.as_ref().is_some_and(|c| c.sink.active()) {
             self.publication.unmute();
             if let Some(audio) = &self.audio {
                 audio.publication.unmute();
@@ -715,7 +737,7 @@ impl Worker {
             tokio::select! {
                 cmd = cmds.recv() => match cmd {
                     _ if cmds.is_closed() => break,
-                    Some(Request::Control(cmd)) => self.command(cmd).await,
+                    Some(Request::Control(cmd, stop)) => self.command(cmd, stop).await,
                     Some(Request::SignallingLost) => self.signalling_lost = true,
                     Some(Request::Restore { url, token, allowed, restored, done }) => {
                         self.check_captures().await;
@@ -763,6 +785,12 @@ impl Worker {
                 }
                 Some(event) = events.recv(), if replacement.is_empty() => self.event(event).await,
                 Some(kind) = ended.recv() => {
+                    // A previous capture can finish during a switch. Its
+                    // queued notification must not stop the replacement.
+                    if !self.slot(kind).as_ref().and_then(|v| v.capture.as_ref())
+                        .is_some_and(|c| c.sink.ended.load(Ordering::Acquire)) {
+                        continue;
+                    }
                     self.stop_video(kind).await;
                     let what = match kind {
                         Kind::Screen => "The screen share stopped: the window closed or capture ended.",
@@ -988,7 +1016,13 @@ impl Worker {
         }
     }
 
-    async fn command(&mut self, cmd: Cmd) {
+    async fn command(&mut self, cmd: Cmd, stop: Option<watch::Receiver<()>>) {
+        if stop
+            .as_ref()
+            .is_some_and(|s| s.has_changed().unwrap_or(true))
+        {
+            return;
+        }
         match cmd {
             Cmd::Transmit(on) => {
                 self.transmit = on;
@@ -999,13 +1033,19 @@ impl Worker {
                 self.apply_audio();
             }
             Cmd::Share(Some((source, preset))) => {
-                if let Err(error) = self.start_share(source, preset).await {
+                if let Err(error) = self.start_share(source, preset, stop.unwrap()).await {
                     self.problem(format!("Could not share: {error:#}"));
                 }
             }
             Cmd::Share(None) => self.stop_video(Kind::Screen).await,
-            Cmd::Camera(Some(id)) => {
-                if let Err(error) = self.start_camera(id).await {
+            Cmd::SwitchCamera(_)
+                if !self
+                    .camera
+                    .as_ref()
+                    .and_then(|v| v.capture.as_ref())
+                    .is_some_and(|c| c.sink.active()) => {}
+            Cmd::Camera(Some(id)) | Cmd::SwitchCamera(id) => {
+                if let Err(error) = self.start_camera(id, stop.unwrap()).await {
                     self.problem(format!("Could not start the camera: {error:#}"));
                 }
             }
@@ -1076,7 +1116,11 @@ impl Worker {
             )
             .await?;
         let audio = if kind == Kind::Screen && self.allowed.screen_audio {
-            let (audio_track, tx) = audio::pcm_track("screen-audio");
+            let source = NativeAudioSource::new(AudioSourceOptions::default(), audio::RATE, 1, 0);
+            let audio_track = LocalAudioTrack::create_audio_track(
+                "screen-audio",
+                RtcAudioSource::Native(source.clone()),
+            );
             audio_track.mute();
             let audio_publication = participant
                 .publish_track(
@@ -1097,7 +1141,7 @@ impl Worker {
             Some(ShareAudio {
                 track: audio_track,
                 publication: audio_publication,
-                tx,
+                source,
             })
         } else {
             None
@@ -1113,27 +1157,33 @@ impl Worker {
         Ok(())
     }
 
-    fn sink(&self, kind: Kind, video: &Video) -> Sink {
+    fn sink(&self, kind: Kind, video: &Video, stop: watch::Receiver<()>) -> Sink {
         let ended_tx = self.ended_tx.clone();
-        let fired = AtomicBool::new(false);
         Sink::new(
             video.source.clone(),
-            video.audio.as_ref().map(|audio| audio.tx.clone()),
+            video.audio.as_ref().map(|audio| audio.source.clone()),
+            stop,
             move || {
-                if !fired.swap(true, Ordering::Relaxed) {
-                    let _ = ended_tx.send(kind);
-                }
+                let _ = ended_tx.send(kind);
             },
         )
     }
 
-    async fn start_share(&mut self, source: ShareSource, preset: Preset) -> Result<()> {
+    async fn start_share(
+        &mut self,
+        source: ShareSource,
+        preset: Preset,
+        stop: watch::Receiver<()>,
+    ) -> Result<()> {
         anyhow::ensure!(self.allowed.screen, "you may not share your screen here");
         self.stop_video(Kind::Screen).await;
         anyhow::ensure!(!self.paused, "voice is reconnecting, please try again");
         self.ensure_video(Kind::Screen, preset).await?;
         let video = self.screen.as_ref().expect("published above");
-        let sink = self.sink(Kind::Screen, video);
+        let sink = self.sink(Kind::Screen, video, stop);
+        if !sink.active() {
+            return Ok(());
+        }
         let capture = Capture::screen(source, preset, video.audio.is_some(), sink).await?;
         let video = self.screen.as_mut().expect("published above");
         video.capture = Some(capture);
@@ -1142,13 +1192,16 @@ impl Worker {
         Ok(())
     }
 
-    async fn start_camera(&mut self, id: String) -> Result<()> {
+    async fn start_camera(&mut self, id: String, stop: watch::Receiver<()>) -> Result<()> {
         anyhow::ensure!(self.allowed.camera, "you may not use your camera here");
         self.stop_video(Kind::Camera).await;
         anyhow::ensure!(!self.paused, "voice is reconnecting, please try again");
         self.ensure_video(Kind::Camera, CAMERA).await?;
         let video = self.camera.as_ref().expect("published above");
-        let sink = self.sink(Kind::Camera, video);
+        let sink = self.sink(Kind::Camera, video, stop);
+        if !sink.active() {
+            return Ok(());
+        }
         let capture = Capture::camera(id.clone(), CAMERA, sink).await?;
         let video = self.camera.as_mut().expect("published above");
         video.capture = Some(capture);

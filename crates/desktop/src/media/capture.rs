@@ -1,32 +1,40 @@
-//! Screen, window and camera capture on macOS, from `capture.swift` over its
-//! C ABI. Captured frames go straight into a [`NativeVideoSource`] with no
-//! copy; screen-share audio goes to an audio track's sender as 10 ms chunks.
-//!
-//! Other platforms have no capture yet: [`SUPPORTED`] is false, nothing is
-//! listed, and starting a capture fails. See docs/c4-desktop-packaging.md.
+//! Native screen, window and camera capture. macOS passes retained pixel
+//! buffers from `capture.swift`; Windows workers deliver I420 frames.
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{list_cameras, list_sources};
 
 #[cfg(target_os = "macos")]
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::{
-    ffi::{CStr, CString, c_char, c_void},
-    sync::atomic::Ordering,
-};
-use std::{
-    sync::{Mutex, atomic::AtomicU64},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
+#[cfg(not(windows))]
+use anyhow::anyhow;
+use futures_util::FutureExt;
 #[cfg(target_os = "macos")]
-use livekit::webrtc::video_frame::{VideoFrame, VideoRotation, native::NativeBuffer};
-use livekit::webrtc::video_source::native::NativeVideoSource;
+use livekit::webrtc::video_frame::native::NativeBuffer;
+use livekit::webrtc::{
+    audio_frame::AudioFrame,
+    audio_source::native::NativeAudioSource,
+    video_frame::{VideoBuffer, VideoFrame, VideoRotation},
+    video_source::native::NativeVideoSource,
+};
+use tokio::sync::watch;
 
-#[cfg(target_os = "macos")]
-use super::audio::CHUNK;
-use super::audio::PcmSender;
+use super::audio::{CHUNK, RATE};
 use super::{Preset, ShareSource};
 
 /// Whether this platform can share a screen or window or send a camera.
-pub const SUPPORTED: bool = cfg!(target_os = "macos");
+pub const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -104,7 +112,7 @@ pub fn list_sources() -> Option<Vec<Source>> {
     ok.then_some(sources)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn list_sources() -> Option<Vec<Source>> {
     None
 }
@@ -126,7 +134,7 @@ pub fn list_cameras() -> Vec<Camera> {
     cameras
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn list_cameras() -> Vec<Camera> {
     Vec::new()
 }
@@ -154,26 +162,30 @@ impl CaptureWindow {
 }
 
 /// Where a capture's output goes.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct Sink {
     pub video: NativeVideoSource,
     /// Screen-share audio, as 10 ms chunks of 48 kHz mono.
-    pub audio: Option<PcmSender>,
+    pub audio: Option<NativeAudioSource>,
     /// Frames delivered after pacing, for the stats log and the no-frames check.
     pub frames: AtomicU64,
     /// Frames libwebrtc's adapter refused.
     pub dropped: AtomicU64,
     /// Called once if capture stops on its own: a closed window, an unplugged
     /// camera, or revoked permission. Runs on a capture thread.
-    pub ended: Box<dyn Fn() + Send + Sync>,
+    on_end: Box<dyn Fn() + Send + Sync>,
+    pub(super) ended: AtomicBool,
+    stop: watch::Receiver<()>,
+    #[cfg(target_os = "macos")]
     pending: Mutex<Vec<i16>>,
     window: Mutex<CaptureWindow>,
 }
 
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 impl Sink {
     pub fn new(
         video: NativeVideoSource,
-        audio: Option<PcmSender>,
+        audio: Option<NativeAudioSource>,
+        stop: watch::Receiver<()>,
         ended: impl Fn() + Send + Sync + 'static,
     ) -> Sink {
         Sink {
@@ -181,7 +193,10 @@ impl Sink {
             audio,
             frames: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
-            ended: Box::new(ended),
+            on_end: Box::new(ended),
+            ended: AtomicBool::new(false),
+            stop,
+            #[cfg(target_os = "macos")]
             pending: Mutex::default(),
             window: Mutex::new(CaptureWindow(Some(SystemTime::now()))),
         }
@@ -193,6 +208,47 @@ impl Sink {
             .unwrap()
             .check(SystemTime::now(), connected)
     }
+
+    pub(super) fn active(&self) -> bool {
+        !self.ended.load(Ordering::Acquire)
+            && !self.stop.has_changed().unwrap_or(true)
+            && self.current(false)
+    }
+
+    fn end(&self) {
+        if !self.ended.swap(true, Ordering::AcqRel) {
+            (self.on_end)();
+        }
+    }
+
+    fn video(&self, buffer: impl AsRef<dyn VideoBuffer>) {
+        if !self.active() {
+            return;
+        }
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        if !self
+            .video
+            .capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buffer))
+        {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn audio(&self, samples: &[i16]) {
+        if let Some(audio) = &self.audio
+            && self.active()
+        {
+            // With a zero-length queue libwebrtc takes each 10 ms chunk
+            // synchronously. Nothing can drain into a later share.
+            let frame = AudioFrame {
+                data: samples.into(),
+                sample_rate: RATE,
+                num_channels: 1,
+                samples_per_channel: CHUNK as u32,
+            };
+            let _ = audio.capture_frame(&frame).now_or_never();
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -202,24 +258,14 @@ extern "C" fn on_video(ctx: *mut c_void, pixel_buffer: *mut c_void) {
     // takes over. Swift wraps this call in an autorelease pool.
     let sink = unsafe { &*(ctx as *const Sink) };
     let buffer = unsafe { NativeBuffer::from_cv_pixel_buffer(pixel_buffer) };
-    if !sink.current(false) {
-        return;
-    }
-    sink.frames.fetch_add(1, Ordering::Relaxed);
-    if !sink
-        .video
-        .capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buffer))
-    {
-        sink.dropped.fetch_add(1, Ordering::Relaxed);
-    }
+    sink.video(buffer);
 }
 
 #[cfg(target_os = "macos")]
 extern "C" fn on_audio(ctx: *mut c_void, samples: *const f32, len: usize) {
     // SAFETY: as in on_video; Swift passes `len` valid mono float samples.
     let sink = unsafe { &*(ctx as *const Sink) };
-    let Some(audio) = &sink.audio else { return };
-    if !sink.current(false) {
+    if !sink.active() {
         return;
     }
     let samples = unsafe { std::slice::from_raw_parts(samples, len) };
@@ -230,7 +276,8 @@ extern "C" fn on_audio(ctx: *mut c_void, samples: *const f32, len: usize) {
             .map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16),
     );
     while pending.len() >= CHUNK {
-        let _ = audio.send(pending.drain(..CHUNK).collect());
+        sink.audio(&pending[..CHUNK]);
+        pending.drain(..CHUNK);
     }
 }
 
@@ -238,21 +285,25 @@ extern "C" fn on_audio(ctx: *mut c_void, samples: *const f32, len: usize) {
 extern "C" fn on_ended(ctx: *mut c_void) {
     // SAFETY: as in on_video.
     let sink = unsafe { &*(ctx as *const Sink) };
-    (sink.ended)();
+    sink.end();
 }
 
-/// A running capture. Dropping it stops capture, blocking until no callback
-/// can run, so drop it with [`Capture::stop`] in async code.
+/// A running capture. Drop cancels it; use [`Capture::stop`] to wait for
+/// the native resources to close off the async runtime's threads.
 pub struct Capture {
     #[cfg(target_os = "macos")]
     handle: *mut c_void,
-    pub sink: Box<Sink>,
+    #[cfg(windows)]
+    workers: Vec<tokio::sync::oneshot::Receiver<()>>,
+    pub sink: Arc<Sink>,
 }
 
 // SAFETY: the Swift capture object may be stopped from any thread, and the
 // handle is only used by Drop, which has the capture to itself. The sink is
 // made of atomics, locks, and thread-safe libwebrtc handles.
+#[cfg(target_os = "macos")]
 unsafe impl Send for Capture {}
+#[cfg(target_os = "macos")]
 unsafe impl Sync for Capture {}
 
 #[cfg(target_os = "macos")]
@@ -320,39 +371,34 @@ impl Capture {
         sink: Sink,
         start: impl FnOnce(*mut c_void, *mut c_char) -> *mut c_void + Send + 'static,
     ) -> Result<Capture> {
-        let sink = Box::new(sink);
-        let ctx = SendPtr(&*sink as *const Sink as *mut c_void);
-        let (handle, error) = tokio::task::spawn_blocking(move || {
-            let ctx = ctx;
+        tokio::task::spawn_blocking(move || {
+            let sink = Arc::new(sink);
             let mut error = vec![0 as c_char; ERROR_LEN];
-            let handle = start(ctx.0, error.as_mut_ptr());
-            let message = unsafe { CStr::from_ptr(error.as_ptr()) }
-                .to_string_lossy()
-                .into_owned();
-            (SendPtr(handle), message)
+            let handle = start(Arc::as_ptr(&sink) as *mut c_void, error.as_mut_ptr());
+            if handle.is_null() {
+                let message = unsafe { CStr::from_ptr(error.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned();
+                return Err(anyhow!(message));
+            }
+            Ok(Capture { handle, sink })
         })
-        .await?;
-        if handle.0.is_null() {
-            return Err(anyhow!(error));
-        }
-        Ok(Capture {
-            handle: handle.0,
-            sink,
-        })
+        .await?
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 impl Capture {
     pub async fn screen(_: ShareSource, _: Preset, _: bool, _: Sink) -> Result<Capture> {
-        Err(anyhow!("Screen sharing works only on macOS for now."))
+        Err(anyhow!("Screen sharing is unavailable on this platform."))
     }
 
     pub async fn camera(_: String, _: Preset, _: Sink) -> Result<Capture> {
-        Err(anyhow!("The camera works only on macOS for now."))
+        Err(anyhow!("Camera capture is unavailable on this platform."))
     }
 }
 
+#[cfg(not(windows))]
 impl Capture {
     /// Stops capture off the async runtime's threads.
     pub async fn stop(self) {
@@ -368,12 +414,6 @@ impl Drop for Capture {
         unsafe { rc_capture_stop(self.handle) };
     }
 }
-
-#[cfg(target_os = "macos")]
-struct SendPtr(*mut c_void);
-// SAFETY: only moved to the blocking thread that uses it.
-#[cfg(target_os = "macos")]
-unsafe impl Send for SendPtr {}
 
 #[cfg(test)]
 mod tests {
