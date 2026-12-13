@@ -56,7 +56,7 @@ pub(super) fn run(worker: &mut Worker, source: ShareSource, preset: Preset) -> R
     // Only notifications cross threads. Neither the event handler nor WGC can
     // queue an unbounded number of frames while libwebrtc is busy.
     let (wake, events) = mpsc::sync_channel(1);
-    pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
+    let arrived = pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
         let _ = wake.try_send(());
         Ok(())
     }))?;
@@ -123,6 +123,9 @@ pub(super) fn run(worker: &mut Worker, source: ShareSource, preset: Preset) -> R
         }
         Ok(())
     })();
+    // Silence loopback before waiting on the graphics driver to close.
+    worker.end();
+    let _ = pool.RemoveFrameArrived(arrived);
     // Explicitly stop WGC before releasing the device, also on startup errors.
     let _ = session.Close();
     let _ = pool.Close();

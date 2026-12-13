@@ -168,6 +168,7 @@ pub(super) fn run(worker: &mut Worker, pid: Option<u32>) -> Result<()> {
     let capture: IAudioCaptureClient = unsafe { client.GetService() }?;
     unsafe { client.Start() }.context("Starting audio capture")?;
     let result = stream(worker, &capture, process.as_ref());
+    worker.end();
     let stop = unsafe { client.Stop() }.context("Stopping audio capture");
     result.and(stop)
 }

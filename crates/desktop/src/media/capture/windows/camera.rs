@@ -110,6 +110,7 @@ pub(super) fn run(worker: &mut Worker, id: String, preset: Preset) -> Result<()>
             .ActivateObject()
             .context("Could not open the camera")?;
         let result = capture(worker, preset, &source);
+        worker.end();
         let closed = device.ShutdownObject();
         result.and(closed.map_err(Into::into))
     });

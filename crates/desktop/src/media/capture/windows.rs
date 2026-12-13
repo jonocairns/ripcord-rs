@@ -38,6 +38,12 @@ impl Worker {
         !self.sink.active()
     }
 
+    fn end(&self) {
+        if self.started.is_none() && !self.stopped() {
+            self.sink.end();
+        }
+    }
+
     fn video(&self, buffer: I420Buffer) {
         self.sink.video(buffer);
     }
@@ -51,9 +57,7 @@ impl Drop for Worker {
     fn drop(&mut self) {
         // Also covers an unexpected driver thread exit. Expiry and explicit
         // stops are handled by the session and have their own UI state.
-        if self.started.is_none() && !self.stopped() {
-            self.sink.end();
-        }
+        self.end();
     }
 }
 
@@ -82,6 +86,7 @@ impl Capture {
                 if !worker.stopped() {
                     let result = run(&mut worker);
                     if let Some(tx) = worker.started.take() {
+                        worker.sink.ended.store(true, Ordering::Release);
                         let _ = tx.send(Err(result
                             .err()
                             .unwrap_or_else(|| anyhow!("Capture ended during startup"))));
@@ -204,4 +209,79 @@ fn synthetic(worker: &mut Worker, preset: Preset, audio: bool) -> Result<()> {
         thread::sleep(next.saturating_duration_since(Instant::now()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use livekit::webrtc::video_source::native::NativeVideoSource;
+    use tokio::sync::{mpsc, watch};
+
+    #[tokio::test]
+    async fn losing_video_stops_its_audio_and_reports_the_end_once() {
+        let (_stop, rx) = watch::channel(());
+        let (ended, mut events) = mpsc::unbounded_channel();
+        let mut capture = Capture::new(Sink::new(
+            NativeVideoSource::default(),
+            None,
+            rx,
+            move || {
+                ended.send(()).unwrap();
+            },
+        ));
+        let (close, closed) = std::sync::mpsc::channel();
+        capture
+            .start(move |video| {
+                video.ready(Some(42))?;
+                closed.recv()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (done, stopped) = oneshot::channel();
+        capture
+            .start(move |audio| {
+                audio.ready(None)?;
+                while !audio.stopped() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                done.send(()).unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        close.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), stopped)
+            .await
+            .unwrap()
+            .unwrap();
+        capture.stop().await;
+        assert_eq!(events.recv().await, Some(()));
+        assert_eq!(events.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn stop_during_open_rejects_a_late_driver_and_never_reports_a_device_loss() {
+        let (stop, rx) = watch::channel(());
+        let mut capture = Capture::new(Sink::new(NativeVideoSource::default(), None, rx, || {
+            panic!("explicit stop reported as device loss")
+        }));
+        let (release, driver) = std::sync::mpsc::channel();
+        let (late, result) = oneshot::channel();
+        let start = capture.start(move |worker| {
+            stop.send_replace(());
+            driver.recv()?;
+            late.send(worker.ready(None).is_err()).unwrap();
+            Ok(())
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), start)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        release.send(()).unwrap();
+        capture.stop().await;
+        assert!(result.await.unwrap());
+    }
 }
