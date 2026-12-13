@@ -93,11 +93,32 @@ type Names = (Option<String>, Option<String>);
 /// Remote audio waiting to be played, one queue per track.
 type Mixer = Arc<Mutex<HashMap<TrackSid, Jitter>>>;
 
+/// Mono 48 kHz effects. Overlay rather than append so a burst never queues
+/// more than the longest clip. Decode on the sound thread, not in cpal.
+#[derive(Clone, Default)]
+pub(crate) struct Effects(Arc<Mutex<VecDeque<i16>>>);
+
+impl Effects {
+    pub fn add(&self, clip: impl rodio::Source + 'static) {
+        let samples: Vec<_> = rodio::source::UniformSourceIterator::new(clip, 1, RATE)
+            .map(|s| (s * i16::MAX as f32) as i16)
+            .collect();
+        let mut queue = self.0.lock().unwrap();
+        if queue.len() < samples.len() {
+            queue.resize(samples.len(), 0);
+        }
+        for (out, sample) in queue.iter_mut().zip(samples) {
+            *out = out.saturating_add(sample);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Flags {
+    effects: Effects,
     /// Mic chunks go out only while set.
     transmitting: AtomicBool,
-    /// Plays silence while set.
+    /// Silences remote tracks, not local effects.
     deafened: AtomicBool,
 }
 
@@ -128,11 +149,12 @@ pub struct Audio {
 impl Audio {
     /// Opens the devices: the mic only when `mic` is set, the speakers always.
     /// A stream that fails later signals `lost`.
-    pub fn start(
+    pub(crate) fn start(
         mic: Option<PcmSender>,
         devices: &Devices,
         lost: Arc<tokio::sync::Notify>,
         playback: Arc<Mutex<Playback>>,
+        effects: Effects,
     ) -> Result<Audio> {
         let fake = std::env::var_os("RIPCORD_FAKE_AUDIO").is_some_and(|v| v == "1");
         let apm = Arc::new(Mutex::new(AudioProcessingModule::new(
@@ -141,7 +163,10 @@ impl Audio {
         let (running, stop) = std::sync::mpsc::channel();
         let mut audio = Audio {
             mixer: Mixer::default(),
-            flags: Arc::default(),
+            flags: Arc::new(Flags {
+                effects,
+                ..Default::default()
+            }),
             mic,
             apm,
             fake: fake.then_some(playback),
@@ -274,7 +299,7 @@ fn spawn_fake_devices(
             ) {
                 return;
             }
-            let output = mix(&mixer, flags.deafened.load(Ordering::Relaxed));
+            let output = mix(&mixer, &flags);
             let peak = output.iter().map(|s| s.saturating_abs()).max().unwrap();
             {
                 let mut meter = playback.lock().unwrap();
@@ -348,9 +373,11 @@ impl Resample {
     }
 }
 
-/// The next 10 ms of every remote track mixed, at 48 kHz.
-fn mix(mixer: &Mixer, deafened: bool) -> Vec<i16> {
+/// The same 10 ms go to the speakers and the echo canceller's reference.
+fn mix(mixer: &Mixer, flags: &Flags) -> Vec<i16> {
     let mut mixer = mixer.lock().unwrap();
+    let deafened = flags.deafened.load(Ordering::Relaxed);
+    let mut effects = flags.effects.0.lock().unwrap();
     (0..CHUNK)
         .map(|_| {
             let mut sum = 0i32;
@@ -365,16 +392,16 @@ fn mix(mixer: &Mixer, deafened: bool) -> Vec<i16> {
                 }
             }
             if deafened {
-                0
-            } else {
-                sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+                sum = 0;
             }
+            sum += i32::from(effects.pop_front().unwrap_or_default());
+            sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16
         })
         .collect()
 }
 
 /// The device called `name`, or the default when it is unset or gone.
-fn pick(
+pub(crate) fn pick(
     devices: Result<impl Iterator<Item = cpal::Device>, cpal::DevicesError>,
     name: &Option<String>,
     default: Option<cpal::Device>,
@@ -480,10 +507,9 @@ fn run_devices(
             let ts = info.timestamp();
             let delay = ts.playback.duration_since(&ts.callback).unwrap_or_default();
             output_delay_ms.store(delay.as_millis() as i32, Ordering::Relaxed);
-            let deafened = flags.deafened.load(Ordering::Relaxed);
             for frame in data.chunks_mut(out_channels) {
                 if ready.is_empty() {
-                    let chunk = mix(&mixer, deafened);
+                    let chunk = mix(&mixer, &flags);
                     let mut far_end = chunk.clone();
                     let _ =
                         apm.lock()
@@ -509,6 +535,20 @@ fn run_devices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effects_reach_the_speaker_and_echo_mix_even_when_deafened() {
+        let flags = Flags::default();
+        let mixer = Mixer::default();
+        for deafened in [false, true] {
+            flags.deafened.store(deafened, Ordering::Relaxed);
+            flags
+                .effects
+                .add(rodio::buffer::SamplesBuffer::new(1, RATE, vec![0.5; CHUNK]));
+            assert_eq!(mix(&mixer, &flags), vec![16383; CHUNK]);
+            assert_eq!(mix(&mixer, &flags), vec![0; CHUNK]);
+        }
+    }
 
     /// Zero crossings in `samples`, which is twice the cycles of a tone.
     fn crossings(samples: &[i16]) -> usize {

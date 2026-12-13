@@ -2,7 +2,7 @@
 
 use ripcord_protocol::{
     Empty, ErrorCode, Permission, VoiceState,
-    voice::{VoiceJoinOutput, VoiceJoinParams, VoiceUpdateStateParams},
+    voice::{VoiceJoinOutput, VoiceJoinParams, VoiceUpdateStateParams, VoiceWatchParams},
 };
 
 use super::Ctx;
@@ -94,6 +94,11 @@ pub async fn leave((state, session): Ctx<'_>) -> ApiResult<Empty> {
     } else {
         Err(not_in_voice())
     }
+}
+
+pub async fn watch((state, session): Ctx<'_>, p: VoiceWatchParams) -> ApiResult<Empty> {
+    voice::watch(state, session.user_id, session.conn_id, p);
+    Ok(Empty {})
 }
 
 pub async fn update_state(

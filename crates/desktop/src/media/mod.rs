@@ -422,6 +422,7 @@ enum Request {
 struct Shared {
     snapshot: Mutex<Snapshot>,
     playback: Arc<Mutex<audio::Playback>>,
+    effects: audio::Effects,
     changed: watch::Sender<()>,
     /// Wakes on each new frame of the watched video, apart from `changed`,
     /// so the UI redraws only the video.
@@ -480,6 +481,7 @@ impl Session {
         let identity = room.local_participant().identity().to_string();
         let shared = Arc::new(Shared {
             playback: Arc::default(),
+            effects: audio::Effects::default(),
             snapshot: Mutex::new(Snapshot {
                 allowed: join.allowed,
                 ..Default::default()
@@ -576,6 +578,10 @@ impl Session {
 
     pub fn read<T>(&self, f: impl FnOnce(&Snapshot) -> T) -> T {
         f(&self.shared.snapshot.lock().unwrap())
+    }
+
+    pub(crate) fn effects(&self) -> audio::Effects {
+        self.shared.effects.clone()
     }
 
     pub fn fake_playback(&self) -> audio::Playback {
@@ -953,9 +959,11 @@ impl Worker {
         let mic = self.mic.as_ref().map(|(_, tx)| tx.clone());
         let (devices, lost) = (self.devices.clone(), self.lost.clone());
         let playback = self.shared.playback.clone();
-        let opened =
-            tokio::task::spawn_blocking(move || Audio::start(mic, &devices, lost, playback))
-                .await??;
+        let effects = self.shared.effects.clone();
+        let opened = tokio::task::spawn_blocking(move || {
+            Audio::start(mic, &devices, lost, playback, effects)
+        })
+        .await??;
         self.audio = Some(opened);
         self.apply_audio();
         // Tracks subscribed before a reopen play through the new mixer.

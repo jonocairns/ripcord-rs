@@ -273,6 +273,9 @@ final class SessionModel {
     /// Reads the client again after a change notification.
     fileprivate func refresh() {
         guard let client else { return }
+        for sound in client.takeSounds(channel: voice?.channelId) {
+            InteractionSounds.play(sound)
+        }
         let status = client.status()
         if case .stopped(let code, let reason) = status {
             if let me = state?.me { identity = me.identity }

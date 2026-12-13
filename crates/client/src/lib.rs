@@ -52,6 +52,7 @@
 mod auth;
 mod client;
 mod connection;
+mod sound;
 mod state;
 
 pub use auth::Auth;
@@ -59,6 +60,7 @@ pub use client::{Client, Status};
 pub use connection::{CloseInfo, Connection, Events};
 pub use ripcord_protocol as protocol;
 use ripcord_protocol::{ErrorBody, ErrorCode};
+pub use sound::Sound;
 pub use state::State;
 
 #[derive(Debug, thiserror::Error)]

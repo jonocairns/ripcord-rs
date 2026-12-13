@@ -155,3 +155,27 @@ impl Method for VoiceUpdateState {
     type Params = VoiceUpdateStateParams;
     type Output = VoiceState;
 }
+
+/// An explicit viewing choice. Reconnecting media does not change it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceWatchParams {
+    pub publisher_id: Option<i64>,
+    pub source: VoiceSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceWatcher {
+    pub channel_id: i64,
+    pub joined: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct VoiceWatch;
+
+impl Method for VoiceWatch {
+    const NAME: &'static str = "voice.watch";
+    type Params = VoiceWatchParams;
+    type Output = Empty;
+}

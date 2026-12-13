@@ -13,6 +13,7 @@ pub mod media;
 pub mod messages;
 pub mod net;
 pub mod settings;
+mod sounds;
 pub mod store;
 pub mod voice;
 

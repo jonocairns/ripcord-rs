@@ -22,12 +22,12 @@ use gpui_component::{
 };
 use livekit::prelude::{TrackSid, TrackSource};
 use ripcord_client::{
-    Client, Error, Status,
+    Client, Error, Sound, Status,
     protocol::{
         Empty, ErrorCode,
         voice::{
             VoiceJoin, VoiceJoinOutput, VoiceJoinParams, VoiceLeave, VoiceRestoreOrJoin,
-            VoiceSource, VoiceUpdateState, VoiceUpdateStateParams,
+            VoiceSource, VoiceUpdateState, VoiceUpdateStateParams, VoiceWatch, VoiceWatchParams,
         },
     },
 };
@@ -113,6 +113,9 @@ pub struct Voice {
     pub joining: bool,
     pub mic_muted: bool,
     pub deafened: bool,
+    /// Last confirmed screen and camera states, independent of button intent.
+    publishing: [bool; 2],
+    pending_watch: Option<TrackSid>,
     ptt_held: bool,
     /// The server has listed the seat in `channel_id` since the last join or
     /// reconnect, so its disappearance means the user was removed.
@@ -135,6 +138,7 @@ pub struct Voice {
 }
 
 impl EventEmitter<Problem> for Voice {}
+impl EventEmitter<Sound> for Voice {}
 
 impl Voice {
     pub fn new(client: Arc<Client>, origin: String, dir: PathBuf, cx: &mut Context<Self>) -> Self {
@@ -148,6 +152,8 @@ impl Voice {
             joining: false,
             mic_muted: false,
             deafened: false,
+            publishing: [false; 2],
+            pending_watch: None,
             ptt_held: false,
             seated: false,
             sent: None,
@@ -188,6 +194,25 @@ impl Voice {
         })
     }
 
+    fn play(&self, sound: Sound, cx: &mut Context<Self>) {
+        if std::env::var_os("RIPCORD_FAKE_AUDIO").is_some_and(|v| v == "1") {
+            cx.emit(sound);
+        } else {
+            crate::sounds::play(
+                sound,
+                self.prefs.output.clone(),
+                self.session.as_ref().map(Session::effects),
+            );
+        }
+    }
+
+    pub(crate) fn play_pending(&self, cx: &mut Context<Self>) {
+        let channel = self.session.as_ref().and(self.channel_id);
+        for sound in self.client.take_sounds(channel) {
+            self.play(sound, cx);
+        }
+    }
+
     fn problem(&self, message: impl Into<String>, cx: &mut Context<Self>) {
         cx.emit(Problem(message.into()));
     }
@@ -225,7 +250,7 @@ impl Voice {
             return;
         }
         // The server moves the seat; only the old media needs to go.
-        self.drop_session(cx);
+        self.drop_session(true, cx);
         let call_id = self.call_id;
         self.channel_id = Some(channel_id);
         self.joining = true;
@@ -315,6 +340,7 @@ impl Voice {
         self.allowed = session.read(|s| s.allowed);
         self.generation = self.client.generation();
         self.session = Some(session);
+        self.play(Sound::Join, cx);
         self.apply_audio(cx);
         self.start_ptt(window, cx);
         let stage = self.stage.clone();
@@ -333,6 +359,7 @@ impl Voice {
                 let alive = this.update(cx, |this, cx| {
                     if frame {
                         this.show_frame(&stage, cx);
+                        this.confirm_watch(cx);
                     } else {
                         this.session_changed(cx);
                     }
@@ -374,6 +401,20 @@ impl Voice {
                 return;
             }
         }
+        let publishing = session.read(|s| [s.sharing.is_some(), s.camera.is_some()]);
+        for (old, on) in self.publishing.into_iter().zip(publishing) {
+            if old != on {
+                self.play(
+                    if on {
+                        Sound::StreamStarted
+                    } else {
+                        Sound::StreamEnded
+                    },
+                    cx,
+                );
+            }
+        }
+        self.publishing = publishing;
         let (watching, fps) = session.read(|s| (s.watching.clone(), s.watched_fps));
         let frame_cleared = session.read(|s| s.frame.is_none());
         self.stage.update(cx, |stage, cx| {
@@ -416,6 +457,9 @@ impl Voice {
     }
 
     pub fn set_muted(&mut self, muted: bool, cx: &mut Context<Self>) {
+        if self.mic_muted != muted || (!muted && self.deafened) {
+            self.play(if muted { Sound::Mute } else { Sound::Unmute }, cx);
+        }
         self.mic_muted = muted;
         // Unmuting while deafened undeafens too, as in v2.8.
         if !muted {
@@ -426,6 +470,16 @@ impl Voice {
     }
 
     pub fn set_deafened(&mut self, deafened: bool, cx: &mut Context<Self>) {
+        if self.deafened != deafened {
+            self.play(
+                if deafened {
+                    Sound::Deafen
+                } else {
+                    Sound::Undeafen
+                },
+                cx,
+            );
+        }
         self.deafened = deafened;
         self.apply_audio(cx);
         cx.notify();
@@ -471,7 +525,7 @@ impl Voice {
         cx: &mut Context<Self>,
     ) -> impl std::future::Future<Output = ()> + Send + use<> {
         let left = self.channel_id.is_some().then(|| {
-            self.drop_session(cx);
+            self.drop_session(false, cx);
             self.channel_id = None;
             self.joining = false;
             cx.notify();
@@ -488,7 +542,9 @@ impl Voice {
     }
 
     /// Stops the media session without telling the server.
-    fn drop_session(&mut self, cx: &mut Context<Self>) {
+    fn drop_session(&mut self, switching: bool, cx: &mut Context<Self>) {
+        self.pending_watch = None;
+        self.publishing = [false; 2];
         self.call_id += 1;
         self.ptt = None;
         self._ptt_events = None;
@@ -504,6 +560,9 @@ impl Voice {
         });
         if let Some(session) = self.session.take() {
             drop(net::spawn(cx, session.leave()));
+            if !switching {
+                self.play(Sound::Leave, cx);
+            }
         }
     }
 
@@ -523,8 +582,9 @@ impl Voice {
         }
         if state.my_voice().map(|v| v.channel_id) == Some(channel_id) {
             self.seated = true;
+            self.confirm_watch(cx);
         } else if self.seated {
-            self.drop_session(cx);
+            self.drop_session(false, cx);
             self.channel_id = None;
             self.problem("You were removed from the voice channel.", cx);
             cx.notify();
@@ -578,13 +638,13 @@ impl Voice {
                     }
                     Err(Error::Api(body)) if body.code == ErrorCode::Conflict => {
                         this.joining = false;
-                        this.drop_session(cx);
+                        this.drop_session(false, cx);
                         this.channel_id = None;
                         this.problem("Voice moved to another device.", cx);
                     }
                     Err(error) => {
                         this.joining = false;
-                        this.drop_session(cx);
+                        this.drop_session(false, cx);
                         this.channel_id = None;
                         this.problem(format!("Could not rejoin voice: {}", describe(&error)), cx);
                     }
@@ -650,8 +710,55 @@ impl Voice {
         cx.notify();
     }
 
+    fn report_watch(&self, publisher_id: Option<i64>, source: VoiceSource, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        drop(net::spawn(cx, async move {
+            client
+                .request::<VoiceWatch>(VoiceWatchParams {
+                    publisher_id,
+                    source,
+                })
+                .await
+                .ok();
+        }));
+    }
+
+    // The first decoded frame and the server's video poll can arrive in either order.
+    fn confirm_watch(&mut self, cx: &mut Context<Self>) {
+        let Some(sid) = &self.pending_watch else {
+            return;
+        };
+        let Some((id, source)) = self
+            .read(|s| {
+                if s.watching.as_ref() != Some(sid) || s.frame.is_none() {
+                    return None;
+                }
+                let video = s.videos.iter().find(|v| &v.sid == sid)?;
+                Some((user_id_of(&video.identity)?, video.source))
+            })
+            .flatten()
+        else {
+            return;
+        };
+        let state = self.client.state();
+        let Some(seat) = state.voice.get(&id) else {
+            return;
+        };
+        let source = match source {
+            TrackSource::Camera if seat.state.webcam_enabled => VoiceSource::Camera,
+            TrackSource::Screenshare if seat.state.sharing_screen => VoiceSource::ScreenShare,
+            _ => return,
+        };
+        self.pending_watch = None;
+        self.report_watch(Some(id), source, cx);
+    }
+
     pub fn watch(&mut self, sid: Option<TrackSid>, cx: &mut Context<Self>) {
         if let Some(session) = &self.session {
+            self.pending_watch = sid.clone();
+            if sid.is_none() {
+                self.report_watch(None, VoiceSource::Unknown, cx);
+            }
             session.send(Cmd::Watch(sid.clone()));
         }
         self.stage.update(cx, |stage, cx| {

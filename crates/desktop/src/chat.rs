@@ -532,6 +532,7 @@ impl ChatView {
         let reconnected = std::mem::replace(&mut self.generation, generation) != generation;
         self.state = self.client.state();
         self.status = self.client.status();
+        self.voice.update(cx, |voice, cx| voice.play_pending(cx));
         let tokens = self.client.tokens();
         if let Status::Stopped(close) = &self.status {
             store::save(&self.dir, &self.saved(None));

@@ -5,6 +5,17 @@ import XCTest
 /// The voice decisions the app makes itself: listen-only from the token's
 /// sources, what deafening stops, and which shares count as live.
 final class VoiceRulesTests: XCTestCase {
+    func testWatchWaitsForSubscriptionAndServerPollInEitherOrder() {
+        var watch = VoiceRules.PendingWatch(publisher: 7)
+        XCTAssertNil(watch.confirm(subscribed: false, sharing: true))
+        XCTAssertEqual(watch.confirm(subscribed: true, sharing: true), 7)
+        XCTAssertNil(watch.confirm(subscribed: true, sharing: true))
+        watch.publisher = 9
+        XCTAssertNil(watch.confirm(subscribed: true, sharing: false))
+        XCTAssertEqual(watch.confirm(subscribed: true, sharing: true), 9)
+        XCTAssertNil(watch.confirm(subscribed: true, sharing: true))
+    }
+
     func testListenOnlyComesFromTheTokenSources() {
         XCTAssertTrue(VoiceRules.canSpeak([.microphone]))
         // Screen sharing without the microphone still listens only.

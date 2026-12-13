@@ -18,7 +18,6 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use ripcord_client::State;
 use ripcord_client::protocol::{
     Category, Channel, ChannelAccess, ChannelKind, ChannelPermission, Emoji, Empty, ErrorCode,
     Event, FileRef, Me, Member, Message, MessagePage, Method, Permission, PresenceStatus, Reaction,
@@ -32,9 +31,10 @@ use ripcord_client::protocol::{
     },
     voice::{
         VoiceJoin, VoiceJoinOutput, VoiceJoinParams, VoiceLeave, VoiceRestoreOrJoin,
-        VoiceUpdateState, VoiceUpdateStateParams,
+        VoiceUpdateState, VoiceUpdateStateParams, VoiceWatch, VoiceWatchParams,
     },
 };
+use ripcord_client::{Sound, State};
 use tokio::{sync::broadcast::error::RecvError, task::JoinHandle};
 
 uniffi::setup_scaffolding!("ripcord");
@@ -335,6 +335,12 @@ impl Client {
         }
     }
 
+    pub fn take_sounds(&self, channel: Option<i64>) -> Vec<Sound> {
+        self.open()
+            .map(|c| c.take_sounds(channel))
+            .unwrap_or_default()
+    }
+
     /// A snapshot of the current state. Read it again after each change.
     pub fn state(&self) -> ClientState {
         let state = self.snapshot();
@@ -618,6 +624,15 @@ impl Client {
         Ok(())
     }
 
+    pub async fn voice_watch(&self, publisher_id: Option<i64>) -> Result<(), RipcordError> {
+        self.request::<VoiceWatch>(VoiceWatchParams {
+            publisher_id,
+            source: VoiceSource::ScreenShare,
+        })
+        .await?;
+        Ok(())
+    }
+
     /// Reports mute and deafen. A `None` stays unchanged, and unmuting
     /// without the microphone source is ignored. Returns the resulting state.
     pub async fn voice_update_state(
@@ -878,6 +893,27 @@ pub struct VoiceMember {
     pub channel_id: i64,
     pub user_id: i64,
     pub state: VoiceState,
+}
+
+#[uniffi::export]
+pub fn sound_data(sound: Sound) -> Vec<u8> {
+    sound.mp3().to_vec()
+}
+
+#[uniffi::remote(Enum)]
+pub enum Sound {
+    Message,
+    Disconnect,
+    Join,
+    Leave,
+    Mute,
+    Unmute,
+    Deafen,
+    Undeafen,
+    StreamStarted,
+    StreamEnded,
+    ViewerJoined,
+    ViewerLeft,
 }
 
 #[uniffi::remote(Enum)]

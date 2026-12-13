@@ -13,7 +13,7 @@ use gpui::{AppContext as _, Entity, TestAppContext, TestDispatcher, VisualTestCo
 use gpui_component::{Root, WindowExt as _};
 use livekit::prelude::TrackSource;
 use ripcord_client::{
-    Auth, Client, Status,
+    Auth, Client, Sound, Status,
     protocol::{
         ChannelKind, Event, Permission, PresenceStatus, Tokens,
         http::{LoginRequest, LoginResponse},
@@ -21,6 +21,7 @@ use ripcord_client::{
             ClaimOwnership, ClaimOwnershipParams, PasswordParams, SendMessage, SendMessageParams,
             TotpConfirm, TotpConfirmParams, TotpSetup, UpdateProfile, UpdateProfileParams,
         },
+        voice::{VoiceJoin, VoiceJoinParams, VoiceSource, VoiceWatch, VoiceWatchParams},
     },
 };
 use ripcord_desktop::{
@@ -97,6 +98,19 @@ fn open_app_in(dir: PathBuf) -> Harness {
 }
 
 impl Harness {
+    fn sounds(
+        &mut self,
+        voice: &Entity<ripcord_desktop::voice::Voice>,
+    ) -> (gpui::Subscription, std::sync::mpsc::Receiver<Sound>) {
+        let (tx, cues) = std::sync::mpsc::channel();
+        let subscription = self.cx.update(|_, cx| {
+            cx.subscribe(voice, move |_, sound: &Sound, _| {
+                tx.send(*sound).unwrap();
+            })
+        });
+        (subscription, cues)
+    }
+
     /// Runs the app until `done` holds, letting network results arrive.
     fn wait_until(&mut self, what: &str, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
         let start = Instant::now();
@@ -719,6 +733,8 @@ fn messages_arrive_send_and_survive_a_restart() {
     let mut h = open_app();
     h.sign_in_at(&server.url(), &unique("alice"));
     let chat = h.chat_view();
+    let voice = h.cx.update(|_, cx| chat.read(cx).voice.clone());
+    let (_sounds, cues) = h.sounds(&voice);
     let channel_id = h.cx.update(|_, cx| chat.read(cx).selected).unwrap();
     let shown = |h: &mut Harness, content: &str, what: &str| {
         let c = chat.clone();
@@ -788,7 +804,6 @@ fn messages_arrive_send_and_survive_a_restart() {
     shown(&mut h, &sent, "my own message");
 
     // In voice when the server restarts, with its LiveKit.
-    let voice = h.cx.update(|_, cx| chat.read(cx).voice.clone());
     let voice_channel = h.cx.update(|_, cx| {
         chat.read(cx)
             .ordered_channels()
@@ -839,6 +854,12 @@ fn messages_arrive_send_and_survive_a_restart() {
     // and stays there once the old LiveKit session has gone.
     std::thread::sleep(Duration::from_secs(3));
     in_voice(&mut h, "the desktop still in voice");
+    // Neither our own post, history loaded on reconnect, nor restoring the
+    // call should trigger an extra sound.
+    assert_eq!(
+        cues.try_iter().collect::<Vec<_>>(),
+        [Sound::Message, Sound::Join, Sound::Disconnect]
+    );
 }
 
 #[test]
@@ -1119,6 +1140,8 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     });
     let voice = h.cx.update(|_, cx| chat.read(cx).voice.clone());
 
+    let (_sounds, cues) = h.sounds(&voice);
+
     // Joining takes a seat and connects media.
     h.cx.update(|window, cx| voice.update(cx, |v, cx| v.join(channel_id, window, cx)));
     h.wait_until("the desktop in voice", |cx| {
@@ -1132,7 +1155,7 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     let rt = tokio();
     let auth = Auth::new(&url());
     let tokens = register(&auth, &rt, &unique("walt"));
-    let (walt_conn, _, _events) = rt.block_on(auth.connect(&tokens.token)).unwrap();
+    let (walt_conn, _, mut events) = rt.block_on(auth.connect(&tokens.token)).unwrap();
     let (walt, _) = rt
         .block_on(Peer::join(
             &walt_conn,
@@ -1157,6 +1180,19 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     h.wait_until("walt speaking", |cx| {
         cx.update(|_, cx| voice.read(cx).speaking(walt_id))
     });
+    h.wait_until("walt's stream announced", |cx| {
+        cx.update(|_, cx| {
+            chat.read(cx)
+                .state
+                .voice
+                .get(&walt_id)
+                .is_some_and(|s| s.state.sharing_screen)
+        })
+    });
+    assert_eq!(
+        cues.try_iter().collect::<Vec<_>>(),
+        [Sound::Join, Sound::Join, Sound::StreamStarted]
+    );
     assert!(seat(&mut h, &chat, walt_id).is_some_and(|s| s.channel_id == channel_id));
 
     // Mute and deafen reach the server; undeafening restores the mic.
@@ -1219,6 +1255,11 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
         })
     });
     assert!(!my_state(&mut h).sharing_screen);
+    // Push-to-talk and server echoes are silent.
+    assert_eq!(
+        cues.try_iter().collect::<Vec<_>>(),
+        [Sound::Mute, Sound::Unmute, Sound::Deafen, Sound::Undeafen]
+    );
 
     // A share reaches walt and shows as sharing; stopping and starting again
     // keeps the one published track, so walt never unsubscribes from it.
@@ -1234,6 +1275,28 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
                     .is_some_and(|v| v.state.sharing_screen)
             })
         });
+        // The first share ends with Walt still watching. Rewatching a new
+        // share on that same publication must cue the publisher again.
+        let mut expected = vec![Sound::StreamStarted, Sound::ViewerJoined];
+        if round == 1 {
+            expected.push(Sound::ViewerLeft);
+        }
+        for publisher_id in [Some(me), Some(me), None].into_iter().take(expected.len()) {
+            rt.block_on(walt_conn.request::<VoiceWatch>(VoiceWatchParams {
+                publisher_id,
+                source: VoiceSource::ScreenShare,
+            }))
+            .unwrap();
+        }
+        for expected in expected {
+            h.wait_until("publisher cue", |_| match cues.try_recv() {
+                Ok(sound) => {
+                    assert_eq!(sound, expected);
+                    true
+                }
+                Err(_) => false,
+            });
+        }
         h.cx.update(|_, cx| voice.update(cx, |v, cx| v.stop_sharing(cx)));
         h.wait_until("not sharing on the server", |cx| {
             cx.update(|_, cx| {
@@ -1243,6 +1306,7 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
                     .is_some_and(|v| !v.state.sharing_screen)
             })
         });
+        assert_eq!(cues.try_iter().collect::<Vec<_>>(), [Sound::StreamEnded]);
     }
     assert!(walt.received(me, TrackSource::Screenshare).live);
     let unsubscribed = format!("unsubscribed ({me}, 3)");
@@ -1274,12 +1338,27 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     h.wait_until("the stage cleared", |cx| {
         cx.update(|_, cx| stage.read(cx).frame.is_none())
     });
+    rt.block_on(async {
+        for expected in [true, false] {
+            tokio::time::timeout(WAIT, async {
+                loop {
+                    if let Event::VoiceWatcher(viewer) = events.next().await.unwrap().event {
+                        assert_eq!(viewer.joined, expected);
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        }
+    });
 
     // Leaving frees the seat.
     h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
     h.wait_until("the desktop out of voice", |cx| {
         cx.update(|_, cx| c.read(cx).state.my_voice().is_none())
     });
+    assert_eq!(cues.try_iter().collect::<Vec<_>>(), [Sound::Leave]);
 
     // Signing out and quitting free the seat too, rather than leaving a
     // ghost for the server's 60 s grace period. Another client watches.
@@ -1550,6 +1629,7 @@ fn recovery_call(outage_secs: u64) {
     }
 
     // A new seat and new publication SIDs, even for the same callers.
+    let (_sounds, cues) = h.sounds(&voice);
     let generation = client.generation();
     rt.block_on(walt.close());
     drop((conn, events));
@@ -1559,6 +1639,20 @@ fn recovery_call(outage_secs: u64) {
     reconnect(&mut h, generation);
     let (walt, conn, events) = peer();
     check(&mut h, &walt);
+    assert_eq!(cues.try_iter().collect::<Vec<_>>(), [Sound::Disconnect]);
+    let newcomer = register(&auth, &rt, &unique("newcomer"));
+    let (new_conn, ready, _events) = rt.block_on(auth.connect(&newcomer.token)).unwrap();
+    rt.block_on(new_conn.request::<VoiceJoin>(VoiceJoinParams {
+        channel_id: channel,
+        ..Default::default()
+    }))
+    .unwrap();
+    h.wait_until("new caller", |_| {
+        client.state().voice.contains_key(&ready.me.id)
+    });
+    h.wait_until("new caller cue", |_| {
+        cues.try_recv().is_ok_and(|s| s == Sound::Join)
+    });
 
     // Stop while offline. The caller and channel are unchanged, but the
     // earlier media choices no longer apply to the replacement room.

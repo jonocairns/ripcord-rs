@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 
 @testable import Ripcord
@@ -65,6 +66,15 @@ final class SignInTests: XCTestCase {
         let otherID = other.state().me.id
         let presence = { @Sendable in client.state().members.first { $0.id == otherID }?.status }
         try await changes.wait(timeout: .seconds(10)) { presence() == .online }
+        XCTAssertEqual(client.takeSounds(channel: nil), [])
+        _ = try await other.sendMessage(channelId: state.channels[2].id, content: "hello", files: [])
+        try await changes.wait(timeout: .seconds(10)) {
+            client.takeSounds(channel: nil) == [.message]
+        }
+        XCTAssertEqual(client.takeSounds(channel: nil), [])
+        XCTAssertEqual(other.takeSounds(channel: nil), [])
+        let player = try AVAudioPlayer(data: soundData(sound: .message))
+        XCTAssertGreaterThan(player.duration, 0)
         other.close()
         XCTAssertEqual(other.status(), .stopped(code: 1000, reason: "closed"))
         try await changes.wait(timeout: .seconds(10)) { presence() == .offline }

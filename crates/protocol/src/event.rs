@@ -102,6 +102,9 @@ pub enum Event {
     /// A voice member's mute, deafen, webcam, or screen-share state changed.
     #[serde(rename = "voice.state")]
     VoiceStateUpdated(VoiceMember),
+    /// Only the publisher hears about an explicit viewer change.
+    #[serde(rename = "voice.watcher")]
+    VoiceWatcher(crate::voice::VoiceWatcher),
     /// An event this client version does not know. Servers never send it.
     #[serde(skip)]
     Unknown,
@@ -139,6 +142,7 @@ impl Event {
             "voice.joined" => Event::VoiceJoined(serde_json::from_value(data)?),
             "voice.left" => Event::VoiceLeft(serde_json::from_value(data)?),
             "voice.state" => Event::VoiceStateUpdated(serde_json::from_value(data)?),
+            "voice.watcher" => Event::VoiceWatcher(serde_json::from_value(data)?),
             _ => Event::Unknown,
         })
     }

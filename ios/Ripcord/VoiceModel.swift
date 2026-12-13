@@ -38,6 +38,7 @@ final class VoiceModel {
     private(set) var sharers: [Int64] = []
     /// The user's choice for this call, even while LiveKit replaces tracks.
     private(set) var watching: Int64?
+    @ObservationIgnored private var pendingWatch = VoiceRules.PendingWatch()
     @ObservationIgnored private var missingShareSince: ContinuousClock.Instant?
     private(set) var watchedTrack: RemoteVideoTrack?
     private(set) var watchedVideo = WatchedVideo()
@@ -91,6 +92,7 @@ final class VoiceModel {
             let joined = try await client.voiceJoin(
                 channelId: channelId, micMuted: muteIntent || deafened, soundMuted: deafened)
             try await connect(joined)
+            if self.channelId == channelId { InteractionSounds.play(.join) }
         } catch {
             log.error("joining voice failed: \(String(describing: error))")
             errorMessage = Self.message(for: error)
@@ -102,7 +104,9 @@ final class VoiceModel {
     /// Ends the call: the media stops first, then the seat.
     func leave() async {
         guard channelId != nil || room != nil else { return }
+        let wasConnected = channelId != nil
         await disconnect()
+        if wasConnected { InteractionSounds.play(.leave) }
         do {
             try await client.voiceLeave()
         } catch {
@@ -144,6 +148,7 @@ final class VoiceModel {
         } else {
             muteIntent.toggle()
         }
+        InteractionSounds.play(muteIntent ? .mute : .unmute)
         Task { await applyMicrophone() }
     }
 
@@ -151,6 +156,7 @@ final class VoiceModel {
     func toggleDeafen() {
         guard channelId != nil else { return }
         deafened.toggle()
+        InteractionSounds.play(deafened ? .deafen : .undeafen)
         sync()
         Task { await applyMicrophone() }
     }
@@ -158,19 +164,33 @@ final class VoiceModel {
     func watch(_ userId: Int64) {
         guard sharers.contains(userId) else { return }
         watching = userId
+        pendingWatch.publisher = userId
         missingShareSince = nil
         sync()
     }
 
     func stopWatching() {
         watching = nil
+        pendingWatch.publisher = nil
+        Task { try? await client.voiceWatch(publisherId: nil) }
         sync()
+    }
+
+    private func confirmWatch() {
+        guard let id = pendingWatch.publisher, id == watching else { return }
+        let sharing = client.state().voice.contains {
+            $0.channelId == channelId && $0.userId == id && $0.state.sharingScreen
+        }
+        if let publisher = pendingWatch.confirm(subscribed: watchedTrack != nil, sharing: sharing) {
+            Task { try? await client.voiceWatch(publisherId: publisher) }
+        }
     }
 
     /// Takes the seat back after the Ripcord connection reconnected, and the
     /// media back after LiveKit's session ended while the seat lasted.
     func connectionChanged(_ status: ConnectionStatus) {
         guard status == .connected, let channelId else { return }
+        confirmWatch()
         if watching != nil,
             !client.hasChannelPermission(channelId: channelId, permission: .joinVoiceChannels)
         {
@@ -212,6 +232,7 @@ final class VoiceModel {
             guard self.channelId == channelId else { return }
             log.error("restoring the voice seat failed: \(String(describing: error))")
             errorMessage = Self.message(for: error)
+            InteractionSounds.play(.leave)
             await disconnect()
             try? await client.voiceLeave()
         }
@@ -276,6 +297,7 @@ final class VoiceModel {
     private func clearCall() {
         channelId = nil
         sources = []
+        pendingWatch.publisher = nil
         watching = nil
     }
 
@@ -367,6 +389,7 @@ final class VoiceModel {
                 subscriptions[key]?.wanted == true
             {
                 watching = nil
+                pendingWatch.publisher = nil
             }
             wanted[key] = (publication, want)
             if subscriptions[key]?.wanted != want {
@@ -407,6 +430,7 @@ final class VoiceModel {
             watchedVideo = WatchedVideo()
         }
         if watchedTrack !== screen { watchedTrack = screen }
+        confirmWatch()
     }
 
     /// Four times a second: who is speaking, and how the watched share
@@ -478,6 +502,7 @@ final class VoiceModel {
         switch reason {
         case .participantRemoved?, .duplicateIdentity?:
             // The server ended the seat, or another device holds it now.
+            InteractionSounds.play(.leave)
             clearCall()
             errorMessage =
                 reason == .duplicateIdentity
@@ -491,6 +516,7 @@ final class VoiceModel {
             if seatHeld {
                 Task { await recover() }
             } else {
+                InteractionSounds.play(.leave)
                 clearCall()
                 errorMessage = "Voice disconnected."
             }

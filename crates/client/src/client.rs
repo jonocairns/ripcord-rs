@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -13,7 +14,7 @@ use tokio::{
     time::Instant,
 };
 
-use crate::{Auth, CloseInfo, Connection, Error, Events, State};
+use crate::{Auth, CloseInfo, Connection, Error, Events, Sound, State};
 
 const FIRST_RETRY: Duration = Duration::from_millis(500);
 const MAX_RETRY: Duration = Duration::from_secs(30);
@@ -61,6 +62,7 @@ struct Shared {
     connection: Mutex<Option<Connection>>,
     changed: watch::Sender<()>,
     events: broadcast::Sender<Event>,
+    sounds: Mutex<Vec<(Option<i64>, Sound)>>,
     /// Held while spending a refresh token, which works once, so
     /// [`Client::refresh_tokens`] and the reconnect loop never spend the
     /// same one.
@@ -88,6 +90,7 @@ impl Client {
             connection: Mutex::new(Some(connection)),
             changed: watch::Sender::new(()),
             events: broadcast::Sender::new(256),
+            sounds: Mutex::default(),
             refreshing: tokio::sync::Mutex::new(()),
             generation: AtomicU64::new(1),
         });
@@ -135,6 +138,18 @@ impl Client {
     /// (`RecvError::Lagged`).
     pub fn events(&self) -> broadcast::Receiver<Event> {
         self.shared.events.subscribe()
+    }
+
+    /// Drain once per change wake. A voice seat may belong to another
+    /// device on the account, so only play cues for this device's call.
+    pub fn take_sounds(&self, channel: Option<i64>) -> Vec<Sound> {
+        self.shared
+            .sounds
+            .lock()
+            .unwrap()
+            .drain(..)
+            .filter_map(|(target, sound)| (target.is_none() || target == channel).then_some(sound))
+            .collect()
     }
 
     /// Spends the refresh token for a new pair, for HTTP routes such as
@@ -190,6 +205,15 @@ impl Drop for Client {
 }
 
 impl Shared {
+    fn queue_sound(&self, cue: (Option<i64>, Sound)) {
+        let mut sounds = self.sounds.lock().unwrap();
+        // A suspended UI or a headless client may never drain the queue.
+        if sounds.len() == 8 {
+            sounds.remove(0);
+        }
+        sounds.push(cue);
+    }
+
     fn set_status(&self, status: Status) {
         *self.status.lock().expect("status lock") = status;
         self.changed.send_replace(());
@@ -267,11 +291,32 @@ fn jittered(delay: Duration) -> Duration {
 async fn run(shared: Arc<Shared>, mut events: Events) {
     let mut delay = FIRST_RETRY;
     let mut connected_at = Instant::now();
+    let mut returning = HashSet::new();
     loop {
         while let Some(frame) = events.next().await {
             let changed = {
                 let mut state = shared.state.lock().expect("state lock");
-                Arc::make_mut(&mut state).apply(frame.event.clone())
+                // v2.8 gives prior peers ten seconds to retake their seats
+                // and republish after a restart. New arrivals still cue.
+                if !returning.is_empty() && connected_at.elapsed() >= Duration::from_secs(10) {
+                    returning.clear();
+                }
+                let recovering = match &frame.event {
+                    Event::VoiceJoined(s) | Event::VoiceStateUpdated(s) => {
+                        returning.contains(&(s.channel_id, s.user_id))
+                    }
+                    Event::VoiceLeft(s) => returning.contains(&(s.channel_id, s.user_id)),
+                    _ => false,
+                };
+                let cue = if recovering {
+                    None
+                } else {
+                    state.sound(&frame.event)
+                };
+                if let Some(cue) = cue {
+                    shared.queue_sound(cue);
+                }
+                Arc::make_mut(&mut state).apply(frame.event.clone()) || cue.is_some()
             };
             shared.events.send(frame.event).ok();
             if changed {
@@ -279,6 +324,7 @@ async fn run(shared: Arc<Shared>, mut events: Events) {
             }
         }
         shared.connection.lock().expect("connection lock").take();
+        shared.queue_sound((None, Sound::Disconnect));
         // An expired token on a live connection is worth a refresh, so only
         // kicks and bans stop here.
         let ended = events.ended();
@@ -313,7 +359,20 @@ async fn run(shared: Arc<Shared>, mut events: Events) {
                 }
             }
         };
-        *shared.state.lock().expect("state lock") = Arc::new(State::new(ready));
+        {
+            let mut state = shared.state.lock().expect("state lock");
+            returning.clear();
+            if let Some(me) = state.my_voice() {
+                returning.extend(
+                    state
+                        .voice
+                        .values()
+                        .filter(|s| s.channel_id == me.channel_id && s.user_id != me.user_id)
+                        .map(|s| (s.channel_id, s.user_id)),
+                );
+            }
+            *state = Arc::new(State::new(ready));
+        }
         shared.generation.fetch_add(1, Ordering::AcqRel);
         *shared.connection.lock().expect("connection lock") = Some(connection);
         shared.set_status(Status::Connected);

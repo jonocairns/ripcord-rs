@@ -3,6 +3,18 @@ import Foundation
 /// The voice decisions that are the app's own, kept apart from LiveKit so
 /// they can be tested without a call.
 enum VoiceRules {
+    /// The subscription and the server's video poll can arrive in either
+    /// order. Only an explicit watch, not a track replacement, starts a cue.
+    struct PendingWatch {
+        var publisher: Int64?
+
+        mutating func confirm(subscribed: Bool, sharing: Bool) -> Int64? {
+            guard subscribed, sharing else { return nil }
+            defer { publisher = nil }
+            return publisher
+        }
+    }
+
     /// What a remote publication carries, as far as subscribing goes.
     enum Feed {
         case microphone

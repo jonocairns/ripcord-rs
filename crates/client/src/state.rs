@@ -120,6 +120,7 @@ impl State {
             | Event::MessageDeleted(_)
             | Event::MessageTyping(_)
             | Event::ChannelFileAccess(_)
+            | Event::VoiceWatcher(_)
             | Event::Unknown => return false,
             Event::VoiceJoined(seat) | Event::VoiceStateUpdated(seat) => {
                 self.voice.insert(seat.user_id, seat);
@@ -429,6 +430,42 @@ mod tests {
         assert!(!state.apply(Event::UserDeleted(Deleted { id: 8 })));
         assert!(!state.roles.contains_key(&5) && !state.categories.contains_key(&4));
         assert!(!state.members.contains_key(&8));
+    }
+
+    #[test]
+    fn voice_cues_ignore_other_rooms_restatements_and_competing_streams() {
+        use crate::Sound;
+        let mut state = state(vec![MEMBER_ROLE]);
+        let mut seat = VoiceMember {
+            channel_id: 10,
+            user_id: ME,
+            state: Default::default(),
+        };
+        state.apply(Event::VoiceJoined(seat));
+        seat.user_id = 8;
+        assert_eq!(
+            state.sound(&Event::VoiceJoined(VoiceMember {
+                channel_id: 11,
+                ..seat
+            })),
+            None
+        );
+        assert_eq!(
+            state.sound(&Event::VoiceJoined(seat)),
+            Some((Some(10), Sound::Join))
+        );
+        state.apply(Event::VoiceJoined(seat));
+        assert_eq!(state.sound(&Event::VoiceJoined(seat)), None);
+        seat.state.webcam_enabled = true;
+        assert_eq!(
+            state.sound(&Event::VoiceStateUpdated(seat)),
+            Some((Some(10), Sound::StreamStarted))
+        );
+        state.apply(Event::VoiceStateUpdated(seat));
+        assert_eq!(state.sound(&Event::VoiceStateUpdated(seat)), None);
+        seat.state.sharing_screen = true;
+        state.voice.get_mut(&ME).unwrap().state.webcam_enabled = true;
+        assert_eq!(state.sound(&Event::VoiceStateUpdated(seat)), None);
     }
 
     #[test]
