@@ -30,9 +30,8 @@ use livekit_api::{
     services::room::{RoomClient, UpdateParticipantOptions},
 };
 use livekit_protocol::ParticipantPermission;
-use objc2::rc::autoreleasepool;
 use ripcord_desktop::media::{
-    Allowed, Cmd, Join, P1080_60, Preset, Session, ShareSource, audio::Devices,
+    Allowed, Cmd, Frame, Join, P1080_60, P1440_30, Preset, Session, ShareSource, audio::Devices,
 };
 
 const ROOM: &str = "media-test";
@@ -106,6 +105,7 @@ fn token(identity: &str) -> String {
 struct Received {
     frames: u64,
     width: u32,
+    height: u32,
     /// Audio frames with a sample above -30 dBFS.
     loud: u64,
 }
@@ -223,7 +223,7 @@ impl Viewer {
                 row = (row + 3) % (HEIGHT as usize - 16);
                 u.fill(128);
                 v.fill(128);
-                autoreleasepool(|_| {
+                frame_pool(|| {
                     source.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buffer))
                 });
             }
@@ -259,6 +259,15 @@ impl Viewer {
     }
 }
 
+fn frame_pool<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_os = "macos")]
+    {
+        objc2::rc::autoreleasepool(|_| f())
+    }
+    #[cfg(not(target_os = "macos"))]
+    f()
+}
+
 fn spawn_counter(counts: Counts, key: TrackSid, track: RemoteTrack) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         match track {
@@ -275,8 +284,8 @@ fn spawn_counter(counts: Counts, key: TrackSid, track: RemoteTrack) -> tokio::ta
             RemoteTrack::Video(track) => {
                 let mut stream = NativeVideoStream::new(track.rtc_track());
                 while let Some(frame) = stream.next().await {
-                    let width = frame.buffer.width();
-                    autoreleasepool(|_| drop(frame));
+                    let (width, height) = (frame.buffer.width(), frame.buffer.height());
+                    frame_pool(|| drop(frame));
                     if width <= 2 {
                         continue;
                     }
@@ -284,6 +293,7 @@ fn spawn_counter(counts: Counts, key: TrackSid, track: RemoteTrack) -> tokio::ta
                     let r = counts.entry(key.clone()).or_default();
                     r.frames += 1;
                     r.width = width;
+                    r.height = height;
                 }
             }
         }
@@ -302,6 +312,31 @@ async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 async fn wait_frames(viewer: &Viewer, source: TrackSource, more: u64, what: &str) {
     let start = viewer.received(source).frames;
     wait_until(what, || viewer.received(source).frames >= start + more).await;
+}
+
+/// Measure both tracks after the subscriber has decoded the new preset.
+/// Compare share audio to the independently clocked mic in the same room:
+/// a slow video producer must not starve the co-located audio worker.
+async fn sample_share(viewer: &Viewer, width: u32, height: u32) {
+    let screen = || viewer.received(TrackSource::Screenshare);
+    let audio = || viewer.received(TrackSource::ScreenshareAudio).loud;
+    let mic = || viewer.received(TrackSource::Microphone).loud;
+    wait_until("the requested resolution and share audio", || {
+        let r = screen();
+        (r.width, r.height) == (width, height) && audio() >= 30
+    })
+    .await;
+    let (v0, a0, m0) = (screen().frames, audio(), mic());
+    let start = Instant::now();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let r = screen();
+    let frames = r.frames - v0;
+    let fps = frames as f64 / start.elapsed().as_secs_f64();
+    let (a, m) = (audio() - a0, mic() - m0);
+    eprintln!("{width}x{height}: {fps:.1} decoded fps, loud chunks: share={a}, mic={m}");
+    assert_eq!((r.width, r.height), (width, height));
+    assert!(frames > 1, "share stalled");
+    assert!(m > 0 && a * 2 >= m, "share audio starved: {a} vs {m}");
 }
 
 /// Loud audio frames from the desktop's mic over one second.
@@ -351,14 +386,21 @@ async fn watched_frames(session: &Session, viewer: &Viewer) {
             frames.changed().await.unwrap();
             assert!(session.read(|s| {
                 s.watching.as_ref() == Some(&sid)
-                    && s.frame
-                        .as_ref()
-                        .is_some_and(|f| objc2_core_video::CVPixelBufferGetWidth(&f.0) == 320)
+                    && s.frame.as_ref().is_some_and(|f| frame_width(f) == 320)
             }));
         }
     })
     .await
     .expect("fresh decoded frames on the desktop");
+}
+
+fn frame_width(frame: &Frame) -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        objc2_core_video::CVPixelBufferGetWidth(&frame.0)
+    }
+    #[cfg(not(target_os = "macos"))]
+    frame.0.size(0).width.into()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -440,6 +482,7 @@ async fn mic_mute_deafen_share_watch_and_revoke() {
     // reuses the same published track.
     session.send(Cmd::Share(Some((ShareSource::Synthetic, P1080_60))));
     wait_frames(&viewer, TrackSource::Screenshare, 60, "the share's frames").await;
+    sample_share(&viewer, 1920, 1080).await;
     let (sid, muted) = viewer.publication(TrackSource::Screenshare).unwrap();
     assert!(!muted);
     assert!(session.read(|s| s.sharing.is_some()));
@@ -470,6 +513,9 @@ async fn mic_mute_deafen_share_watch_and_revoke() {
         sid,
         "the share stays one published track"
     );
+
+    session.send(Cmd::Share(Some((ShareSource::Synthetic, P1440_30))));
+    sample_share(&viewer, 2560, 1440).await;
 
     // Revoking screen sharing unpublishes the share and its audio.
     let rooms = RoomClient::with_api_key(

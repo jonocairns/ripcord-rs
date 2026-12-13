@@ -1,12 +1,12 @@
 //! Drives the real app for the c3 measurements and screenshots: signs in
 //! with a password, opens the chat window at a given size, joins a voice
 //! channel, and then shares a window, watches someone, or opens a screen to
-//! capture. The session logs fps and memory every 2 s (`ripcord_desktop::stats`).
+//! capture. The session logs fps (and memory on macOS) every 2 s (`ripcord_desktop::stats`).
 //! Not part of the app.
 //!
 //! ```text
 //! voice_bench --url http://127.0.0.1:4000 --identity vera --password pw [--name Vera] \
-//!   [--channel "General Voice"] [--size 1280x820] [--share-window ID] \
+//!   [--channel "General Voice"] [--size 1280x820] [--share-source "Exact picker label" | --share-window MAC_ID] \
 //!   [--preset 1080p60|1440p30] [--camera] [--watch [camera]] \
 //!   [--output DEVICE] [--settings voice] [--picker] \
 //!   [--claim SECRET] [--confirm-delete NAME] [--no-voice]
@@ -61,7 +61,24 @@ fn main() {
             Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))
         })
         .unwrap_or((1280., 820.));
-    let share = get("share-window").map(|id| ShareSource::Window(id.parse().expect("a window id")));
+    let share = match (get("share-source"), get("share-window")) {
+        (Some(label), None) => {
+            // Windows tokens belong to the enumerating process. Keep the selected
+            // item, so a later window with the same title can't replace it.
+            let mut matches = media::capture::list_sources()
+                .expect("could not open the capture picker")
+                .into_iter()
+                .filter(|s| s.name == label);
+            let item = matches.next().expect("no exact picker label match");
+            assert!(matches.next().is_none(), "ambiguous picker label");
+            Some(item.source)
+        }
+        (None, Some(id)) if !cfg!(windows) => {
+            Some(ShareSource::Window(id.parse().expect("a window id")))
+        }
+        (None, None) => None,
+        _ => panic!("use --share-source with one exact picker label"),
+    };
     let preset = match get("preset").as_deref() {
         Some("1440p30") => media::P1440_30,
         _ => media::P1080_60,
