@@ -190,6 +190,8 @@ pub struct SettingsView {
     role_drafts: HashMap<i64, UpdateRoleParams>,
     permission_groups: [bool; 4],
     pub invites: Vec<Invite>,
+    /// The invite whose code was copied last, which shows Copied.
+    copied_invite: Option<i64>,
     /// Input and output device names and cameras, listed when the voice page
     /// opens.
     pub devices: Option<(Vec<String>, Vec<String>, Vec<capture::Camera>)>,
@@ -349,6 +351,7 @@ impl SettingsView {
             role_drafts: HashMap::new(),
             permission_groups: [false, true, false, false],
             invites: Vec::new(),
+            copied_invite: None,
             devices: None,
         }
     }
@@ -1306,18 +1309,59 @@ impl SettingsView {
                 }
                 cx.write_to_clipboard(ClipboardItem::new_string(invite.code.clone()));
                 window.push_notification(Notification::success("Invite created and copied"), cx);
+                this.copied_invite = Some(invite.id);
                 this.invites.push(invite);
                 cx.notify();
             },
         );
     }
 
+    fn copy_invite(&mut self, invite_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(invite) = self.invites.iter().find(|i| i.id == invite_id) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(invite.code.clone()));
+        window.push_notification(Notification::success("Invite code copied"), cx);
+        self.copied_invite = Some(invite_id);
+        cx.notify();
+    }
+
+    fn confirm_revoke_invite(&self, invite_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(invite) = self.invites.iter().find(|i| i.id == invite_id) else {
+            return;
+        };
+        let title = format!("Revoke {}?", invite.code);
+        let view = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            dialog
+                .confirm()
+                .centered()
+                .title(title.clone())
+                .description("People can no longer use this code to join.")
+                .ok_text("Revoke")
+                .ok_variant(gpui_component::button::ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    view.update(cx, |this, cx| this.delete_invite(invite_id, window, cx))
+                        .ok();
+                    true
+                })
+        });
+    }
+
     fn delete_invite(&mut self, invite_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let params = InviteIdParams { invite_id };
-        call::<DeleteInvite, _>(&self.client, params, window, cx, move |this, _, _, cx| {
-            this.invites.retain(|i| i.id != invite_id);
-            cx.notify();
-        });
+        call::<DeleteInvite, _>(
+            &self.client,
+            params,
+            window,
+            cx,
+            move |this, _, window, cx| {
+                this.invites.retain(|i| i.id != invite_id);
+                window.push_notification(Notification::success("Invite revoked"), cx);
+                cx.notify();
+            },
+        );
     }
 }
 
@@ -1766,57 +1810,138 @@ impl SettingsView {
 
     fn render_invites(&self, cx: &Context<Self>) -> gpui::AnyElement {
         let theme = cx.theme();
-        let rows = self.invites.iter().map(|invite| {
-            let id = invite.id;
-            let uses = match invite.max_uses {
-                Some(max) if max > 0 => format!("{} of {max} uses", invite.uses),
-                _ => format!("{} uses", invite.uses),
-            };
-            let creator = self
-                .state
-                .members
-                .get(&invite.creator_id)
-                .map_or_else(String::new, |m| m.name.clone());
-            h_flex()
-                .id(("invite", id as u64))
-                .gap_3()
+        let rows =
+            self.invites.iter().map(|invite| {
+                let id = invite.id;
+                let uses = match invite.max_uses {
+                    Some(max) if max > 0 => format!("{} of {max} uses", invite.uses),
+                    _ => format!("{} uses", invite.uses),
+                };
+                let creator = self
+                    .state
+                    .members
+                    .get(&invite.creator_id)
+                    .map_or_else(String::new, |m| m.name.clone());
+                let copied = self.copied_invite == Some(id);
+                h_flex()
+                    .id(("invite", id as u64))
+                    .role(gpui::Role::ListItem)
+                    .aria_label(SharedString::from(invite.code.clone()))
+                    .gap_2()
+                    .px_3()
+                    .py_2p5()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family("Menlo")
+                                    .child(invite.code.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!(
+                                        "{uses} · {creator} · {}",
+                                        local_date(invite.created_at)
+                                    )),
+                            ),
+                    )
+                    .child(
+                        Button::new(("invite-copy", id as u64))
+                            .outline()
+                            .small()
+                            .min_w(px(84.))
+                            .icon(if copied {
+                                IconName::Check
+                            } else {
+                                IconName::Copy
+                            })
+                            .label(if copied { "Copied" } else { "Copy" })
+                            .debug_selector(move || format!("invite-copy-{id}"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.copy_invite(id, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(("invite-revoke", id as u64))
+                            .ghost()
+                            .small()
+                            .label("Revoke")
+                            .text_color(theme.danger)
+                            .debug_selector(move || format!("invite-revoke-{id}"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.confirm_revoke_invite(id, window, cx)
+                            })),
+                    )
+            });
+        let empty = self.invites.is_empty().then(|| {
+            v_flex()
+                .items_center()
+                .gap_1()
+                .py_10()
+                .border_t_1()
+                .border_color(theme.border)
+                .text_color(theme.muted_foreground)
+                .child(IconName::Link2)
                 .child(
                     div()
-                        .w(px(240.))
-                        .whitespace_nowrap()
-                        .font_family("Menlo")
-                        .child(invite.code.clone()),
+                        .mt_1()
+                        .text_color(theme.foreground)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("No active invites"),
                 )
-                .child(div().w(px(120.)).text_sm().child(uses))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(format!("by {creator}, {}", local_date(invite.created_at))),
-                )
-                .child(small_button(
-                    ("invite-delete", id),
-                    "Delete",
-                    cx,
-                    move |this, window, cx| this.delete_invite(id, window, cx),
-                ))
+                .child(div().text_sm().child(format!(
+                    "Create a code to bring someone into {}.",
+                    self.state.server.name
+                )))
         });
         v_flex()
-            .gap_2()
-            .child(heading("Invites"))
-            .child(field(
-                "Uses (empty for unlimited)",
-                &self.inputs.invite_uses,
-            ))
+            .gap_3()
             .child(
-                Button::new("create-invite")
-                    .self_end()
-                    .primary()
-                    .label("Create invite")
-                    .on_click(cx.listener(|this, _, window, cx| this.create_invite(window, cx))),
+                v_flex().gap_0p5().child(heading("Invites")).child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("New codes copy automatically."),
+                ),
             )
-            .children(rows)
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_end()
+                    .child(inline_field(
+                        "Maximum uses (empty for unlimited)",
+                        &self.inputs.invite_uses,
+                    ))
+                    .child(
+                        Button::new("create-invite")
+                            .primary()
+                            .label("Create invite")
+                            .debug_selector(|| "create-invite".into())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.create_invite(window, cx)),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("invite-list")
+                    .role(gpui::Role::List)
+                    .aria_label("Invites")
+                    .mt_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .children(rows)
+                    .children(empty),
+            )
             .into_any_element()
     }
 }
