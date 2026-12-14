@@ -31,7 +31,6 @@ gpui_kit_assets::icon_assets!(
         ChevronRight,
         ChevronDown,
         Ellipsis,
-        Monitor,
         AppWindow,
         Gauge,
         MessageSquare,
@@ -56,6 +55,7 @@ gpui_kit_assets::icon_assets!(
         HeadphoneOff,
         ScreenShare,
         MonitorStop,
+        Monitor,
         Video,
         VideoOff,
         PhoneOff
