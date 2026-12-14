@@ -38,6 +38,7 @@ gpui_kit_assets::icon_assets!(
         Link2,
         FaceSlightlySmiling,
         Camera,
+        Key,
         Image,
         Users,
         CalendarDays,
@@ -53,6 +54,7 @@ gpui_kit_assets::icon_assets!(
         HeadphoneOff,
         ScreenShare,
         MonitorStop,
+        Monitor,
         Video,
         VideoOff,
         PhoneOff

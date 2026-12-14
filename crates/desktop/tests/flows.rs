@@ -634,6 +634,35 @@ fn a_saved_session_resumes_and_survives_two_factor_enrolment() {
     set(&mut h, |i| &i.totp_code, totp_code(&secret, 0));
     h.cx.update(|window, cx| settings.update(cx, |s, cx| s.confirm_totp(window, cx)));
     h.wait_until("2FA on", |cx| cx.update(|_, cx| s.read(cx).totp_enabled()));
+
+    // The recovery codes get their own step once 2FA is on. They survive
+    // switching pages, and leaving settings asks first, until the user says
+    // they saved them. A profile draft survives switching to Security.
+    let click = |cx: &mut VisualTestContext, selector| {
+        let target = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_click(target, Default::default());
+        cx.run_until_parked();
+    };
+    assert!(h.cx.debug_bounds("recovery-codes").is_some());
+    click(h.cx, "page-Voice & video");
+    click(h.cx, "page-My account");
+    assert!(h.cx.debug_bounds("recovery-codes").is_some());
+    click(h.cx, "back-to-chat");
+    assert!(h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    assert!(h.cx.update(|_, cx| chat.read(cx).settings.is_some()));
+    click(h.cx, "codes-saved");
+    assert!(h.cx.debug_bounds("recovery-codes").is_none());
+    let name = h.cx.update(|_, cx| settings.read(cx).inputs.name.clone());
+    h.cx.update(|w, cx| name.update(cx, |i, cx| i.set_value("Draft", w, cx)));
+    click(h.cx, "account-security");
+    assert!(h.cx.debug_bounds("toggle-two-factor").is_some());
+    click(h.cx, "account-profile");
+    assert_eq!(
+        h.cx.update(|_, cx| name.read(cx).value().to_string()),
+        "Draft"
+    );
     h.wait_until("the renewed tokens saved", |_| {
         ripcord_desktop::store::load(&dir).tokens.as_ref() != Some(&before)
     });
