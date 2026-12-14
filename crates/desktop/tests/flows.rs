@@ -472,13 +472,20 @@ fn an_owner_opens_every_admin_page() {
     click(h.cx, "admin-channel-2");
     assert_eq!(h.cx.update(|_, cx| settings.read(cx).channel), Some(2));
     assert_ne!(h.cx.update(|_, cx| topic.read(cx).value()), "Plans");
-    // Back also protects drafts in collapsed rows on other pages.
+    // Back also protects drafts in collapsed rows on other pages. The
+    // sidebar marks the page with the draft, and the warning leads to it.
     click(h.cx, "page-Roles");
+    assert!(h.cx.debug_bounds("draft-Channels").is_some());
+    assert!(h.cx.debug_bounds("draft-Roles").is_none());
     click(h.cx, "back-to-chat");
     assert!(h.cx.update(|window, cx| window.has_active_dialog(cx)));
     h.cx.simulate_keystrokes("escape");
     h.cx.run_until_parked();
     assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    click(h.cx, "back-to-chat");
+    click(h.cx, "review-draft");
+    assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert_eq!(h.cx.update(|_, cx| settings.read(cx).page), Page::Channels);
     click(h.cx, "page-Channels");
     click(h.cx, "admin-channel-1");
     assert_eq!(h.cx.update(|_, cx| topic.read(cx).value()), "Plans");
