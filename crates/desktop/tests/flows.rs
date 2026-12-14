@@ -295,6 +295,44 @@ fn sign_in_pick_a_channel_and_see_presence() {
     // Opening our own profile leaves chat in place until we choose Edit profile.
     h.cx.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(760.)));
     h.cx.run_until_parked();
+
+    // A wide window shows the member rail until the Users button hides it.
+    let users = h.cx.debug_bounds("members-button").unwrap().center();
+    assert!(h.cx.debug_bounds("my-member-row").is_some());
+    h.cx.simulate_click(users, Default::default());
+    h.cx.run_until_parked();
+    assert!(!h.cx.update(|_, cx| chat.read(cx).members_open));
+    assert!(h.cx.debug_bounds("my-member-row").is_none());
+    // A narrow window still opens the sheet, and keeps the wide choice.
+    h.cx.simulate_resize(gpui::size(gpui::px(800.), gpui::px(760.)));
+    h.cx.run_until_parked();
+    let users = h.cx.debug_bounds("members-button").unwrap().center();
+    h.cx.simulate_click(users, Default::default());
+    h.cx.run_until_parked();
+    assert!(h.cx.update(|window, cx| window.has_active_sheet(cx)));
+    assert!(h.cx.debug_bounds("my-member-row").is_some());
+    h.cx.update(|window, cx| window.close_sheet(cx));
+    h.cx.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(760.)));
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("my-member-row").is_none());
+    let users = h.cx.debug_bounds("members-button").unwrap().center();
+    h.cx.simulate_click(users, Default::default());
+    h.cx.run_until_parked();
+    assert!(h.cx.update(|_, cx| chat.read(cx).members_open));
+    assert!(h.cx.debug_bounds("my-member-row").is_some());
+
+    // The Offline group collapses and expands on its own.
+    let bob_row: &'static str = format!("member-{bob_id}").leak();
+    assert!(h.cx.debug_bounds(bob_row).is_some());
+    let offline = h.cx.debug_bounds("offline-toggle").unwrap().center();
+    h.cx.simulate_click(offline, Default::default());
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds(bob_row).is_none());
+    assert!(h.cx.debug_bounds("my-member-row").is_some());
+    h.cx.simulate_click(offline, Default::default());
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds(bob_row).is_some());
+
     let me = h.cx.debug_bounds("my-member-row").unwrap().center();
     h.cx.simulate_click(me, Default::default());
     h.cx.run_until_parked();

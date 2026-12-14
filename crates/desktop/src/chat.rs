@@ -12,7 +12,7 @@ use gpui::{
     Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
@@ -76,6 +76,10 @@ pub struct ChatView {
     /// When `messages.typing` last went out for the open channel.
     typed_at: Option<std::time::Instant>,
     pub settings: Option<Entity<SettingsView>>,
+    /// Whether wide windows show the member rail.
+    pub members_open: bool,
+    /// Whether the member list shows its offline rows.
+    pub offline_open: bool,
     pub voice: Entity<Voice>,
     current_password: Entity<InputState>,
     new_password: Entity<InputState>,
@@ -510,6 +514,8 @@ impl ChatView {
             sending: false,
             typed_at: None,
             settings: None,
+            members_open: true,
+            offline_open: true,
             voice,
             current_password: password("Current password", window, cx),
             new_password: password("New password", window, cx),
@@ -1717,8 +1723,15 @@ impl ChatView {
                 )
                 .w_full()
                 .h(px(38.))
-                .when(id == self.state.me.id, |b| {
-                    b.debug_selector(|| "my-member-row".into())
+                .debug_selector({
+                    let mine = id == self.state.me.id;
+                    move || {
+                        if mine {
+                            "my-member-row".into()
+                        } else {
+                            format!("member-{id}")
+                        }
+                    }
                 })
                 .accessibility_label(SharedString::from(format!(
                     "{}, {}",
@@ -1771,9 +1784,38 @@ impl ChatView {
                 .child(text)
         };
         let online_heading = heading(format!("Online · {}", online.len()));
-        let offline_heading = heading(format!("Offline · {}", offline.len()));
+        let offline_open = self.offline_open;
+        let offline_heading = Button::new("offline-toggle")
+            .ghost()
+            .xsmall()
+            .w_full()
+            .mt_1()
+            .px_2()
+            .text_color(theme.muted_foreground)
+            .debug_selector(|| "offline-toggle".into())
+            .accessibility_label(format!("Offline, {}", offline.len()))
+            .aria_expanded(offline_open)
+            .icon(if offline_open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("Offline · {}", offline.len())),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.offline_open = !this.offline_open;
+                cx.notify();
+            }));
         let online: Vec<_> = online.into_iter().map(|m| row(m, cx)).collect();
-        let offline: Vec<_> = offline.into_iter().map(|m| row(m, cx)).collect();
+        let offline: Vec<_> = if offline_open {
+            offline.into_iter().map(|m| row(m, cx)).collect()
+        } else {
+            Vec::new()
+        };
         let banned_heading =
             (!banned.is_empty()).then(|| heading(format!("Banned · {}", banned.len())));
         let banned: Vec<_> = banned.into_iter().map(|m| row(m, cx)).collect();
@@ -1826,15 +1868,27 @@ impl ChatView {
                     .when(self.status == Status::Reconnecting, |el| {
                         el.child(Tag::warning().child("Reconnecting…"))
                     })
-                    .when(compact, |el| {
-                        el.child(
-                            Button::new("show-members")
-                                .ml_auto()
-                                .ghost()
-                                .icon(IconName::Users)
-                                .accessibility_label("Members")
-                                .tooltip("Show members")
-                                .on_click(cx.listener(|_, _, window, cx| {
+                    .child({
+                        let button = Button::new("show-members")
+                            .ml_auto()
+                            .ghost()
+                            .icon(IconName::Users)
+                            .debug_selector(|| "members-button".into())
+                            .accessibility_label("Members");
+                        if !compact {
+                            // Wide windows toggle the rail beside the chat.
+                            let open = self.members_open;
+                            button
+                                .selected(open)
+                                .toggled(open)
+                                .tooltip(if open { "Hide members" } else { "Show members" })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.members_open = !this.members_open;
+                                    cx.notify();
+                                }))
+                        } else {
+                            button.tooltip("Show members").on_click(cx.listener(
+                                |_, _, window, cx| {
                                     let chat = cx.entity().downgrade();
                                     window.open_sheet(cx, move |sheet, _, cx| {
                                         let members = chat
@@ -1851,8 +1905,9 @@ impl ChatView {
                                             .bg(cx.theme().sidebar)
                                             .children(members)
                                     });
-                                })),
-                        )
+                                },
+                            ))
+                        }
                     }),
             )
             .children(self.render_stage(cx))
@@ -2172,7 +2227,7 @@ impl Render for ChatView {
         layout
             .child(sidebar)
             .child(self.render_main(compact, window, cx))
-            .when(!compact, |el| {
+            .when(!compact && self.members_open, |el| {
                 el.child(
                     div()
                         .w(px(220.))
