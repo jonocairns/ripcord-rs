@@ -20,7 +20,7 @@ use gpui::{
     StyledImage as _, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, WindowExt as _,
+    ActiveTheme as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     message_scroller::{MessageScroller, MessageScrollerState},
@@ -30,6 +30,8 @@ use gpui_component::{
     },
     v_flex,
 };
+use gpui_kit_assets::IconName;
+use jiff::{Timestamp, civil, tz::TimeZone};
 use ripcord_client::{
     Client, State,
     protocol::{
@@ -452,14 +454,16 @@ impl MessageList {
         let id = message.id;
         let author = state.members.get(&message.user_id);
         let name = author.map_or("Deleted user".to_string(), |m| m.name.clone());
-        let time = local_time(message.created_at);
-        // Messages from one author within five minutes share a header.
-        let continued = ix
-            .checked_sub(1)
-            .and_then(|prev| self.messages.get(prev))
-            .is_some_and(|prev| {
-                prev.user_id == message.user_id && message.created_at - prev.created_at < 300_000
-            });
+        let zone = TimeZone::system();
+        let today = Timestamp::now().to_zoned_datetime(zone.clone()).date();
+        let time = stamp(message.created_at, &zone, today);
+        let prev = ix.checked_sub(1).and_then(|prev| self.messages.get(prev));
+        // The oldest loaded row always names its day, so a page loaded above
+        // it adds a divider only where the day changes.
+        let day = local_day(message.created_at, &zone);
+        let new_day = prev.is_none_or(|prev| local_day(prev.created_at, &zone) != day);
+        let continued = !new_day && prev.is_some_and(|prev| continues(prev, message));
+        let edited = message.updated_at.is_some();
         let mine = message.user_id == state.me.id;
         let can_react =
             state.has_channel_permission(message.channel_id, Permission::ReactToMessages);
@@ -475,9 +479,16 @@ impl MessageList {
                 36.,
             ))
         });
+        let edited_mark = || {
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("edited")
+        };
         let header = (!continued).then(|| {
             h_flex()
                 .gap_2()
+                .items_baseline()
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -490,6 +501,7 @@ impl MessageList {
                         .text_color(theme.muted_foreground)
                         .child(time.clone()),
                 )
+                .when(edited, |el| el.child(edited_mark()))
         });
         let body = (!message.content.is_empty()).then(|| {
             let markdown = to_markdown(&message.content, state, &self.origin);
@@ -570,15 +582,25 @@ impl MessageList {
                         } else {
                             gpui::Toggled::False
                         })
-                        .gap_1()
+                        .h(px(24.))
+                        .gap_1p5()
                         .px_2()
-                        .rounded_full()
+                        .rounded_md()
                         .border_1()
                         .text_sm()
-                        .border_color(if reacted { theme.primary } else { theme.border })
-                        .when(reacted, |el| el.bg(theme.primary.opacity(0.15)))
+                        .border_color(if reacted {
+                            theme.primary.opacity(0.6)
+                        } else {
+                            theme.border
+                        })
+                        .bg(if reacted {
+                            theme.primary.opacity(0.15)
+                        } else {
+                            theme.secondary
+                        })
                         .when(can_react, |el| {
                             el.cursor_pointer()
+                                .hover(|el| el.border_color(theme.primary))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.toggle_reaction(id, emoji_for_click.clone(), window, cx)
                                 }))
@@ -586,11 +608,13 @@ impl MessageList {
                         .child(label)
                         .child(count.to_string())
                 });
-        let action = |key: &'static str, label: &'static str| {
+        let action = |key: &'static str, label: &'static str, icon: IconName| {
             Button::new(SharedString::from(format!("{key}-{id}")))
                 .ghost()
-                .compact()
-                .label(label)
+                .small()
+                .icon(icon)
+                .accessibility_label(label)
+                .tooltip(label)
         };
         let toolbar = h_flex()
             .absolute()
@@ -602,33 +626,45 @@ impl MessageList {
             .border_1()
             .border_color(theme.border)
             .bg(theme.popover)
+            .shadow_sm()
             .opacity(0.)
             .group_hover("message-row", |s| s.opacity(1.))
             .when(can_react, |el| {
-                el.child(action("react", "React").on_click(cx.listener(
-                    move |this, _, window, cx| this.open_reaction_picker(id, window, cx),
-                )))
+                el.child(
+                    action("react", "Add reaction", IconName::FaceSlightlySmiling).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.open_reaction_picker(id, window, cx)
+                        }),
+                    ),
+                )
             })
             .when(can_edit, |el| {
-                el.child(action("edit", "Edit").on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        if let Some(message) = this.messages.iter().find(|m| m.id == id).cloned() {
-                            this.open_editor(&message, window, cx)
-                        }
-                    },
-                )))
+                el.child(
+                    action("edit", "Edit", IconName::Pencil).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            if let Some(message) =
+                                this.messages.iter().find(|m| m.id == id).cloned()
+                            {
+                                this.open_editor(&message, window, cx)
+                            }
+                        },
+                    )),
+                )
             })
             .when(can_delete, |el| {
-                el.child(action("delete", "Delete").on_click(
+                el.child(action("delete", "Delete", IconName::Trash).on_click(
                     cx.listener(move |this, _, window, cx| this.confirm_delete(id, window, cx)),
                 ))
             });
         let preview: String = message.content.chars().take(200).collect();
+        let edited_label = if edited { ", edited" } else { "" };
         let row = h_flex()
             .id(("message", id as u64))
             .group("message-row")
             .role(gpui::Role::ListItem)
-            .aria_label(SharedString::from(format!("{name}, {time}: {preview}")))
+            .aria_label(SharedString::from(format!(
+                "{name}, {time}{edited_label}: {preview}"
+            )))
             .relative()
             .items_start()
             .gap_3()
@@ -643,67 +679,78 @@ impl MessageList {
                     .min_w_0()
                     .children(header)
                     .children(body)
-                    .when(message.updated_at.is_some(), |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("(edited)"),
-                        )
-                    })
+                    // A continued row has no header to carry it.
+                    .when(continued && edited, |el| el.child(edited_mark()))
                     .children(attachments)
                     .when(!message.reactions.is_empty(), |el| {
                         el.child(h_flex().flex_wrap().gap_1().mt_1().children(reaction_chips))
                     }),
             )
             .child(toolbar);
-        if ix == 0
-            && self.next_cursor.is_none()
-            && !self.loading
-            && let Some(channel) = state.channels.get(&message.channel_id)
-        {
-            return v_flex()
+        let divider = new_day.then(|| {
+            let line = || div().flex_1().h(px(1.)).bg(theme.border);
+            h_flex()
+                .px_4()
+                .pt_4()
+                .pb_1()
+                .gap_3()
+                .child(line())
                 .child(
-                    v_flex()
-                        .m_4()
-                        .gap_2()
-                        .pb_4()
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .child(
-                            h_flex()
-                                .size(px(52.))
-                                .rounded_full()
-                                .bg(theme.accent)
-                                .justify_center()
-                                .text_2xl()
-                                .text_color(theme.primary)
-                                .child(if channel.private {
-                                    gpui_kit_assets::IconName::Lock
-                                } else {
-                                    gpui_kit_assets::IconName::Hash
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_2xl()
-                                .font_weight(FontWeight::BOLD)
-                                .child(channel.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child(format!(
-                                    "Conversation started {}",
-                                    crate::chat::local_date(message.created_at)
-                                )),
-                        ),
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.muted_foreground)
+                        .child(day.map(|day| day_label(day, today)).unwrap_or_default()),
                 )
-                .child(row)
-                .into_any_element();
+                .child(line())
+        });
+        let intro = (ix == 0 && self.next_cursor.is_none() && !self.loading)
+            .then(|| state.channels.get(&message.channel_id))
+            .flatten()
+            .map(|channel| {
+                // The day divider under it draws the rule.
+                v_flex()
+                    .m_4()
+                    .mb_0()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .size(px(52.))
+                            .rounded_full()
+                            .bg(theme.accent)
+                            .justify_center()
+                            .text_2xl()
+                            .text_color(theme.primary)
+                            .child(if channel.private {
+                                gpui_kit_assets::IconName::Lock
+                            } else {
+                                gpui_kit_assets::IconName::Hash
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_weight(FontWeight::BOLD)
+                            .child(channel.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "Conversation started {}",
+                                crate::chat::local_date(message.created_at)
+                            )),
+                    )
+            });
+        if intro.is_none() && divider.is_none() {
+            return row.into_any_element();
         }
-        row.into_any_element()
+        v_flex()
+            .children(intro)
+            .children(divider)
+            .child(row)
+            .into_any_element()
     }
 }
 
@@ -950,18 +997,45 @@ impl MarkdownPlugin for ImagePlugin {
     }
 }
 
-/// `epoch_ms` as a local time, with the date unless it is today.
-pub fn local_time(epoch_ms: i64) -> String {
-    let Ok(at) = jiff::Timestamp::from_millisecond(epoch_ms) else {
+/// Messages from one author within five minutes share a header, unless a
+/// new day starts between them.
+fn continues(prev: &Message, message: &Message) -> bool {
+    prev.user_id == message.user_id && message.created_at - prev.created_at < 300_000
+}
+
+/// The local day of `epoch_ms`.
+fn local_day(epoch_ms: i64, zone: &TimeZone) -> Option<civil::Date> {
+    let at = Timestamp::from_millisecond(epoch_ms).ok()?;
+    Some(at.to_zoned_datetime(zone.clone()).date())
+}
+
+/// A message's time in its header: the time alone today, with the day
+/// otherwise, and with the year in another year.
+fn stamp(epoch_ms: i64, zone: &TimeZone, today: civil::Date) -> String {
+    let Ok(at) = Timestamp::from_millisecond(epoch_ms) else {
         return String::new();
     };
-    let zone = jiff::tz::TimeZone::system();
     let at = at.to_zoned_datetime(zone.clone());
-    let today = jiff::Timestamp::now().to_zoned_datetime(zone).date();
-    if at.date() == today {
-        at.strftime("%H:%M").to_string()
+    let format = if at.date() == today {
+        "%H:%M"
+    } else if at.year() == today.year() {
+        "%-d %b · %H:%M"
     } else {
-        at.strftime("%-d %b %Y %H:%M").to_string()
+        "%-d %b %Y · %H:%M"
+    };
+    at.strftime(format).to_string()
+}
+
+/// The label of the divider above a day's first message.
+fn day_label(day: civil::Date, today: civil::Date) -> String {
+    if day == today {
+        "Today".into()
+    } else if today.yesterday().ok() == Some(day) {
+        "Yesterday".into()
+    } else if day.year() == today.year() {
+        day.strftime("%A %-d %B").to_string()
+    } else {
+        day.strftime("%-d %B %Y").to_string()
     }
 }
 
@@ -1205,5 +1279,50 @@ mod tests {
         );
         assert_eq!(custom_emoji("<:party:3>"), Some(("party", 3)));
         assert_eq!(custom_emoji("<:a b:3>"), None);
+    }
+
+    #[test]
+    fn a_new_local_day_gets_a_divider_and_a_header() {
+        // UTC+13, so 10:59 and 11:01 UTC fall either side of local midnight.
+        let zone = jiff::tz::offset(13).to_time_zone();
+        let at = |s: &str| s.parse::<Timestamp>().unwrap().as_millisecond();
+        let message = |user_id: i64, created_at: i64| -> Message {
+            serde_json::from_value(serde_json::json!({
+                "id": 1, "channelId": 1, "userId": user_id, "content": "",
+                "editable": true, "createdAt": created_at, "reactions": []
+            }))
+            .unwrap()
+        };
+        let before = message(2, at("2026-12-14T10:59:00Z"));
+        let after = message(2, at("2026-12-14T11:01:00Z"));
+        let later = message(2, at("2026-12-14T11:04:00Z"));
+        let day = |m: &Message| local_day(m.created_at, &zone);
+        // Two minutes apart from one author, but on two local days.
+        assert!(continues(&before, &after));
+        assert_ne!(day(&before), day(&after));
+        assert_eq!(day(&after), day(&later));
+        assert!(continues(&after, &later));
+        assert!(!continues(&before, &message(2, at("2026-12-14T11:04:00Z"))));
+        assert!(!continues(&after, &message(3, at("2026-12-14T11:02:00Z"))));
+
+        let today = jiff::civil::date(2026, 12, 15);
+        assert_eq!(day(&after), Some(today));
+        assert_eq!(stamp(after.created_at, &zone, today), "00:01");
+        assert_eq!(stamp(before.created_at, &zone, today), "14 Dec · 23:59");
+        let last_year = at("2025-06-30T22:00:00Z");
+        assert_eq!(stamp(last_year, &zone, today), "1 Jul 2025 · 11:00");
+        assert_eq!(day_label(today, today), "Today");
+        assert_eq!(
+            day_label(jiff::civil::date(2026, 12, 14), today),
+            "Yesterday"
+        );
+        assert_eq!(
+            day_label(jiff::civil::date(2026, 12, 7), today),
+            "Monday 7 December"
+        );
+        assert_eq!(
+            day_label(jiff::civil::date(2025, 12, 14), today),
+            "14 December 2025"
+        );
     }
 }
