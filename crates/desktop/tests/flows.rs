@@ -864,6 +864,58 @@ fn messages_arrive_send_and_survive_a_restart() {
 
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
+fn an_owner_picks_a_role_colour_from_a_swatch() {
+    let mut h = open_app();
+    h.sign_in(&unique("rhea"));
+    let chat = h.chat_view();
+    let token = std::env::var("RIPCORD_E2E_SECRET_TOKEN").expect("RIPCORD_E2E_SECRET_TOKEN");
+    let client: Arc<Client> = h.cx.update(|_, cx| chat.read(cx).client.clone());
+    tokio()
+        .block_on(client.request::<ClaimOwnership>(ClaimOwnershipParams { token }))
+        .unwrap();
+    let c = chat.clone();
+    h.wait_until("the owner role", |cx| {
+        cx.update(|_, cx| c.read(cx).state.is_owner())
+    });
+    h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
+    h.cx.run_until_parked();
+    let settings = h.cx.update(|_, cx| chat.read(cx).settings.clone()).unwrap();
+    h.cx.update(|w, cx| settings.update(cx, |s, cx| s.open(Page::Roles, w, cx)));
+    h.cx.run_until_parked();
+    let click = |cx: &mut VisualTestContext, selector: &'static str| {
+        let target = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_click(target, Default::default());
+        cx.run_until_parked();
+    };
+    click(h.cx, "create-role");
+    h.wait_until("the new role editor", |cx| {
+        cx.debug_bounds("role-badge-preview").is_some()
+    });
+    let id = h.cx.update(|_, cx| settings.read(cx).role.unwrap());
+
+    // A swatch fills the hex field, and Save stores it with the new name.
+    let (name, colour) = h.cx.update(|_, cx| {
+        let inputs = &settings.read(cx).inputs;
+        (inputs.role_name.clone(), inputs.role_color.clone())
+    });
+    let crew = unique("Crew ");
+    h.cx.update(|w, cx| name.update(cx, |i, cx| i.set_value(crew.clone(), w, cx)));
+    click(h.cx, "swatch-#70d7aa");
+    assert_eq!(
+        h.cx.update(|_, cx| colour.read(cx).value().to_string()),
+        "#70d7aa"
+    );
+    click(h.cx, "save-edit");
+    h.wait_until("the saved colour", |cx| {
+        cx.update(|_, cx| {
+            let role = &c.read(cx).state.roles[&id];
+            role.color == "#70d7aa" && role.name == crew
+        })
+    });
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
 fn attach_edit_react_delete_page_back_and_read() {
     let rt = tokio();
     let auth = Auth::new(&url());

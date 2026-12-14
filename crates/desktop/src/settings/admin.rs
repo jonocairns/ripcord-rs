@@ -828,6 +828,60 @@ impl SettingsView {
                         )),
                     ),
             )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .children(SWATCHES.iter().map(|&hex| {
+                        let picked = color == crate::parse_color(hex);
+                        div()
+                            .id(hex)
+                            .role(gpui::Role::Button)
+                            .aria_label(SharedString::from(format!("Colour {hex}")))
+                            .debug_selector(move || format!("swatch-{hex}"))
+                            .size(px(22.))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(if picked {
+                                theme.foreground
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .bg(crate::parse_color(hex).unwrap_or(theme.muted_foreground))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.inputs
+                                    .role_color
+                                    .update(cx, |i, cx| i.set_value(hex, w, cx));
+                            }))
+                    }))
+                    .child(div().flex_1())
+                    // The role as members see it on profiles.
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .gap_1p5()
+                            .rounded_md()
+                            .bg(theme.secondary)
+                            .px_2()
+                            .py_0p5()
+                            .debug_selector(|| "role-badge-preview".into())
+                            .child(
+                                div()
+                                    .size(px(7.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(color.unwrap_or(theme.muted_foreground)),
+                            )
+                            .child(div().text_xs().truncate().child({
+                                let name = value(&self.inputs.role_name, cx);
+                                if name.is_empty() {
+                                    role.name.clone()
+                                } else {
+                                    name
+                                }
+                            })),
+                    ),
+            )
             .when(color.is_none(), |el| {
                 el.child(
                     div()
@@ -952,6 +1006,11 @@ impl SettingsView {
             ))
     }
 }
+
+/// Quick picks beside the hex field.
+const SWATCHES: [&str; 8] = [
+    "#ff93a8", "#ffbb80", "#ebd582", "#70d7aa", "#66c8df", "#7eadff", "#b49bff", "#e498ea",
+];
 
 use Permission::*;
 const GROUPS: [(&str, IconName, &[Permission]); 4] = [
