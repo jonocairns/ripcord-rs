@@ -1243,6 +1243,12 @@ impl ChatView {
             let id = channel.id;
             let selected = self.selected == Some(id);
             let text = channel.kind == ChannelKind::Text;
+            let in_room = !text && self.voice.read(cx).channel_id == Some(id);
+            let seats = if text {
+                Vec::new()
+            } else {
+                self.state.voice_members(id)
+            };
             let sigil = if text { "#" } else { "Voice channel, " };
             let unread = self
                 .state
@@ -1305,6 +1311,13 @@ impl ChatView {
                             .child(channel.name.clone()),
                     )
                     .when(channel.private, |el| el.child(IconName::Lock))
+                    .when(in_room, |el| {
+                        el.text_color(theme.success)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!seats.is_empty(), |el| {
+                        el.child(div().text_xs().child(seats.len().to_string()))
+                    })
                     .when(selected && unread == 0, |el| el.child(IconName::Check))
                     .when(unread > 0, |el| {
                         el.child(
@@ -1325,7 +1338,7 @@ impl ChatView {
                     .into_any_element(),
             );
             if !text {
-                let mut seats = self.state.voice_members(id);
+                let mut seats = seats;
                 seats.sort_by_key(|seat| self.member_name(seat.user_id).to_lowercase());
                 rows.extend(
                     seats
@@ -1433,7 +1446,16 @@ impl ChatView {
                     })
                     .child(member_avatar(member, &name, user_id, &self.server_url, 20.)),
             )
-            .child(div().flex_1().truncate().child(name))
+            .child(
+                div()
+                    .flex_1()
+                    .truncate()
+                    .when(speaking, |el| el.text_color(theme.success))
+                    .child(name),
+            )
+            .when(speaking, |el| {
+                el.child(div().text_color(theme.success).child(IconName::AudioLines))
+            })
             .when(state.mic_muted, |el| el.child(IconName::MicOff))
             .when(state.sound_muted, |el| el.child(IconName::HeadphoneOff))
             .when(state.webcam_enabled, |el| {
@@ -1505,77 +1527,136 @@ impl ChatView {
                 .ghost()
                 .bg(theme.secondary)
         };
+        // Media buttons carry a visible label, so they read without hovering.
+        let media = |id: &'static str, label: &'static str, text: &'static str, icon: IconName| {
+            Button::new(id)
+                .flex_1()
+                .small()
+                .icon(icon)
+                .label(text)
+                .accessibility_label(label)
+                .tooltip(label)
+                .ghost()
+                .bg(theme.secondary)
+        };
         v_flex()
             .flex_none()
             .when_some(voice.channel_id, |panel, id| {
                 let channel = self.state.channels.get(&id).map_or("Voice", |c| &c.name);
+                let (state, state_color) = if connected {
+                    ("Connected", theme.success)
+                } else {
+                    ("Connecting…", theme.warning)
+                };
                 panel.child(
-                    row()
+                    v_flex()
                         .id("voice-panel")
                         .role(gpui::Role::Group)
                         .aria_label("Voice")
-                        .child(if connected {
-                            caption(channel, "Connected", theme.success)
-                        } else {
-                            caption(channel, "Connecting…", theme.warning)
-                        })
+                        .m_2()
+                        .mb_0()
+                        .p_2()
+                        .gap_2()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
                         .child(
-                            control(
-                                "voice-share",
-                                if sharing {
-                                    "Stop sharing"
-                                } else {
-                                    "Share screen"
-                                },
-                                if sharing {
-                                    IconName::MonitorStop
-                                } else {
-                                    IconName::ScreenShare
-                                },
-                            )
-                            .when(sharing, |b| b.primary().bg(theme.primary))
-                            .disabled(!connected || !allowed.screen || !capture::SUPPORTED)
-                            .on_click(window.listener_for(
-                                &self.voice,
-                                move |voice, _, window, cx| {
-                                    if sharing {
-                                        voice.stop_sharing(cx)
-                                    } else {
-                                        voice.open_share_picker(window, cx)
-                                    }
-                                },
-                            )),
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(state_color)
+                                        .child(IconName::Signal),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(state_color)
+                                                .child(state),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .truncate()
+                                                .text_color(theme.muted_foreground)
+                                                .child(channel.to_owned()),
+                                        ),
+                                )
+                                .child(
+                                    control("voice-leave", "Leave voice", IconName::PhoneOff)
+                                        .danger()
+                                        .bg(theme.danger.opacity(0.2))
+                                        .text_color(theme.danger)
+                                        .on_click(
+                                            window.listener_for(&self.voice, |voice, _, _, cx| {
+                                                drop(voice.leave(cx))
+                                            }),
+                                        ),
+                                ),
                         )
                         .child(
-                            control(
-                                "voice-camera",
-                                if camera {
-                                    "Turn camera off"
-                                } else {
-                                    "Turn camera on"
-                                },
-                                if camera {
-                                    IconName::Video
-                                } else {
-                                    IconName::VideoOff
-                                },
-                            )
-                            .when(camera, |b| b.primary().bg(theme.primary))
-                            .disabled(!connected || !allowed.camera || !capture::SUPPORTED)
-                            .on_click(
-                                window.listener_for(&self.voice, move |voice, _, _, cx| {
-                                    voice.set_camera(!camera, cx)
-                                }),
-                            ),
-                        )
-                        .child(
-                            control("voice-leave", "Leave voice", IconName::PhoneOff)
-                                .danger()
-                                .bg(theme.danger)
-                                .text_color(theme.sidebar)
-                                .on_click(window.listener_for(&self.voice, |voice, _, _, cx| {
-                                    drop(voice.leave(cx))
-                                })),
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    media(
+                                        "voice-share",
+                                        if sharing {
+                                            "Stop sharing"
+                                        } else {
+                                            "Share screen"
+                                        },
+                                        if sharing { "Stop" } else { "Share" },
+                                        if sharing {
+                                            IconName::MonitorStop
+                                        } else {
+                                            IconName::ScreenShare
+                                        },
+                                    )
+                                    .when(sharing, |b| b.primary().bg(theme.primary))
+                                    .disabled(!connected || !allowed.screen || !capture::SUPPORTED)
+                                    .on_click(
+                                        window.listener_for(
+                                            &self.voice,
+                                            move |voice, _, window, cx| {
+                                                if sharing {
+                                                    voice.stop_sharing(cx)
+                                                } else {
+                                                    voice.open_share_picker(window, cx)
+                                                }
+                                            },
+                                        ),
+                                    ),
+                                )
+                                .child(
+                                    media(
+                                        "voice-camera",
+                                        if camera {
+                                            "Turn camera off"
+                                        } else {
+                                            "Turn camera on"
+                                        },
+                                        "Camera",
+                                        if camera {
+                                            IconName::Video
+                                        } else {
+                                            IconName::VideoOff
+                                        },
+                                    )
+                                    .when(camera, |b| b.primary().bg(theme.primary))
+                                    .disabled(!connected || !allowed.camera || !capture::SUPPORTED)
+                                    .on_click(
+                                        window.listener_for(&self.voice, move |voice, _, _, cx| {
+                                            voice.set_camera(!camera, cx)
+                                        }),
+                                    ),
+                                ),
                         ),
                 )
             })
