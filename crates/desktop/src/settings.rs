@@ -21,8 +21,9 @@ use gpui_component::{
     dialog::DialogFooter,
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    kbd::Kbd,
+    menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
-    radio::{Radio, RadioGroup},
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -193,6 +194,8 @@ pub struct SettingsView {
     /// Input and output device names and cameras, listed when the voice page
     /// opens.
     pub devices: Option<(Vec<String>, Vec<String>, Vec<capture::Camera>)>,
+    /// Whether the push-to-talk key editor is open.
+    editing_push_to_talk: bool,
 }
 
 /// `SEND_MESSAGES` as "Send messages".
@@ -350,6 +353,7 @@ impl SettingsView {
             permission_groups: [false, true, false, false],
             invites: Vec::new(),
             devices: None,
+            editing_push_to_talk: false,
         }
     }
 
@@ -480,12 +484,31 @@ impl SettingsView {
     fn save_push_to_talk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let keybind = self.inputs.push_to_talk.read(cx).value().trim().to_string();
         if keybind.is_empty() {
+            self.editing_push_to_talk = false;
             return self.set_voice_prefs(|p| p.push_to_talk = None, window, cx);
         }
         match ptt::Keybind::parse(&keybind) {
-            Ok(_) => self.set_voice_prefs(|p| p.push_to_talk = Some(keybind), window, cx),
+            Ok(_) => {
+                self.editing_push_to_talk = false;
+                self.set_voice_prefs(|p| p.push_to_talk = Some(keybind), window, cx)
+            }
             Err(message) => window.push_notification(Notification::error(message), cx),
         }
+    }
+
+    /// Opens the key editor, or closes it and drops an unsaved key.
+    fn toggle_push_to_talk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_push_to_talk {
+            let saved = self
+                .voice(cx)
+                .and_then(|v| v.read(cx).prefs.push_to_talk.clone())
+                .unwrap_or_default();
+            self.inputs
+                .push_to_talk
+                .update(cx, |i, cx| i.set_value(saved, window, cx));
+        }
+        self.editing_push_to_talk = !self.editing_push_to_talk;
+        cx.notify();
     }
 
     fn render_voice(&self, cx: &Context<Self>) -> gpui::AnyElement {
@@ -500,76 +523,137 @@ impl SettingsView {
                 .child("Listing devices…")
                 .into_any_element();
         };
-        /// One choice per device, with the system default first.
-        fn choices(
-            id: &'static str,
-            current: &Option<String>,
-            devices: impl Iterator<Item = (String, String)>,
-            cx: &Context<SettingsView>,
-            set: fn(&mut Prefs, Option<String>),
-        ) -> impl IntoElement {
-            let (values, labels): (Vec<_>, Vec<_>) =
-                std::iter::once((None, "System default".to_string()))
-                    .chain(devices.map(|(value, name)| (Some(value), name)))
-                    .unzip();
-            RadioGroup::vertical(id)
-                .flex_none()
-                .selected_index(values.iter().position(|value| value == current))
-                .children(
-                    labels
-                        .into_iter()
-                        .enumerate()
-                        .map(|(ix, name)| Radio::new((id, ix)).label(name)),
-                )
-                .on_change(cx.listener(move |this, ix: &usize, window, cx| {
-                    this.set_voice_prefs(|p| set(p, values[*ix].clone()), window, cx)
-                }))
-        }
-        let names = |list: &Vec<String>| {
-            list.iter()
-                .map(|n| (n.clone(), n.clone()))
-                .collect::<Vec<_>>()
-                .into_iter()
-        };
+        let names = |list: &Vec<String>| list.iter().map(|n| (n.clone(), n.clone())).collect();
+        let editing = self.editing_push_to_talk;
         v_flex()
-            .gap_3()
-            .child(heading("Microphone"))
-            .child(choices("voice-input", &prefs.input, names(inputs), cx, |p, v| {
-                p.input = v
-            }))
-            .child(section("Speakers", cx))
-            .child(choices("voice-output", &prefs.output, names(outputs), cx, |p, v| {
-                p.output = v
-            }))
+            .gap_4()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("Device changes apply immediately."),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_4()
+                    .child(device_menu(
+                        "voice-input",
+                        "Microphone",
+                        IconName::Mic,
+                        &prefs.input,
+                        names(inputs),
+                        cx,
+                        |p, v| p.input = v,
+                    ))
+                    .child(device_menu(
+                        "voice-output",
+                        "Speakers",
+                        IconName::Headphones,
+                        &prefs.output,
+                        names(outputs),
+                        cx,
+                        |p, v| p.output = v,
+                    )),
+            )
             .when(capture::SUPPORTED, |page| {
-                page.child(section("Camera", cx)).child(choices(
-                    "voice-camera",
-                    &prefs.camera,
-                    cameras.iter().map(|c| (c.id.clone(), c.name.clone())),
-                    cx,
-                    |p, v| p.camera = v,
-                ))
+                page.child(
+                    div().pt_4().border_t_1().border_color(theme.border).child(device_menu(
+                        "voice-camera",
+                        "Camera",
+                        IconName::Video,
+                        &prefs.camera,
+                        cameras.iter().map(|c| (c.id.clone(), c.name.clone())).collect(),
+                        cx,
+                        |p, v| p.camera = v,
+                    )),
+                )
             })
             .when(ptt::SUPPORTED, |page| {
-                page.child(section("Push to talk", cx))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child("Hold the key to speak while muted, even with Ripcord in the background. Clear it to turn push to talk off."),
-                    )
-                    .child(
-                        h_flex()
-                            .items_end()
-                            .gap_2()
-                            .child(inline_field("Key, such as Control+Space or F13", &self.inputs.push_to_talk))
-                            .child(
-                                Button::new("save-push-to-talk")
-                                    .primary()
-                                    .label("Save key")
-                                    .on_click(cx.listener(|this, _, window, cx| this.save_push_to_talk(window, cx))),
-                            ),
-                    )
+                let plus = || div().text_color(theme.muted_foreground).child("+");
+                let key = h_flex()
+                    .gap_1()
+                    .text_sm()
+                    .map(|el| match &prefs.push_to_talk {
+                        Some(keybind) => el.children(keybind.split('+').enumerate().map(
+                            |(ix, part)| {
+                                h_flex()
+                                    .gap_1()
+                                    .when(ix > 0, |el| el.child(plus()))
+                                    .child(Kbd::label(part.trim().to_string()).outline())
+                            },
+                        )),
+                        None => el.text_color(theme.muted_foreground).child("Off"),
+                    });
+                page.child(
+                    v_flex()
+                        .gap_3()
+                        .py_3()
+                        .border_t_1()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .child(
+                                    div().text_color(theme.primary_hover).child(IconName::Key),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("Push to talk"),
+                                        )
+                                        .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                            "Hold to speak while muted, even in the background.",
+                                        )),
+                                )
+                                .when(!editing, |row| row.child(key))
+                                .child(
+                                    Button::new("change-push-to-talk")
+                                        .outline()
+                                        .label(if editing { "Cancel" } else { "Change" })
+                                        .debug_selector(|| "change-push-to-talk".into())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_push_to_talk(window, cx)
+                                        })),
+                                ),
+                        )
+                        .when(editing, |el| {
+                            el.child(
+                                v_flex()
+                                    .gap_3()
+                                    .p_3()
+                                    .rounded_lg()
+                                    .bg(theme.secondary.opacity(0.6))
+                                    .child(div().text_sm().text_color(theme.muted_foreground).child(
+                                        "Clear the key to turn push to talk off.",
+                                    ))
+                                    .child(
+                                        h_flex()
+                                            .items_end()
+                                            .gap_2()
+                                            .child(inline_field(
+                                                "Key, such as Control+Space or F13",
+                                                &self.inputs.push_to_talk,
+                                            ))
+                                            .child(
+                                                Button::new("save-push-to-talk")
+                                                    .primary()
+                                                    .label("Save key")
+                                                    .debug_selector(|| "save-push-to-talk".into())
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.save_push_to_talk(window, cx)
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                        }),
+                )
             })
             .into_any_element()
     }
@@ -1937,6 +2021,69 @@ impl SettingsView {
             )
             .into_any_element()
     }
+}
+
+/// A labelled menu of devices, with the system default first.
+fn device_menu(
+    id: &'static str,
+    label: &'static str,
+    icon: IconName,
+    current: &Option<String>,
+    devices: Vec<(String, String)>,
+    cx: &Context<SettingsView>,
+    set: fn(&mut Prefs, Option<String>),
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let choices: Vec<(Option<String>, String)> =
+        std::iter::once((None, "System default".to_string()))
+            .chain(devices.into_iter().map(|(value, name)| (Some(value), name)))
+            .collect();
+    let selected = choices
+        .iter()
+        .find(|(value, _)| value == current)
+        .map_or("Not connected".to_string(), |(_, name)| name.clone());
+    let current = current.clone();
+    let view = cx.entity().downgrade();
+    v_flex()
+        .flex_1()
+        .min_w(px(220.))
+        .gap_1p5()
+        .child(
+            h_flex()
+                .gap_2()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(div().text_color(theme.primary_hover).child(icon))
+                .child(label),
+        )
+        .child(
+            Button::new(id)
+                .outline()
+                .w_full()
+                .dropdown_caret(true)
+                .accessibility_label(label)
+                .debug_selector(move || id.into())
+                .child(div().flex_1().min_w_0().truncate().child(selected))
+                .dropdown_menu(move |mut menu, _, _| {
+                    menu = menu.min_w(px(260.)).max_h(px(320.)).scrollable(true);
+                    for (value, name) in &choices {
+                        let view = view.clone();
+                        let value = value.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(name.clone())
+                                .checked(value == current)
+                                .on_click(move |_, window, cx| {
+                                    let value = value.clone();
+                                    view.update(cx, |this, cx| {
+                                        this.set_voice_prefs(|p| set(p, value), window, cx)
+                                    })
+                                    .ok();
+                                }),
+                        );
+                    }
+                    menu
+                }),
+        )
 }
 
 fn small_button(

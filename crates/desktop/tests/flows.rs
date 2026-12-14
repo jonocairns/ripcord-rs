@@ -317,6 +317,36 @@ fn sign_in_pick_a_channel_and_see_presence() {
         [Page::Account, Page::Voice, Page::Server]
     );
     assert!(h.cx.debug_bounds("page-Roles").is_none());
+
+    // Voice & video shows each chosen device as a menu and keeps the
+    // push-to-talk editor behind Change. Cancel drops an unsaved key; Save
+    // key applies it and closes the editor.
+    let click = |cx: &mut VisualTestContext, selector| {
+        let target = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_click(target, Default::default());
+        cx.run_until_parked();
+    };
+    click(h.cx, "page-Voice & video");
+    h.wait_until("the device menus", |cx| {
+        cx.debug_bounds("voice-input").is_some() && cx.debug_bounds("voice-output").is_some()
+    });
+    let voice = h.cx.update(|_, cx| chat.read(cx).voice.clone());
+    let ptt =
+        |cx: &mut VisualTestContext| cx.update(|_, cx| voice.read(cx).prefs.push_to_talk.clone());
+    let key =
+        h.cx.update(|_, cx| settings.read(cx).inputs.push_to_talk.clone());
+    assert!(h.cx.debug_bounds("save-push-to-talk").is_none());
+    click(h.cx, "change-push-to-talk");
+    h.cx.update(|w, cx| key.update(cx, |i, cx| i.set_value("F13", w, cx)));
+    click(h.cx, "change-push-to-talk");
+    assert!(h.cx.debug_bounds("save-push-to-talk").is_none());
+    assert_eq!(h.cx.update(|_, cx| key.read(cx).value().to_string()), "");
+    assert_eq!(ptt(h.cx), None);
+    click(h.cx, "change-push-to-talk");
+    h.cx.update(|w, cx| key.update(cx, |i, cx| i.set_value("Control+F13", w, cx)));
+    click(h.cx, "save-push-to-talk");
+    assert_eq!(ptt(h.cx).as_deref(), Some("Control+F13"));
+    assert!(h.cx.debug_bounds("save-push-to-talk").is_none());
     // Escape still works after switching away from a focused field.
     let name = h.cx.update(|_, cx| settings.read(cx).inputs.name.clone());
     h.cx.update(|window, cx| name.update(cx, |i, cx| i.focus(window, cx)));
