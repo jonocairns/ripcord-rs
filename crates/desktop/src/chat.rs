@@ -1891,34 +1891,36 @@ impl ChatView {
             self.state
                 .has_channel_permission(id, Permission::UploadFiles)
         }) && self.state.has_permission(Permission::UploadFiles);
-        let chips = self.pending.iter().enumerate().map(|(ix, file)| {
+        let files = self.pending.iter().enumerate().map(|(ix, file)| {
             h_flex()
                 .id(("pending", ix))
-                .max_w_full()
-                .gap_2()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .bg(theme.border)
-                .text_xs()
+                .w_full()
+                .h(px(40.))
+                .gap_3()
+                .pl_3()
+                .pr_1()
+                .rounded_lg()
+                .bg(theme.secondary)
+                .text_sm()
                 .child(IconName::FileText)
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
                         .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
                         .child(file.original_name.clone()),
                 )
                 .child(
                     div()
                         .flex_none()
+                        .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(crate::messages::human_size(file.size)),
                 )
                 .child(
                     Button::new(("remove-pending", ix))
                         .ghost()
-                        .small()
+                        .size(px(32.))
                         .icon(gpui_component::IconName::Close)
                         .accessibility_label(format!("Remove {}", file.original_name))
                         .tooltip("Remove attachment")
@@ -1930,27 +1932,75 @@ impl ChatView {
                         })),
                 )
         });
+        let composer = self.composer.clone();
+        let emoji =
+            Popover::new("quick-emoji")
+                .anchor(gpui::Anchor::BottomRight)
+                .trigger(
+                    Button::new("emoji")
+                        .ghost()
+                        .size(px(34.))
+                        .rounded_lg()
+                        .bg(theme.border)
+                        .icon(IconName::FaceSlightlySmiling)
+                        .accessibility_label("Emoji")
+                        .tooltip("Emoji")
+                        .disabled(!input.is_editable())
+                        .debug_selector(|| "emoji".into()),
+                )
+                .content(move |_, _, cx| {
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Quick emoji"),
+                        )
+                        .child(h_flex().gap_0p5().children(
+                            crate::messages::QUICK_REACTIONS.iter().enumerate().map(
+                                |(ix, &emoji)| {
+                                    let composer = composer.clone();
+                                    // A Button truncates a wide glyph to "…".
+                                    h_flex()
+                                        .id(("quick-emoji", ix))
+                                        .role(gpui::Role::Button)
+                                        .aria_label(SharedString::from(emoji))
+                                        .tab_index(0)
+                                        .size(px(36.))
+                                        .justify_center()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .text_xl()
+                                        .hover(|el| el.bg(cx.theme().accent))
+                                        .focus_visible(|el| el.bg(cx.theme().accent))
+                                        .child(emoji)
+                                        .debug_selector(move || format!("quick-emoji-{ix}"))
+                                        .on_click(cx.listener(move |state, _, window, cx| {
+                                            state.dismiss(window, cx);
+                                            composer
+                                                .update(cx, |c, cx| c.insert(emoji, window, cx));
+                                        }))
+                                },
+                            ),
+                        ))
+                });
         v_flex()
             .mx_4()
             .mb_4()
-            .p_1p5()
-            .rounded(px(14.))
-            .border_1()
-            .border_color(if focused { theme.primary } else { theme.border })
-            .bg(theme.secondary)
             .gap_2()
             .when(!self.pending.is_empty() || self.uploading > 0, |el| {
                 el.child(
-                    h_flex()
+                    v_flex()
                         .id("uploads")
-                        .max_h(px(120.))
+                        .max_h(px(136.))
                         .overflow_y_scroll()
-                        .flex_wrap()
-                        .gap_2()
-                        .children(chips)
+                        .gap_1()
+                        .children(files)
                         .when(self.uploading > 0, |el| {
                             el.child(
                                 div()
+                                    .px_3()
                                     .text_sm()
                                     .text_color(theme.muted_foreground)
                                     .child(format!("Uploading {}…", self.uploading)),
@@ -1961,20 +2011,19 @@ impl ChatView {
             .child(
                 h_flex()
                     .items_end()
-                    .gap_0p5()
+                    .gap_1()
+                    .p_1p5()
+                    .rounded(px(14.))
+                    .border_1()
+                    .border_color(if focused { theme.primary } else { theme.border })
+                    .bg(theme.secondary)
                     .when(can_upload, |el| {
                         el.child(
                             Button::new("attach")
-                                .custom(
-                                    ButtonCustomVariant::new(cx)
-                                        .hover(theme.primary)
-                                        .hover_foreground(theme.primary_foreground)
-                                        .active(theme.primary_active),
-                                )
-                                .size(px(30.))
-                                .rounded(px(15.))
-                                .bg(theme.border)
-                                .icon(IconName::Plus)
+                                .ghost()
+                                .size(px(34.))
+                                .rounded_full()
+                                .icon(IconName::CirclePlus)
                                 .accessibility_label("Attach files")
                                 .tooltip("Attach files")
                                 .disabled(!input.is_editable())
@@ -1987,13 +2036,14 @@ impl ChatView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .py(px(3.))
+                            .py(px(5.))
                             .child(self.composer.clone()),
                     )
+                    .child(emoji)
                     .child(
                         Button::new("send-message")
-                            .size(px(30.))
-                            .rounded(px(15.))
+                            .size(px(34.))
+                            .rounded_lg()
                             .icon(IconName::SendHorizontal)
                             .accessibility_label("Send message")
                             .tooltip("Send message (Enter)")

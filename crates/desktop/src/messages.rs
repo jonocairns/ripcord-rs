@@ -51,8 +51,9 @@ use crate::{
 const PAGE: u32 = 50;
 /// How long "x is typing…" shows after each `message.typing`.
 const TYPING_SHOWN: Duration = Duration::from_secs(8);
-/// Reactions offered in the picker besides the server's custom emoji.
-const QUICK_REACTIONS: &[&str] = &["👍", "❤️", "😂", "🎉", "😮", "😢", "🔥", "👀"];
+/// Reactions offered in the picker besides the server's custom emoji, and the
+/// composer's quick emoji.
+pub(crate) const QUICK_REACTIONS: &[&str] = &["👍", "❤️", "😂", "🎉", "😮", "😢", "🔥", "👀"];
 
 pub struct MessageList {
     client: Arc<Client>,

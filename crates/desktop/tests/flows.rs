@@ -790,8 +790,18 @@ fn messages_arrive_send_and_survive_a_restart() {
     let completions = h.cx.update(|_, cx| composer.read(cx).completions());
     assert!(completions.contains(&format!("@{bob}")), "{completions:?}");
     h.cx.update(|window, cx| composer.update(cx, |c, cx| c.accept(window, cx)));
+    // A quick emoji goes in at the caret, though the tray takes the focus,
+    // and the mention stays a mention.
+    h.cx.dispatch_action(gpui_component::input::MoveToStart);
+    for selector in ["emoji", "quick-emoji-3"] {
+        h.cx.update(|window, _| window.refresh());
+        h.cx.run_until_parked();
+        let target = h.cx.debug_bounds(selector).unwrap().center();
+        h.cx.simulate_click(target, Default::default());
+        h.cx.run_until_parked();
+    }
     h.cx.update(|window, cx| composer.update(cx, |c, cx| c.submit(window, cx)));
-    let sent = format!("hi <@{bob_id}>");
+    let sent = format!("🎉hi <@{bob_id}>");
     let received = rt.block_on(async {
         loop {
             match bob_events.recv().await.unwrap() {
@@ -925,16 +935,19 @@ fn attach_edit_react_delete_page_back_and_read() {
         cx.update(|_, cx| c.read(cx).pending.len() == 1)
     });
     assert_ne!(client.tokens().refresh_token, before.refresh_token);
-    // The next control after the text field sends both the draft and the file.
+    // After the text field and the emoji button, Send sends both the draft
+    // and the file.
     h.cx.update(|window, cx| input.update(cx, |i, cx| i.focus(window, cx)));
     draw(&mut h);
-    h.cx.simulate_keystrokes("tab");
-    draw(&mut h);
-    let tree: serde_json::Value = h
-        .cx
-        .update(|window, _| serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap());
-    let focus = tree["gpui_focus"].as_str().unwrap();
-    assert_eq!(tree["nodes"][focus]["aria"]["label"], "Send message");
+    for label in ["Emoji", "Send message"] {
+        h.cx.simulate_keystrokes("tab");
+        draw(&mut h);
+        let tree: serde_json::Value = h.cx.update(|window, _| {
+            serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap()
+        });
+        let focus = tree["gpui_focus"].as_str().unwrap();
+        assert_eq!(tree["nodes"][focus]["aria"]["label"], label);
+    }
     let keystroke = gpui::Keystroke::parse("enter").unwrap();
     h.cx.simulate_event(gpui::KeyDownEvent {
         keystroke: keystroke.clone(),
