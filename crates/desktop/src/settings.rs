@@ -169,6 +169,10 @@ pub struct SettingsView {
     origin: String,
     state: Arc<State>,
     chat: WeakEntity<ChatView>,
+    /// Whether Overview shows Access rather than the server details.
+    server_access: bool,
+    /// Whether Access shows the field for a new server password.
+    password_form: bool,
     focus: gpui::FocusHandle,
     editing_image: Option<&'static str>,
     pub page: Page,
@@ -285,7 +289,7 @@ impl SettingsView {
                     .auto_grow(3, 5)
                     .placeholder("Description")
             }),
-            server_password: input("New join password", true, window, cx),
+            server_password: input("New server password", true, window, cx),
             claim_token: input("Secret token from the server log", true, window, cx),
             new_name: input("Name", false, window, cx),
             channel_name: input("Channel name", false, window, cx),
@@ -333,6 +337,8 @@ impl SettingsView {
             origin,
             state,
             chat,
+            server_access: false,
+            password_form: false,
             page: Page::Account,
             inputs,
             totp_setup: None,
@@ -603,7 +609,8 @@ impl SettingsView {
                     })
             }
             Page::Server => {
-                (self.state.has_permission(Permission::ManageSettings) && self.server_dirty(cx))
+                (self.state.has_permission(Permission::ManageSettings)
+                    && (self.server_dirty(cx) || !value(&inputs.server_password, cx).is_empty()))
                     || (!self.state.is_owner() && !value(&inputs.claim_token, cx).is_empty())
             }
             Page::Channels => {
@@ -884,11 +891,9 @@ impl SettingsView {
         value(&self.inputs.server_name, cx) != server.name
             || self.inputs.server_description.read(cx).value().trim()
                 != server.description.as_deref().unwrap_or_default()
-            || !self.inputs.server_password.read(cx).value().is_empty()
     }
 
     fn save_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let password = self.inputs.server_password.read(cx).value().to_string();
         let params = UpdateServerSettingsParams {
             name: Some(value(&self.inputs.server_name, cx)),
             description: Some(
@@ -899,24 +904,81 @@ impl SettingsView {
                     .trim()
                     .to_owned(),
             ),
-            password: (!password.is_empty()).then_some(password),
-            allow_new_users: None,
+            ..Default::default()
         };
-        call::<UpdateServerSettings, _>(&self.client, params, window, cx, |this, _, window, cx| {
-            this.inputs
-                .server_password
-                .update(cx, |i, cx| i.set_value("", window, cx));
-            window.push_notification(Notification::success("Server settings saved"), cx);
+        call::<UpdateServerSettings, _>(&self.client, params, window, cx, |_, _, window, cx| {
+            window.push_notification(Notification::success("Server details saved"), cx)
         });
     }
 
-    fn update_server(
+    /// Sets the shared server password, or removes it when `password` is
+    /// empty.
+    fn set_server_password(
         &mut self,
-        params: UpdateServerSettingsParams,
+        password: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        call::<UpdateServerSettings, _>(&self.client, params, window, cx, |_, _, _, _| {});
+        let removed = password.is_empty();
+        let params = UpdateServerSettingsParams {
+            password: Some(password),
+            ..Default::default()
+        };
+        call::<UpdateServerSettings, _>(&self.client, params, window, cx, move |this, _, w, cx| {
+            this.password_form = false;
+            this.inputs
+                .server_password
+                .update(cx, |i, cx| i.set_value("", w, cx));
+            let message = if removed {
+                "Server password removed"
+            } else {
+                "Server password set"
+            };
+            w.push_notification(Notification::success(message), cx);
+            cx.notify();
+        });
+    }
+
+    fn confirm_remove_server_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            dialog
+                .confirm()
+                .centered()
+                .title("Remove the server password?")
+                .description("Members will no longer need the shared password when signing in.")
+                .ok_text("Remove")
+                .ok_variant(gpui_component::button::ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.set_server_password(String::new(), window, cx)
+                    })
+                    .ok();
+                    true
+                })
+        });
+    }
+
+    fn set_registration(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let params = UpdateServerSettingsParams {
+            allow_new_users: Some(open),
+            ..Default::default()
+        };
+        call::<UpdateServerSettings, _>(
+            &self.client,
+            params,
+            window,
+            cx,
+            move |_, _, window, cx| {
+                let message = if open {
+                    "Registration opened"
+                } else {
+                    "New members now need an invite"
+                };
+                window.push_notification(Notification::success(message), cx)
+            },
+        );
     }
 
     fn claim(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1658,109 +1720,313 @@ impl SettingsView {
     }
 
     fn render_server(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
         let can_manage = self.state.has_permission(Permission::ManageSettings);
         let server = &self.state.server;
-        let allow_new_users = server.allow_new_users;
-        let dirty = self.server_dirty(cx);
-        v_flex()
+        let logo = match &server.logo {
+            Some(file) => img(self.file_url(file))
+                .size(px(48.))
+                .rounded_lg()
+                .object_fit(gpui::ObjectFit::Cover)
+                .into_any_element(),
+            None => div()
+                .size(px(48.))
+                .rounded_lg()
+                .bg(theme.accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xl()
+                .font_weight(FontWeight::BOLD)
+                .child(
+                    server
+                        .name
+                        .chars()
+                        .next()
+                        .unwrap_or('?')
+                        .to_uppercase()
+                        .to_string(),
+                )
+                .into_any_element(),
+        };
+        let identity = v_flex()
             .gap_3()
+            .p_4()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
             .child(
                 h_flex()
                     .gap_3()
-                    .flex_wrap()
-                    .child(heading(server.name.clone()))
+                    .child(div().flex_none().child(logo))
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("Version {}", server.version)),
-                    ),
-            )
-            .when_some(server.description.clone(), |el, d| {
-                el.child(div().text_sm().child(d))
-            })
-            .when(can_manage, |el| {
-                el.child(section("Server settings", cx))
-                    .child(self.image_row(
-                        "logo",
-                        server.logo.as_ref(),
-                        cx,
-                        Self::upload_image::<SetServerLogo>,
-                        |this, window, cx| this.set_image::<SetServerLogo>(None, window, cx),
-                    ))
-                    .child(field("Server name", &self.inputs.server_name))
-                    .child(labelled_input(
-                        "Description",
-                        Textarea::new(&self.inputs.server_description).aria_label("Description"),
-                    ))
-                    .child(field(
-                        "Join password (leave empty to keep)",
-                        &self.inputs.server_password,
-                    ))
-                    .child(
-                        h_flex()
-                            .justify_end()
-                            .gap_2()
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(heading(server.name.clone()))
                             .child(
-                                Button::new("cancel-server")
-                                    .outline()
-                                    .min_w(px(84.))
-                                    .label("Cancel")
-                                    .disabled(!dirty)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.inputs.reset_server(&this.state, window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("save-server")
-                                    .primary()
-                                    .label("Save changes")
-                                    .disabled(!dirty)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.save_server(window, cx)
-                                    })),
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("Version {}", server.version)),
                             ),
                     )
-                    .child(section("Access", cx))
-                    .child(
-                        Checkbox::new("allow-new-users")
-                            .label("Anyone can register without an invite")
-                            .checked(allow_new_users)
-                            .on_click(cx.listener(|this, checked: &bool, window, cx| {
-                                let params = UpdateServerSettingsParams {
-                                    allow_new_users: Some(*checked),
-                                    ..Default::default()
-                                };
-                                this.update_server(params, window, cx)
-                            })),
-                    )
-                    .when(server.has_password, |el| {
+                    .when(can_manage, |el| {
                         el.child(
-                            Button::new("remove-join-password")
-                                .self_start()
+                            Button::new("upload-logo")
                                 .outline()
-                                .label("Remove join password")
+                                .small()
+                                .label(if server.logo.is_some() {
+                                    "Change logo"
+                                } else {
+                                    "Upload logo"
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    let params = UpdateServerSettingsParams {
-                                        password: Some(String::new()),
-                                        ..Default::default()
-                                    };
-                                    this.update_server(params, window, cx)
+                                    this.upload_image::<SetServerLogo>(window, cx)
                                 })),
                         )
-                    })
-            })
-            .when(!self.state.is_owner(), |el| {
-                el.child(section("Claim ownership", cx))
-                    .child(field("Secret token", &self.inputs.claim_token))
+                        .when(server.logo.is_some(), |el| {
+                            el.child(
+                                Button::new("remove-logo")
+                                    .ghost()
+                                    .small()
+                                    .label("Remove")
+                                    .accessibility_label("Remove logo")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.set_image::<SetServerLogo>(None, window, cx)
+                                    })),
+                            )
+                        })
+                    }),
+            )
+            .when_some(
+                server.description.clone().filter(|d| !d.is_empty()),
+                |el, d| el.child(div().text_sm().child(d)),
+            );
+        let claim = (!self.state.is_owner()).then(|| {
+            v_flex()
+                .gap_3()
+                .child(section("Claim ownership", cx))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("Enter the secret token from the server log to become its owner."),
+                )
+                .child(field("Secret token", &self.inputs.claim_token))
+                .child(
+                    Button::new("claim")
+                        .self_end()
+                        .primary()
+                        .label("Claim")
+                        .disabled(value(&self.inputs.claim_token, cx).is_empty())
+                        .on_click(cx.listener(|this, _, window, cx| this.claim(window, cx))),
+                )
+        });
+        if !can_manage {
+            return v_flex()
+                .gap_3()
+                .child(identity)
+                .children(claim)
+                .into_any_element();
+        }
+
+        let tab = |id: &'static str, label: &'static str, access: bool| {
+            let selected = self.server_access == access;
+            Button::new(id)
+                .ghost()
+                .toggled(selected)
+                .label(label)
+                .debug_selector(move || id.into())
+                .when(selected, |b| b.bg(theme.accent))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus.focus(window, cx);
+                    this.server_access = access;
+                    cx.notify();
+                }))
+        };
+        let tabs = h_flex()
+            .id("overview-view")
+            .role(gpui::Role::Group)
+            .aria_label("Overview view")
+            .self_start()
+            .rounded_lg()
+            .p_0p5()
+            .bg(theme.sidebar)
+            .child(tab("overview-details", "Server details", false))
+            .child(tab("overview-access", "Access", true));
+        let content = if !self.server_access {
+            let dirty = self.server_dirty(cx);
+            v_flex()
+                .gap_3()
+                .child(field("Server name", &self.inputs.server_name))
+                .child(labelled_input(
+                    "Description",
+                    Textarea::new(&self.inputs.server_description).aria_label("Description"),
+                ))
+                .child(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("cancel-server")
+                                .outline()
+                                .min_w(px(84.))
+                                .label("Cancel")
+                                .disabled(!dirty)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.inputs.reset_server(&this.state, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("save-server")
+                                .primary()
+                                .label("Save changes")
+                                .debug_selector(|| "save-server".into())
+                                .disabled(!dirty)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.save_server(window, cx)),
+                                ),
+                        ),
+                )
+        } else {
+            let row = |icon: IconName, title: String, detail: String| {
+                h_flex()
+                    .gap_3()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(div().text_color(theme.primary_hover).child(icon))
                     .child(
-                        Button::new("claim")
-                            .self_end()
-                            .outline()
-                            .label("Claim")
-                            .on_click(cx.listener(|this, _, window, cx| this.claim(window, cx))),
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(detail),
+                            ),
                     )
-            })
+            };
+            let has_password = server.has_password;
+            let password_row = row(
+                IconName::Lock,
+                format!("Server password · {}", if has_password { "On" } else { "Off" }),
+                if has_password {
+                    "Everyone enters it at every sign-in, including existing members."
+                } else {
+                    "Set one to make everyone enter it at every sign-in, including existing members."
+                }
+                .into(),
+            )
+            .child(
+                Button::new("change-server-password")
+                    .outline()
+                    .small()
+                    .debug_selector(|| "change-server-password".into())
+                    .label(match (self.password_form, has_password) {
+                        (true, _) => "Cancel",
+                        (false, true) => "Change",
+                        (false, false) => "Set",
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.password_form = !this.password_form;
+                        this.inputs
+                            .server_password
+                            .update(cx, |i, cx| i.set_value("", window, cx));
+                        if this.password_form {
+                            this.inputs
+                                .server_password
+                                .update(cx, |i, cx| i.focus(window, cx));
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(has_password, |el| {
+                el.child(
+                    Button::new("remove-server-password")
+                        .ghost()
+                        .small()
+                        .label("Remove")
+                        .text_color(theme.danger)
+                        .accessibility_label("Remove server password")
+                        .debug_selector(|| "remove-server-password".into())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_remove_server_password(window, cx)
+                        })),
+                )
+            });
+            let new_password = self.inputs.server_password.read(cx).value().to_string();
+            let password_form = self.password_form.then(|| {
+                h_flex()
+                    .gap_2()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(div().flex_1().min_w_0().child(
+                        Input::new(&self.inputs.server_password).aria_label("New server password"),
+                    ))
+                    .child(
+                        Button::new("set-server-password")
+                            .primary()
+                            .label("Set password")
+                            .debug_selector(|| "set-server-password".into())
+                            .disabled(new_password.is_empty())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_server_password(new_password.clone(), window, cx)
+                            })),
+                    )
+            });
+            let open = server.allow_new_users;
+            let registration = row(
+                IconName::Users,
+                "Registration without an invite".into(),
+                match (open, has_password) {
+                    (true, false) => "Anyone with the server address can create an account.",
+                    (true, true) => {
+                        "Anyone with the server address and password can create an account."
+                    }
+                    (false, _) => "New members need an invite code.",
+                }
+                .into(),
+            )
+            .child(
+                div().debug_selector(|| "allow-new-users".into()).child(
+                    gpui_component::switch::Switch::new("allow-new-users")
+                        .checked(open)
+                        .color(theme.primary)
+                        .accessibility_label("Allow registration without an invite")
+                        .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                            this.set_registration(*checked, window, cx)
+                        })),
+                ),
+            );
+            v_flex()
+                .child(
+                    div()
+                        .pb_1()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Access changes apply as soon as you make them."),
+                )
+                .child(
+                    v_flex()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(password_row)
+                        .children(password_form)
+                        .child(registration),
+                )
+        };
+        v_flex()
+            .gap_4()
+            .child(identity)
+            .child(tabs)
+            .child(content)
+            .children(claim)
             .into_any_element()
     }
 

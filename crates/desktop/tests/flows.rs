@@ -390,6 +390,109 @@ fn two_factor_sign_in_with_a_code_and_a_recovery_code() {
     h.chat_view();
 }
 
+/// Clears the server password and restores registration when a flow ends,
+/// even on failure, since every other flow signs in to the same server.
+struct RestoreAccess(Arc<Client>, bool);
+
+impl Drop for RestoreAccess {
+    fn drop(&mut self) {
+        use ripcord_client::protocol::methods::{UpdateServerSettings, UpdateServerSettingsParams};
+        let params = UpdateServerSettingsParams {
+            password: Some(String::new()),
+            allow_new_users: Some(self.1),
+            ..Default::default()
+        };
+        let _ = tokio().block_on(self.0.request::<UpdateServerSettings>(params));
+    }
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn an_owner_sets_the_server_password_and_registration_from_access() {
+    let mut h = open_app();
+    let identity = unique("oscar");
+    h.sign_in(&identity);
+    let chat = h.chat_view();
+    let token = std::env::var("RIPCORD_E2E_SECRET_TOKEN").expect("RIPCORD_E2E_SECRET_TOKEN");
+    let client: Arc<Client> = h.cx.update(|_, cx| chat.read(cx).client.clone());
+    tokio()
+        .block_on(client.request::<ClaimOwnership>(ClaimOwnershipParams { token }))
+        .unwrap();
+    let c = chat.clone();
+    h.wait_until("the owner role", |cx| {
+        cx.update(|_, cx| c.read(cx).state.is_owner())
+    });
+    let open =
+        h.cx.update(|_, cx| chat.read(cx).state.server.allow_new_users);
+    let _restore = RestoreAccess(client.clone(), open);
+    h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
+    h.cx.run_until_parked();
+    let settings = h.cx.update(|_, cx| chat.read(cx).settings.clone()).unwrap();
+    h.cx.update(|w, cx| settings.update(cx, |s, cx| s.open(Page::Server, w, cx)));
+    h.cx.run_until_parked();
+    let click = |cx: &mut VisualTestContext, selector: &'static str| {
+        let target = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_click(target, Default::default());
+        cx.run_until_parked();
+    };
+    let server = |h: &mut Harness| h.cx.update(|_, cx| chat.read(cx).state.server.clone());
+
+    // Details and access are separate: the password is not part of Save.
+    assert!(h.cx.debug_bounds("save-server").is_some());
+    assert!(h.cx.debug_bounds("change-server-password").is_none());
+    click(h.cx, "overview-access");
+    assert!(h.cx.debug_bounds("save-server").is_none());
+    assert!(!server(&mut h).has_password);
+
+    // Setting a password makes every sign-in ask for it, existing members
+    // included.
+    click(h.cx, "change-server-password");
+    let input =
+        h.cx.update(|_, cx| settings.read(cx).inputs.server_password.clone());
+    h.cx.update(|w, cx| input.update(cx, |i, cx| i.set_value("shared-secret", w, cx)));
+    h.cx.run_until_parked();
+    click(h.cx, "set-server-password");
+    h.wait_until("the server password", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.server.has_password)
+    });
+    assert!(h.cx.debug_bounds("set-server-password").is_none());
+    let rt = tokio();
+    let login = |server_password: Option<&str>| {
+        rt.block_on(Auth::new(&url()).login(&LoginRequest {
+            identity: identity.clone(),
+            password: PASSWORD.into(),
+            server_password: server_password.map(Into::into),
+            ..Default::default()
+        }))
+    };
+    assert!(login(None).is_err());
+    assert!(matches!(
+        login(Some("shared-secret")),
+        Ok(LoginResponse::Ok(_))
+    ));
+
+    // Remove asks first; cancelling keeps it.
+    click(h.cx, "remove-server-password");
+    assert!(h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    assert!(server(&mut h).has_password);
+    click(h.cx, "remove-server-password");
+    h.cx.simulate_keystrokes("tab enter");
+    h.wait_until("the server password to go", |cx| {
+        cx.update(|_, cx| !chat.read(cx).state.server.has_password)
+    });
+    assert!(matches!(login(None), Ok(LoginResponse::Ok(_))));
+
+    // Registration switches immediately, both ways.
+    for want in [!open, open] {
+        click(h.cx, "allow-new-users");
+        h.wait_until("the registration setting", |cx| {
+            cx.update(|_, cx| chat.read(cx).state.server.allow_new_users == want)
+        });
+    }
+}
+
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn an_owner_opens_every_admin_page() {
