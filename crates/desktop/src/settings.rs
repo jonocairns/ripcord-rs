@@ -875,13 +875,12 @@ impl SettingsView {
             setup_token: setup.setup_token.clone(),
             code: value(&self.inputs.totp_code, cx),
         };
+        // The codes belong to this setup, even if the form closes meanwhile.
+        let codes = setup.recovery_codes.clone();
         call_renewing::<TotpConfirm, _>(&self.client, params, window, cx, |this, window, cx| {
             this.totp_enabled = true;
-            this.recovery_codes = this
-                .totp_setup
-                .take()
-                .map(|setup| setup.recovery_codes)
-                .unwrap_or_default();
+            this.totp_setup = None;
+            this.recovery_codes = codes;
             this.security_form = None;
             this.clear_totp_inputs(window, cx);
             window.push_notification(Notification::success("Two-factor sign-in is on"), cx);
