@@ -1311,13 +1311,6 @@ impl ChatView {
                             .child(channel.name.clone()),
                     )
                     .when(channel.private, |el| el.child(IconName::Lock))
-                    .when(in_room, |el| {
-                        el.text_color(theme.success)
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .when(!seats.is_empty(), |el| {
-                        el.child(div().text_xs().child(seats.len().to_string()))
-                    })
                     .when(selected && unread == 0, |el| el.child(IconName::Check))
                     .when(unread > 0, |el| {
                         el.child(
@@ -1334,6 +1327,13 @@ impl ChatView {
                                     unread.to_string()
                                 }),
                         )
+                    })
+                    .when(in_room, |el| {
+                        el.text_color(theme.success)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!seats.is_empty(), |el| {
+                        el.child(div().text_xs().child(seats.len().to_string()))
                     })
                     .into_any_element(),
             );
@@ -1385,8 +1385,9 @@ impl ChatView {
         let user_id = seat.user_id;
         let name = self.member_name(user_id);
         let voice = self.voice.read(cx);
-        let speaking = voice.speaking(user_id);
         let state = seat.state;
+        // A muted seat wins over a speaking level that has not decayed yet.
+        let speaking = !state.mic_muted && voice.speaking(user_id);
         let mut flags = Vec::new();
         if speaking {
             flags.push("speaking");
