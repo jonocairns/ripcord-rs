@@ -1142,8 +1142,13 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
 
     let (_sounds, cues) = h.sounds(&voice);
 
-    // Joining takes a seat and connects media.
+    // Joining takes a seat and connects media. The cue answers the click at
+    // once, while the app still shows that it is connecting.
     h.cx.update(|window, cx| voice.update(cx, |v, cx| v.join(channel_id, window, cx)));
+    assert_eq!(cues.try_iter().collect::<Vec<_>>(), [Sound::Join]);
+    let (joining, session) =
+        h.cx.update(|_, cx| (voice.read(cx).joining, voice.read(cx).session.is_some()));
+    assert!(joining && !session, "the cue came before the network");
     h.wait_until("the desktop in voice", |cx| {
         cx.update(|_, cx| voice.read(cx).session.is_some())
     });
@@ -1191,7 +1196,8 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     });
     assert_eq!(
         cues.try_iter().collect::<Vec<_>>(),
-        [Sound::Join, Sound::Join, Sound::StreamStarted]
+        [Sound::Join, Sound::StreamStarted],
+        "connecting adds no second cue; walt's join is his own"
     );
     assert!(seat(&mut h, &chat, walt_id).is_some_and(|s| s.channel_id == channel_id));
 

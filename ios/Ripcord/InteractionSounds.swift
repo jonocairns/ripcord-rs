@@ -4,8 +4,11 @@ import AVFoundation
 @MainActor
 enum InteractionSounds {
     private static var players: [Sound: AVAudioPlayer] = [:]
+    /// Lets tests see each cue as it plays.
+    static var onPlay: ((Sound) -> Void)?
 
     static func play(_ sound: Sound) {
+        onPlay?(sound)
         if players[sound] == nil {
             players[sound] = try? AVAudioPlayer(data: soundData(sound: sound))
         }
