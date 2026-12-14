@@ -491,10 +491,40 @@ impl SettingsView {
                     }),
                 ))
         });
+        let tab = |id: &'static str, label: &'static str, access: bool| {
+            let selected = self.channel_access == access;
+            Button::new(id)
+                .ghost()
+                .small()
+                .toggled(selected)
+                .label(label)
+                .debug_selector(move || id.into())
+                .when(selected, |b| b.bg(theme.accent))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus.focus(window, cx);
+                    this.channel_access = access;
+                    cx.notify();
+                }))
+        };
+        let access = !manage || self.channel_access;
         v_flex()
             .p_4()
             .gap_3()
             .when(manage, |el| {
+                el.child(
+                    h_flex()
+                        .id("channel-view")
+                        .role(gpui::Role::Group)
+                        .aria_label("Channel view")
+                        .self_start()
+                        .rounded_lg()
+                        .p_0p5()
+                        .bg(theme.sidebar)
+                        .child(tab("channel-details", "Details", false))
+                        .child(tab("channel-access", "Access", true)),
+                )
+            })
+            .when(!access, |el| {
                 el.child(
                     h_flex()
                         .gap_3()
@@ -518,11 +548,10 @@ impl SettingsView {
                     move |this, w, cx| this.edit_channel(channel_id, w, cx),
                     move |this, w, cx| this.save_channel(channel_id, w, cx),
                 ))
-                .child(
+            })
+            .when(access && manage, |el| {
+                el.child(
                     h_flex()
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .pt_3()
                         .gap_3()
                         .child(
                             v_flex()
@@ -539,27 +568,26 @@ impl SettingsView {
                                 )),
                         )
                         .child(
-                            Switch::new("channel-private")
-                                .checked(c.private)
-                                .color(theme.primary)
-                                .accessibility_label("Private channel")
-                                .on_change(cx.listener(move |this, checked: &bool, w, cx| {
-                                    this.update_channel(
-                                        UpdateChannelParams {
-                                            channel_id,
-                                            private: Some(*checked),
-                                            ..Default::default()
+                            div().debug_selector(|| "channel-private".into()).child(
+                                Switch::new("channel-private")
+                                    .checked(c.private)
+                                    .color(theme.primary)
+                                    .accessibility_label("Private channel")
+                                    .on_change(cx.listener(
+                                        move |this, checked: &bool, w, cx| {
+                                            this.confirm_privacy(channel_id, *checked, w, cx)
                                         },
-                                        w,
-                                        cx,
-                                    )
-                                })),
+                                    )),
+                            ),
                         ),
                 )
             })
-            .when(overrides, |el| {
+            .when(access && overrides, |el| {
                 el.child(
                     h_flex()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .pt_3()
                         .justify_between()
                         .text_sm()
                         .child(
@@ -571,16 +599,86 @@ impl SettingsView {
                 )
                 .children(override_rows)
             })
-            .child(div().text_xs().text_color(theme.muted_foreground).child(
-                match (manage, overrides, c.private) {
-                    (true, true, true) => "Privacy and overrides apply immediately.",
-                    (true, true, false) => {
-                        "Privacy changes apply immediately. Overrides only affect private channels."
-                    }
-                    (true, false, _) => "Privacy changes apply immediately.",
-                    _ => "Overrides apply immediately on private channels.",
-                },
-            ))
+            .when(access, |el| {
+                el.child(div().text_xs().text_color(theme.muted_foreground).child(
+                    match (manage, overrides, c.private) {
+                        (true, true, true) => "Privacy and overrides apply immediately.",
+                        (true, true, false) => {
+                            "Privacy changes apply immediately. Overrides only affect private channels."
+                        }
+                        (true, false, _) => "Privacy changes apply immediately.",
+                        _ => "Overrides apply immediately on private channels.",
+                    },
+                ))
+            })
+    }
+
+    /// Asks before changing who can see a channel, saying who gains or loses
+    /// it. Overrides are left as they are either way.
+    fn confirm_privacy(
+        &mut self,
+        channel_id: i64,
+        private: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(c) = self.state.channels.get(&channel_id) else {
+            return;
+        };
+        let name = if c.kind == ChannelKind::Text {
+            format!("#{}", c.name)
+        } else {
+            c.name.clone()
+        };
+        let what = if c.kind == ChannelKind::Text {
+            "see this channel and its message history"
+        } else {
+            "see and join this channel"
+        };
+        let (title, detail, ok) = if private {
+            (
+                format!("Make {name} private?"),
+                format!(
+                    "Only the owner and people granted View will {what}. Existing overrides stay as they are."
+                ),
+                "Make private",
+            )
+        } else {
+            (
+                format!("Make {name} public?"),
+                format!(
+                    "Everyone on {} will be able to {what}. Its overrides stay and apply again if you make it private.",
+                    self.state.server.name
+                ),
+                "Make public",
+            )
+        };
+        let view = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            dialog
+                .confirm()
+                .centered()
+                .title(title.clone())
+                .description(detail.clone())
+                .ok_text(ok)
+                .when(!private, |d| d.ok_variant(ButtonVariant::Danger))
+                .on_ok(move |_, window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.update_channel(
+                            UpdateChannelParams {
+                                channel_id,
+                                private: Some(private),
+                                ..Default::default()
+                            },
+                            window,
+                            cx,
+                        )
+                    })
+                    .ok();
+                    true
+                })
+        });
     }
 
     fn override_picker(&self, channel_id: i64, cx: &Context<Self>) -> impl IntoElement {

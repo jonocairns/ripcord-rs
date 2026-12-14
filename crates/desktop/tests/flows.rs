@@ -1105,6 +1105,139 @@ fn attach_edit_react_delete_page_back_and_read() {
     h.wait_until("read", |cx| unread(cx) == 0);
 }
 
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn an_owner_confirms_channel_privacy_and_keeps_its_overrides() {
+    use ripcord_client::protocol::{
+        ChannelPermission,
+        methods::{
+            ChannelIdParams, ChannelOverrideSubject, CreateChannel, CreateChannelParams,
+            DeleteChannel, GetChannelOverrides, ReorderChannels, ReorderChannelsParams,
+            SetChannelOverride, SetChannelOverrideParams,
+        },
+    };
+    let mut h = open_app();
+    h.sign_in(&unique("priya"));
+    let chat = h.chat_view();
+    let token = std::env::var("RIPCORD_E2E_SECRET_TOKEN").expect("RIPCORD_E2E_SECRET_TOKEN");
+    let client: Arc<Client> = h.cx.update(|_, cx| chat.read(cx).client.clone());
+    let rt = tokio();
+    rt.block_on(client.request::<ClaimOwnership>(ClaimOwnershipParams { token }))
+        .unwrap();
+    let c = chat.clone();
+    h.wait_until("the owner role", |cx| {
+        cx.update(|_, cx| c.read(cx).state.is_owner())
+    });
+
+    // A channel of its own, with a View-only override for this owner.
+    let (category_id, me) = h.cx.update(|_, cx| {
+        let state = &chat.read(cx).state;
+        (*state.categories.keys().min().unwrap(), state.me.id)
+    });
+    let channel = rt
+        .block_on(client.request::<CreateChannel>(CreateChannelParams {
+            kind: ChannelKind::Text,
+            name: unique("crew"),
+            category_id,
+        }))
+        .unwrap();
+    let id = channel.id;
+    let subject = ChannelOverrideSubject {
+        channel_id: id,
+        role_id: None,
+        user_id: Some(me),
+    };
+    rt.block_on(
+        client.request::<SetChannelOverride>(SetChannelOverrideParams {
+            subject,
+            permissions: vec![ChannelPermission::ViewChannel],
+        }),
+    )
+    .unwrap();
+    let overrides = || {
+        rt.block_on(client.request::<GetChannelOverrides>(ChannelIdParams { channel_id: id }))
+            .unwrap()
+    };
+    let before = overrides();
+    let private = |h: &mut Harness| {
+        h.cx.update(|_, cx| chat.read(cx).state.channels[&id].private)
+    };
+    h.wait_until("the new channel", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.channels.contains_key(&id))
+    });
+    // Other flows add channels to this category, so put this one first to
+    // keep its editor on screen.
+    let mut ids: Vec<(i64, i64)> = h.cx.update(|_, cx| {
+        let state = &chat.read(cx).state;
+        state
+            .channels
+            .values()
+            .filter(|c| c.category_id == Some(category_id) && c.id != id)
+            .map(|c| (c.position, c.id))
+            .collect()
+    });
+    ids.sort();
+    let channel_ids = std::iter::once(id)
+        .chain(ids.into_iter().map(|(_, c)| c))
+        .collect();
+    rt.block_on(client.request::<ReorderChannels>(ReorderChannelsParams {
+        category_id,
+        channel_ids,
+    }))
+    .unwrap();
+    h.wait_until("the channel first", |cx| {
+        cx.update(|_, cx| {
+            let state = &chat.read(cx).state;
+            let first = state
+                .channels
+                .values()
+                .filter(|c| c.category_id == Some(category_id))
+                .min_by_key(|c| (c.position, c.id));
+            first.is_some_and(|c| c.id == id)
+        })
+    });
+
+    h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
+    h.cx.run_until_parked();
+    let settings = h.cx.update(|_, cx| chat.read(cx).settings.clone()).unwrap();
+    h.cx.update(|w, cx| {
+        settings.update(cx, |s, cx| {
+            s.open(Page::Channels, w, cx);
+            s.edit_channel(id, w, cx);
+        })
+    });
+    h.cx.run_until_parked();
+    let click = |cx: &mut VisualTestContext, selector: &'static str| {
+        let target = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_click(target, Default::default());
+        cx.run_until_parked();
+    };
+
+    // Details hold the saved fields; Access holds the instant ones.
+    assert!(h.cx.debug_bounds("save-edit").is_some());
+    assert!(h.cx.debug_bounds("channel-private").is_none());
+    click(h.cx, "channel-access");
+    assert!(h.cx.debug_bounds("save-edit").is_none());
+
+    // Each privacy change asks first. Cancelling changes nothing.
+    click(h.cx, "channel-private");
+    assert!(h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(!private(&mut h));
+    for want in [true, false] {
+        click(h.cx, "channel-private");
+        h.cx.simulate_keystrokes("tab enter");
+        h.wait_until("the privacy change", |cx| {
+            cx.update(|_, cx| chat.read(cx).state.channels[&id].private == want)
+        });
+        assert_eq!(overrides(), before);
+    }
+    rt.block_on(client.request::<DeleteChannel>(ChannelIdParams { channel_id: id }))
+        .unwrap();
+}
+
 /// The seat `user_id` holds in the desktop's view of the server, if any.
 fn seat(
     h: &mut Harness,
