@@ -10,16 +10,18 @@ use std::{path::PathBuf, sync::Arc};
 
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Task,
-    Window, div, prelude::FluentBuilder as _, px,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, WindowExt as _,
+    ActiveTheme as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
+    dialog::DialogFooter,
     h_flex,
     notification::Notification,
     v_flex,
 };
+use gpui_kit_assets::IconName;
 use livekit::prelude::{TrackSid, TrackSource};
 use ripcord_client::{
     Client, Error, Sound, Status,
@@ -130,6 +132,8 @@ pub struct Voice {
     /// A leave and rejoin of the same channel is a different call.
     call_id: u64,
     pub share_preset: Preset,
+    /// The picker's name for what is shared, while the share lasts.
+    pub share_name: Option<String>,
     pub stage: Entity<Stage>,
     ptt: Option<PushToTalk>,
     _ptt_events: Option<Task<()>>,
@@ -161,6 +165,7 @@ impl Voice {
             generation: 0,
             call_id: 0,
             share_preset: media::P1080_60,
+            share_name: None,
             stage: cx.new(|_| Stage::default()),
             ptt: None,
             _ptt_events: None,
@@ -696,6 +701,7 @@ impl Voice {
     }
 
     pub fn stop_sharing(&mut self, cx: &mut Context<Self>) {
+        self.share_name = None;
         if let Some(session) = &self.session {
             session.send(Cmd::Share(None));
         }
@@ -828,22 +834,39 @@ impl Voice {
     }
 }
 
-fn open_picker(
+/// What the picker calls a source.
+pub(crate) fn source_kind(source: ShareSource) -> &'static str {
+    match source {
+        ShareSource::Display(_) => "Entire screen",
+        ShareSource::Window(_) => "Window",
+        ShareSource::Synthetic => "Test pattern",
+    }
+}
+
+/// The share picker. A click only selects a source; the button under the
+/// list starts sharing it, so a wrong pick can be caught first. `sources` is
+/// not empty.
+pub fn open_picker(
     voice: gpui::WeakEntity<Voice>,
     sources: Vec<Source>,
     window: &mut Window,
     cx: &mut gpui::App,
 ) {
+    let picked = std::rc::Rc::new(std::cell::Cell::new(0));
     window.open_dialog(cx, move |dialog, _, cx| {
+        let theme = cx.theme();
         let preset = voice
             .upgrade()
             .map_or(media::P1080_60, |v| v.read(cx).share_preset);
+        let selected = picked.get();
         let presets = h_flex()
             .gap_2()
+            .child(div().flex_1().text_sm().child("Quality"))
             .children(media::SCREEN_PRESETS.iter().map(|p| {
                 let voice = voice.clone();
                 let p = *p;
                 Button::new(p.name)
+                    .small()
                     .label(p.name)
                     .when(p == preset, |b| b.primary())
                     .when(p != preset, |b| b.outline())
@@ -857,41 +880,114 @@ fn open_picker(
                     })
             }));
         let rows = sources.iter().enumerate().map(|(ix, source)| {
-            let voice = voice.clone();
-            let picked = source.source;
+            let chosen = ix == selected;
+            let picked = picked.clone();
             h_flex()
                 .id(("share-source", ix))
-                .px_2()
-                .py_1()
-                .gap_2()
+                .debug_selector(move || format!("share-source-{ix}"))
+                .role(gpui::Role::ListBoxOption)
+                .aria_label(SharedString::from(format!(
+                    "{}, {}",
+                    source.name,
+                    source_kind(source.source)
+                )))
+                .aria_selected(chosen)
+                .px_3()
+                .py_2()
+                .gap_3()
                 .rounded_md()
+                .border_1()
+                .border_color(if chosen {
+                    theme.primary
+                } else {
+                    gpui::transparent_black()
+                })
+                .when(chosen, |el| el.bg(theme.accent))
                 .cursor_pointer()
-                .hover(|el| el.bg(cx.theme().accent))
+                .hover(|el| el.bg(theme.accent))
                 .child(
                     div()
-                        .w(px(64.))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(match picked {
-                            ShareSource::Display(_) => "Screen",
-                            _ => "Window",
+                        .text_color(theme.muted_foreground)
+                        .child(match source.source {
+                            ShareSource::Window(_) => IconName::AppWindow,
+                            _ => IconName::Monitor,
                         }),
                 )
-                .child(div().flex_1().truncate().child(source.name.clone()))
-                .on_click(move |_, window, cx| {
-                    window.close_dialog(cx);
-                    voice.update(cx, |voice, cx| voice.share(picked, cx)).ok();
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_sm().truncate().child(source.name.clone()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(source_kind(source.source)),
+                        ),
+                )
+                .when(chosen, |el| {
+                    el.child(div().text_color(theme.primary).child(IconName::Check))
+                })
+                .on_click(move |_, window, _| {
+                    picked.set(ix);
+                    window.refresh();
                 })
         });
-        dialog.title("Share your screen").w(px(520.)).child(
-            v_flex().gap_3().child(presets).child(
+        let start = {
+            let voice = voice.clone();
+            let source = sources[selected].clone();
+            Button::new("share-start")
+                .debug_selector(|| "share-start".into())
+                .primary()
+                .icon(IconName::ScreenShare)
+                .label(match source.source {
+                    ShareSource::Window(_) => "Share window",
+                    ShareSource::Display(_) => "Share entire screen",
+                    ShareSource::Synthetic => "Share test pattern",
+                })
+                .on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    voice
+                        .update(cx, |voice, cx| {
+                            voice.share_name = Some(source.name.clone());
+                            voice.share(source.source, cx)
+                        })
+                        .ok();
+                })
+        };
+        dialog
+            .title("Share your screen")
+            .w(px(520.))
+            .child(
                 v_flex()
-                    .id("share-sources")
-                    .max_h(px(360.))
-                    .overflow_y_scroll()
-                    .children(rows),
-            ),
-        )
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("Choose what people in the call will see."),
+                    )
+                    .child(
+                        v_flex()
+                            .id("share-sources")
+                            .role(gpui::Role::ListBox)
+                            .aria_label("Screens and windows")
+                            .gap_1()
+                            .max_h(px(320.))
+                            .overflow_y_scroll()
+                            .children(rows),
+                    )
+                    .child(presets),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("share-cancel")
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(start),
+            )
     });
 }
 
@@ -901,6 +997,8 @@ pub struct Stage {
     pub frame: Option<Frame>,
     pub fps: f64,
     pub watching: bool,
+    /// Whether the frame rate shows over the video.
+    pub show_fps: bool,
     /// The image drawn last, dropped from the sprite atlas once a newer frame
     /// replaces it on screen. Frames are images outside macOS.
     #[cfg(not(target_os = "macos"))]
@@ -926,14 +1024,28 @@ impl Render for Stage {
                 .into_any_element(),
             #[cfg(not(target_os = "macos"))]
             Some(frame) => gpui::img(frame.0.clone()).size_full().into_any_element(),
+            None if self.watching => v_flex()
+                .m_auto()
+                .items_center()
+                .gap_1()
+                .text_color(gpui::white().opacity(0.8))
+                .child(div().text_2xl().child(IconName::Monitor))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Waiting for video…"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(gpui::white().opacity(0.6))
+                        .child("The share appears here when its first frame arrives."),
+                )
+                .into_any_element(),
             None => div()
                 .m_auto()
                 .text_color(cx.theme().muted_foreground)
-                .child(if self.watching {
-                    "Waiting for video…"
-                } else {
-                    "Nothing to watch"
-                })
+                .child("Nothing to watch")
                 .into_any_element(),
         };
         div()
@@ -941,16 +1053,21 @@ impl Render for Stage {
             .flex()
             .bg(gpui::black())
             .child(content)
-            .child(
-                div()
-                    .absolute()
-                    .bottom_2()
-                    .right_2()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(gpui::white().opacity(0.7))
-                    .child(format!("{:.0} fps", self.fps)),
-            )
+            .when(self.show_fps, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_2()
+                        .right_2()
+                        .px_2()
+                        .rounded_md()
+                        .bg(gpui::black().opacity(0.6))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(gpui::white().opacity(0.85))
+                        .child(format!("{:.0} fps", self.fps)),
+                )
+            })
             .relative()
     }
 }

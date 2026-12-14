@@ -1640,31 +1640,95 @@ impl ChatView {
             )
     }
 
-    /// The watched share or camera above the messages, while watching.
-    fn render_stage(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+    /// Above the messages: what the user is sharing, with Stop sharing, and
+    /// the share or camera they are watching.
+    fn render_stage(&self, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
         let voice = self.voice.read(cx);
-        if !voice.stage.read(cx).watching {
-            return None;
-        }
         let theme = cx.theme();
-        let who = voice
+        let call = voice
+            .channel_id
+            .and_then(|id| self.state.channels.get(&id))
+            .map_or_else(|| "the call".to_owned(), |c| c.name.clone());
+        let mut parts = Vec::new();
+        if let Some((source, preset)) = voice.read(|s| s.sharing).flatten() {
+            let name = voice
+                .share_name
+                .clone()
+                .unwrap_or_else(|| crate::voice::source_kind(source).to_owned());
+            parts.push(
+                h_flex()
+                    .id("sharing")
+                    .role(gpui::Role::Status)
+                    .aria_label(SharedString::from(format!("Sharing {name} live")))
+                    .flex_none()
+                    .px_4()
+                    .py_2()
+                    .gap_3()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.danger.opacity(0.08))
+                    .child(Tag::danger().child("LIVE"))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("Sharing in {call} · {}", preset.name)),
+                            ),
+                    )
+                    .child(
+                        Button::new("stop-sharing")
+                            .debug_selector(|| "stop-sharing".into())
+                            .danger()
+                            .small()
+                            .icon(IconName::MonitorStop)
+                            .label("Stop sharing")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.voice.update(cx, |voice, cx| voice.stop_sharing(cx))
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let stage = voice.stage.read(cx);
+        if !stage.watching {
+            return parts;
+        }
+        let show_fps = stage.show_fps;
+        let watched = voice
             .read(|s| {
                 let sid = s.watching.clone()?;
                 let video = s.videos.iter().find(|v| v.sid == sid)?;
                 let user_id = crate::voice::user_id_of(&video.identity)?;
-                let what = match video.source {
+                Some((user_id, video.source))
+            })
+            .flatten();
+        let title = watched.map_or_else(
+            || "A share that stopped".to_owned(),
+            |(user_id, source)| {
+                let what = match source {
                     TrackSource::Camera => "camera",
                     _ => "screen",
                 };
-                Some(format!("{}'s {what}", self.member_name(user_id)))
-            })
-            .flatten()
-            .unwrap_or_else(|| "A share that stopped".into());
-        Some(
+                format!("{}'s {what}", self.member_name(user_id))
+            },
+        );
+        parts.push(
             v_flex()
                 .id("stage")
                 .role(gpui::Role::Group)
-                .aria_label("Watching")
+                .aria_label(SharedString::from(format!("Watching {title}")))
                 .flex_1()
                 .flex_grow(1.6)
                 .min_h(px(200.))
@@ -1673,14 +1737,58 @@ impl ChatView {
                 .child(
                     h_flex()
                         .px_4()
-                        .py_1()
+                        .py_1p5()
                         .gap_2()
-                        .text_sm()
-                        .child(div().flex_1().truncate().child(format!("Watching {who}")))
+                        .children(watched.map(|(user_id, _)| {
+                            let member = self.state.members.get(&user_id);
+                            let name = self.member_name(user_id);
+                            member_avatar(member, &name, user_id, &self.server_url, 24.)
+                        }))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .truncate()
+                                        .text_color(theme.muted_foreground)
+                                        .child(call),
+                                ),
+                        )
+                        .child(
+                            Button::new("stage-fps")
+                                .debug_selector(|| "stage-fps".into())
+                                .small()
+                                .icon(IconName::Gauge)
+                                .when(show_fps, |b| b.primary())
+                                .when(!show_fps, |b| b.ghost())
+                                .toggled(show_fps)
+                                .accessibility_label("Frame rate")
+                                .tooltip(if show_fps {
+                                    "Hide frame rate"
+                                } else {
+                                    "Show frame rate"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let stage = this.voice.read(cx).stage.clone();
+                                    stage.update(cx, |stage, cx| {
+                                        stage.show_fps = !stage.show_fps;
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                })),
+                        )
                         .child(
                             Button::new("stop-watching")
-                                .ghost()
-                                .compact()
+                                .outline()
                                 .small()
                                 .label("Stop watching")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1688,8 +1796,10 @@ impl ChatView {
                                 })),
                         ),
                 )
-                .child(div().flex_1().min_h_0().child(voice.stage.clone())),
-        )
+                .child(div().flex_1().min_h_0().child(voice.stage.clone()))
+                .into_any_element(),
+        );
+        parts
     }
 
     fn render_members(&self, cx: &Context<Self>) -> impl IntoElement {
