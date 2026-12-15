@@ -5,7 +5,11 @@
 
 mod directs;
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight, Hsla,
@@ -98,6 +102,7 @@ pub struct ChatView {
     server_url: String,
     dir: PathBuf,
     pub state: Arc<ripcord_client::State>,
+    ambiguous_names: HashSet<i64>,
     status: Status,
     /// The client's generation the open channel's history was loaded at.
     generation: u64,
@@ -587,6 +592,7 @@ impl ChatView {
             client,
             server_url,
             dir,
+            ambiguous_names: directs::ambiguous_names(&state),
             state,
             selected: None,
             destination: None,
@@ -625,7 +631,19 @@ impl ChatView {
         // on the next wake rather than missed.
         let generation = self.client.generation();
         let reconnected = std::mem::replace(&mut self.generation, generation) != generation;
-        self.state = self.client.state();
+        let state = self.client.state();
+        fn identity(m: &Member) -> (i64, &str) {
+            (m.id, &m.name)
+        }
+        if state
+            .members
+            .values()
+            .map(identity)
+            .ne(self.state.members.values().map(identity))
+        {
+            self.ambiguous_names = directs::ambiguous_names(&state);
+        }
+        self.state = state;
         self.status = self.client.status();
         self.voice.update(cx, |voice, cx| voice.play_pending(cx));
         let tokens = self.client.tokens();
@@ -869,7 +887,7 @@ impl ChatView {
         let placeholder = if let Some(target) = self.destination.filter(|_| participants.is_some())
         {
             let name = self.direct_title(target);
-            if name.chars().count() > 32 {
+            if matches!(target, Destination::Room(_)) && name.chars().count() > 32 {
                 "Message this group".into()
             } else {
                 format!("Message {name}")
@@ -2327,6 +2345,7 @@ impl ChatView {
             .partition(|m| !matches!(m.status, PresenceStatus::Offline | PresenceStatus::Unknown));
         let row = |member: &Member, cx: &Context<Self>| {
             let id = member.id;
+            let name = self.direct_member_name(id);
             let trigger = Button::new(("member", id as u64))
                 .custom(
                     ButtonCustomVariant::new(cx)
@@ -2347,7 +2366,7 @@ impl ChatView {
                 })
                 .accessibility_label(SharedString::from(format!(
                     "{}, {}",
-                    member.name,
+                    name,
                     presence_label(member.status)
                 )))
                 .px_2()
@@ -2375,14 +2394,12 @@ impl ChatView {
                         ),
                 )
                 .child(
-                    div()
+                    self.direct_label(Destination::Peer(id), name)
                         .flex_1()
-                        .truncate()
                         .text_sm()
                         .when(member.status == PresenceStatus::Offline, |el| {
                             el.text_color(theme.muted_foreground)
-                        })
-                        .child(member.name.clone()),
+                        }),
                 );
             self.profile_popover(id, trigger, cx)
         };

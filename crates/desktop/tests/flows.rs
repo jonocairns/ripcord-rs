@@ -3021,9 +3021,12 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     h.cx.update(|window, cx| input.update(cx, |i, cx| i.set_value("pair draft", window, cx)));
     h.cx.simulate_accessibility_activation();
     assert!(h.cx.debug_bounds("start-new-group").is_none());
-    h.accessible("Button", "Conversation details for ");
+    let bob_name = format!("RipcordUser #{peer}");
+    h.accessible("ListItem", &format!("{bob_name}, Online"));
+    h.accessible("Button", &format!("Conversation details for {bob_name},"));
     h.click("direct-details");
     h.accessible("Dialog", "Conversation details");
+    h.accessible("ListItem", &format!("{bob_name}, Online"));
     assert!(
         h.cx.debug_bounds(format!("participant-{peer}").leak())
             .is_some()
@@ -3040,10 +3043,7 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     );
     h.accessible(
         "Label",
-        &format!(
-            "{}, already in this conversation",
-            bob.state().members[&peer].name
-        ),
+        &format!("{bob_name}, already in this conversation"),
     );
     assert!(h.cx.debug_bounds(format!("locked-{peer}").leak()).is_some());
     assert!(
@@ -3051,7 +3051,9 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
             .is_none()
     );
     h.click("confirm-recipients");
+    h.accessible("Button", &format!("RipcordUser #{carol}, Offline"));
     h.click(format!("recipient-{carol}").leak());
+    h.accessible("Button", &format!("Remove RipcordUser #{carol}"));
     // Tab past the removable chip to the optional name. Enter must not discard the fork.
     h.cx.simulate_keystrokes("tab tab enter");
     h.click("confirm-recipients");
@@ -3139,6 +3141,7 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     });
     h.click(member);
     h.click("profile-block");
+    h.accessible("Dialog", &format!("Block {bob_name}?"));
     h.click("confirm-block");
     h.wait_until("outgoing block", |cx| {
         cx.update(|_, cx| chat.read(cx).state.blocked_user_ids.contains(&peer))
@@ -3363,19 +3366,19 @@ fn direct_search_keyboard_limit_and_members_without_channels() {
     // All nine share the default display name. The last jumps to the top on connecting.
     h.cx.simulate_input("RipcordUser");
     h.cx.simulate_keystrokes("down down down down down down down down");
-    h.accessible(
-        "Status",
-        "RipcordUser, Offline, not selected. Result 9 of 9",
-    );
+    h.accessible("Status", "Offline, not selected. Result 9 of 9");
     let friend = rt.block_on(Client::connect(auth, &mut last)).unwrap();
     let id = friend.state().me.id;
     h.wait_until("last result online", |cx| {
         cx.update(|_, cx| chat.read(cx).state.members[&id].status == PresenceStatus::Online)
     });
-    h.accessible("Status", "RipcordUser, Online, not selected. Result 1 of 9");
+    h.accessible(
+        "Status",
+        &format!("RipcordUser #{id}, Online, not selected. Result 1 of 9"),
+    );
     h.cx.simulate_keystrokes("enter");
     assert!(h.cx.debug_bounds(format!("remove-{id}").leak()).is_some());
-    h.accessible("Status", "RipcordUser, Online, selected.");
+    h.accessible("Status", &format!("RipcordUser #{id}, Online, selected."));
     h.cx.simulate_keystrokes("backspace");
     drop(friend);
     h.wait_until("friend offline again", |cx| {

@@ -18,7 +18,8 @@ use gpui_kit_assets::IconName;
 use ripcord_client::protocol::{ChannelKind, Member, Permission, PresenceStatus};
 
 use super::{
-    ChatView, cancel, group_name, member_avatar, name_field, presence_color, presence_label,
+    ChatView, Destination, cancel, group_name, member_avatar, name_field, presence_color,
+    presence_label,
 };
 
 pub(super) enum Purpose {
@@ -176,7 +177,7 @@ impl People {
         cx: &Context<Self>,
     ) -> gpui::Div {
         let blocked = chat.state.blocked_user_ids.contains(&id);
-        let name = chat.member_name(id);
+        let name = chat.direct_member_name(id);
         h_flex()
             .flex_none()
             .h(px(46.))
@@ -246,7 +247,7 @@ impl People {
             n => format!("{n} of 9 selected"),
         };
         let chips = self.selected.iter().map(|&id| {
-            let name = chat.member_name(id);
+            let name = chat.direct_member_name(id);
             Button::new(("remove", id as u64))
                 .small()
                 .custom(
@@ -257,7 +258,10 @@ impl People {
                 .debug_selector(move || format!("remove-{id}"))
                 .accessibility_label(format!("Remove {name}"))
                 .tooltip(format!("Remove {name}"))
-                .child(div().max_w(px(101.)).truncate().child(name))
+                .child(
+                    chat.direct_label(Destination::Peer(id), name)
+                        .max_w(px(101.)),
+                )
                 .child(Icon::new(gpui_component::IconName::Close).size_3())
                 .on_click(cx.listener(move |this, _, window, cx| this.toggle(id, window, cx)))
         });
@@ -339,7 +343,9 @@ impl Render for People {
             .members
             .values()
             .filter(|m| {
-                m.name.to_lowercase().contains(&query)
+                chat.direct_member_name(m.id)
+                    .to_lowercase()
+                    .contains(&query)
                     && match self.purpose {
                         Purpose::Blocked => state.blocked_user_ids.contains(&m.id),
                         Purpose::Members => {
@@ -378,6 +384,7 @@ impl Render for People {
         let full = count == 9;
         let rows = members.iter().map(|member| {
             let id = member.id;
+            let name = chat.direct_member_name(id);
             let status = presence_label(member.status);
             let identity = h_flex()
                 .flex_1()
@@ -407,13 +414,10 @@ impl Render for People {
                         ),
                 )
                 .child(
-                    div()
+                    chat.direct_label(Destination::Peer(id), name.clone())
                         .flex_1()
-                        .min_w_0()
-                        .truncate()
                         .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(member.name.clone()),
+                        .font_weight(FontWeight::SEMIBOLD),
                 )
                 .child(
                     div()
@@ -441,9 +445,9 @@ impl Render for People {
                 .gap_3()
                 .toggled(checked)
                 .disabled(full && !checked)
-                .accessibility_label(format!("{}, {status}", member.name))
+                .accessibility_label(format!("{name}, {status}"))
                 .debug_selector(move || format!("recipient-{id}"))
-                .tooltip(member.name.clone())
+                .tooltip(name)
                 .child(identity)
                 .child(
                     div()
@@ -491,7 +495,7 @@ impl Render for People {
             let limit = if full { " Limit reached." } else { "" };
             format!(
                 "{}, {}, {selection}. Result {} of {}. {count} of 9 selected.{limit}",
-                member.name,
+                chat.direct_member_name(member.id),
                 presence_label(member.status),
                 self.active_row + 1,
                 members.len()
@@ -572,8 +576,8 @@ impl Render for People {
                                 .flex_wrap()
                                 .gap_1()
                                 .children(self.locked().iter().map(|&id| {
-                                    let name = chat.member_name(id);
-                                    div()
+                                    let name = chat.direct_member_name(id);
+                                    chat.direct_label(Destination::Peer(id), name.clone())
                                         .id(("locked", id as u64))
                                         .debug_selector(move || format!("locked-{id}"))
                                         .role(gpui::Role::Label)
@@ -584,8 +588,6 @@ impl Render for People {
                                         .rounded_md()
                                         .text_sm()
                                         .max_w(px(142.))
-                                        .truncate()
-                                        .child(name.clone())
                                         .tooltip(move |window, cx| {
                                             Tooltip::new(name.clone()).build(window, cx)
                                         })
