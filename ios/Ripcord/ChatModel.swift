@@ -75,10 +75,10 @@ final class ChatModel {
     @ObservationIgnored private var renderedNames: [Int64: String] = [:]
     @ObservationIgnored private var renderedEmojis: [Int64: String] = [:]
     @ObservationIgnored private let log = Logger(subsystem: "nz.ripcord", category: "chat")
-    /// Decoded attachment thumbnails by file id, which stay valid when the
-    /// file's link is signed again.
-    @ObservationIgnored private let thumbnails: NSCache<NSNumber, UIImage> = {
-        let cache = NSCache<NSNumber, UIImage>()
+    /// Previews use the full proxy URL. Attachments keep their file id as
+    /// the key so signing a new link doesn't invalidate the thumbnail.
+    @ObservationIgnored private let thumbnails: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
         cache.totalCostLimit = 64 << 20
         return cache
     }()
@@ -216,10 +216,13 @@ final class ChatModel {
         }
     }
 
-    /// An image attachment's thumbnail, downloaded and decoded off the main
-    /// actor once, then cached. Nil when it cannot be loaded.
-    func thumbnail(of file: FileRef, url: URL) async -> UIImage? {
-        let key = NSNumber(value: file.id)
+    private func thumbnailKey(file: FileRef?, url: URL) -> NSString {
+        (file.map { String($0.id) } ?? url.absoluteString) as NSString
+    }
+
+    /// Downloads and decodes off the main actor. Only successful loads are cached.
+    func thumbnail(of file: FileRef? = nil, url: URL) async -> UIImage? {
+        let key = thumbnailKey(file: file, url: url)
         if let cached = thumbnails.object(forKey: key) { return cached }
         let loaded = await Task.detached(priority: .utility) {
             await Images.thumbnail(from: url)
@@ -230,9 +233,8 @@ final class ChatModel {
         return image
     }
 
-    /// The cached thumbnail of an image attachment, if any.
-    func cachedThumbnail(of file: FileRef) -> UIImage? {
-        thumbnails.object(forKey: NSNumber(value: file.id))
+    func cachedThumbnail(of file: FileRef? = nil, url: URL) -> UIImage? {
+        thumbnails.object(forKey: thumbnailKey(file: file, url: url))
     }
 
     /// Count photo preparation as well as the upload, so a send cannot
@@ -335,6 +337,14 @@ final class ChatModel {
             list.apply(.updated(message: message))
         } catch {
             draft.errorMessage = SessionModel.message(for: error)
+        }
+    }
+
+    func removePreview(_ messageId: Int64) async {
+        do {
+            try await client.removePreview(messageId: messageId)
+        } catch {
+            errorMessage = SessionModel.message(for: error)
         }
     }
 

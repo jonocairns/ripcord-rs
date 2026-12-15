@@ -274,7 +274,12 @@ final class SessionModel {
 
     /// Where to load a stored file, such as an avatar, from.
     func url(of file: FileRef) -> URL? {
-        URL(string: clientURL + filePath(file: file))
+        url(path: filePath(file: file))
+    }
+
+    func url(path: String) -> URL? {
+        guard path.hasPrefix("/") else { return nil }
+        return URL(string: clientURL + path)
     }
 
     /// Reads the client again after a change notification.
