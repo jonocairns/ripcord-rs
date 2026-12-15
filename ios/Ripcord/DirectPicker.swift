@@ -55,7 +55,7 @@ struct DirectPicker: View {
                     if selected.isEmpty {
                         Text("Choose up to 9 people.").foregroundStyle(RipcordTheme.muted)
                     } else {
-                        let names = members.filter { selected.contains($0.id) }.map(\.name)
+                        let names = state.members.filter { selected.contains($0.id) }.map(\.name)
                         Text("To: \(names.joined(separator: ", "))").accessibilityIdentifier("recipients")
                     }
                     if group {

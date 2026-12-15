@@ -88,6 +88,27 @@ final class DirectFlowTests: RipcordUITestCase {
     }
 
     @MainActor
+    func testIncomingFirstMessageKeepsUnsentDraft() async throws {
+        let device = try await Peer.connect(identity: identity).client
+        let sam = try await Peer.connect().client
+        defer {
+            device.close()
+            sam.close()
+        }
+        try launchFresh()
+        signIn(identity)
+        tap("newMessage")
+        tap("recipient-Sam")
+        tap("confirmRecipients")
+        XCTAssertTrue(composer.waitForExistence(timeout: 10))
+        composer.tap()
+        composer.typeText("My draft")
+        _ = try await sam.sendDirect(peerId: device.state().me.id, content: "Sam sent first")
+        XCTAssertTrue(message(containing: "Sam sent first").waitForExistence(timeout: 10))
+        XCTAssertEqual(composer.value as? String, "My draft")
+    }
+
+    @MainActor
     func testAddPeopleMakesNewGroupRenameBlockAndLeave() async throws {
         let device = try await Peer.connect(identity: identity).client
         let sam = try await Peer.connect().client
