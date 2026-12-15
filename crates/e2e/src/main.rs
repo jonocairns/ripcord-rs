@@ -195,6 +195,12 @@ async fn main() -> Result<()> {
     )
     .await;
     run(
+        "link previews and image proxy",
+        f,
+        messaging::link_previews(&env),
+    )
+    .await;
+    run(
         "direct messages: first send, privacy, reads and blocking",
         f,
         messaging::direct_messages(&env),
