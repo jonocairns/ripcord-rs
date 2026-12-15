@@ -70,6 +70,8 @@ pub struct ChatView {
     /// Uploaded files waiting to be sent with the next message.
     pub pending: Vec<TempFile>,
     pub uploading: usize,
+    /// Files whose upload failed, with why, until retried or dismissed.
+    pub failed: Vec<(PathBuf, String)>,
     marking_read: bool,
     /// A `messages.send` is in flight; Enter again does nothing.
     sending: bool,
@@ -512,6 +514,7 @@ impl ChatView {
             thumbnails,
             pending: Vec::new(),
             uploading: 0,
+            failed: Vec::new(),
             marking_read: false,
             sending: false,
             typed_at: None,
@@ -624,6 +627,7 @@ impl ChatView {
         self.settings = None;
         if changed {
             self.pending.clear();
+            self.failed.clear();
             self.typed_at = None;
             self.messages
                 .update(cx, |messages, cx| messages.open(channel_id, cx));
@@ -799,14 +803,15 @@ impl ChatView {
         self.uploading += 1;
         let client = self.client.clone();
         let origin = self.server_url.clone();
-        let upload = net::spawn(cx, async move { upload_file(&client, &origin, path).await });
+        let file = path.clone();
+        let upload = net::spawn(cx, async move { upload_file(&client, &origin, file).await });
         cx.spawn_in(window, async move |this, cx| {
             let upload = upload.await;
-            this.update_in(cx, |this, window, cx| {
+            this.update(cx, |this, cx| {
                 this.uploading -= 1;
                 match upload {
                     Ok(file) => this.pending.push(file),
-                    Err(message) => window.push_notification(Notification::error(message), cx),
+                    Err(message) => this.failed.push((path, message)),
                 }
                 cx.notify();
             })
@@ -2121,19 +2126,123 @@ impl ChatView {
                     .flex()
                     .child(self.messages.clone())
                     .into_any_element(),
-                None => div()
+                None => v_flex()
                     .flex_1()
-                    .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(theme.muted_foreground)
-                    .child("No text channels you can see.")
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .text_color(theme.muted_foreground)
+                            .child(IconName::Lock),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("No text channels you can see"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("Ask a server admin for access to a text channel."),
+                    )
                     .into_any_element(),
             })
             .when(channel.is_some(), |el| {
-                el.child(self.render_composer(window, cx))
+                el.children(self.render_feedback(cx))
+                    .child(self.render_composer(window, cx))
             })
             .into_any_element()
+    }
+
+    /// Above the composer: failed uploads with Retry and Dismiss, and a note
+    /// that the draft waits while the app reconnects.
+    fn render_feedback(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let theme = cx.theme();
+        let reconnecting = self.status == Status::Reconnecting;
+        if self.failed.is_empty() && !reconnecting {
+            return None;
+        }
+        let failures = self.failed.iter().enumerate().map(|(ix, (path, why))| {
+            let name = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            h_flex()
+                .id(("upload-failed", ix))
+                .role(gpui::Role::Alert)
+                .gap_3()
+                .pl_3()
+                .pr_1()
+                .py_1()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.danger.opacity(0.5))
+                .bg(theme.danger.opacity(0.08))
+                .child(div().text_color(theme.danger).child(IconName::FileText))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_sm().truncate().child(name.clone()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .truncate()
+                                .text_color(theme.danger)
+                                .child(format!("Upload failed · {why}")),
+                        ),
+                )
+                .child(
+                    Button::new(("retry-upload", ix))
+                        .debug_selector(move || format!("retry-upload-{ix}"))
+                        .outline()
+                        .small()
+                        .label("Retry")
+                        .accessibility_label(format!("Retry uploading {name}"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if ix < this.failed.len() {
+                                let (path, _) = this.failed.remove(ix);
+                                this.attach(path, window, cx);
+                            }
+                        })),
+                )
+                .child(
+                    Button::new(("dismiss-upload", ix))
+                        .debug_selector(move || format!("dismiss-upload-{ix}"))
+                        .ghost()
+                        .small()
+                        .icon(gpui_component::IconName::Close)
+                        .accessibility_label(format!("Dismiss {name}"))
+                        .tooltip("Dismiss")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if ix < this.failed.len() {
+                                this.failed.remove(ix);
+                            }
+                            cx.notify();
+                        })),
+                )
+        });
+        Some(
+            v_flex()
+                .mx_4()
+                .mb_2()
+                .gap_1()
+                .children(failures)
+                .when(reconnecting, |el| {
+                    el.child(
+                        div()
+                            .id("reconnecting-draft")
+                            .role(gpui::Role::Status)
+                            .px_3()
+                            .text_xs()
+                            .text_color(theme.warning)
+                            .child("Reconnecting\u{2026} Keep typing; send when you\u{2019}re back online."),
+                    )
+                }),
+        )
     }
 
     fn render_composer(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
