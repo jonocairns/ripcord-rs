@@ -197,12 +197,15 @@ final class DirectFlowTests: RipcordUITestCase {
         tap("showAllDirects")
         XCTAssertTrue(hidden.exists)
         XCTAssertEqual(app.buttons["showAllDirects"].label, "Show less")
+        // The new accessibility label arrives before the old one fades out.
+        try await Task.sleep(for: .milliseconds(500))
         capture("direct-all")
         tap("showAllDirects")
         XCTAssertFalse(hidden.exists)
         tap("toggleDirects")
         XCTAssertFalse(unread.exists)
         XCTAssertTrue(app.buttons["toggleDirects"].label.contains("101 unread"))
+        try await Task.sleep(for: .milliseconds(500))
         capture("direct-collapsed")
         tap("toggleDirects")
         tap("direct-\(recent[6].id)")
@@ -247,7 +250,7 @@ final class DirectFlowTests: RipcordUITestCase {
         XCTAssertTrue(unblock.waitForExistence(timeout: 5))
         XCTAssertEqual(unblock.label, "Unblock RipcordUser #\(b)")
         XCTAssertTrue(app.buttons["chatTitle"].label.contains("RipcordUser #\(b)"))
-        XCTAssertTrue(app.descendants(matching: .any)["readOnly"].label.contains("You blocked RipcordUser #\(b)."))
+        XCTAssertEqual(app.staticTexts["readOnly"].label, "You blocked RipcordUser #\(b).")
         capture("direct-duplicate-blocked")
         unblock.tap()
         try await waitForState(device) { $0.blockedUserIds == [a] }
@@ -386,7 +389,7 @@ final class DirectFlowTests: RipcordUITestCase {
         tap("direct-\(note.channelId)")
         XCTAssertTrue(message(containing: "Welcome!").waitForExistence(timeout: 10))
         XCTAssertFalse(composer.exists)
-        XCTAssertTrue(app.descendants(matching: .any)["readOnly"].label.contains("permission"))
+        XCTAssertTrue(app.staticTexts["readOnly"].label.contains("permission"))
         capture("direct-no-permission")
         tap("chatTitle")
         XCTAssertTrue(app.buttons["startNewGroup"].waitForExistence(timeout: 5))
@@ -454,7 +457,7 @@ final class DirectFlowTests: RipcordUITestCase {
         capture("direct-group")
         back()
         tap("direct-\(pair.channelId)")
-        let lock = app.descendants(matching: .any)["readOnly"]
+        let lock = app.staticTexts["readOnly"]
         await waitUntil(lock, NSPredicate(format: "label CONTAINS 'You blocked Sam.'"))
         XCTAssertFalse(composer.exists)
         capture("direct-blocked")
@@ -504,7 +507,7 @@ final class DirectFlowTests: RipcordUITestCase {
         XCTAssertTrue(app.buttons["chatTitle"].label.contains("2 members"))
         XCTAssertTrue(composer.exists)
         try await second.leaveGroup(channelId: group.id)
-        let lock = app.descendants(matching: .any)["readOnly"]
+        let lock = app.staticTexts["readOnly"]
         await waitUntil(lock, NSPredicate(format: "label CONTAINS 'Everyone else has left this group.'"))
         XCTAssertFalse(composer.exists)
         XCTAssertTrue(message(containing: "See you next time").exists)
