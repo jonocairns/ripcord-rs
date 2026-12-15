@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS direct_messages (
 );
 CREATE INDEX IF NOT EXISTS direct_history ON direct_messages(channel_id, created_at, id);
 CREATE INDEX IF NOT EXISTS direct_unread ON direct_messages(channel_id, id, user_id);
+CREATE INDEX IF NOT EXISTS direct_by_author ON direct_messages(user_id, channel_id);
 
 CREATE TABLE IF NOT EXISTS direct_reactions (
     message_id INTEGER NOT NULL REFERENCES direct_messages(id) ON DELETE CASCADE,
@@ -58,3 +59,4 @@ CREATE TABLE IF NOT EXISTS direct_reactions (
     created_at INTEGER NOT NULL,
     PRIMARY KEY (message_id, user_id, emoji)
 );
+CREATE INDEX IF NOT EXISTS direct_by_reactor ON direct_reactions(user_id, message_id);

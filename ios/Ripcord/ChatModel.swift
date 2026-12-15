@@ -122,7 +122,9 @@ final class ChatModel {
             list.mergeNewest(MessagePage(messages: [], nextCursor: nil))
             return
         }
-        list.reloadStarted(startingOver: startingOver)
+        // A cascade can remove posts from any page, including while offline.
+        if destination.isGroup && startingOver { list = MessageList() }
+        list.reloadStarted(startingOver: startingOver || destination.isGroup)
         do {
             let page = try await client.listMessages(
                 channelId: channelId, before: nil, limit: Self.pageSize)
@@ -149,6 +151,7 @@ final class ChatModel {
     /// Loads the next older page.
     func loadOlder() async {
         guard let channelId, let cursor = list.olderCursor, !loadingOlder else { return }
+        let reload = reloads
         loadingOlder = true
         olderError = nil
         defer { loadingOlder = false }
@@ -156,10 +159,10 @@ final class ChatModel {
             let page = try await client.listMessages(
                 channelId: channelId, before: cursor, limit: Self.pageSize)
             // A reload that started over meanwhile has its own cursor.
-            guard list.olderCursor == cursor else { return }
+            guard reload == reloads, list.olderCursor == cursor else { return }
             list.prependOlder(page)
         } catch {
-            guard list.olderCursor == cursor else { return }
+            guard reload == reloads, list.olderCursor == cursor else { return }
             olderError = MessageFailure(error, in: destination)
         }
     }
@@ -181,9 +184,7 @@ final class ChatModel {
                 self?.typing.expire(now: .now)
             }
             return
-        case .fileAccessChanged(let channelId):
-            // Attachment links signed before stopped working, older pages'
-            // included, so start over as desktop does.
+        case .historyInvalidated(let channelId):
             if channelId == self.channelId { Task { await reload(startingOver: true) } }
             return
         case .lagged:

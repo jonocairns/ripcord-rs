@@ -146,9 +146,15 @@ pub async fn delete(ctx: Ctx<'_>, p: UserIdParams) -> ApiResult<Empty> {
     // The account's roles, overrides, tokens, messages, and invites go with
     // it through the foreign keys.
     let mut tx = state.db.write.begin().await?;
+    // Leaving a group keeps the account's posts and reactions. Capture all
+    // affected groups before the cascade removes that evidence.
     let groups: Vec<i64> = sqlx::query_scalar(
-        "SELECT m.channel_id FROM channel_members m JOIN direct_channels d ON d.id = m.channel_id
-         WHERE m.user_id = ? AND d.user_low IS NULL",
+        "SELECT id FROM direct_channels WHERE user_low IS NULL AND id IN (
+             SELECT channel_id FROM channel_members WHERE user_id = ?1
+             UNION SELECT channel_id FROM direct_messages WHERE user_id = ?1
+             UNION SELECT m.channel_id FROM direct_reactions r
+                 JOIN direct_messages m ON m.id = r.message_id WHERE r.user_id = ?1
+         )",
     )
     .bind(p.user_id)
     .fetch_all(&mut *tx)
@@ -175,6 +181,12 @@ pub async fn delete(ctx: Ctx<'_>, p: UserIdParams) -> ApiResult<Empty> {
     );
     for group in groups {
         super::directs::refresh(state, group).await?;
+        super::directs::publish(
+            state,
+            group,
+            Event::DirectHistoryChanged(ChannelIdParams { channel_id: group }),
+        )
+        .await?;
     }
     drop(visibility);
     crate::voice::evict(state, p.user_id, false).await;

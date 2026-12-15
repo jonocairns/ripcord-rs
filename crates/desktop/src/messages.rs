@@ -363,6 +363,9 @@ impl MessageList {
             }
             // Attachment links signed before the rotation stopped working.
             Event::ChannelFileAccess(f) if Some(f.channel_id) == self.channel_id => self.reload(cx),
+            Event::DirectHistoryChanged(d) if Some(d.channel_id) == self.channel_id => {
+                self.reload(cx)
+            }
             _ => return,
         }
         cx.notify();

@@ -4,7 +4,8 @@ use serde_json::Value;
 use crate::{
     Category, Channel, ChannelAccess, DirectSummary, Emoji, FileAccessChanged, Member, Message,
     MessageDeleted, PresenceStatus, ReadState, Ready, Role, ServerInfo, Typing, VoiceLeft,
-    VoiceMember, methods::SetDirectBlockParams,
+    VoiceMember,
+    methods::{ChannelIdParams, SetDirectBlockParams},
 };
 
 /// A server event. On the wire `e` holds the name and `d` the payload.
@@ -73,6 +74,9 @@ pub enum Event {
     /// a changed unread count needs the affected reader's `channel.readState`.
     #[serde(rename = "direct.updated")]
     DirectUpdated(DirectSummary),
+    /// An account deletion removed messages or reactions across loaded pages.
+    #[serde(rename = "direct.historyChanged")]
+    DirectHistoryChanged(ChannelIdParams),
     /// The caller lost access. Drop the conversation and its read state.
     #[serde(rename = "direct.removed")]
     DirectRemoved(Deleted),
@@ -144,6 +148,7 @@ impl Event {
             "channel.deleted" => Event::ChannelDeleted(serde_json::from_value(data)?),
             "channel.permissions" => Event::ChannelPermissions(serde_json::from_value(data)?),
             "direct.updated" => Event::DirectUpdated(serde_json::from_value(data)?),
+            "direct.historyChanged" => Event::DirectHistoryChanged(serde_json::from_value(data)?),
             "direct.removed" => Event::DirectRemoved(serde_json::from_value(data)?),
             "direct.blockChanged" => Event::DirectBlockChanged(serde_json::from_value(data)?),
             "channel.readState" => Event::ChannelReadState(serde_json::from_value(data)?),
@@ -360,6 +365,7 @@ mod tests {
                 last_message_at: None,
                 created_at: 5,
             }),
+            Event::DirectHistoryChanged(ChannelIdParams { channel_id: -2 }),
             Event::DirectRemoved(Deleted { id: -2 }),
             Event::DirectBlockChanged(SetDirectBlockParams {
                 user_id: 4,

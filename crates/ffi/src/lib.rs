@@ -166,8 +166,13 @@ impl Auth {
                                 channel_id: typing.channel_id,
                                 user_id: typing.user_id,
                             },
+                            Ok(Event::DirectHistoryChanged(changed)) => {
+                                MessageEvent::HistoryInvalidated {
+                                    channel_id: changed.channel_id,
+                                }
+                            }
                             Ok(Event::ChannelFileAccess(changed)) => {
-                                MessageEvent::FileAccessChanged {
+                                MessageEvent::HistoryInvalidated {
                                     channel_id: changed.channel_id,
                                 }
                             }
@@ -234,10 +239,8 @@ pub enum MessageEvent {
         channel_id: i64,
         user_id: i64,
     },
-    /// The channel's attachment links were re-signed, so links held from
-    /// before stop working in a private channel. Reload its history for
-    /// fresh ones.
-    FileAccessChanged {
+    /// Account deletion or attachment token rotation invalidated loaded pages.
+    HistoryInvalidated {
         channel_id: i64,
     },
     /// The app read events too slowly and missed some.

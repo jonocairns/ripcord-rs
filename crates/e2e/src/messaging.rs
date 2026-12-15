@@ -253,7 +253,7 @@ pub async fn direct_chat(env: &Env) -> Result<()> {
 
 pub async fn direct_groups(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
-    let owner = user(&auth, OWNER, &env.secret_token).await?;
+    let mut owner = user(&auth, OWNER, &env.secret_token).await?;
     let mut a = user(&auth, "group-a", &env.secret_token).await?;
     let b = user(&auth, "group-b", &env.secret_token).await?;
     let mut c = user(&auth, "group-c", &env.secret_token).await?;
@@ -379,15 +379,44 @@ pub async fn direct_groups(env: &Env) -> Result<()> {
         "leaver received messages",
     )?;
 
+    // Bob still belongs to the fresh group, but his last post in the
+    // original group outlives his membership there, not his account.
+    send(&b.conn, original.id, "before leaving").await?;
+    b.conn
+        .request::<LeaveGroup>(LeaveGroupParams {
+            channel_id: original.id,
+        })
+        .await?;
+    wait_for(&mut a.events, |e| {
+        matches!(e, Event::ChannelReadState(r) if r.channel_id == original.id && r.unread_count == 2)
+            .then_some(())
+    }).await?;
     owner
         .conn
         .request::<DeleteUser>(UserIdParams { user_id: bob })
         .await?;
-    wait_for(&mut a.events, |e| {
-        matches!(e, Event::DirectUpdated(d) if d.id == channel_id && d.member_ids == [alice])
-            .then_some(())
-    })
-    .await?;
+    let deleted = |e: &Event| matches!(e, Event::UserDeleted(d) if d.id == bob);
+    let changes = collect_until(&mut a.events, deleted).await?;
+    for id in [channel_id, original.id] {
+        ensure(
+            changes
+                .iter()
+                .any(|e| matches!(e, Event::DirectHistoryChanged(d) if d.channel_id == id)),
+            "open group history was not invalidated",
+        )?;
+    }
+    ensure(changes.iter().any(|e| matches!(e, Event::DirectUpdated(d) if d.id == channel_id && d.member_ids == [alice])),
+        "deleted account remained in the group")?;
+    ensure(changes.iter().any(|e| matches!(e, Event::DirectUpdated(d) if d.id == original.id && d.last_message_at == Some(marker.created_at)))
+        && changes.iter().any(|e| matches!(e, Event::ChannelReadState(r) if r.channel_id == original.id && r.unread_count == 1)),
+        "former member's deleted post still counted as activity or unread")?;
+    for stream in [&mut events, &mut owner.events] {
+        let changes = collect_until(stream, deleted).await?;
+        ensure(
+            !changes.iter().any(|e| about(e, channel_id)),
+            "nonmember received a group update",
+        )?;
+    }
     expect_err(
         a.conn.request::<ListMessages>(list(pair)).await,
         ErrorCode::Forbidden,
@@ -1630,6 +1659,8 @@ fn about(event: &Event, channel_id: i64) -> bool {
         Event::MessageDeleted(d) => d.channel_id == channel_id,
         Event::MessageTyping(t) => t.channel_id == channel_id,
         Event::ChannelReadState(r) => r.channel_id == channel_id,
+        Event::DirectHistoryChanged(d) => d.channel_id == channel_id,
+        Event::DirectUpdated(d) => d.id == channel_id,
         Event::ChannelFileAccess(f) => f.channel_id == channel_id,
         Event::ChannelCreated(c) | Event::ChannelUpdated(c) => c.id == channel_id,
         Event::ChannelDeleted(d) => d.id == channel_id,

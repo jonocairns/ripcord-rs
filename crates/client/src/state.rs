@@ -187,6 +187,7 @@ impl State {
             Event::MessageUpdated(_)
             | Event::MessageDeleted(_)
             | Event::MessageTyping(_)
+            | Event::DirectHistoryChanged(_)
             | Event::ChannelFileAccess(_)
             | Event::VoiceWatcher(_)
             | Event::Unknown => return false,
