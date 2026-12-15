@@ -3,7 +3,9 @@
 //! the member list with presence, and profiles. Settings and administration
 //! open in place of the channel.
 
-use std::{path::PathBuf, sync::Arc};
+mod directs;
+
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight, Hsla,
@@ -16,7 +18,7 @@ use gpui_component::{
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
-    input::{Input, InputState},
+    input::{Input, InputContent, InputState},
     notification::Notification,
     popover::Popover,
     tag::Tag,
@@ -31,9 +33,11 @@ use ripcord_client::{
         TempFile, Tokens,
         methods::{
             AddUserRole, BanUser, ChangePassword, ChangePasswordParams, DeleteUser, KickUser,
-            MarkChannelRead, MarkReadParams, ModerateUserParams, RemoveUserRole,
-            ResetPasswordParams, ResetUserPassword, ResetUserTotp, SendMessage, SendMessageParams,
-            SignalTyping, TypingParams, UnbanUser, UserIdParams, UserRoleParams,
+            MarkChannelRead, MarkDirectRead, MarkDirectReadParams, MarkReadParams,
+            ModerateUserParams, RemoveUserRole, ResetPasswordParams, ResetUserPassword,
+            ResetUserTotp, SendDirect, SendDirectParams, SendMessage, SendMessageParams,
+            SetDirectBlock, SetDirectBlockParams, SignalTyping, TypingParams, UnbanUser,
+            UserIdParams, UserRoleParams,
         },
     },
 };
@@ -54,6 +58,41 @@ use crate::{
 /// signed out.
 pub struct SignedOut(pub Option<String>);
 
+/// A pair keeps the same key before and after either person first sends.
+/// A group always has its own key, even with just two members left.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Destination {
+    Room(i64),
+    Peer(i64),
+}
+
+impl Destination {
+    fn available(self, state: &ripcord_client::State) -> bool {
+        match self {
+            Self::Peer(id) => state.supports_directs && state.members.contains_key(&id),
+            Self::Room(id) => {
+                state.directs.contains_key(&id)
+                    || state
+                        .channels
+                        .get(&id)
+                        .is_some_and(|c| c.kind == ChannelKind::Text)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Draft {
+    /// The active draft lives in the composer; parked drafts retain inline tokens.
+    text: Option<InputContent>,
+    pub pending: Vec<TempFile>,
+    pub uploading: usize,
+    pub failed: Vec<(PathBuf, String)>,
+    sending: bool,
+    pub send_error: Option<String>,
+    serial: u64,
+}
+
 pub struct ChatView {
     pub client: Arc<Client>,
     server_url: String,
@@ -63,18 +102,17 @@ pub struct ChatView {
     /// The client's generation the open channel's history was loaded at.
     generation: u64,
     saved_tokens: Tokens,
+    /// History id. None for a new one-to-one draft or no selection.
     pub selected: Option<i64>,
+    destination: Option<Destination>,
+    navigation: u64,
     pub composer: Entity<Composer>,
     pub messages: Entity<MessageList>,
     pub thumbnails: Entity<Thumbnails>,
-    /// Uploaded files waiting to be sent with the next message.
-    pub pending: Vec<TempFile>,
-    pub uploading: usize,
-    /// Files whose upload failed, with why, until retried or dismissed.
-    pub failed: Vec<(PathBuf, String)>,
+    pub draft: Draft,
+    parked: HashMap<Destination, Draft>,
     marking_read: bool,
-    /// A `messages.send` is in flight; Enter again does nothing.
-    sending: bool,
+    last_direct_mark: Option<(i64, i64)>,
     /// When `messages.typing` last went out for the open channel.
     typed_at: Option<std::time::Instant>,
     pub settings: Option<Entity<SettingsView>>,
@@ -478,6 +516,7 @@ impl ChatView {
         let thumbnails = cx.new(|cx| Thumbnails::new(&server_url, cx));
         let messages = cx
             .new(|cx| MessageList::new(client.clone(), server_url.clone(), thumbnails.clone(), cx));
+        let scroller = messages.read(cx).scroller.clone();
         let voice = cx.new(|cx| Voice::new(client.clone(), server_url.clone(), dir.clone(), cx));
         let _subscriptions = vec![
             cx.subscribe_in(&voice, window, |_, _, problem: &Problem, window, cx| {
@@ -486,10 +525,18 @@ impl ChatView {
             cx.observe(&voice, |_, _, cx| cx.notify()),
             cx.observe(&composer, |_, _, cx| cx.notify()),
             cx.subscribe_in(&composer, window, |this, _, submit: &Submit, window, cx| {
+                if submit.1 != this.draft.serial {
+                    return;
+                }
                 this.typed_at = None;
                 this.send(submit.0.clone(), window, cx)
             }),
             cx.subscribe(&composer, |this, _, _: &Typed, cx| this.signal_typing(cx)),
+            // The history page, the state watch and a scroll back to the
+            // latest message can each be the last thing needed to mark a DM.
+            cx.observe_in(&scroller, window, |this, _, window, cx| {
+                this.mark_read(window, cx)
+            }),
             cx.observe_window_activation(window, |this, window, cx| this.mark_read(window, cx)),
         ];
         let password = |placeholder: &str, window: &mut Window, cx: &mut Context<Self>| {
@@ -509,14 +556,15 @@ impl ChatView {
             dir,
             state,
             selected: None,
+            destination: None,
+            navigation: 0,
             composer,
             messages,
             thumbnails,
-            pending: Vec::new(),
-            uploading: 0,
-            failed: Vec::new(),
+            draft: Draft::default(),
+            parked: HashMap::new(),
             marking_read: false,
-            sending: false,
+            last_direct_mark: None,
             typed_at: None,
             settings: None,
             members_open: true,
@@ -555,24 +603,39 @@ impl ChatView {
             store::save(&self.dir, &self.saved(Some(tokens.clone())));
             self.saved_tokens = tokens;
         }
-        let text_channel = |id: &i64| {
-            self.state
-                .channels
-                .get(id)
-                .is_some_and(|c| c.kind == ChannelKind::Text)
-        };
-        if !self.selected.as_ref().is_some_and(text_channel) {
+        let state = self.state.clone();
+        self.parked.retain(|target, _| target.available(&state));
+        let previous = self.selected;
+        if !self.destination.is_some_and(|d| d.available(&state))
+            || self
+                .selected
+                .is_some_and(|id| id < 0 && !state.directs.contains_key(&id))
+        {
+            if previous.is_some_and(|id| id < 0)
+                && self.settings.is_none()
+                && window.has_active_dialog(cx)
+            {
+                // A message editor or group dialog may still contain private text.
+                window.close_all_dialogs(cx);
+            }
             let first = self
                 .ordered_channels()
                 .into_iter()
                 .find(|c| c.kind == ChannelKind::Text)
                 .map(|c| c.id);
-            self.select(first, window, cx);
+            if self.destination.is_some() || first.is_some() {
+                self.switch(first.map(Destination::Room), first, window, cx);
+            }
+        } else if let Some(Destination::Peer(peer)) = self.destination
+            && self.selected.is_none()
+            && let Some(id) = self.pair_id(peer)
+        {
+            // Either side (or another device) may have created the pair.
+            self.selected = Some(id);
+            self.messages.update(cx, |list, cx| list.open(Some(id), cx));
         }
-        let state = self.state.clone();
-        self.composer
-            .update(cx, |composer, _| composer.set_state(state.clone()));
         if reconnected {
+            self.last_direct_mark = None;
             self.thumbnails.update(cx, |t, _| t.forget_failures());
         }
         self.voice.update(cx, |voice, cx| {
@@ -582,10 +645,11 @@ impl ChatView {
                 voice.state_changed(&state, cx)
             }
         });
+        let reload = reconnected && self.selected == previous;
         self.messages.update(cx, |messages, cx| {
             messages.set_state(state, cx);
             // The server does not replay what was sent while disconnected.
-            if reconnected {
+            if reload {
                 messages.reload(cx);
             }
         });
@@ -622,13 +686,59 @@ impl ChatView {
     }
 
     pub fn select(&mut self, channel_id: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
-        let changed = self.selected != channel_id;
-        self.selected = channel_id;
+        let destination = channel_id.map(|id| {
+            self.state
+                .directs
+                .get(&id)
+                .filter(|d| d.kind == ChannelKind::Direct)
+                .and_then(|d| d.member_ids.iter().find(|&&user| user != self.state.me.id))
+                .map_or(Destination::Room(id), |&peer| Destination::Peer(peer))
+        });
         self.settings = None;
-        if changed {
-            self.pending.clear();
-            self.failed.clear();
+        self.switch(destination, channel_id, window, cx);
+    }
+
+    fn switch(
+        &mut self,
+        destination: Option<Destination>,
+        channel_id: Option<i64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigation += 1;
+        if self.destination != destination {
+            let mut old = std::mem::take(&mut self.draft);
+            if let Some(key) = self.destination.filter(|d| d.available(&self.state)) {
+                let content = self.composer.read(cx).input.read(cx).content();
+                if !content.text().is_empty()
+                    || old.sending
+                    || old.uploading > 0
+                    || !old.pending.is_empty()
+                    || !old.failed.is_empty()
+                {
+                    old.text = Some(content);
+                    self.parked.insert(key, old);
+                }
+            }
+            self.destination = destination;
+            self.draft = destination
+                .and_then(|d| self.parked.remove(&d))
+                .unwrap_or_else(|| Draft {
+                    serial: self.navigation,
+                    ..Default::default()
+                });
+            let text = self
+                .draft
+                .text
+                .take()
+                .unwrap_or_else(|| InputContent::new(""));
+            self.composer
+                .update(cx, |c, cx| c.restore(self.draft.serial, text, window, cx));
             self.typed_at = None;
+            self.last_direct_mark = None;
+        }
+        if self.selected != channel_id {
+            self.selected = channel_id;
             self.messages
                 .update(cx, |messages, cx| messages.open(channel_id, cx));
         }
@@ -637,33 +747,81 @@ impl ChatView {
         cx.notify();
     }
 
+    fn draft_mut(&mut self, destination: Destination, serial: u64) -> Option<&mut Draft> {
+        let draft = if self.destination == Some(destination) {
+            &mut self.draft
+        } else {
+            self.parked.get_mut(&destination)?
+        };
+        (draft.serial == serial).then_some(draft)
+    }
+
     /// Marks the open channel read while someone can see it: the window is
     /// active and the channel, not settings, is showing.
     fn mark_read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(channel_id) = self.selected else {
             return;
         };
-        let unread = self
-            .state
-            .read_states
-            .get(&channel_id)
-            .is_some_and(|r| r.unread_count > 0);
-        if !unread || self.marking_read || self.settings.is_some() || !window.is_window_active() {
+        let Some(read) = self.state.read_states.get(&channel_id) else {
+            return;
+        };
+        if read.unread_count == 0
+            || self.marking_read
+            || self.settings.is_some()
+            || !window.is_window_active()
+            || self.status != Status::Connected
+        {
             return;
         }
+        let through = if channel_id < 0 {
+            let list = self.messages.read(cx);
+            let Some(message) = list.messages.last() else {
+                return;
+            };
+            if !list.loaded
+                || message.channel_id != channel_id
+                || list.scroller.read(cx).is_scrolled_up()
+                || read.last_read_message_id >= Some(message.id)
+                || self.last_direct_mark == Some((channel_id, message.id))
+            {
+                return;
+            }
+            self.last_direct_mark = Some((channel_id, message.id));
+            Some(message.id)
+        } else {
+            None
+        };
         self.marking_read = true;
-        let params = MarkReadParams { channel_id };
         let client = self.client.clone();
         let done = net::spawn(cx, async move {
-            client.request::<MarkChannelRead>(params).await
+            match through {
+                Some(message_id) => {
+                    client
+                        .request::<MarkDirectRead>(MarkDirectReadParams {
+                            channel_id,
+                            message_id,
+                        })
+                        .await
+                }
+                None => {
+                    client
+                        .request::<MarkChannelRead>(MarkReadParams { channel_id })
+                        .await
+                }
+            }
         });
         cx.spawn_in(window, async move |this, cx| {
-            if let Err(error) = done.await {
-                tracing::warn!(%error, "marking a channel read");
-            }
+            let result = done.await;
             // Messages that arrived while it was in flight count again.
             this.update_in(cx, |this, window, cx| {
                 this.marking_read = false;
+                if let Err(error) = result {
+                    tracing::warn!(%error, "marking a channel read");
+                    this.last_direct_mark = None;
+                    if this.selected == Some(channel_id) {
+                        return;
+                    }
+                }
                 this.mark_read(window, cx);
             })
             .ok();
@@ -672,35 +830,34 @@ impl ChatView {
     }
 
     fn update_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(channel) = self.selected.and_then(|id| self.state.channels.get(&id)) else {
-            return;
-        };
-        let can_send = self
-            .state
-            .has_channel_permission(channel.id, Permission::SendMessages);
+        let can_send = self.can_send();
+        let participants = self.participants();
         let placeholder = if can_send {
-            format!("Message #{}", channel.name)
+            format!("Message {}", self.chat_title())
+        } else if participants.is_some() {
+            "You cannot send messages in this conversation".into()
         } else {
             "You cannot send messages in this channel".into()
         };
         self.composer.update(cx, |composer, cx| {
+            composer.set_state(self.state.clone(), participants, cx);
             composer.set_placeholder(placeholder, window, cx);
             composer.set_disabled(!can_send, cx);
         });
     }
 
     pub fn send(&mut self, content: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(channel_id) = self.selected else {
+        let Some(destination) = self.destination else {
             return;
         };
-        if content.is_empty() && self.pending.is_empty() {
+        if !self.can_send() || (content.is_empty() && self.draft.pending.is_empty()) {
             return;
         }
         // Every early return keeps the draft and the attachments.
-        if self.sending {
+        if self.draft.sending {
             return;
         }
-        if self.uploading > 0 {
+        if self.draft.uploading > 0 {
             window.push_notification(Notification::info("Wait for the uploads to finish."), cx);
             return;
         }
@@ -711,33 +868,60 @@ impl ChatView {
             );
             return;
         }
-        self.sending = true;
+        self.draft.sending = true;
+        self.draft.send_error = None;
+        let serial = self.draft.serial;
         cx.notify();
-        let files: Vec<String> = self.pending.iter().map(|f| f.id.clone()).collect();
-        let params = SendMessageParams {
-            channel_id,
-            content: content.clone(),
-            files: files.clone(),
-        };
+        let files: Vec<String> = self.draft.pending.iter().map(|f| f.id.clone()).collect();
+        let sent_files = files.clone();
+        let channel = self.selected;
+        let body = content.clone();
         let client = self.client.clone();
-        let sent = net::spawn(
-            cx,
-            async move { client.request::<SendMessage>(params).await },
-        );
+        let sent = net::spawn(cx, async move {
+            if let (None, Destination::Peer(peer_id)) = (channel, destination) {
+                client
+                    .request::<SendDirect>(SendDirectParams {
+                        peer_id,
+                        content: body,
+                        files: vec![],
+                    })
+                    .await
+            } else {
+                let channel_id = channel.expect("an existing room has an id");
+                client
+                    .request::<SendMessage>(SendMessageParams {
+                        channel_id,
+                        content: body,
+                        files: sent_files,
+                    })
+                    .await
+            }
+        });
         cx.spawn_in(window, async move |this, cx| {
             let sent = sent.await;
             this.update_in(cx, |this, window, cx| {
-                this.sending = false;
+                let active = this.destination == Some(destination);
+                let Some(draft) = this.draft_mut(destination, serial) else {
+                    return;
+                };
+                draft.sending = false;
                 match sent {
                     Ok(_) => {
-                        this.pending.retain(|f| !files.contains(&f.id));
+                        draft.pending.retain(|f| !files.contains(&f.id));
                         // Leave anything typed while the send was in flight.
-                        if this.composer.read(cx).wire(cx) == content {
+                        if draft
+                            .text
+                            .as_ref()
+                            .is_some_and(|text| crate::composer::to_wire(text).trim() == content)
+                        {
+                            draft.text = None;
+                        }
+                        if active && this.composer.read(cx).wire(cx) == content {
                             this.composer.update(cx, |c, cx| c.clear(window, cx));
                         }
                     }
                     Err(error) => {
-                        window.push_notification(Notification::error(describe(&error)), cx)
+                        draft.send_error = Some(describe(&error));
                     }
                 }
                 cx.notify();
@@ -752,9 +936,10 @@ impl ChatView {
         let Some(channel_id) = self.selected else {
             return;
         };
-        if self
-            .typed_at
-            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(3))
+        if !self.can_send()
+            || self
+                .typed_at
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(3))
         {
             return;
         }
@@ -771,6 +956,7 @@ impl ChatView {
 
     /// Asks for files to attach to the next message.
     fn pick_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let serial = self.draft.serial;
         let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
@@ -781,8 +967,12 @@ impl ChatView {
             let Ok(Ok(Some(paths))) = paths.await else {
                 return;
             };
-            this.update_in(cx, |this, window, cx| this.attach_paths(paths, window, cx))
-                .ok();
+            this.update_in(cx, |this, window, cx| {
+                if serial == this.draft.serial {
+                    this.attach_paths(paths, window, cx);
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -800,7 +990,11 @@ impl ChatView {
 
     /// Uploads the file at `path` as a temporary file for the next message.
     pub fn attach(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.uploading += 1;
+        let Some(destination) = self.destination.filter(|_| self.can_upload()) else {
+            return;
+        };
+        let serial = self.draft.serial;
+        self.draft.uploading += 1;
         let client = self.client.clone();
         let origin = self.server_url.clone();
         let file = path.clone();
@@ -808,10 +1002,13 @@ impl ChatView {
         cx.spawn_in(window, async move |this, cx| {
             let upload = upload.await;
             this.update(cx, |this, cx| {
-                this.uploading -= 1;
+                let Some(draft) = this.draft_mut(destination, serial) else {
+                    return;
+                };
+                draft.uploading -= 1;
                 match upload {
-                    Ok(file) => this.pending.push(file),
-                    Err(message) => this.failed.push((path, message)),
+                    Ok(file) => draft.pending.push(file),
+                    Err(message) => draft.failed.push((path, message)),
                 }
                 cx.notify();
             })
@@ -902,6 +1099,47 @@ impl ChatView {
                                 cx.listener(|state, _, window, cx| state.dismiss(window, cx)),
                             ),
                     )
+                    .when(!is_me && this.state.supports_directs, |el| {
+                        let message = chat.clone();
+                        let block = chat.clone();
+                        let blocked = this.state.blocked_user_ids.contains(&id);
+                        let message = Button::new("profile-message")
+                            .primary()
+                            .flex_1()
+                            .debug_selector(|| "profile-message".into())
+                            .icon(IconName::MessageSquare)
+                            .label("Message")
+                            .disabled(!this.state.can_send_direct(id))
+                            .on_click(cx.listener(move |state, _, window, cx| {
+                                state.dismiss(window, cx);
+                                if window.has_active_sheet(cx) {
+                                    window.close_sheet(cx);
+                                }
+                                message
+                                    .update(cx, |this, cx| this.message_peer(id, window, cx))
+                                    .ok();
+                            }));
+                        let help = if blocked {
+                            "Allow direct messages again"
+                        } else {
+                            "Stop direct messages and new groups together."
+                        };
+                        let toggle = Button::new("profile-block")
+                            .outline()
+                            .flex_1()
+                            .debug_selector(|| "profile-block".into())
+                            .label(if blocked { "Unblock" } else { "Block" })
+                            .tooltip(help)
+                            .on_click(cx.listener(move |state, _, window, cx| {
+                                state.dismiss(window, cx);
+                                block
+                                    .update(cx, |this, cx| {
+                                        this.set_block(id, !blocked, window, cx);
+                                    })
+                                    .ok();
+                            }));
+                        el.child(h_flex().px_4().pb_4().gap_2().child(message).child(toggle))
+                    })
                     .when(is_me || this.can_manage(member), |el| {
                         el.child(
                             Button::new("profile-action")
@@ -946,6 +1184,21 @@ impl ChatView {
                         .child(card),
                 )
             })
+    }
+
+    fn set_block(&self, user_id: i64, blocked: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let params = SetDirectBlockParams { user_id, blocked };
+        call::<SetDirectBlock, _>(&self.client, params, window, cx, move |_, _, window, cx| {
+            let notice = if blocked {
+                "Member blocked. Existing groups are unchanged."
+            } else {
+                "Member unblocked"
+            };
+            window.push_notification(
+                Notification::success(notice).placement(gpui::Anchor::BottomRight),
+                cx,
+            );
+        });
     }
 
     pub fn open_management(&mut self, user_id: i64, window: &mut Window, cx: &mut Context<Self>) {
@@ -1346,6 +1599,9 @@ impl ChatView {
     fn render_channels(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let mut rows: Vec<gpui::AnyElement> = Vec::new();
+        if self.state.supports_directs {
+            rows.extend(self.render_inbox(cx));
+        }
         let mut category = None;
         for channel in self.ordered_channels() {
             if channel.category_id != category {
@@ -2022,12 +2278,19 @@ impl ChatView {
 
     fn render_members(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let mut members: Vec<&Member> = self.state.members.values().collect();
+        let participants = self.participants();
+        let mut members: Vec<&Member> = self
+            .state
+            .members
+            .values()
+            .filter(|m| participants.as_ref().is_none_or(|ids| ids.contains(&m.id)))
+            .collect();
         members.sort_by_key(|m| m.name.to_lowercase());
-        // Only moderators see banned members, so they can open them to unban.
+        // Keep all participants visible, including banned group members.
         let (banned, members): (Vec<&Member>, Vec<&Member>) =
             members.into_iter().partition(|m| m.banned);
-        let banned = if self.state.has_permission(Permission::ManageUsers) {
+        let banned = if participants.is_some() || self.state.has_permission(Permission::ManageUsers)
+        {
             banned
         } else {
             Vec::new()
@@ -2175,7 +2438,7 @@ impl ChatView {
                             .min_w_0()
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(channel.map_or_else(String::new, |c| format!("# {}", c.name))),
+                            .child(self.chat_title()),
                     )
                     .when_some(channel.and_then(|c| c.topic.clone()), |el, topic| {
                         el.child(
@@ -2233,7 +2496,7 @@ impl ChatView {
                     }),
             )
             .children(self.render_stage(cx))
-            .child(match channel {
+            .child(match self.destination {
                 Some(_) => div()
                     .flex_1()
                     .min_h_0()
@@ -2256,15 +2519,18 @@ impl ChatView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("No text channels you can see"),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child("Ask a server admin for access to a text channel."),
-                    )
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(
+                        if self.state.supports_directs
+                            && self.state.has_permission(Permission::SendMessages)
+                        {
+                            "Choose New message to start a conversation."
+                        } else {
+                            "Ask a server admin for access to a text channel."
+                        },
+                    ))
                     .into_any_element(),
             })
-            .when(channel.is_some(), |el| {
+            .when(self.destination.is_some(), |el| {
                 el.children(self.render_feedback(cx))
                     .child(self.render_composer(window, cx))
             })
@@ -2276,75 +2542,101 @@ impl ChatView {
     fn render_feedback(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
         let theme = cx.theme();
         let reconnecting = self.status == Status::Reconnecting;
-        if self.failed.is_empty() && !reconnecting {
+        let blocked = matches!(self.destination, Some(Destination::Peer(id)) if self.state.blocked_user_ids.contains(&id));
+        if self.draft.failed.is_empty()
+            && self.draft.send_error.is_none()
+            && !reconnecting
+            && !blocked
+        {
             return None;
         }
-        let failures = self.failed.iter().enumerate().map(|(ix, (path, why))| {
-            let name = path.file_name().map_or_else(
-                || path.display().to_string(),
-                |n| n.to_string_lossy().into_owned(),
-            );
-            h_flex()
-                .id(("upload-failed", ix))
-                .role(gpui::Role::Alert)
-                .gap_3()
-                .pl_3()
-                .pr_1()
-                .py_1()
-                .rounded_lg()
-                .border_1()
-                .border_color(theme.danger.opacity(0.5))
-                .bg(theme.danger.opacity(0.08))
-                .child(div().text_color(theme.danger).child(IconName::FileText))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().text_sm().truncate().child(name.clone()))
-                        .child(
-                            div()
-                                .text_xs()
-                                .truncate()
-                                .text_color(theme.danger)
-                                .child(format!("Upload failed · {why}")),
-                        ),
-                )
-                .child(
-                    Button::new(("retry-upload", ix))
-                        .debug_selector(move || format!("retry-upload-{ix}"))
-                        .outline()
-                        .small()
-                        .label("Retry")
-                        .accessibility_label(format!("Retry uploading {name}"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if ix < this.failed.len() {
-                                let (path, _) = this.failed.remove(ix);
-                                this.attach(path, window, cx);
-                            }
-                        })),
-                )
-                .child(
-                    Button::new(("dismiss-upload", ix))
-                        .debug_selector(move || format!("dismiss-upload-{ix}"))
-                        .ghost()
-                        .small()
-                        .icon(gpui_component::IconName::Close)
-                        .accessibility_label(format!("Dismiss {name}"))
-                        .tooltip("Dismiss")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if ix < this.failed.len() {
-                                this.failed.remove(ix);
-                            }
-                            cx.notify();
-                        })),
-                )
-        });
+        let failures = self
+            .draft
+            .failed
+            .iter()
+            .enumerate()
+            .map(|(ix, (path, why))| {
+                let name = path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                h_flex()
+                    .id(("upload-failed", ix))
+                    .role(gpui::Role::Alert)
+                    .gap_3()
+                    .pl_3()
+                    .pr_1()
+                    .py_1()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.danger.opacity(0.5))
+                    .bg(theme.danger.opacity(0.08))
+                    .child(div().text_color(theme.danger).child(IconName::FileText))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().truncate().child(name.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(theme.danger)
+                                    .child(format!("Upload failed · {why}")),
+                            ),
+                    )
+                    .child(
+                        Button::new(("retry-upload", ix))
+                            .debug_selector(move || format!("retry-upload-{ix}"))
+                            .outline()
+                            .small()
+                            .label("Retry")
+                            .accessibility_label(format!("Retry uploading {name}"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if ix < this.draft.failed.len() {
+                                    let (path, _) = this.draft.failed.remove(ix);
+                                    this.attach(path, window, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(("dismiss-upload", ix))
+                            .debug_selector(move || format!("dismiss-upload-{ix}"))
+                            .ghost()
+                            .small()
+                            .icon(gpui_component::IconName::Close)
+                            .accessibility_label(format!("Dismiss {name}"))
+                            .tooltip("Dismiss")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if ix < this.draft.failed.len() {
+                                    this.draft.failed.remove(ix);
+                                }
+                                cx.notify();
+                            })),
+                    )
+            });
         Some(
             v_flex()
                 .mx_4()
                 .mb_2()
                 .gap_1()
                 .children(failures)
+                .when(blocked, |el| {
+                    el.child(div().text_sm().text_color(theme.muted_foreground)
+                        .child("You blocked this member. Unblock them on their profile to send messages."))
+                })
+                .when_some(self.draft.send_error.clone(), |el, error| {
+                    let reason = div().flex_1().text_sm().text_color(theme.danger)
+                        .child(format!("Send failed · {error}"));
+                    let retry = Button::new("retry-send").small().outline().label("Retry")
+                        .debug_selector(|| "retry-send".into())
+                        .disabled(reconnecting || !self.can_send())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let content = this.composer.read(cx).wire(cx);
+                            this.send(content, window, cx);
+                        }));
+                    el.child(h_flex().gap_2().child(reason).child(retry))
+                })
                 .when(reconnecting, |el| {
                     el.child(
                         div()
@@ -2364,15 +2656,12 @@ impl ChatView {
         let input = self.composer.read(cx).input.read(cx);
         let focused = input.focus_handle(cx).is_focused(window);
         let ready = input.is_editable()
-            && !self.sending
-            && self.uploading == 0
+            && !self.draft.sending
+            && self.draft.uploading == 0
             && self.status == Status::Connected
-            && (!self.pending.is_empty() || !input.value().trim().is_empty());
-        let can_upload = self.selected.is_some_and(|id| {
-            self.state
-                .has_channel_permission(id, Permission::UploadFiles)
-        }) && self.state.has_permission(Permission::UploadFiles);
-        let files = self.pending.iter().enumerate().map(|(ix, file)| {
+            && (!self.draft.pending.is_empty() || !input.value().trim().is_empty());
+        let can_upload = self.can_upload();
+        let files = self.draft.pending.iter().enumerate().map(|(ix, file)| {
             h_flex()
                 .id(("pending", ix))
                 .w_full()
@@ -2406,8 +2695,8 @@ impl ChatView {
                         .accessibility_label(format!("Remove {}", file.original_name))
                         .tooltip("Remove attachment")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if ix < this.pending.len() {
-                                this.pending.remove(ix);
+                            if ix < this.draft.pending.len() {
+                                this.draft.pending.remove(ix);
                             }
                             cx.notify();
                         })),
@@ -2470,25 +2759,28 @@ impl ChatView {
             .mx_4()
             .mb_4()
             .gap_2()
-            .when(!self.pending.is_empty() || self.uploading > 0, |el| {
-                el.child(
-                    v_flex()
-                        .id("uploads")
-                        .max_h(px(136.))
-                        .overflow_y_scroll()
-                        .gap_1()
-                        .children(files)
-                        .when(self.uploading > 0, |el| {
-                            el.child(
-                                div()
-                                    .px_3()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("Uploading {}…", self.uploading)),
-                            )
-                        }),
-                )
-            })
+            .when(
+                !self.draft.pending.is_empty() || self.draft.uploading > 0,
+                |el| {
+                    el.child(
+                        v_flex()
+                            .id("uploads")
+                            .max_h(px(136.))
+                            .overflow_y_scroll()
+                            .gap_1()
+                            .children(files)
+                            .when(self.draft.uploading > 0, |el| {
+                                el.child(
+                                    div()
+                                        .px_3()
+                                        .text_sm()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("Uploading {}…", self.draft.uploading)),
+                                )
+                            }),
+                    )
+                },
+            )
             .child(
                 h_flex()
                     .items_end()

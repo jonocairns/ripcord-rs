@@ -75,7 +75,8 @@ pub struct MessageList {
     /// Bumped on every reload, so a page that arrives after a channel switch
     /// or a newer reload is dropped.
     generation: u64,
-    scroller: Entity<MessageScrollerState>,
+    pub(crate) scroller: Entity<MessageScrollerState>,
+    editor: Option<(i64, WeakEntity<Composer>)>,
     markdown: MarkdownExtensions,
     names: Names,
     /// The window's image cache; dialogs render outside it, so they set it.
@@ -116,6 +117,7 @@ impl MessageList {
             error: None,
             generation: 0,
             scroller,
+            editor: None,
             markdown,
             names,
             thumbnails,
@@ -130,6 +132,14 @@ impl MessageList {
                 .values()
                 .map(|m| (m.id, m.name.clone()))
                 .collect();
+        }
+        if let Some((id, editor)) = &self.editor {
+            let participants = state.directs.get(id).map(|d| d.member_ids.clone());
+            editor
+                .update(cx, |editor, cx| {
+                    editor.set_state(state.clone(), participants, cx)
+                })
+                .ok();
         }
         self.state = state;
         cx.notify();
@@ -158,6 +168,17 @@ impl MessageList {
         let Some(channel_id) = self.channel_id else {
             return;
         };
+        // A disconnected DM may have lost its newest rows (or every row).
+        // Only live events since this fetch can extend the snapshot.
+        if channel_id < 0 {
+            self.messages.clear();
+            self.typing.clear();
+            self.loaded = false;
+            self.error = None;
+            self.next_cursor = None;
+            self.scroller.update(cx, |s, cx| s.reset(0, cx));
+            cx.notify();
+        }
         self.fetch(channel_id, None, cx);
     }
 
@@ -227,6 +248,8 @@ impl MessageList {
                     // Keep what arrived live while the page was in flight.
                     if let Some(newest) = messages.last().map(|m| m.id) {
                         messages.extend(this.messages.drain(..).filter(|m| m.id > newest));
+                    } else if channel_id < 0 {
+                        messages.append(&mut this.messages);
                     }
                 } else {
                     // Rows the list already holds are not added twice.
@@ -272,7 +295,7 @@ impl MessageList {
                     });
                 }
             }
-            Event::MessageUpdated(m) => {
+            Event::MessageUpdated(m) if Some(m.channel_id) == self.channel_id => {
                 if let Some(ix) = position(self, m.id) {
                     self.messages[ix] = m.clone();
                     self.scroller.update(cx, |s, cx| {
@@ -280,7 +303,7 @@ impl MessageList {
                     });
                 }
             }
-            Event::MessageDeleted(deleted) => {
+            Event::MessageDeleted(deleted) if Some(deleted.channel_id) == self.channel_id => {
                 if let Some(ix) = position(self, deleted.id) {
                     self.messages.remove(ix);
                     self.scroller.update(cx, |s, cx| {
@@ -423,8 +446,14 @@ impl MessageList {
         let state = self.state.clone();
         let content = crate::composer::from_wire(&message.content, &state);
         let origin = self.origin.clone();
-        let editor = cx.new(|cx| Composer::new(state, origin, window, cx));
+        let editor = cx.new(|cx| Composer::new(state.clone(), origin, window, cx));
+        self.editor = Some((message.channel_id, editor.downgrade()));
         editor.update(cx, |editor, cx| {
+            let participants = state
+                .directs
+                .get(&message.channel_id)
+                .map(|d| d.member_ids.clone());
+            editor.set_state(state, participants, cx);
             editor.input.update(cx, |input, cx| {
                 input.set_value(content, window, cx);
                 input.focus(window, cx);
@@ -497,10 +526,16 @@ impl MessageList {
         let continued = !new_day && prev.is_some_and(|prev| continues(prev, message));
         let edited = message.updated_at.is_some();
         let mine = message.user_id == state.me.id;
-        let can_react =
-            state.has_channel_permission(message.channel_id, Permission::ReactToMessages);
-        let can_edit = mine && message.editable;
-        let can_delete = mine || state.has_permission(Permission::ManageMessages);
+        let direct = message.channel_id < 0;
+        let can_send = state.has_channel_permission(message.channel_id, Permission::SendMessages);
+        let pair = state
+            .directs
+            .get(&message.channel_id)
+            .is_some_and(|d| d.kind == ripcord_client::protocol::ChannelKind::Direct);
+        let can_react = (!pair || can_send)
+            && state.has_channel_permission(message.channel_id, Permission::ReactToMessages);
+        let can_edit = mine && message.editable && can_send;
+        let can_delete = mine || (!direct && state.has_permission(Permission::ManageMessages));
 
         let avatar_column = div().w(px(36.)).flex_none().when(!continued, |el| {
             el.child(member_avatar(
@@ -540,7 +575,7 @@ impl MessageList {
             TextView::markdown(("body", id as u64), markdown)
                 .markdown_extensions(self.markdown.clone())
         });
-        let attachments = message.files.iter().map(|file| {
+        let attachments = message.files.iter().filter(|_| !direct).map(|file| {
             let url = self.url(file);
             if file.mime_type.starts_with("image/") {
                 img(url)
@@ -793,12 +828,12 @@ impl gpui::Render for MessageList {
         let channel = self
             .channel_id
             .and_then(|id| self.state.channels.get(&id))
-            .map(|c| c.name.clone())
-            .unwrap_or_default();
+            .map(|c| format!("#{}", c.name))
+            .unwrap_or_else(|| "this conversation".into());
         div()
             .id("messages")
             .role(gpui::Role::List)
-            .aria_label(SharedString::from(format!("Messages in #{channel}")))
+            .aria_label(SharedString::from(format!("Messages in {channel}")))
             .flex_1()
             .min_h_0()
             .flex()
@@ -885,14 +920,14 @@ impl MessageList {
                 )
                 .into_any_element();
         }
-        if !self.loaded {
+        if !self.loaded && self.channel_id.is_some() {
             return div()
                 .id("history-loading")
                 .role(gpui::Role::Status)
                 .child(muted("Loading messages\u{2026}".into()))
                 .into_any_element();
         }
-        muted(format!("This is the start of #{channel}.")).into_any_element()
+        muted(format!("This is the start of {channel}.")).into_any_element()
     }
 
     /// A failed refresh or older page, above the rows already shown.

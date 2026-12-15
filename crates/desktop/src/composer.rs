@@ -23,9 +23,8 @@ use gpui_component::{
 };
 use ripcord_client::State;
 
-/// The composer's text in wire form, ready for `messages.send`. It may be
-/// empty, for a message of attachments alone.
-pub struct Submit(pub String);
+/// Wire text (possibly empty for attachments) and the draft that emitted it.
+pub struct Submit(pub String, pub u64);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
@@ -41,6 +40,8 @@ pub struct Composer {
     pub input: Entity<TextareaState>,
     inline: bool,
     state: Arc<State>,
+    participants: Option<Vec<i64>>,
+    draft_serial: u64,
     /// The server's HTTP origin, for custom emoji images.
     origin: String,
     /// The typed trigger's byte range and the matches, while the menu shows.
@@ -89,6 +90,8 @@ impl Composer {
             input,
             inline: false,
             state,
+            participants: None,
+            draft_serial: 0,
             origin,
             completion: None,
             selected: 0,
@@ -102,8 +105,17 @@ impl Composer {
         self
     }
 
-    pub fn set_state(&mut self, state: Arc<State>) {
+    pub fn set_state(
+        &mut self,
+        state: Arc<State>,
+        participants: Option<Vec<i64>>,
+        cx: &mut Context<Self>,
+    ) {
         self.state = state;
+        self.participants = participants;
+        if self.completion.is_some() {
+            self.update_completion(cx);
+        }
     }
 
     pub fn set_placeholder(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -129,11 +141,20 @@ impl Composer {
         let text = input.value();
         let cursor = input.cursor();
         let next = completion_query(&text, cursor).and_then(|(start, trigger, query)| {
-            let candidates = candidates(&self.state, &self.origin, trigger, query);
+            let candidates = candidates(
+                &self.state,
+                self.participants.as_deref(),
+                &self.origin,
+                trigger,
+                query,
+            );
             (!candidates.is_empty()).then_some((start..cursor, candidates))
         });
-        if next.as_ref().map(|(range, _)| range.start)
-            != self.completion.as_ref().map(|c| c.0.start)
+        if next
+            .as_ref()
+            .is_some_and(|(_, items)| self.selected >= items.len())
+            || next.as_ref().map(|(range, _)| range.start)
+                != self.completion.as_ref().map(|c| c.0.start)
         {
             self.selected = 0;
         }
@@ -175,7 +196,7 @@ impl Composer {
     /// calls [`Composer::clear`], so a send that fails keeps the draft.
     pub fn submit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.completion = None;
-        cx.emit(Submit(self.wire(cx)));
+        cx.emit(Submit(self.wire(cx), self.draft_serial));
     }
 
     /// The text in wire form, trimmed.
@@ -184,8 +205,19 @@ impl Composer {
     }
 
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore(self.draft_serial, InputContent::new(""), window, cx);
+    }
+
+    pub fn restore(
+        &mut self,
+        serial: u64,
+        content: InputContent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.draft_serial = serial;
         self.input
-            .update(cx, |input, cx| input.set_value("", window, cx));
+            .update(cx, |input, cx| input.set_value(content, window, cx));
         self.completion = None;
         cx.notify();
     }
@@ -226,12 +258,19 @@ pub fn completion_query(text: &str, cursor: usize) -> Option<(usize, char, &str)
 
 /// Up to eight members or custom emoji whose name starts with `query`,
 /// ignoring case.
-fn candidates(state: &State, origin: &str, trigger: char, query: &str) -> Vec<Candidate> {
+fn candidates(
+    state: &State,
+    participants: Option<&[i64]>,
+    origin: &str,
+    trigger: char,
+    query: &str,
+) -> Vec<Candidate> {
     let query = query.to_lowercase();
     let mut found: Vec<Candidate> = match trigger {
         '@' => state
             .members
             .values()
+            .filter(|m| participants.is_none_or(|ids| ids.contains(&m.id)))
             .filter(|m| !m.banned && m.name.to_lowercase().starts_with(&query))
             .map(|m| Candidate {
                 label: format!("@{}", m.name),

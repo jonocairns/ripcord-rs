@@ -19,7 +19,8 @@ use ripcord_client::{
         http::{LoginMode, LoginRequest, LoginResponse},
         methods::{
             ClaimOwnership, ClaimOwnershipParams, PasswordParams, SendMessage, SendMessageParams,
-            TotpConfirm, TotpConfirmParams, TotpSetup, UpdateProfile, UpdateProfileParams,
+            SetDirectBlock, SetDirectBlockParams, TotpConfirm, TotpConfirmParams, TotpSetup,
+            UpdateProfile, UpdateProfileParams,
         },
         voice::{VoiceJoin, VoiceJoinParams, VoiceSource, VoiceWatch, VoiceWatchParams},
     },
@@ -99,6 +100,18 @@ fn open_app_in(dir: PathBuf) -> Harness {
 }
 
 impl Harness {
+    fn click(&mut self, selector: &'static str) {
+        self.cx.update(|window, _| window.refresh());
+        self.cx.run_until_parked();
+        let at = self
+            .cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"))
+            .center();
+        self.cx.simulate_click(at, Default::default());
+        self.cx.run_until_parked();
+    }
+
     fn sounds(
         &mut self,
         voice: &Entity<ripcord_desktop::voice::Voice>,
@@ -1441,7 +1454,7 @@ fn attach_edit_react_delete_page_back_and_read() {
     h.cx.update(|window, cx| chat.update(cx, |c, cx| c.attach(png, window, cx)));
     let c = chat.clone();
     h.wait_until("the upload", |cx| {
-        cx.update(|_, cx| c.read(cx).pending.len() == 1)
+        cx.update(|_, cx| c.read(cx).draft.pending.len() == 1)
     });
     assert_ne!(client.tokens().refresh_token, before.refresh_token);
     // After the text field and the emoji button, Send sends both the draft
@@ -1473,7 +1486,7 @@ fn attach_edit_react_delete_page_back_and_read() {
                 .any(|m| m.content == "look" && m.files.len() == 1)
         })
     });
-    assert!(h.cx.update(|_, cx| chat.read(cx).pending.is_empty()));
+    assert!(h.cx.update(|_, cx| chat.read(cx).draft.pending.is_empty()));
     let file_url = h.cx.update(|_, cx| {
         let l = list.read(cx);
         let file = &l
@@ -2595,7 +2608,12 @@ fn chat_feedback_history_failure_and_upload_retry() {
     let later = h._dir.0.join("later.png");
     let c = chat.clone();
     let counts = move |cx: &mut VisualTestContext| {
-        cx.update(|_, cx| (c.read(cx).failed.len(), c.read(cx).pending.len()))
+        cx.update(|_, cx| {
+            (
+                c.read(cx).draft.failed.len(),
+                c.read(cx).draft.pending.len(),
+            )
+        })
     };
     h.cx.update(|window, cx| chat.update(cx, |c, cx| c.attach(later.clone(), window, cx)));
     h.wait_until("the failed upload", |cx| counts(cx) == (1, 0));
@@ -2609,4 +2627,161 @@ fn chat_feedback_history_failure_and_upload_retry() {
     h.wait_until("another failed upload", |cx| counts(cx) == (1, 1));
     click(h.cx, "dismiss-upload-0");
     assert_eq!(counts(h.cx), (0, 1));
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn direct_drafts_late_results_unread_and_reconnect() {
+    let server = OwnServer::start();
+    let rt = tokio();
+    let auth = Auth::new(&server.url());
+    let mut tokens = register(&auth, &rt, &unique("bob"));
+    let bob = rt
+        .block_on(Client::connect(auth.clone(), &mut tokens))
+        .unwrap();
+    let peer = bob.state().me.id;
+    let _offline = register(&auth, &rt, &unique("carol"));
+    let (proxy, online) = rt.block_on(signalling_proxy(server.port));
+    let mut h = open_app();
+    h.cx.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(760.)));
+    h.sign_in_at(&proxy, &unique("alice"));
+    let chat = h.chat_view();
+    let (channel, me, composer, list) = h.cx.update(|window, cx| {
+        window.activate_window();
+        let c = chat.read(cx);
+        (
+            c.selected.unwrap(),
+            c.state.me.id,
+            c.composer.clone(),
+            c.messages.clone(),
+        )
+    });
+    let input = h.cx.update(|_, cx| composer.read(cx).input.clone());
+    let file = h._dir.0.join("for-channel.png");
+    std::fs::create_dir_all(&h._dir.0).unwrap();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 255, 255]))
+        .save(&file)
+        .unwrap();
+    // Switch in the very same update: the upload cannot have finished on
+    // the UI thread. A DM must neither inherit it nor accept a new one.
+    h.cx.update(|window, cx| {
+        input.update(cx, |i, cx| i.set_value("same text", window, cx));
+        chat.update(cx, |c, cx| {
+            c.attach(file.clone(), window, cx);
+            assert_eq!(c.draft.uploading, 1);
+            c.message_peer(peer, window, cx);
+            assert_eq!(c.selected, None);
+            assert!(c.composer.read(cx).wire(cx).is_empty());
+            c.attach(file, window, cx);
+            assert_eq!(c.draft.uploading, 0);
+            assert!(c.state.directs.is_empty());
+        });
+        input.update(cx, |i, cx| i.focus(window, cx));
+    });
+    h.cx.simulate_input("@");
+    assert_eq!(
+        h.cx.update(|_, cx| composer.read(cx).completions().len()),
+        2
+    );
+    assert!(bob.state().directs.is_empty());
+    // A late send success must not clear the identical channel draft.
+    h.cx.update(|window, cx| {
+        input.update(cx, |i, cx| i.set_value("same text", window, cx));
+        chat.update(cx, |c, cx| {
+            c.send(composer.read(cx).wire(cx), window, cx);
+            c.select(Some(channel), window, cx);
+        });
+    });
+    h.wait_until("DM created, upload returned to channel", |cx| {
+        cx.update(|_, cx| {
+            let c = chat.read(cx);
+            c.state.directs.len() == 1
+                && c.draft.pending.len() == 1
+                && !bob.state().directs.is_empty()
+        })
+    });
+    assert_eq!(h.cx.update(|_, cx| composer.read(cx).wire(cx)), "same text");
+    assert_eq!(h.cx.update(|_, cx| chat.read(cx).selected), Some(channel));
+    let pair = bob.state().visible_directs()[0].id;
+    assert!(pair < 0);
+    let reply = |content: &str| {
+        rt.block_on(bob.request::<SendMessage>(SendMessageParams {
+            channel_id: pair,
+            content: content.into(),
+            files: vec![],
+        }))
+        .unwrap()
+    };
+    let incoming = reply("hello");
+    h.wait_until("unread DM", |cx| {
+        cx.update(|_, cx| {
+            chat.read(cx)
+                .state
+                .read_states
+                .get(&pair)
+                .is_some_and(|r| r.unread_count == 1)
+        })
+    });
+    h.click(format!("direct-{pair}").leak());
+    h.wait_until("cursor through the visible reply", |cx| {
+        cx.update(|_, cx| {
+            let c = chat.read(cx);
+            let read = &c.state.read_states[&pair];
+            c.selected == Some(pair)
+                && read.unread_count == 0
+                && read.last_read_message_id == Some(incoming.id)
+                && composer.read(cx).wire(cx).is_empty()
+                && list.read(cx).loaded
+        })
+    });
+    h.cx.update(|_, cx| {
+        let rows = &list.read(cx).messages;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].content, "same text");
+        assert!(rows[0].files.is_empty() && rows[0].id < incoming.id && incoming.id < 0);
+        assert!(chat.read(cx).draft.pending.is_empty());
+    });
+    // Only the server knows about a block from the other end. A failed
+    // request stays a draft until the user explicitly retries it.
+    let block = |blocked| {
+        rt.block_on(bob.request::<SetDirectBlock>(SetDirectBlockParams {
+            user_id: me,
+            blocked,
+        }))
+        .unwrap()
+    };
+    block(true);
+    h.cx.update(|window, cx| {
+        input.update(cx, |i, cx| i.set_value("try again", window, cx));
+        composer.update(cx, |c, cx| c.submit(window, cx));
+    });
+    h.wait_until("send refused", |cx| {
+        cx.update(|_, cx| chat.read(cx).draft.send_error.is_some())
+    });
+    block(false);
+    assert_eq!(h.cx.update(|_, cx| composer.read(cx).wire(cx)), "try again");
+    h.click("retry-send");
+    h.wait_until("retry delivered once", |cx| {
+        cx.update(|_, cx| {
+            composer.read(cx).wire(cx).is_empty() && list.read(cx).messages.len() == 3
+        })
+    });
+    online.send_replace(false);
+    h.wait_until("desktop disconnected", |cx| {
+        cx.update(|_, cx| chat.read(cx).client.status() == Status::Reconnecting)
+    });
+    let gap = reply("while away");
+    online.send_replace(true);
+    h.wait_until("open DM reloaded and marked read", |cx| {
+        cx.update(|_, cx| {
+            let c = chat.read(cx);
+            c.selected == Some(pair)
+                && list
+                    .read(cx)
+                    .messages
+                    .last()
+                    .is_some_and(|m| m.id == gap.id)
+                && c.state.read_states[&pair].last_read_message_id == Some(gap.id)
+        })
+    });
 }
