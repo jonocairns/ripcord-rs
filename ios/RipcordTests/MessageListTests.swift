@@ -143,6 +143,15 @@ final class MessageListTests: XCTestCase {
         XCTAssertEqual(list.messages.map(\.id), [2, 3, 4, 5, 6])
     }
 
+    func testDirectReloadDropsDeletedTailAndReplaysLiveArrivals() {
+        var list = MessageList()
+        list.mergeNewest(page([-4, -3, -2], next: nil))
+        list.reloadStarted(startingOver: true)
+        list.apply(.created(message: message(-1)))
+        list.mergeNewest(page([-4, -3], next: nil))
+        XCTAssertEqual(list.messages.map(\.id), [-4, -3, -1])
+    }
+
     func testEmptyChannelIsLoadedWithNothingOlder() {
         var list = MessageList()
         XCTAssertFalse(list.loaded)

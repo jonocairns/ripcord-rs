@@ -60,7 +60,10 @@ struct MessageList: Equatable {
                 // this page.
                 olderCursor = page.nextCursor
             }
-            messages = older + fresh + messages.filter { $0.id > newest }
+            // Starting over after a disconnect also drops a tail deleted
+            // while offline. Live arrivals during the request replay below.
+            let newer = keepOlder ? messages.filter { $0.id > newest } : []
+            messages = older + fresh + newer
         } else {
             messages = []
             olderCursor = nil

@@ -104,6 +104,36 @@ final class ChatExtrasTests: XCTestCase {
             status: status, createdAt: 0, avatar: nil, banner: nil)
     }
 
+    func testDirectDestinationsWithoutVisibleChannels() throws {
+        var state = ClientState(
+            server: ServerInfo(
+                id: "server", name: "Server", description: nil, version: "1", hasPassword: false,
+                allowNewUsers: true, logo: nil, separateRegistration: false),
+            me: Me(id: 1, identity: "me", mustChangePassword: false, totpEnabled: false),
+            roles: [], members: [member(1, "Me", .online), member(2, "Sam", .offline)],
+            categories: [], channels: [], supportsDirects: false, directs: [], blockedUserIds: [],
+            channelPermissions: [], emojis: [], readStates: [], voice: [])
+        let peer = ChatDestination.peer(2)
+        XCTAssertNil(peer.room(in: state))
+        state.supportsDirects = true
+        state.directs = [
+            DirectSummary(
+                id: -9, kind: .groupDirect, name: "Group", memberIds: [1, 2],
+                lastMessageAt: nil, createdAt: 1)
+        ]
+        let draft = try XCTUnwrap(peer.room(in: state))
+        XCTAssertNil(draft.id)
+        XCTAssertEqual(draft.name, "Sam")
+        state.directs.append(
+            DirectSummary(
+                id: -8, kind: .direct, name: nil, memberIds: [1, 2],
+                lastMessageAt: 2, createdAt: 2))
+        XCTAssertEqual(peer.room(in: state)?.id, -8)
+        XCTAssertEqual(ChatDestination.group(-9).room(in: state)?.name, "Group")
+        state.directs.removeFirst()
+        XCTAssertNil(ChatDestination.group(-9).room(in: state))
+    }
+
     func testMembersGroupByPresenceSortedByNameWithoutBanned() {
         let groups = MemberGroups([
             member(1, "sam", .online), member(2, "Ava", .online), member(3, "Ben", .away),

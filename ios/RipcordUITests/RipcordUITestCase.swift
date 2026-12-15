@@ -118,14 +118,16 @@ struct Peer {
     let client: Client
     fileprivate let typing: TypingRecorder
 
-    static func connect() async throws -> Peer {
+    /// Pass the app's test identity for another device on the same account.
+    static func connect(identity: String? = nil) async throws -> Peer {
         let environment = ProcessInfo.processInfo.environment
         let url = try XCTUnwrap(environment["RIPCORD_SERVER_URL"])
         let auth = Auth(baseUrl: url)
         let response = try await auth.login(
             request: LoginRequest(
-                identity: try XCTUnwrap(environment["RIPCORD_PEER_IDENTITY"]),
-                password: try XCTUnwrap(environment["RIPCORD_PEER_PASSWORD"]),
+                identity: try identity ?? XCTUnwrap(environment["RIPCORD_PEER_IDENTITY"]),
+                password: try identity.map { "\($0)-password" }
+                    ?? XCTUnwrap(environment["RIPCORD_PEER_PASSWORD"]),
                 invite: nil, serverPassword: nil))
         guard case .ok(let tokens) = response else {
             throw PeerError(message: "the peer has 2FA")

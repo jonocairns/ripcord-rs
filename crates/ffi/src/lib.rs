@@ -19,14 +19,17 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ripcord_client::protocol::{
-    Category, Channel, ChannelAccess, ChannelKind, ChannelPermission, Emoji, Empty, ErrorCode,
-    Event, FileRef, Me, Member, Message, MessagePage, Method, Permission, PresenceStatus, Reaction,
-    ReadState, Role, ServerInfo, TempFile, Tokens, VoiceMember, VoiceSource, VoiceState,
+    Category, Channel, ChannelAccess, ChannelKind, ChannelPermission, DirectSummary, Emoji, Empty,
+    ErrorCode, Event, FileRef, Me, Member, Message, MessagePage, Method, Permission,
+    PresenceStatus, Reaction, ReadState, Role, ServerInfo, TempFile, Tokens, VoiceMember,
+    VoiceSource, VoiceState,
     http::{LoginMode, LoginRequest, LoginResponse, Verify2faRequest},
     methods::{
-        ChangePassword, ChangePasswordParams, DeleteMessage, DeleteTempFile, EditMessage,
-        EditMessageParams, ListMessages, ListMessagesParams, MarkChannelRead, MarkReadParams,
-        MessageIdParams, SendMessage, SendMessageParams, SignalTyping, TempFileIdParams,
+        ChangePassword, ChangePasswordParams, CreateGroup, CreateGroupParams, DeleteMessage,
+        DeleteTempFile, EditMessage, EditMessageParams, LeaveGroup, LeaveGroupParams, ListMessages,
+        ListMessagesParams, MarkChannelRead, MarkDirectRead, MarkDirectReadParams, MarkReadParams,
+        MessageIdParams, RenameGroup, RenameGroupParams, SendDirect, SendDirectParams, SendMessage,
+        SendMessageParams, SetDirectBlock, SetDirectBlockParams, SignalTyping, TempFileIdParams,
         ToggleReaction, ToggleReactionParams, TypingParams,
     },
     voice::{
@@ -353,6 +356,9 @@ impl Client {
             members: state.members.values().cloned().collect(),
             categories,
             channels: state.visible_channels().into_iter().cloned().collect(),
+            supports_directs: state.supports_directs,
+            directs: state.visible_directs().into_iter().cloned().collect(),
+            blocked_user_ids: state.blocked_user_ids.iter().copied().collect(),
             channel_permissions: state.channel_permissions.clone(),
             emojis: state.emojis.values().cloned().collect(),
             read_states: state.read_states.values().copied().collect(),
@@ -423,6 +429,10 @@ impl Client {
         self.snapshot().has_permission(permission)
     }
 
+    pub fn can_send_direct(&self, peer_id: i64) -> bool {
+        self.snapshot().can_send_direct(peer_id)
+    }
+
     /// Whether the signed-in user has `permission` in a channel they can see,
     /// as the server checks it: the global permission, plus the matching
     /// channel permission in a private channel.
@@ -485,6 +495,63 @@ impl Client {
             channel_id,
             content,
             files,
+        })
+        .await
+    }
+
+    /// First send to a peer. Subsequent sends use `send_message` with no files.
+    pub async fn send_direct(
+        &self,
+        peer_id: i64,
+        content: String,
+    ) -> Result<Message, RipcordError> {
+        self.request::<SendDirect>(SendDirectParams {
+            peer_id,
+            content,
+            files: Vec::new(),
+        })
+        .await
+    }
+
+    pub async fn set_direct_block(&self, user_id: i64, blocked: bool) -> Result<(), RipcordError> {
+        self.request::<SetDirectBlock>(SetDirectBlockParams { user_id, blocked })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn create_group(
+        &self,
+        user_ids: Vec<i64>,
+        name: Option<String>,
+    ) -> Result<DirectSummary, RipcordError> {
+        self.request::<CreateGroup>(CreateGroupParams { user_ids, name })
+            .await
+    }
+
+    pub async fn rename_group(
+        &self,
+        channel_id: i64,
+        name: Option<String>,
+    ) -> Result<DirectSummary, RipcordError> {
+        self.request::<RenameGroup>(RenameGroupParams { channel_id, name })
+            .await
+    }
+
+    pub async fn leave_group(&self, channel_id: i64) -> Result<(), RipcordError> {
+        self.request::<LeaveGroup>(LeaveGroupParams { channel_id })
+            .await?;
+        Ok(())
+    }
+
+    /// Only advance a DM through a message the user actually saw.
+    pub async fn mark_direct_read(
+        &self,
+        channel_id: i64,
+        message_id: i64,
+    ) -> Result<ReadState, RipcordError> {
+        self.request::<MarkDirectRead>(MarkDirectReadParams {
+            channel_id,
+            message_id,
         })
         .await
     }
@@ -668,6 +735,11 @@ pub struct ClientState {
     pub categories: Vec<Category>,
     /// The channels the signed-in user can see, by position.
     pub channels: Vec<Channel>,
+    /// False on servers that predate DMs, distinct from an empty inbox.
+    pub supports_directs: bool,
+    /// Membership-only conversations, most recent first.
+    pub directs: Vec<DirectSummary>,
+    pub blocked_user_ids: Vec<i64>,
     /// The signed-in user's permissions in each private channel in
     /// `channels`. Public channels grant every channel permission.
     pub channel_permissions: Vec<ChannelAccess>,
@@ -856,6 +928,16 @@ pub struct Channel {
     pub category_id: Option<i64>,
     pub voice_bitrate: i64,
     pub voice_dtx: bool,
+}
+
+#[uniffi::remote(Record)]
+pub struct DirectSummary {
+    pub id: i64,
+    pub kind: ChannelKind,
+    pub name: Option<String>,
+    pub member_ids: Vec<i64>,
+    pub last_message_at: Option<i64>,
+    pub created_at: i64,
 }
 
 #[uniffi::remote(Enum)]
