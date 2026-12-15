@@ -18,6 +18,7 @@ path = "src/bin/voice_peer.rs"
 ripcord-client.workspace = true
 ripcord-protocol.workspace = true
 anyhow.workspace = true
+axum = "0.8"
 futures-util.workspace = true
 # The LiveKit SDK, with a prebuilt libwebrtc. Only this crate links it, so
 # the server never does.
