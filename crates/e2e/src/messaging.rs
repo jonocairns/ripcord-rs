@@ -251,6 +251,163 @@ pub async fn direct_chat(env: &Env) -> Result<()> {
     .await
 }
 
+pub async fn direct_groups(env: &Env) -> Result<()> {
+    let auth = Auth::new(&env.url);
+    let owner = user(&auth, OWNER, &env.secret_token).await?;
+    let mut a = user(&auth, "group-a", &env.secret_token).await?;
+    let b = user(&auth, "group-b", &env.secret_token).await?;
+    let mut c = user(&auth, "group-c", &env.secret_token).await?;
+    let (alice, bob, charlie) = (a.ready.me.id, b.ready.me.id, c.ready.me.id);
+    let pair = a
+        .conn
+        .request::<SendDirect>(SendDirectParams {
+            peer_id: bob,
+            content: "just us".into(),
+            files: vec![],
+        })
+        .await?
+        .channel_id;
+    let group = |user_ids| CreateGroupParams {
+        user_ids,
+        name: None,
+    };
+    for people in [
+        vec![bob],
+        vec![bob, bob],
+        vec![alice, bob],
+        (100..110).collect(),
+    ] {
+        expect_err(
+            a.conn.request::<CreateGroup>(group(people)).await,
+            ErrorCode::BadRequest,
+        )?;
+    }
+    let trio = group(vec![bob, charlie]);
+    let original = a.conn.request::<CreateGroup>(trio.clone()).await?;
+    send(&a.conn, original.id, "old group").await?;
+    let fresh = a.conn.request::<CreateGroup>(trio.clone()).await?;
+    let channel_id = fresh.id;
+    let list = |channel_id| ListMessagesParams {
+        channel_id,
+        before: None,
+        limit: None,
+    };
+    ensure(
+        channel_id != original.id
+            && fresh.kind == ChannelKind::GroupDirect
+            && fresh.member_ids.len() == 3,
+        "group reused an existing conversation",
+    )?;
+    ensure(
+        c.conn
+            .request::<ListMessages>(list(channel_id))
+            .await?
+            .messages
+            .is_empty(),
+        "copied history into a new group",
+    )?;
+    expect_err(
+        c.conn.request::<ListMessages>(list(pair)).await,
+        ErrorCode::Forbidden,
+    )?;
+    let rename = |channel_id, name| RenameGroupParams { channel_id, name };
+    expect_err(
+        owner
+            .conn
+            .request::<RenameGroup>(rename(channel_id, None))
+            .await,
+        ErrorCode::Forbidden,
+    )?;
+    expect_err(
+        a.conn.request::<RenameGroup>(rename(pair, None)).await,
+        ErrorCode::Forbidden,
+    )?;
+    b.conn
+        .request::<RenameGroup>(rename(channel_id, Some("  Trio  ".into())))
+        .await?;
+    wait_for(&mut c.events, |e| matches!(e, Event::DirectUpdated(d) if d.id == channel_id && d.name.as_deref() == Some("Trio")).then_some(())).await?;
+    let cleared = c
+        .conn
+        .request::<RenameGroup>(rename(channel_id, None))
+        .await?;
+    ensure(cleared.name.is_none(), "group name persisted")?;
+    b.conn
+        .request::<SetDirectBlock>(SetDirectBlockParams {
+            user_id: charlie,
+            blocked: true,
+        })
+        .await?;
+    expect_err(
+        a.conn.request::<CreateGroup>(trio).await,
+        ErrorCode::Forbidden,
+    )?;
+    let shared = send(&b.conn, channel_id, "still a group").await?;
+    created(&mut c.events, shared.id).await?;
+
+    let (device, _, mut events) = auth.connect(&c.tokens.token).await?;
+    let leave = LeaveGroupParams { channel_id };
+    tokio::try_join!(
+        c.conn.request::<LeaveGroup>(leave),
+        send(&a.conn, channel_id, "race")
+    )?;
+    for stream in [&mut c.events, &mut events] {
+        wait_for(stream, |e| {
+            matches!(e, Event::DirectRemoved(d) if d.id == channel_id).then_some(())
+        })
+        .await?;
+    }
+    wait_for(&mut a.events, |e| matches!(e, Event::DirectUpdated(d) if d.id == channel_id && d.kind == ChannelKind::GroupDirect && d.member_ids.len() == 2).then_some(())).await?;
+    expect_err(
+        device.request::<ListMessages>(list(channel_id)).await,
+        ErrorCode::Forbidden,
+    )?;
+    expect_err(
+        send(&c.conn, channel_id, "after leaving").await,
+        ErrorCode::Forbidden,
+    )?;
+    let last = send(&a.conn, channel_id, "two remaining").await?;
+    let marker = send(&c.conn, original.id, "still here").await?;
+    let prior = collect_until(
+        &mut events,
+        |e| matches!(e, Event::MessageCreated(m) if m.id == marker.id),
+    )
+    .await?;
+    ensure(
+        !prior
+            .iter()
+            .any(|e| matches!(e, Event::MessageCreated(m) if m.channel_id == channel_id)),
+        "leaver received messages",
+    )?;
+
+    owner
+        .conn
+        .request::<DeleteUser>(UserIdParams { user_id: bob })
+        .await?;
+    wait_for(&mut a.events, |e| {
+        matches!(e, Event::DirectUpdated(d) if d.id == channel_id && d.member_ids == [alice])
+            .then_some(())
+    })
+    .await?;
+    expect_err(
+        a.conn.request::<ListMessages>(list(pair)).await,
+        ErrorCode::Forbidden,
+    )?;
+    let history = a.conn.request::<ListMessages>(list(channel_id)).await?;
+    ensure(
+        history.messages.contains(&last) && !history.messages.contains(&shared),
+        "wrong retention after account deletion",
+    )?;
+    expect_err(
+        send(&a.conn, channel_id, "alone").await,
+        ErrorCode::Forbidden,
+    )?;
+    a.conn.request::<LeaveGroup>(leave).await?;
+    expect_err(
+        a.conn.request::<ListMessages>(list(channel_id)).await,
+        ErrorCode::Forbidden,
+    )
+}
+
 pub async fn direct_messages(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
     let mut owner = user(&auth, OWNER, &env.secret_token).await?;

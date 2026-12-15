@@ -144,6 +144,13 @@ pub async fn dispatch(
             call::<SetDirectBlock, _, _>(params, |p| directs::block(s, p)).await
         }
         SendDirect::NAME => call::<SendDirect, _, _>(params, |p| directs::first_send(s, p)).await,
+        CreateGroup::NAME => {
+            call::<CreateGroup, _, _>(params, |p| directs::create_group(s, p)).await
+        }
+        RenameGroup::NAME => {
+            call::<RenameGroup, _, _>(params, |p| directs::rename_group(s, p)).await
+        }
+        LeaveGroup::NAME => call::<LeaveGroup, _, _>(params, |p| directs::leave_group(s, p)).await,
         MarkDirectRead::NAME => {
             call::<MarkDirectRead, _, _>(params, |p| directs::mark_read(s, p)).await
         }

@@ -146,6 +146,13 @@ pub async fn delete(ctx: Ctx<'_>, p: UserIdParams) -> ApiResult<Empty> {
     // The account's roles, overrides, tokens, messages, and invites go with
     // it through the foreign keys.
     let mut tx = state.db.write.begin().await?;
+    let groups: Vec<i64> = sqlx::query_scalar(
+        "SELECT m.channel_id FROM channel_members m JOIN direct_channels d ON d.id = m.channel_id
+         WHERE m.user_id = ? AND d.user_low IS NULL",
+    )
+    .bind(p.user_id)
+    .fetch_all(&mut *tx)
+    .await?;
     sqlx::query("DELETE FROM users WHERE id = ?")
         .bind(p.user_id)
         .execute(&mut *tx)
@@ -166,6 +173,9 @@ pub async fn delete(ctx: Ctx<'_>, p: UserIdParams) -> ApiResult<Empty> {
         "Your account was deleted by a server owner.",
         None,
     );
+    for group in groups {
+        super::directs::refresh(state, group).await?;
+    }
     drop(visibility);
     crate::voice::evict(state, p.user_id, false).await;
     state

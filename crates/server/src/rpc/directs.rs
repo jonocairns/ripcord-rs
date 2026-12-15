@@ -1,7 +1,9 @@
 //! Direct conversations use their own membership graph, never channel
 //! overrides. Hold visibility through fan-out so a leave can't overtake it.
 
-use ripcord_protocol::{ChannelKind, DirectSummary, Event, Message, ReadState, methods::*};
+use ripcord_protocol::{
+    ChannelKind, Deleted, DirectSummary, Empty, ErrorCode, Event, Message, ReadState, methods::*,
+};
 use sqlx::{SqliteConnection, SqlitePool};
 
 use super::{Ctx, messages};
@@ -87,10 +89,7 @@ fn unavailable() -> ApiError {
     ApiError::forbidden("This conversation is unavailable")
 }
 
-pub async fn block(
-    (state, session): Ctx<'_>,
-    p: SetDirectBlockParams,
-) -> ApiResult<ripcord_protocol::Empty> {
+pub async fn block((state, session): Ctx<'_>, p: SetDirectBlockParams) -> ApiResult<Empty> {
     let user = session.user_id;
     let _lock = state.visibility.write().await;
     if user == p.user_id || !crate::store::user_exists(&state.db.read, p.user_id).await? {
@@ -109,7 +108,7 @@ pub async fn block(
     if result.rows_affected() > 0 {
         state.hub.send_to_user(user, Event::DirectBlockChanged(p));
     }
-    Ok(ripcord_protocol::Empty {})
+    Ok(Empty {})
 }
 
 pub(super) async fn require_member(pool: &SqlitePool, user: i64, id: i64) -> ApiResult<()> {
@@ -133,6 +132,109 @@ pub(super) async fn publish(state: &AppState, id: i64, event: Event) -> sqlx::Re
     let users = recipients(state, id).await?;
     state.hub.send_where(|user| users.contains(&user), event);
     Ok(())
+}
+
+fn group_name(name: Option<&str>) -> ApiResult<Option<&str>> {
+    let name = name.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(value) = name {
+        super::check_len("name", value, 1, 64)?;
+    }
+    Ok(name)
+}
+
+async fn publish_group(state: &AppState, user: i64, id: i64) -> ApiResult<DirectSummary> {
+    let summary = summaries(&state.db.read, user, Some(id))
+        .await?
+        .pop()
+        .ok_or_else(unavailable)?;
+    publish(state, id, Event::DirectUpdated(summary.clone())).await?;
+    Ok(summary)
+}
+
+pub async fn create_group(ctx: Ctx<'_>, mut p: CreateGroupParams) -> ApiResult<DirectSummary> {
+    let (state, session) = ctx;
+    messages::require_send(ctx).await?;
+    let name = group_name(p.name.as_deref())?;
+    p.user_ids.push(session.user_id);
+    let size = p.user_ids.len();
+    p.user_ids.sort_unstable();
+    p.user_ids.dedup();
+    if !(3..=10).contains(&size) || p.user_ids.len() != size {
+        return Err(ApiError::field(
+            ErrorCode::BadRequest,
+            "userIds",
+            "Choose 2 to 9 different people",
+        ));
+    }
+    let ids = serde_json::to_string(&p.user_ids).expect("user ids serialize");
+    let _lock = state.visibility.write().await;
+    let mut tx = state.db.write.begin().await?;
+    // Check every pair so a third person cannot circumvent a block.
+    let eligible: bool = sqlx::query_scalar(
+        "WITH picked AS (SELECT value FROM json_each(?1))
+         SELECT (SELECT COUNT(*) FROM users WHERE id IN picked AND NOT banned) = json_array_length(?1)
+         AND NOT EXISTS (SELECT 1 FROM direct_blocks WHERE user_id IN picked AND blocked_id IN picked)"
+    ).bind(&ids).fetch_one(&mut *tx).await?;
+    if !eligible {
+        return Err(unavailable());
+    }
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO direct_channels (created_at, name) VALUES (?, ?) RETURNING id",
+    )
+    .bind(now_ms())
+    .bind(name)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO channel_members (channel_id, user_id) SELECT ?, value FROM json_each(?)",
+    )
+    .bind(id)
+    .bind(ids)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    publish_group(state, session.user_id, id).await
+}
+
+async fn require_group(ctx: Ctx<'_>, id: i64) -> ApiResult<()> {
+    let (state, session) = ctx;
+    require_member(&state.db.read, session.user_id, id).await?;
+    sqlx::query("SELECT 1 FROM direct_channels WHERE id = ? AND user_low IS NULL")
+        .bind(id)
+        .fetch_optional(&state.db.read)
+        .await?
+        .ok_or_else(unavailable)?;
+    Ok(())
+}
+
+pub async fn rename_group(ctx: Ctx<'_>, p: RenameGroupParams) -> ApiResult<DirectSummary> {
+    let (state, session) = ctx;
+    let name = group_name(p.name.as_deref())?;
+    let _lock = state.visibility.write().await;
+    require_group(ctx, p.channel_id).await?;
+    sqlx::query("UPDATE direct_channels SET name = ? WHERE id = ?")
+        .bind(name)
+        .bind(p.channel_id)
+        .execute(&state.db.write)
+        .await?;
+    publish_group(state, session.user_id, p.channel_id).await
+}
+
+pub async fn leave_group(ctx: Ctx<'_>, p: LeaveGroupParams) -> ApiResult<Empty> {
+    let (state, session) = ctx;
+    let _lock = state.visibility.write().await;
+    require_group(ctx, p.channel_id).await?;
+    sqlx::query("DELETE FROM channel_members WHERE user_id = ? AND channel_id = ?")
+        .bind(session.user_id)
+        .bind(p.channel_id)
+        .execute(&state.db.write)
+        .await?;
+    state.hub.send_to_user(
+        session.user_id,
+        Event::DirectRemoved(Deleted { id: p.channel_id }),
+    );
+    refresh(state, p.channel_id).await?;
+    Ok(Empty {})
 }
 
 /// After deleting a message, both the last activity and each reader's
@@ -246,6 +348,7 @@ pub(super) async fn require_contact(
     sqlx::query("SELECT 1 FROM channel_members m JOIN direct_channels d ON d.id = m.channel_id
                  JOIN users u ON u.id = m.user_id
                  WHERE m.channel_id = ? AND m.user_id = ? AND NOT u.banned AND NOT u.must_change_password
+                 AND EXISTS (SELECT 1 FROM channel_members WHERE channel_id = d.id AND user_id != m.user_id)
                  AND (d.user_low IS NULL OR (
                     (SELECT COUNT(*) FROM users WHERE id IN (d.user_low,d.user_high) AND NOT banned) = 2
                     AND NOT EXISTS (SELECT 1 FROM direct_blocks WHERE user_id IN (d.user_low,d.user_high)

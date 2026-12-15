@@ -24,6 +24,13 @@ CREATE TABLE IF NOT EXISTS channel_members (
 );
 CREATE INDEX IF NOT EXISTS memberships_by_user ON channel_members(user_id, channel_id);
 
+-- The last participant can also disappear through account deletion on v2.8.
+CREATE TRIGGER IF NOT EXISTS drop_empty_group AFTER DELETE ON channel_members
+WHEN NOT EXISTS (SELECT 1 FROM channel_members WHERE channel_id = OLD.channel_id)
+BEGIN
+    DELETE FROM direct_channels WHERE id = OLD.channel_id AND user_low IS NULL;
+END;
+
 CREATE TABLE IF NOT EXISTS direct_blocks (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     blocked_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,

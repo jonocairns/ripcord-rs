@@ -206,6 +206,12 @@ async fn main() -> Result<()> {
         messaging::direct_chat(&env),
     )
     .await;
+    run(
+        "direct messages: fresh groups, membership and leave",
+        f,
+        messaging::direct_groups(&env),
+    )
+    .await;
     run("message history paging", f, messaging::history_paging(&env)).await;
     run(
         "reactions with a custom emoji",
