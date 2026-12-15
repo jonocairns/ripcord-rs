@@ -57,6 +57,10 @@ pub struct ServerInfo {
     pub allow_new_users: bool,
     #[serde(default)]
     pub logo: Option<FileRef>,
+    /// Login takes `LoginRequest::mode`. Older servers leave it unset and
+    /// register unknown identities at any login.
+    #[serde(default)]
+    pub separate_registration: bool,
 }
 
 /// The caller's private account details.

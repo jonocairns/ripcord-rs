@@ -127,6 +127,12 @@ async fn main() -> Result<()> {
     )
     .await;
     run(
+        "separate sign in and registration",
+        f,
+        scenarios::separate_sign_in_and_registration(&env),
+    )
+    .await;
+    run(
         "refresh rotation and reuse detection",
         f,
         scenarios::refresh_rotation(&env),

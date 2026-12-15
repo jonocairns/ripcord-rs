@@ -32,6 +32,7 @@ pub async fn server_info(pool: &SqlitePool) -> sqlx::Result<ServerInfo> {
         has_password: password.is_some_and(|p| !p.is_empty()),
         allow_new_users,
         logo: files::file_ref(pool, logo_id).await?,
+        separate_registration: true,
     })
 }
 

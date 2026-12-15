@@ -1,17 +1,21 @@
-//! Server setup and sign-in: the server URL and its `/info`, then login or
-//! registration with the join password and an invite, then the 2FA code or a
-//! recovery code. Ends by connecting a [`Client`] and emitting [`Connected`].
+//! Server setup and sign-in: the server URL and its `/info`, then Sign in or
+//! Create account with the join password and an invite, then the 2FA code or
+//! a recovery code. Servers without `separate_registration` get their
+//! combined login, which registers unknown usernames. Ends by connecting a
+//! [`Client`] and emitting [`Connected`].
 
 use std::{path::PathBuf, sync::Arc};
 
 use gpui::{
-    AppContext as _, Context, Entity, EventEmitter, FontWeight, IntoElement, ParentElement as _,
-    Render, SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _,
-    button::{Button, ButtonVariants as _},
-    checkbox::Checkbox,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
+    button::{Button, ButtonGroup, ButtonVariants as _},
+    h_flex,
     input::{Input, InputEvent, InputState},
     v_flex,
 };
@@ -24,6 +28,7 @@ use ripcord_client::{
 };
 
 use crate::{net, store};
+use ripcord_client::protocol::{self, http::LoginMode};
 
 /// A connected session, handed from sign-in to the chat view.
 pub struct Connected {
@@ -48,8 +53,13 @@ pub struct ConnectView {
     pub invite: Entity<InputState>,
     pub code: Entity<InputState>,
     recovery: bool,
+    /// Create account rather than Sign in, on servers that tell them apart.
+    register: bool,
     busy: bool,
     error: Option<SharedString>,
+    /// The error is about the username being unknown or taken, so the
+    /// other choice may be what the user meant.
+    offer_switch: bool,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -124,11 +134,11 @@ impl ConnectView {
                 state.set_value(server_url.clone(), window, cx)
             });
         }
-        let identity = input("Username", false, window, cx);
-        let password = input("Password", true, window, cx);
-        let server_password = input("Server password", true, window, cx);
-        let invite = input("Invite code (optional)", false, window, cx);
-        let code = input("123456", false, window, cx);
+        let identity = input("", false, window, cx);
+        let password = input("", true, window, cx);
+        let server_password = input("Shared by the server owner", true, window, cx);
+        let invite = input("From a server member", false, window, cx);
+        let code = input("", false, window, cx);
 
         // Enter submits whichever step is showing.
         let _subscriptions = [&url, &identity, &password, &server_password, &invite, &code]
@@ -154,8 +164,10 @@ impl ConnectView {
             invite,
             code,
             recovery: false,
+            register: false,
             busy: false,
             error: error.map(Into::into),
+            offer_switch: false,
             _subscriptions,
         }
     }
@@ -179,6 +191,20 @@ impl ConnectView {
 
     pub fn set_recovery(&mut self, recovery: bool, cx: &mut Context<Self>) {
         self.recovery = recovery;
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Whether the login step offers Sign in and Create account separately.
+    pub fn has_choice(&self) -> bool {
+        matches!(&self.step, Step::Login(info) if info.separate_registration)
+    }
+
+    /// Chooses Create account (`true`) or Sign in.
+    pub fn set_register(&mut self, register: bool, cx: &mut Context<Self>) {
+        self.register = register;
+        self.error = None;
+        self.offer_switch = false;
         cx.notify();
     }
 
@@ -190,14 +216,20 @@ impl ConnectView {
         match &self.step {
             Step::Server => self.fetch_info(window, cx),
             Step::Login(info) => {
+                let mode = info.separate_registration.then_some(if self.register {
+                    LoginMode::Register
+                } else {
+                    LoginMode::SignIn
+                });
                 let request = LoginRequest {
                     identity: self.identity.read(cx).value().trim().to_string(),
                     password: self.password.read(cx).value().to_string(),
                     invite: Some(self.invite.read(cx).value().trim().to_string())
-                        .filter(|invite| !invite.is_empty()),
+                        .filter(|invite| !invite.is_empty() && mode != Some(LoginMode::SignIn)),
                     server_password: info
                         .has_password
                         .then(|| self.server_password.read(cx).value().to_string()),
+                    mode,
                 };
                 self.login(request, window, cx);
             }
@@ -215,6 +247,8 @@ impl ConnectView {
     pub fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.step = Step::Server;
         self.error = None;
+        self.offer_switch = false;
+        self.recovery = false;
         self.url.update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
     }
@@ -318,12 +352,20 @@ impl ConnectView {
     fn start(&mut self, cx: &mut Context<Self>) {
         self.busy = true;
         self.error = None;
+        self.offer_switch = false;
         cx.notify();
     }
 
     fn fail(&mut self, error: &Error, cx: &mut Context<Self>) {
         self.busy = false;
         self.error = Some(describe(error).into());
+        self.offer_switch = match error {
+            Error::Api(body) if body.field.as_deref() == Some("identity") => matches!(
+                body.code,
+                protocol::ErrorCode::NotFound | protocol::ErrorCode::Conflict
+            ),
+            _ => false,
+        };
         cx.notify();
     }
 }
@@ -353,124 +395,316 @@ pub fn connect(
     })
 }
 
-impl Render for ConnectView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let field = |label: &'static str, input: &Entity<InputState>| {
+/// The server address without its scheme, as people type it.
+fn host(url: &str) -> &str {
+    url.split_once("://").map_or(url, |(_, rest)| rest)
+}
+
+/// A labelled input on a sign-in card.
+pub fn field(label: &'static str, input: &Entity<InputState>) -> gpui::Div {
+    v_flex()
+        .gap_1p5()
+        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
+        .child(Input::new(input).aria_label(label))
+}
+
+/// Short help under a field.
+fn hint(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
+    div()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text.into())
+}
+
+/// The dusk scene with a centred card headed by the Ripcord mark, `title`
+/// and `subtitle`. Sign-in and the forced password change share it.
+pub fn auth_screen(
+    title: SharedString,
+    subtitle: Option<SharedString>,
+    body: impl IntoElement,
+    cx: &App,
+) -> gpui::Div {
+    static DUSK: std::sync::LazyLock<Arc<gpui::Image>> = std::sync::LazyLock::new(|| {
+        Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            include_bytes!("dusk.png").to_vec(),
+        ))
+    });
+    static MARK: std::sync::LazyLock<Arc<gpui::Image>> = std::sync::LazyLock::new(|| {
+        Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            include_bytes!("mark.png").to_vec(),
+        ))
+    });
+    let theme = cx.theme();
+    let heading = h_flex()
+        .gap_3()
+        .child(img(MARK.clone()).flex_none().w(px(36.)))
+        .child(
             v_flex()
-                .gap_1()
+                .min_w_0()
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(label),
+                        .text_xl()
+                        .font_weight(FontWeight::BOLD)
+                        .truncate()
+                        .child(title),
                 )
-                .child(Input::new(input).aria_label(label))
-        };
-        let (title, subtitle): (SharedString, Option<SharedString>) = match &self.step {
-            Step::Server => ("Connect to a server".into(), None),
-            Step::Login(info) | Step::TwoFactor { info, .. } => (
+                .when_some(subtitle, |el, subtitle| {
+                    el.child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(subtitle),
+                    )
+                }),
+        );
+    div()
+        .size_full()
+        .relative()
+        .bg(theme.background)
+        .text_color(theme.foreground)
+        .child(
+            img(DUSK.clone())
+                .absolute()
+                .size_full()
+                .object_fit(gpui::ObjectFit::Cover),
+        )
+        .child(
+            div()
+                .id("auth-scroll")
+                .absolute()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .overflow_y_scroll()
+                .bg(gpui::black().opacity(0.3))
+                .child(
+                    v_flex()
+                        .w(px(420.))
+                        .max_w_full()
+                        .p_6()
+                        .gap_5()
+                        .rounded_xl()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.popover)
+                        .shadow_lg()
+                        .child(heading)
+                        .child(body),
+                ),
+        )
+}
+
+impl ConnectView {
+    fn login_form(&self, info: &ServerInfo, cx: &Context<Self>) -> gpui::Div {
+        let separate = info.separate_registration;
+        let registering = separate && self.register;
+        let wants_invite = !info.allow_new_users && (registering || !separate);
+        v_flex()
+            .gap_3()
+            .when(separate, |form| {
+                let theme = cx.theme();
+                let choice = |id: &'static str, label: &'static str, selected: bool| {
+                    Button::new(id)
+                        .debug_selector(move || id.into())
+                        .flex_1()
+                        .label(label)
+                        .selected(selected)
+                        .when(selected, |b| {
+                            b.bg(theme.accent).text_color(theme.foreground)
+                        })
+                        .when(!selected, |b| b.text_color(theme.muted_foreground))
+                };
+                form.child(
+                    ButtonGroup::new("login-mode")
+                        .ghost()
+                        .w_full()
+                        .p(px(3.))
+                        .gap(px(2.))
+                        .rounded_lg()
+                        .bg(theme.background)
+                        .child(choice("mode-sign-in", "Sign in", !self.register))
+                        .child(choice("mode-register", "Create account", self.register))
+                        .on_click(cx.listener(|this, clicked: &Vec<usize>, _, cx| {
+                            this.set_register(clicked.contains(&1), cx)
+                        })),
+                )
+            })
+            .child(field("Username", &self.identity))
+            .child(field("Password", &self.password))
+            .when(info.has_password, |form| {
+                form.child(field("Server password", &self.server_password))
+            })
+            .when(wants_invite, |form| {
+                form.child(field(
+                    if separate {
+                        "Invite code (required)"
+                    } else {
+                        "Invite code"
+                    },
+                    &self.invite,
+                ))
+            })
+            .when(!separate, |form| {
+                // The server registers any username it doesn't know, so say so.
+                form.child(hint(
+                    if info.allow_new_users {
+                        "This server runs an older Ripcord, so a username it doesn't know \
+                         creates a new account. Check the spelling before you continue."
+                    } else {
+                        "This server runs an older Ripcord, so a username it doesn't know \
+                         creates a new account when you add an invite code."
+                    },
+                    cx,
+                ))
+            })
+    }
+
+    fn code_form(&self, cx: &Context<Self>) -> gpui::Div {
+        v_flex()
+            .gap_3()
+            .child(field(
+                if self.recovery {
+                    "Recovery code"
+                } else {
+                    "Authenticator code"
+                },
+                &self.code,
+            ))
+            .child(hint(
+                if self.recovery {
+                    "Each recovery code works once."
+                } else {
+                    "Enter the 6-digit code from your authenticator app."
+                },
+                cx,
+            ))
+            .child(
+                Button::new("recovery")
+                    .ghost()
+                    .small()
+                    .self_start()
+                    .text_color(cx.theme().primary)
+                    .label(if self.recovery {
+                        "Use the authenticator instead"
+                    } else {
+                        "Use a recovery code"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.code.update(cx, |state, cx| {
+                            state.set_value("", window, cx);
+                            state.focus(window, cx);
+                        });
+                        this.set_recovery(!this.recovery, cx);
+                    })),
+            )
+    }
+}
+
+impl Render for ConnectView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let address = self
+            .auth
+            .as_ref()
+            .map(|auth| host(auth.base_url()).to_string());
+        let (title, subtitle, form, submit_label): (
+            SharedString,
+            Option<SharedString>,
+            AnyElement,
+            _,
+        ) = match &self.step {
+            Step::Server => (
+                "Connect to Ripcord".into(),
+                Some("Enter the address your server owner shared.".into()),
+                field("Server address", &self.url).into_any_element(),
+                if self.error.is_some() {
+                    "Try again"
+                } else {
+                    "Continue"
+                },
+            ),
+            Step::Login(info) => (
                 info.name.clone().into(),
-                info.description.clone().map(Into::into),
+                address.map(Into::into),
+                self.login_form(info, cx).into_any_element(),
+                if info.separate_registration && self.register {
+                    "Create account"
+                } else {
+                    "Sign in"
+                },
+            ),
+            Step::TwoFactor { info, .. } => (
+                "Two-factor sign-in".into(),
+                Some(match address {
+                    Some(address) => format!("{} · {address}", info.name).into(),
+                    None => info.name.clone().into(),
+                }),
+                self.code_form(cx).into_any_element(),
+                "Verify",
             ),
         };
-        let submit_label = match self.step {
-            Step::Server => "Continue",
-            Step::Login(_) => "Sign in",
-            Step::TwoFactor { .. } => "Verify",
-        };
-
-        let form = match &self.step {
-            Step::Server => v_flex().gap_3().child(field("Server address", &self.url)),
-            Step::Login(info) => v_flex()
-                .gap_3()
-                .child(field("Username", &self.identity))
-                .child(field("Password", &self.password))
-                .when(info.has_password, |form| {
-                    form.child(field("Server password", &self.server_password))
+        let switch = (self.offer_switch && self.has_choice()).then(|| {
+            Button::new("switch-mode")
+                .debug_selector(|| "switch-mode".into())
+                .outline()
+                .small()
+                .label(if self.register {
+                    "Sign in instead"
+                } else {
+                    "Create account"
                 })
-                .child(field("Invite code", &self.invite))
-                .child(div().text_xs().text_color(theme.muted_foreground).child(
-                    if info.allow_new_users {
-                        "New usernames register an account."
-                    } else {
-                        "New accounts need an invite code."
-                    },
-                )),
-            Step::TwoFactor { .. } => v_flex()
-                .gap_3()
-                .child(field(
-                    if self.recovery {
-                        "Recovery code"
-                    } else {
-                        "Authenticator code"
-                    },
-                    &self.code,
-                ))
+                .on_click(cx.listener(|this, _, _, cx| this.set_register(!this.register, cx)))
+        });
+        let theme = cx.theme();
+        let error = self.error.clone().map(|error| {
+            h_flex()
+                .id("sign-in-error")
+                .items_start()
+                .gap_2()
+                .px_3()
+                .py_2p5()
+                .rounded_md()
+                .bg(theme.danger.opacity(0.16))
+                .text_sm()
                 .child(
-                    Checkbox::new("recovery")
-                        .label("Use a recovery code")
-                        .checked(self.recovery)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            this.set_recovery(*checked, cx)
-                        })),
-                ),
-        };
-
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(
-                v_flex()
-                    .w(px(380.))
-                    .p_6()
-                    .gap_4()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.sidebar)
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().text_xl().font_weight(FontWeight::BOLD).child(title))
-                            .when_some(subtitle, |el, subtitle| {
-                                el.child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child(subtitle),
-                                )
-                            }),
+                    Icon::new(IconName::CircleAlert)
+                        .small()
+                        .flex_none()
+                        .mt(px(2.))
+                        .text_color(theme.danger),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_2()
+                        .child(error)
+                        .children(switch.map(|switch| switch.self_start())),
+                )
+        });
+        let body = v_flex().gap_4().child(form).children(error).child(
+            v_flex()
+                .gap_2()
+                .child(
+                    Button::new("submit")
+                        .primary()
+                        .label(submit_label)
+                        .loading(self.busy)
+                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                )
+                .when(!matches!(self.step, Step::Server), |el| {
+                    el.child(
+                        Button::new("back")
+                            .ghost()
+                            .label("Change server")
+                            .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
                     )
-                    .child(form)
-                    .when_some(self.error.clone(), |el, error| {
-                        el.child(div().text_sm().text_color(theme.danger).child(error))
-                    })
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("submit")
-                                    .primary()
-                                    .label(submit_label)
-                                    .loading(self.busy)
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.submit(window, cx)),
-                                    ),
-                            )
-                            .when(!matches!(self.step, Step::Server), |el| {
-                                el.child(
-                                    Button::new("back").ghost().label("Change server").on_click(
-                                        cx.listener(|this, _, window, cx| this.back(window, cx)),
-                                    ),
-                                )
-                            }),
-                    ),
-            )
+                }),
+        );
+        auth_screen(title, subtitle, body, cx)
     }
 }
 

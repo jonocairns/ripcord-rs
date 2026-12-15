@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::Tokens;
 
-/// Signs in, registering an unknown identity when the server allows new users
-/// or `invite` is valid.
+/// Signs in. Without `mode`, an unknown identity registers when the server
+/// allows new users or `invite` is valid.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginRequest {
@@ -37,6 +37,19 @@ pub struct LoginRequest {
     /// The join password, required when `ServerInfo::has_password` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_password: Option<String>,
+    /// Only signs in or only registers. Send it only to servers that set
+    /// `ServerInfo::separate_registration`; older servers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<LoginMode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LoginMode {
+    /// An unknown identity fails with `not_found` on `identity`.
+    SignIn,
+    /// A taken identity fails with `conflict` on `identity`.
+    Register,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -195,6 +195,7 @@ mod tests {
             has_password: false,
             allow_new_users: true,
             logo: None,
+            separate_registration: true,
         };
         let member = Member {
             id: 2,
