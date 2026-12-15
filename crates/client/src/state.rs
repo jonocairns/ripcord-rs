@@ -258,10 +258,14 @@ impl State {
     /// block in the opposite direction. Existing groups ignore pair blocks.
     pub fn can_send_direct(&self, peer_id: i64) -> bool {
         self.supports_directs
-            && peer_id != self.me.id
+            && self.available_peer(peer_id)
+            && self.has_permission(Permission::SendMessages)
+    }
+
+    fn available_peer(&self, peer_id: i64) -> bool {
+        peer_id != self.me.id
             && !self.blocked_user_ids.contains(&peer_id)
             && self.members.get(&peer_id).is_some_and(|peer| !peer.banned)
-            && self.has_permission(Permission::SendMessages)
     }
 
     /// Whether the caller has `permission` in a channel they can see: the
@@ -272,16 +276,16 @@ impl State {
     /// VIEW_CHANNEL. In DMs only chat permissions apply, even for Owners.
     pub fn has_channel_permission(&self, channel_id: i64, permission: Permission) -> bool {
         if let Some(direct) = self.directs.get(&channel_id) {
-            return match permission {
-                Permission::SendMessages if direct.kind == ChannelKind::Direct => direct
-                    .member_ids
-                    .iter()
-                    .any(|&peer| self.can_send_direct(peer)),
-                Permission::SendMessages
-                | Permission::ReactToMessages
-                | Permission::UploadFiles => self.has_permission(permission),
-                _ => false,
-            };
+            return matches!(
+                permission,
+                Permission::SendMessages | Permission::ReactToMessages
+            ) && direct.member_ids.len() > 1
+                && (direct.kind == ChannelKind::GroupDirect
+                    || direct
+                        .member_ids
+                        .iter()
+                        .any(|&peer| self.available_peer(peer)))
+                && self.has_permission(permission);
         }
         let (Some(channel), Some(me)) = (self.channels.get(&channel_id), self.my_member()) else {
             return false;
@@ -565,6 +569,7 @@ mod tests {
         assert!(state.blocked_user_ids.contains(&8));
         assert!(!state.can_send_direct(8));
         assert!(!state.has_channel_permission(-2, Permission::SendMessages));
+        assert!(!state.has_channel_permission(-2, Permission::ReactToMessages));
         assert!(state.apply(change(false)));
         assert!(state.can_send_direct(8));
         assert!(state.has_channel_permission(-2, Permission::SendMessages));
@@ -592,7 +597,7 @@ mod tests {
         for id in [-1, -2] {
             assert!(state.has_channel_permission(id, Permission::SendMessages));
             assert!(state.has_channel_permission(id, Permission::ReactToMessages));
-            assert!(state.has_channel_permission(id, Permission::UploadFiles));
+            assert!(!state.has_channel_permission(id, Permission::UploadFiles));
             assert!(!state.has_channel_permission(id, Permission::ManageMessages));
             assert!(!state.has_channel_permission(id, Permission::ManageChannels));
             assert!(!state.has_channel_permission(id, Permission::JoinVoiceChannels));
@@ -607,6 +612,7 @@ mod tests {
         assert!(!state.directs.contains_key(&-2));
         assert_eq!(state.directs[&-1].member_ids, [ME]);
         assert_eq!(state.directs[&-1].kind, ChannelKind::GroupDirect);
+        assert!(!state.has_channel_permission(-1, Permission::SendMessages));
     }
 
     #[test]

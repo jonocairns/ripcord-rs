@@ -6,6 +6,11 @@
 //! current participants have access; `MANAGE_MESSAGES` never permits editing
 //! or deleting another participant's messages or attachments. Use
 //! `directs.markRead` rather than `channels.markRead` in DMs.
+//!
+//! A block in either direction makes one-to-one sends, edits, typing and
+//! reactions fail with `Forbidden`. Creating a group containing any blocked
+//! pair also fails with `Forbidden`, without identifying the pair. Existing
+//! groups are unaffected. DM sends with files are currently rejected.
 
 use serde::{Deserialize, Serialize};
 
