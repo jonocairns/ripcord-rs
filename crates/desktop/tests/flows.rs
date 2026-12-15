@@ -1711,3 +1711,59 @@ fn recovery_call(outage_secs: u64) {
     rt.block_on(walt.close());
     server.stop();
 }
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn chat_feedback_history_failure_and_upload_retry() {
+    let mut h = open_app();
+    h.sign_in(&unique("nia"));
+    let chat = h.chat_view();
+    let list = h.cx.update(|_, cx| chat.read(cx).messages.clone());
+    let channel = h.cx.update(|_, cx| chat.read(cx).selected);
+    let click = |cx: &mut VisualTestContext, selector: &'static str| {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let target = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_click(target, Default::default());
+        cx.run_until_parked();
+    };
+    let l = list.clone();
+    h.wait_until("the first page", |cx| cx.update(|_, cx| l.read(cx).loaded));
+
+    // A history request the server refuses reads as a failure with Try
+    // again, not as an empty channel, and retrying asks again.
+    h.cx.update(|_, cx| list.update(cx, |l, cx| l.open(Some(i64::MAX), cx)));
+    h.wait_until("the history error", |cx| {
+        cx.update(|_, cx| l.read(cx).error.is_some())
+    });
+    assert!(!h.cx.update(|_, cx| list.read(cx).loaded));
+    click(h.cx, "retry-history");
+    h.wait_until("the retried history error", |cx| {
+        cx.update(|_, cx| l.read(cx).error.is_some() && !l.read(cx).loading)
+    });
+    h.cx.update(|_, cx| list.update(cx, |l, cx| l.open(channel, cx)));
+    h.wait_until("the channel back", |cx| {
+        cx.update(|_, cx| l.read(cx).loaded && l.read(cx).error.is_none())
+    });
+
+    // A failed upload stays by the composer; Retry uploads it again and
+    // Dismiss drops it without touching the attachments.
+    std::fs::create_dir_all(&h._dir.0).unwrap();
+    let later = h._dir.0.join("later.png");
+    let c = chat.clone();
+    let counts = move |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| (c.read(cx).failed.len(), c.read(cx).pending.len()))
+    };
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.attach(later.clone(), window, cx)));
+    h.wait_until("the failed upload", |cx| counts(cx) == (1, 0));
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 255, 255]))
+        .save(&later)
+        .unwrap();
+    click(h.cx, "retry-upload-0");
+    h.wait_until("the retried upload", |cx| counts(cx) == (0, 1));
+    let missing = h._dir.0.join("missing.png");
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.attach(missing, window, cx)));
+    h.wait_until("another failed upload", |cx| counts(cx) == (1, 1));
+    click(h.cx, "dismiss-upload-0");
+    assert_eq!(counts(h.cx), (0, 1));
+}

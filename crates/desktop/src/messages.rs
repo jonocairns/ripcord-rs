@@ -64,6 +64,10 @@ pub struct MessageList {
     pub messages: Vec<Message>,
     pub next_cursor: Option<String>,
     pub loading: bool,
+    /// The newest page has arrived since the channel opened.
+    pub loaded: bool,
+    /// Why the last page failed to load, until a page loads.
+    pub error: Option<String>,
     /// Bumped on every reload, so a page that arrives after a channel switch
     /// or a newer reload is dropped.
     generation: u64,
@@ -104,6 +108,8 @@ impl MessageList {
             messages: Vec::new(),
             next_cursor: None,
             loading: false,
+            loaded: false,
+            error: None,
             generation: 0,
             scroller,
             markdown,
@@ -132,6 +138,8 @@ impl MessageList {
             self.typing.clear();
             self.messages.clear();
             self.next_cursor = None;
+            self.loaded = false;
+            self.error = None;
             self.scroller.update(cx, |s, cx| s.reset(0, cx));
         }
         self.reload(cx);
@@ -143,6 +151,7 @@ impl MessageList {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         self.loading = false;
+        self.error = None;
         let Some(channel_id) = self.channel_id else {
             return;
         };
@@ -184,9 +193,13 @@ impl MessageList {
                     Ok(page) => page,
                     Err(error) => {
                         tracing::warn!(%error, "loading messages");
+                        this.error = Some(crate::connect::describe(&error));
+                        cx.notify();
                         return;
                     }
                 };
+                this.error = None;
+                this.loaded |= !older;
                 let mut messages = page.messages;
                 messages.reverse();
                 if !older {
@@ -710,7 +723,7 @@ impl MessageList {
 impl gpui::Render for MessageList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
-        let empty = self.messages.is_empty() && !self.loading;
+        let empty = self.messages.is_empty();
         let channel = self
             .channel_id
             .and_then(|id| self.state.channels.get(&id))
@@ -725,14 +738,12 @@ impl gpui::Render for MessageList {
             .flex()
             .flex_col()
             .when(empty, |el| {
-                el.items_center().justify_center().child(
-                    div()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!("This is the start of #{channel}.")),
-                )
+                el.items_center()
+                    .justify_center()
+                    .child(self.render_empty(&channel, cx))
             })
             .when(!empty, |el| {
-                el.child(
+                el.children(self.render_error(cx)).child(
                     MessageScroller::new(
                         "message-scroller",
                         self.scroller.clone(),
@@ -767,6 +778,95 @@ impl gpui::Render for MessageList {
                     .text_color(cx.theme().muted_foreground)
                     .children(self.typing_line()),
             )
+    }
+}
+
+impl MessageList {
+    /// An open channel with no rows: loading, failed or truly empty.
+    fn render_empty(&self, channel: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let muted = |text: String| {
+            div()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(text)
+        };
+        if let Some(error) = &self.error {
+            return v_flex()
+                .id("history-failed")
+                .role(gpui::Role::Alert)
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_2xl()
+                        .text_color(theme.danger)
+                        .child(gpui_kit_assets::IconName::CircleAlert),
+                )
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Couldn\u{2019}t load messages"),
+                )
+                .child(muted(error.clone()))
+                .child(
+                    Button::new("retry-history")
+                        .debug_selector(|| "retry-history".into())
+                        .outline()
+                        .label("Try again")
+                        .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                )
+                .into_any_element();
+        }
+        if !self.loaded {
+            return div()
+                .id("history-loading")
+                .role(gpui::Role::Status)
+                .child(muted("Loading messages\u{2026}".into()))
+                .into_any_element();
+        }
+        muted(format!("This is the start of #{channel}.")).into_any_element()
+    }
+
+    /// A failed refresh or older page, above the rows already shown.
+    fn render_error(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let theme = cx.theme();
+        let error = self.error.clone()?;
+        Some(
+            h_flex()
+                .id("history-failed")
+                .role(gpui::Role::Alert)
+                .flex_none()
+                .mx_4()
+                .mt_2()
+                .px_3()
+                .py_1p5()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.danger.opacity(0.5))
+                .bg(theme.danger.opacity(0.08))
+                .text_sm()
+                .child(
+                    div()
+                        .text_color(theme.danger)
+                        .child(gpui_kit_assets::IconName::CircleAlert),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("Couldn\u{2019}t load messages: {error}")),
+                )
+                .child(
+                    Button::new("retry-history")
+                        .debug_selector(|| "retry-history".into())
+                        .outline()
+                        .label("Retry")
+                        .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                ),
+        )
     }
 }
 
