@@ -38,6 +38,7 @@ gpui_kit_assets::icon_assets!(
         Link2,
         FaceSlightlySmiling,
         Camera,
+        Key,
         Image,
         Users,
         CalendarDays,
