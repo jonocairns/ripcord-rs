@@ -311,6 +311,15 @@ mod tests {
                 .fetch_one(&db.read)
                 .await?;
         assert_eq!(count, 2);
+        // Account deletion can also remove a group's final participant.
+        let group: i64 =
+            sqlx::query_scalar("INSERT INTO direct_channels (created_at) VALUES (5) RETURNING id")
+                .fetch_one(&db.write)
+                .await?;
+        sqlx::query("INSERT INTO channel_members (channel_id, user_id) VALUES (?, 3)")
+            .bind(group)
+            .execute(&db.write)
+            .await?;
         sqlx::query("DELETE FROM users WHERE id = 3")
             .execute(&db.write)
             .await?;
