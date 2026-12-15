@@ -129,6 +129,32 @@ async fn recipients(state: &AppState, id: i64) -> sqlx::Result<Vec<i64>> {
     .await
 }
 
+pub(super) async fn publish(state: &AppState, id: i64, event: Event) -> sqlx::Result<()> {
+    let users = recipients(state, id).await?;
+    state.hub.send_where(|user| users.contains(&user), event);
+    Ok(())
+}
+
+/// After deleting a message, both the last activity and each reader's
+/// unread total can change. Never send one reader's cursor to the others.
+pub(super) async fn refresh(state: &AppState, id: i64) -> sqlx::Result<()> {
+    let users = recipients(state, id).await?;
+    let Some(&member) = users.first() else {
+        return Ok(());
+    };
+    if let Some(summary) = summaries(&state.db.read, member, Some(id)).await?.pop() {
+        state
+            .hub
+            .send_where(|user| users.contains(&user), Event::DirectUpdated(summary));
+    }
+    for user in users {
+        if let Some(read) = reads(&state.db.read, user, Some(id)).await?.pop() {
+            state.hub.send_to_user(user, Event::ChannelReadState(read));
+        }
+    }
+    Ok(())
+}
+
 async fn pair(conn: &mut SqliteConnection, user: i64, peer: i64) -> ApiResult<i64> {
     let (low, high) = (user.min(peer), user.max(peer));
     if low == high {

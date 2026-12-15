@@ -1,7 +1,7 @@
 //! Messages, reactions, typing, read state, and attachments, matching the
 //! v2.8 `messages` and `files` routers and `channels.markAsRead` and
-//! `channels.rotateFileAccessToken`. Every channel-scoped event goes through
-//! `access::send_to_viewers`.
+//! `channels.rotateFileAccessToken`. Channel events go through
+//! `access::send_to_viewers`; DMs go only to current participants.
 
 use std::collections::{HashMap, HashSet};
 
@@ -49,14 +49,33 @@ pub(super) fn check_content(content: &str, has_files: bool) -> ApiResult<()> {
     Ok(())
 }
 
-async fn row(state: &AppState, message_id: i64) -> ApiResult<MessageRow> {
-    // Channel-only operations must not reveal whether a DM exists.
-    if message_id < 0 {
-        return Err(not_found("Message"));
-    }
-    chat::message_row(&state.db.read, message_id)
+async fn row((state, session): Ctx<'_>, message_id: i64) -> ApiResult<MessageRow> {
+    let row = chat::message_row(&state.db.read, message_id)
         .await?
-        .ok_or_else(|| not_found("Message"))
+        .ok_or_else(|| not_found("Message"))?;
+    if message_id < 0 {
+        directs::require_member(&state.db.read, session.user_id, row.channel_id)
+            .await
+            .map_err(|_| not_found("Message"))?;
+    }
+    Ok(row)
+}
+
+async fn lock_direct(state: &AppState, id: i64) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
+    if id < 0 {
+        Some(state.visibility.write().await)
+    } else {
+        None
+    }
+}
+
+async fn require_contact((state, session): Ctx<'_>, channel: i64) -> ApiResult<()> {
+    directs::require_contact(
+        &mut *state.db.read.acquire().await?,
+        session.user_id,
+        channel,
+    )
+    .await
 }
 
 async fn load(state: &AppState, message_id: i64) -> ApiResult<Message> {
@@ -154,7 +173,23 @@ pub async fn edit(ctx: Ctx<'_>, p: EditMessageParams) -> ApiResult<Message> {
         &format!("user:{}", session.user_id),
         "Too many messages. Please slow down.",
     )?;
-    let row = row(state, p.message_id).await?;
+    let _lock = lock_direct(state, p.message_id).await;
+    let row = row(ctx, p.message_id).await?;
+    if row.id < 0 {
+        if row.user_id != session.user_id {
+            return Err(ApiError::forbidden("Only the author can edit this message"));
+        }
+        access::require(&state.db.read, session.user_id, Permission::SendMessages).await?;
+        require_contact(ctx, row.channel_id).await?;
+        check_content(&p.content, false)?;
+        sqlx::query("UPDATE direct_messages SET content = ?, updated_at = ? WHERE id = ?")
+            .bind(p.content)
+            .bind(now_ms())
+            .bind(row.id)
+            .execute(&state.db.write)
+            .await?;
+        return publish_update(state, row.id).await;
+    }
     access::require_channel(
         &state.db.read,
         session.user_id,
@@ -184,12 +219,12 @@ pub async fn edit(ctx: Ctx<'_>, p: EditMessageParams) -> ApiResult<Message> {
 
 async fn publish_update(state: &AppState, message_id: i64) -> ApiResult<Message> {
     let message = load(state, message_id).await?;
-    access::send_to_viewers(
-        state,
-        message.channel_id,
-        Event::MessageUpdated(message.clone()),
-    )
-    .await?;
+    let event = Event::MessageUpdated(message.clone());
+    if message_id < 0 {
+        directs::publish(state, message.channel_id, event).await?;
+    } else {
+        access::send_to_viewers(state, message.channel_id, event).await?;
+    }
     Ok(message)
 }
 
@@ -221,7 +256,30 @@ async fn delete_with_files(state: &AppState, message_id: i64, channel_id: i64) -
 
 pub async fn delete(ctx: Ctx<'_>, p: MessageIdParams) -> ApiResult<Empty> {
     let (state, session) = ctx;
-    let row = row(state, p.message_id).await?;
+    let _lock = lock_direct(state, p.message_id).await;
+    let row = row(ctx, p.message_id).await?;
+    if row.id < 0 {
+        if row.user_id != session.user_id {
+            return Err(ApiError::forbidden(
+                "Only the author can delete this message",
+            ));
+        }
+        sqlx::query("DELETE FROM direct_messages WHERE id = ?")
+            .bind(row.id)
+            .execute(&state.db.write)
+            .await?;
+        directs::publish(
+            state,
+            row.channel_id,
+            Event::MessageDeleted(MessageDeleted {
+                id: row.id,
+                channel_id: row.channel_id,
+            }),
+        )
+        .await?;
+        directs::refresh(state, row.channel_id).await?;
+        return Ok(Empty {});
+    }
     access::require_channel(
         &state.db.read,
         session.user_id,
@@ -305,14 +363,19 @@ pub async fn toggle_reaction(
         "Too many reactions. Please slow down.",
     )?;
     access::require(&state.db.read, user_id, Permission::ReactToMessages).await?;
-    let row = row(state, p.message_id).await?;
-    access::require_channel(
-        &state.db.read,
-        user_id,
-        row.channel_id,
-        ChannelPermission::ViewChannel,
-    )
-    .await?;
+    let _lock = lock_direct(state, p.message_id).await;
+    let row = row((state, session), p.message_id).await?;
+    if row.id < 0 {
+        require_contact((state, session), row.channel_id).await?;
+    } else {
+        access::require_channel(
+            &state.db.read,
+            user_id,
+            row.channel_id,
+            ChannelPermission::ViewChannel,
+        )
+        .await?;
+    }
     let invalid = || ApiError::field(ErrorCode::BadRequest, "emoji", "Unknown emoji");
     // Stored as v2.8 stores them; see `chat`.
     let (stored, file_id) = match chat::custom_emoji_id(&p.emoji) {
@@ -337,10 +400,11 @@ pub async fn toggle_reaction(
     };
     // A custom emoji's older reactions keep the name it had then, so match
     // them by its file as well.
-    let removed = sqlx::query(
-        "DELETE FROM message_reactions
+    let table = chat::reactions_table(row.id);
+    let removed = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM {table}
          WHERE message_id = ? AND user_id = ? AND (emoji = ? OR file_id = ?)",
-    )
+    )))
     .bind(row.id)
     .bind(user_id)
     .bind(&stored)
@@ -348,10 +412,10 @@ pub async fn toggle_reaction(
     .execute(&state.db.write)
     .await?;
     if removed.rows_affected() == 0 {
-        sqlx::query(
-            "INSERT INTO message_reactions (message_id, user_id, emoji, file_id, created_at)
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {table} (message_id, user_id, emoji, file_id, created_at)
              VALUES (?, ?, ?, ?, ?)",
-        )
+        )))
         .bind(row.id)
         .bind(user_id)
         .bind(&stored)
@@ -365,6 +429,16 @@ pub async fn toggle_reaction(
 
 pub async fn typing((state, session): Ctx<'_>, p: TypingParams) -> ApiResult<Empty> {
     access::require(&state.db.read, session.user_id, Permission::SendMessages).await?;
+    let event = Event::MessageTyping(Typing {
+        channel_id: p.channel_id,
+        user_id: session.user_id,
+    });
+    if p.channel_id < 0 {
+        let _lock = state.visibility.read().await;
+        require_contact((state, session), p.channel_id).await?;
+        directs::publish(state, p.channel_id, event).await?;
+        return Ok(Empty {});
+    }
     access::require_channel(
         &state.db.read,
         session.user_id,
@@ -372,15 +446,7 @@ pub async fn typing((state, session): Ctx<'_>, p: TypingParams) -> ApiResult<Emp
         ChannelPermission::SendMessages,
     )
     .await?;
-    access::send_to_viewers(
-        state,
-        p.channel_id,
-        Event::MessageTyping(Typing {
-            channel_id: p.channel_id,
-            user_id: session.user_id,
-        }),
-    )
-    .await?;
+    access::send_to_viewers(state, p.channel_id, event).await?;
     Ok(Empty {})
 }
 
@@ -480,7 +546,7 @@ pub async fn delete_attachment(ctx: Ctx<'_>, p: FileIdParams) -> ApiResult<Empty
             .fetch_optional(&state.db.read)
             .await?
             .ok_or_else(|| not_found("Attachment"))?;
-    let row = row(state, message_id).await?;
+    let row = row(ctx, message_id).await?;
     access::require_channel(
         &state.db.read,
         session.user_id,

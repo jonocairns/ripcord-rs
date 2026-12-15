@@ -130,6 +130,14 @@ fn ids_json(ids: impl IntoIterator<Item = i64>) -> String {
     serde_json::to_string(&ids.into_iter().collect::<Vec<_>>()).expect("ids serialize")
 }
 
+pub fn reactions_table(id: i64) -> &'static str {
+    if id < 0 {
+        "direct_reactions"
+    } else {
+        "message_reactions"
+    }
+}
+
 /// Messages with their attachments, signed for their channel, and
 /// reactions, in the order given.
 pub async fn messages(state: &AppState, rows: Vec<MessageRow>) -> sqlx::Result<Vec<Message>> {
@@ -155,13 +163,15 @@ pub async fn messages(state: &AppState, rows: Vec<MessageRow>) -> sqlx::Result<V
     .fetch_all(pool)
     .await?;
     let refs = files::file_refs(pool, &attachments.iter().map(|a| a.1).collect::<Vec<_>>()).await?;
-    let reactions: Vec<(i64, i64, String, Option<i64>, i64)> = sqlx::query_as(
-        "SELECT message_id, user_id, emoji, file_id, created_at FROM message_reactions
+    let table = reactions_table(rows[0].id);
+    let reactions: Vec<(i64, i64, String, Option<i64>, i64)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT message_id, user_id, emoji, file_id, created_at FROM {table}
          WHERE message_id IN (SELECT value FROM json_each(?)) ORDER BY created_at, user_id",
-    )
-    .bind(&ids)
-    .fetch_all(pool)
-    .await?;
+        )))
+        .bind(&ids)
+        .fetch_all(pool)
+        .await?;
     let emoji = EmojiIndex::load(pool).await?;
 
     let mut files_of: HashMap<i64, Vec<FileRef>> = HashMap::new();

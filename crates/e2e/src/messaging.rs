@@ -163,6 +163,90 @@ fn sample(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i % 251) as u8).collect()
 }
 
+pub async fn direct_chat(env: &Env) -> Result<()> {
+    let auth = Auth::new(&env.url);
+    let mut owner = user(&auth, OWNER, &env.secret_token).await?;
+    let a = user(&auth, "dm-author", &env.secret_token).await?;
+    let other = user(&auth, "dm-outside", &env.secret_token).await?;
+    let message = a
+        .conn
+        .request::<SendDirect>(SendDirectParams {
+            peer_id: owner.ready.me.id,
+            content: "first".into(),
+            files: vec![],
+        })
+        .await?;
+    let channel_id = message.channel_id;
+    let message_id = message.id;
+    let edit = EditMessageParams {
+        message_id,
+        content: "after".into(),
+    };
+    let delete = MessageIdParams { message_id };
+    let react = ToggleReactionParams {
+        message_id,
+        emoji: "👍".into(),
+    };
+    let typing = TypingParams { channel_id };
+    expect_err(
+        other.conn.request::<ToggleReaction>(react.clone()).await,
+        ErrorCode::NotFound,
+    )?;
+    expect_err(
+        other.conn.request::<SignalTyping>(typing).await,
+        ErrorCode::Forbidden,
+    )?;
+    expect_err(
+        owner.conn.request::<EditMessage>(edit.clone()).await,
+        ErrorCode::Forbidden,
+    )?;
+    expect_err(
+        owner.conn.request::<DeleteMessage>(delete).await,
+        ErrorCode::Forbidden,
+    )?;
+    a.conn.request::<SignalTyping>(typing).await?;
+    wait_for(&mut owner.events, |e| matches!(e, Event::MessageTyping(t) if t.channel_id == channel_id && t.user_id == a.ready.me.id).then_some(())).await?;
+    a.conn.request::<EditMessage>(edit.clone()).await?;
+    ensure(
+        updated(&mut owner.events, message_id).await?.content == "after",
+        "missing author edit",
+    )?;
+    let reacted = owner.conn.request::<ToggleReaction>(react.clone()).await?;
+    ensure(
+        matches!(reacted.reactions.as_slice(), [r] if r.user_id == owner.ready.me.id && r.emoji == "👍"),
+        "missing DM reaction",
+    )?;
+    owner
+        .conn
+        .request::<SetDirectBlock>(SetDirectBlockParams {
+            user_id: a.ready.me.id,
+            blocked: true,
+        })
+        .await?;
+    expect_err(
+        a.conn.request::<ToggleReaction>(react).await,
+        ErrorCode::Forbidden,
+    )?;
+    expect_err(
+        a.conn.request::<SignalTyping>(typing).await,
+        ErrorCode::Forbidden,
+    )?;
+    expect_err(
+        a.conn.request::<EditMessage>(edit).await,
+        ErrorCode::Forbidden,
+    )?;
+    a.conn.request::<DeleteMessage>(delete).await?;
+    wait_for(&mut owner.events, |e| {
+        matches!(e, Event::MessageDeleted(m) if m.id == message_id).then_some(())
+    })
+    .await?;
+    wait_for(&mut owner.events, |e| {
+        matches!(e, Event::ChannelReadState(r) if r.channel_id == channel_id && r.unread_count == 0)
+            .then_some(())
+    })
+    .await
+}
+
 pub async fn direct_messages(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
     let mut owner = user(&auth, OWNER, &env.secret_token).await?;
