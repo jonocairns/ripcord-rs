@@ -19,6 +19,7 @@ final class DirectBridgeTests: XCTestCase {
         XCTAssertLessThan(first.channelId, 0)
         let seen = try await sam.markDirectRead(channelId: first.channelId, messageId: first.id)
         XCTAssertEqual(seen.lastReadMessageId, first.id)
+        _ = try await sam.sendMessage(channelId: first.channelId, content: "Reply", files: [])
         let group = try await peer.client.createGroup(
             userIds: [other, peer.userId(named: "Ava")], name: nil)
         XCTAssertNotEqual(group.id, first.channelId)
@@ -29,7 +30,11 @@ final class DirectBridgeTests: XCTestCase {
         let renamed = try await sam.renameGroup(channelId: group.id, name: "Trio")
         XCTAssertEqual(renamed.name, "Trio")
         try await sam.leaveGroup(channelId: group.id)
+        do {
+            _ = try await sam.listMessages(channelId: group.id, before: nil, limit: nil)
+            XCTFail("Sam still has access after leaving")
+        } catch RipcordError.Api(.forbidden, _, _, _) {}
         let history = try await sam.listMessages(channelId: first.channelId, before: nil, limit: nil)
-        XCTAssertEqual(history.messages.map(\.content), ["Private"])
+        XCTAssertEqual(history.messages.map(\.content), ["Reply", "Private"])
     }
 }

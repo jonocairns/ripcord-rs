@@ -59,6 +59,7 @@ final class MessageListTests: XCTestCase {
         list.mergeNewest(page([4, 5, 6], next: "c1"))
         list.prependOlder(page([2, 3], next: "c2"))
         list.apply(.created(message: message(7)))
+        list.reloadStarted()
         // Arrived live while the reload was in flight, after the server
         // answered it.
         list.apply(.created(message: message(10)))
@@ -146,7 +147,7 @@ final class MessageListTests: XCTestCase {
     func testDirectReloadDropsDeletedTailAndReplaysLiveArrivals() {
         var list = MessageList()
         list.mergeNewest(page([-4, -3, -2], next: nil))
-        list.reloadStarted(startingOver: true)
+        list.reloadStarted()
         list.apply(.created(message: message(-1)))
         list.mergeNewest(page([-4, -3], next: nil))
         XCTAssertEqual(list.messages.map(\.id), [-4, -3, -1])
