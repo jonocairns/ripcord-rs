@@ -17,7 +17,7 @@ use crate::{
     chat::{self, MARKDOWN, MESSAGE_COLUMNS, MessageRow},
     db::{activity, now_ms},
     error::{ApiError, ApiResult},
-    files,
+    files, preview,
     state::AppState,
 };
 
@@ -125,6 +125,9 @@ pub async fn send((state, session): Ctx<'_>, p: SendMessageParams) -> ApiResult<
     tx.commit().await?;
     let message = load(state, id).await?;
     access::send_to_viewers(state, p.channel_id, Event::MessageCreated(message.clone())).await?;
+    if let Some(url) = preview::first_link(&p.content) {
+        state.previews.enqueue(id, url);
+    }
     Ok(message)
 }
 
@@ -134,6 +137,7 @@ pub async fn edit(ctx: Ctx<'_>, p: EditMessageParams) -> ApiResult<Message> {
         &format!("user:{}", session.user_id),
         "Too many messages. Please slow down.",
     )?;
+    let _guard = state.message_updates.lock().await;
     let row = row(state, p.message_id).await?;
     access::require_channel(
         &state.db.read,
@@ -152,10 +156,47 @@ pub async fn edit(ctx: Ctx<'_>, p: EditMessageParams) -> ApiResult<Message> {
             .fetch_one(&state.db.read)
             .await?;
     check_content(&p.content, has_files)?;
-    sqlx::query("UPDATE messages SET content = ?, content_format = ?, updated_at = ? WHERE id = ?")
-        .bind(&p.content)
-        .bind(MARKDOWN)
-        .bind(now_ms())
+    let old = if row.content_format.as_deref() == Some(MARKDOWN) {
+        row.content.unwrap_or_default()
+    } else {
+        load(state, row.id).await?.content
+    };
+    let link = preview::first_link(&p.content);
+    let changed = link != preview::first_link(&old);
+    sqlx::query(
+        "UPDATE messages SET content = ?, content_format = ?, updated_at = ?,
+        metadata = CASE WHEN ? THEN NULL ELSE metadata END WHERE id = ?",
+    )
+    .bind(&p.content)
+    .bind(MARKDOWN)
+    .bind(now_ms())
+    .bind(changed)
+    .bind(row.id)
+    .execute(&state.db.write)
+    .await?;
+    let message = publish_update(state, row.id).await?;
+    if changed
+        && !row.preview_removed
+        && let Some(url) = link
+    {
+        state.previews.enqueue(row.id, url);
+    }
+    Ok(message)
+}
+
+pub async fn remove_preview(ctx: Ctx<'_>, p: MessageIdParams) -> ApiResult<Message> {
+    let (state, session) = ctx;
+    let row = row(state, p.message_id).await?;
+    access::require_channel(
+        &state.db.read,
+        session.user_id,
+        row.channel_id,
+        ChannelPermission::ViewChannel,
+    )
+    .await?;
+    require_author_or_moderator(ctx, row.user_id, "remove this preview").await?;
+    let _guard = state.message_updates.lock().await;
+    sqlx::query("UPDATE messages SET metadata = NULL, preview_removed = 1 WHERE id = ?")
         .bind(row.id)
         .execute(&state.db.write)
         .await?;
@@ -163,14 +204,9 @@ pub async fn edit(ctx: Ctx<'_>, p: EditMessageParams) -> ApiResult<Message> {
 }
 
 async fn publish_update(state: &AppState, message_id: i64) -> ApiResult<Message> {
-    let message = load(state, message_id).await?;
-    access::send_to_viewers(
-        state,
-        message.channel_id,
-        Event::MessageUpdated(message.clone()),
-    )
-    .await?;
-    Ok(message)
+    chat::publish_update(state, message_id)
+        .await?
+        .ok_or_else(|| not_found("Message"))
 }
 
 /// Deletes a message and its attachments, and tells its channel.
@@ -210,6 +246,7 @@ pub async fn delete(ctx: Ctx<'_>, p: MessageIdParams) -> ApiResult<Empty> {
     )
     .await?;
     require_author_or_moderator(ctx, row.user_id, "delete this message").await?;
+    let _guard = state.message_updates.lock().await;
     delete_with_files(state, row.id, row.channel_id).await?;
     Ok(Empty {})
 }
@@ -333,6 +370,7 @@ pub async fn toggle_reaction(
         .execute(&state.db.write)
         .await?;
     }
+    let _guard = state.message_updates.lock().await;
     publish_update(state, row.id).await
 }
 
@@ -463,6 +501,7 @@ pub async fn delete_attachment(ctx: Ctx<'_>, p: FileIdParams) -> ApiResult<Empty
     .await?;
     require_author_or_moderator(ctx, row.user_id, "delete this file").await?;
     files::remove_file(state, p.file_id).await?;
+    let _guard = state.message_updates.lock().await;
     let message = load(state, message_id).await?;
     if message.content.trim().is_empty() && message.files.is_empty() {
         delete_with_files(state, message_id, message.channel_id).await?;

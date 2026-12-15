@@ -311,6 +311,7 @@ mod tests {
                 updated_at: None,
                 files: vec![],
                 reactions: vec![],
+                preview: None,
             })
         };
         assert!(state.apply(message(8, 10)));

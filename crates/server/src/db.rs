@@ -186,6 +186,8 @@ async fn run_drizzle_migrations(conn: &mut SqliteConnection) -> Result<()> {
 /// - `messages.content_format`: NULL for v2.8's HTML rows, `markdown` for
 ///   rows this server writes. The v2.8 server leaves it NULL on its own
 ///   inserts, so its rows stay marked as HTML after a rollback.
+/// - `messages.preview_removed`: explicit removal survives edits. Neither
+///   NULL nor an empty metadata array implied removal in v2.8.
 async fn run_rust_migrations(conn: &mut SqliteConnection) -> Result<()> {
     let has_format: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'content_format')",
@@ -197,6 +199,17 @@ async fn run_rust_migrations(conn: &mut SqliteConnection) -> Result<()> {
             .execute(&mut *conn)
             .await
             .context("adding messages.content_format")?;
+    }
+    let has_removed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'preview_removed')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !has_removed {
+        sqlx::raw_sql("ALTER TABLE messages ADD COLUMN preview_removed integer NOT NULL DEFAULT 0")
+            .execute(&mut *conn)
+            .await
+            .context("adding messages.preview_removed")?;
     }
     Ok(())
 }

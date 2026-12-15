@@ -6,7 +6,8 @@ final class MessageListTests: XCTestCase {
     private func message(_ id: Int64, _ content: String? = nil, edited: Bool = false) -> Message {
         Message(
             id: id, channelId: 1, userId: 2, content: content ?? "m\(id)", editable: true,
-            createdAt: id * 1000, updatedAt: edited ? id * 1000 + 1 : nil, files: [], reactions: [])
+            createdAt: id * 1000, updatedAt: edited ? id * 1000 + 1 : nil, files: [], reactions: [],
+            preview: nil)
     }
 
     /// A page of `ids`, given oldest first; the server sends pages newest
@@ -52,6 +53,22 @@ final class MessageListTests: XCTestCase {
         XCTAssertEqual(list.messages.map(\.id), [5, 6, 8, 9])
         XCTAssertEqual(list.messages.first?.content, "fixed")
         XCTAssertNotNil(list.messages.first?.updatedAt)
+    }
+
+    func testLateSendResultDoesNotUndoPreviewUpdate() {
+        var list = MessageList()
+        let sent = message(1, "https://example.org/track")
+        var updated = sent
+        updated.preview = LinkPreview(
+            url: sent.content, title: "Track alerts", siteName: nil, description: nil,
+            image: nil, video: false)
+        list.apply(.created(message: sent))
+        list.apply(.updated(message: updated))
+        list.apply(.created(message: sent))
+        XCTAssertEqual(list.messages, [updated])
+
+        list.apply(.updated(message: sent))
+        XCTAssertEqual(list.messages, [sent])
     }
 
     func testReloadCatchesUpAndKeepsHistoryThatJoinsIt() {

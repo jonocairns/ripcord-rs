@@ -7537,6 +7537,7 @@ name = "ripcord-e2e"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "futures-util",
  "livekit",
  "objc2 0.6.5",
@@ -7582,6 +7583,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac 0.13.0",
+ "html5ever",
  "hyper",
  "hyper-util",
  "ipnet",
@@ -7589,6 +7591,7 @@ dependencies = [
  "libc",
  "livekit-api",
  "livekit-protocol",
+ "markdown",
  "md-5 0.11.0",
  "mime_guess",
  "rand 0.10.5",
@@ -7604,6 +7607,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-normalization",
+ "url",
  "uuid",
 ]
 
