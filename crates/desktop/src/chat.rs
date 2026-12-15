@@ -210,13 +210,15 @@ pub fn member_avatar(
     }
 }
 
+/// The default banner art, behind profiles and the channel list.
+static DUSK: std::sync::LazyLock<Arc<gpui::Image>> = std::sync::LazyLock::new(|| {
+    Arc::new(gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        include_bytes!("dusk.png").to_vec(),
+    ))
+});
+
 pub(crate) fn profile_cover(member: &Member, origin: &str, cx: &gpui::App) -> gpui::Div {
-    static DUSK: std::sync::LazyLock<Arc<gpui::Image>> = std::sync::LazyLock::new(|| {
-        Arc::new(gpui::Image::from_bytes(
-            gpui::ImageFormat::Png,
-            include_bytes!("dusk.png").to_vec(),
-        ))
-    });
     let theme = cx.theme();
     let color = member.banner_color.as_deref().and_then(parse_color);
     let image = match &member.banner {
@@ -1235,11 +1237,12 @@ impl ChatView {
                             .id(("category", c.id as u64))
                             .role(gpui::Role::Heading)
                             .aria_label(SharedString::from(c.name.clone()))
-                            .pt_3()
+                            .pt_4()
+                            .pb_1()
                             .px_2()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.muted_foreground)
+                            .text_color(theme.foreground.opacity(0.8))
                             .truncate()
                             .child(c.name.clone())
                             .into_any_element(),
@@ -1278,44 +1281,52 @@ impl ChatView {
                     .text_sm()
                     .h(px(34.))
                     .flex_none()
-                    .gap_1()
+                    .gap_2()
                     .px_2()
-                    .py_1()
                     .rounded_md()
-                    .text_color(if selected {
+                    .text_color(if selected || unread > 0 {
                         theme.foreground
                     } else {
                         theme.muted_foreground
                     })
-                    .when(selected, |el| {
-                        el.bg(theme.accent).font_weight(FontWeight::SEMIBOLD)
+                    .when(selected, |el| el.bg(theme.accent))
+                    .when(selected || unread > 0, |el| {
+                        el.font_weight(FontWeight::SEMIBOLD)
                     })
                     .cursor_pointer()
                     .when(!selected, |el| el.hover(|el| el.bg(theme.secondary)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_channel(id, text, window, cx)
                     }))
-                    .child(div().w(px(22.)).flex_none().child(if text {
-                        IconName::Hash
-                    } else {
-                        IconName::Volume2
-                    }))
                     .child(
                         div()
-                            .flex_1()
-                            .truncate()
-                            .when(unread > 0, |el| {
-                                el.font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                            })
-                            .child(channel.name.clone()),
+                            .flex_none()
+                            .w(px(18.))
+                            .text_color(theme.muted_foreground)
+                            .child(if text {
+                                IconName::Hash
+                            } else {
+                                IconName::Volume2
+                            }),
                     )
-                    .when(channel.private, |el| el.child(IconName::Lock))
-                    .when(selected && unread == 0, |el| el.child(IconName::Check))
+                    .child(div().flex_1().truncate().child(channel.name.clone()))
+                    .when(channel.private, |el| {
+                        el.child(
+                            div()
+                                .text_color(theme.muted_foreground)
+                                .child(IconName::Lock),
+                        )
+                    })
                     .when(unread > 0, |el| {
                         el.child(
                             div()
+                                .flex_none()
+                                .min_w(px(20.))
+                                .h(px(20.))
                                 .px_1p5()
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .rounded_full()
                                 .bg(theme.primary)
                                 .text_color(theme.primary_foreground)
@@ -2162,6 +2173,16 @@ impl Render for ChatView {
             .bg(theme.sidebar)
             .border_r_1()
             .border_color(theme.border)
+            // Short windows give the banner's height to the channel list.
+            .when(window.viewport_size().height >= px(560.), |el| {
+                el.child(
+                    img(DUSK.clone())
+                        .flex_none()
+                        .w_full()
+                        .h(px(70.))
+                        .object_fit(gpui::ObjectFit::Cover),
+                )
+            })
             .child(
                 h_flex()
                     .h(px(48.))
@@ -2174,34 +2195,21 @@ impl Render for ChatView {
                     .child(
                         match &server.logo {
                             Some(logo) => img(format!("{}{}", self.server_url, logo.path()))
-                                .size(px(30.))
+                                .size(px(28.))
                                 .rounded_md()
                                 .object_fit(gpui::ObjectFit::Cover),
-                            None => img(MARK.clone()).w(px(30.)).h(px(22.)),
+                            None => img(MARK.clone()).w(px(28.)).h(px(21.)),
                         }
                         .flex_none(),
                     )
                     .child(
-                        v_flex()
+                        div()
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(21.))
-                                    .line_height(px(23.))
-                                    .italic()
-                                    .font_weight(FontWeight::BLACK)
-                                    .child("ripcord"),
-                            )
-                            .when(!server.name.eq_ignore_ascii_case("ripcord"), |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .truncate()
-                                        .text_color(theme.muted_foreground)
-                                        .child(server.name.clone()),
-                                )
-                            }),
+                            .truncate()
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .child(server.name.clone()),
                     )
                     .child(
                         Button::new("open-settings")
