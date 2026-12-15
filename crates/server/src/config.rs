@@ -25,6 +25,9 @@ pub struct Config {
     /// (`RIPCORD_IDLE_TIMEOUT_SECS`, default 60). Clients ping every 20 s;
     /// only the e2e suite shortens this.
     pub idle_timeout: Duration,
+    /// Allow the e2e preview fixture at 127.0.0.1 on this one port, only
+    /// in a debug server listening on loopback.
+    pub preview_test_port: Option<u16>,
     /// Reverse proxies whose `X-Forwarded-For` is believed
     /// (`RIPCORD_TRUSTED_PROXIES`: comma-separated addresses and CIDR ranges,
     /// default none). See `client_ip`.
@@ -59,6 +62,11 @@ impl Config {
             idle_timeout: Duration::from_secs(
                 env_parse("RIPCORD_IDLE_TIMEOUT_SECS")?.unwrap_or(60),
             ),
+            preview_test_port: if cfg!(debug_assertions) && host.is_loopback() {
+                env_parse("RIPCORD_E2E_PREVIEW_PORT")?
+            } else {
+                None
+            },
             trusted_proxies,
         })
     }

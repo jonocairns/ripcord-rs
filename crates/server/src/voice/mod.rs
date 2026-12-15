@@ -943,6 +943,7 @@ mod tests {
             listen: "127.0.0.1:0".parse()?,
             login_attempts_per_minute: 5,
             idle_timeout: Duration::from_secs(60),
+            preview_test_port: None,
             trusted_proxies: vec![],
         };
         std::fs::create_dir(&config.data_dir)?;

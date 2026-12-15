@@ -14,6 +14,7 @@ mod files;
 mod gateway;
 mod http;
 mod markdown;
+mod preview;
 mod rate_limit;
 mod rpc;
 mod seed;

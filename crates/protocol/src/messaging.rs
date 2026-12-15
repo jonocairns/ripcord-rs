@@ -80,6 +80,32 @@ pub struct Message {
     /// One entry per user and emoji, oldest first.
     #[serde(default)]
     pub reactions: Vec<Reaction>,
+    /// A card for the first link, which the server fetches after the message
+    /// is sent or its link edited, then sends as `message.updated`. Absent
+    /// while fetching, when the page has no title, or once the author removes
+    /// it; the link in `content` works either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<LinkPreview>,
+}
+
+/// A link's page, as its Open Graph tags describe it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkPreview {
+    /// The link as written in the message. Opening the card opens it.
+    pub url: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The page's image through the server, as a URL path relative to its
+    /// HTTP origin, so viewers never contact the linked site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// The page is a video: show its image large, with a play mark.
+    #[serde(default)]
+    pub video: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
