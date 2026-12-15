@@ -89,12 +89,15 @@ final class VoiceModel {
         joiningChannel = channelId
         defer { joiningChannel = nil }
         errorMessage = nil
+        // Leaving the old room deactivates the audio session, which would
+        // cut the cue, so it plays after that but before the network.
+        // `joiningChannel` shows that the connection is still under way.
         if self.channelId != nil { await disconnect() }
+        InteractionSounds.play(.join)
         do {
             let joined = try await client.voiceJoin(
                 channelId: channelId, micMuted: muteIntent || deafened, soundMuted: deafened)
             try await connect(joined)
-            if self.channelId == channelId { InteractionSounds.play(.join) }
         } catch {
             log.error("joining voice failed: \(String(describing: error))")
             errorMessage = Self.message(for: error)
@@ -106,9 +109,11 @@ final class VoiceModel {
     /// Ends the call: the media stops first, then the seat.
     func leave() async {
         guard channelId != nil || room != nil else { return }
-        let wasConnected = channelId != nil
         await disconnect()
-        if wasConnected { InteractionSounds.play(.leave) }
+        // Also while still connecting, which ends the call the Join cue
+        // started. After the disconnect, because LiveKit then deactivates
+        // the audio session, which would cut a clip already playing.
+        InteractionSounds.play(.leave)
         do {
             try await client.voiceLeave()
         } catch {

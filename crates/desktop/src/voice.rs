@@ -255,6 +255,8 @@ impl Voice {
         self.channel_id = Some(channel_id);
         self.joining = true;
         self.seated = false;
+        // Answer the click now; `joining` shows the connection is still under way.
+        self.play(Sound::Join, cx);
         let params = VoiceJoinParams {
             channel_id,
             mic_muted: self.mic_muted,
@@ -340,7 +342,6 @@ impl Voice {
         self.allowed = session.read(|s| s.allowed);
         self.generation = self.client.generation();
         self.session = Some(session);
-        self.play(Sound::Join, cx);
         self.apply_audio(cx);
         self.start_ptt(window, cx);
         let stage = self.stage.clone();
@@ -558,11 +559,13 @@ impl Voice {
             stage.watching = false;
             cx.notify();
         });
+        // Leaving while still connecting ends the call the Join cue started.
+        let in_call = self.session.is_some() || self.joining;
         if let Some(session) = self.session.take() {
             drop(net::spawn(cx, session.leave()));
-            if !switching {
-                self.play(Sound::Leave, cx);
-            }
+        }
+        if in_call && !switching {
+            self.play(Sound::Leave, cx);
         }
     }
 
