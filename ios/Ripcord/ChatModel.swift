@@ -295,6 +295,14 @@ final class ChatModel {
         }
     }
 
+    func removePreview(_ messageId: Int64) async {
+        do {
+            try await client.removePreview(messageId: messageId)
+        } catch {
+            errorMessage = SessionModel.message(for: error)
+        }
+    }
+
     func delete(_ messageId: Int64) async {
         do {
             try await client.deleteMessage(messageId: messageId)
