@@ -178,7 +178,13 @@ pub struct SettingsView {
     /// tracks its own result.
     totp_enabled: bool,
     totp_setup: Option<TotpSetupOutput>,
+    /// Codes from a confirmed enrolment or a regeneration, shown in their
+    /// own step until the user says they saved them.
     recovery_codes: Vec<String>,
+    /// Whether My account shows Security rather than Profile.
+    account_security: bool,
+    /// The open security form, `"password"` or `"two-factor"`.
+    security_form: Option<&'static str>,
     pub channel: Option<i64>,
     pub overrides: Vec<ChannelOverride>,
     channel_drafts: HashMap<i64, (String, String)>,
@@ -340,6 +346,8 @@ impl SettingsView {
             inputs,
             totp_setup: None,
             recovery_codes: Vec::new(),
+            account_security: false,
+            security_form: None,
             channel: None,
             overrides: Vec::new(),
             channel_drafts: HashMap::new(),
@@ -664,6 +672,7 @@ impl SettingsView {
             Page::Account => {
                 self.profile_dirty(&self.profile_changes(cx))
                     || self.totp_setup.is_some()
+                    || !self.recovery_codes.is_empty()
                     || [
                         &inputs.current_password,
                         &inputs.new_password,
@@ -875,6 +884,7 @@ impl SettingsView {
             for input in [&this.inputs.current_password, &this.inputs.new_password] {
                 input.update(cx, |i, cx| i.set_value("", window, cx));
             }
+            this.security_form = None;
             window.push_notification(Notification::success("Password changed"), cx);
         });
     }
@@ -892,6 +902,29 @@ impl SettingsView {
         }
     }
 
+    /// Opens a security form, or closes it. Either way the security fields
+    /// start empty and an unconfirmed 2FA setup is dropped.
+    fn toggle_security_form(
+        &mut self,
+        form: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let inputs = &self.inputs;
+        for input in [
+            &inputs.current_password,
+            &inputs.new_password,
+            &inputs.totp_password,
+            &inputs.totp_code,
+        ] {
+            input.update(cx, |i, cx| i.set_value("", window, cx));
+        }
+        self.totp_setup = None;
+        self.security_form = (self.security_form != Some(form)).then_some(form);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
     pub fn start_totp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let params = PasswordParams {
             password: self.inputs.totp_password.read(cx).value().to_string(),
@@ -902,7 +935,6 @@ impl SettingsView {
             window,
             cx,
             |this, setup, window, cx| {
-                this.recovery_codes = setup.recovery_codes.clone();
                 this.totp_setup = Some(setup);
                 this.clear_totp_inputs(window, cx);
                 cx.notify();
@@ -927,9 +959,13 @@ impl SettingsView {
             setup_token: setup.setup_token.clone(),
             code: value(&self.inputs.totp_code, cx),
         };
+        // The codes belong to this setup, even if the form closes meanwhile.
+        let codes = setup.recovery_codes.clone();
         call_renewing::<TotpConfirm, _>(&self.client, params, window, cx, |this, window, cx| {
             this.totp_enabled = true;
             this.totp_setup = None;
+            this.recovery_codes = codes;
+            this.security_form = None;
             this.clear_totp_inputs(window, cx);
             window.push_notification(Notification::success("Two-factor sign-in is on"), cx);
             cx.notify();
@@ -941,6 +977,7 @@ impl SettingsView {
         call_renewing::<TotpDisable, _>(&self.client, params, window, cx, |this, window, cx| {
             this.totp_enabled = false;
             this.recovery_codes.clear();
+            this.security_form = None;
             this.clear_totp_inputs(window, cx);
             cx.notify();
         });
@@ -955,6 +992,7 @@ impl SettingsView {
             cx,
             |this, codes, window, cx| {
                 this.recovery_codes = codes.recovery_codes;
+                this.security_form = None;
                 this.clear_totp_inputs(window, cx);
                 cx.notify();
             },
@@ -1435,7 +1473,6 @@ impl SettingsView {
         let totp = if self.totp_enabled {
             v_flex()
                 .gap_2()
-                .child(div().text_sm().child("Two-factor sign-in is on."))
                 .child(field("Password", &self.inputs.totp_password))
                 .child(field("Authenticator code", &self.inputs.totp_code))
                 .child(
@@ -1508,7 +1545,6 @@ impl SettingsView {
             .min_w_0()
             .gap_3()
             .when(!stacked, |el| el.flex_1().gap_4())
-            .child(heading("Profile"))
             .when_some(self.editing_image, |el, image| {
                 el.child(
                     v_flex()
@@ -1574,7 +1610,48 @@ impl SettingsView {
             ))
             .child(
                 h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .when(dirty, |el| {
+                        el.child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("Unsaved changes"),
+                        )
+                    })
+                    .child(
+                        Button::new("cancel-profile")
+                            .ghost()
+                            .min_w(px(84.))
+                            .label("Cancel")
+                            .debug_selector(|| "cancel-profile".into())
+                            .disabled(!dirty)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.focus.focus(window, cx);
+                                this.inputs.reset_profile(&this.state, window, cx);
+                                this.editing_image = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("save-profile")
+                            .primary()
+                            .min_w(px(102.))
+                            .label("Save profile")
+                            .disabled(!dirty || invalid_colour || changes.name.is_none())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.save_profile(window, cx)),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
                     .justify_between()
+                    .pt_4()
+                    .border_t_1()
+                    .border_color(theme.border)
                     .child(
                         v_flex().text_sm().child("Status").child(
                             div()
@@ -1597,35 +1674,6 @@ impl SettingsView {
                                 PresenceStatus::Online,
                             ))
                             .child(status_button("status-away", "Away", PresenceStatus::Away)),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("cancel-profile")
-                            .outline()
-                            .min_w(px(84.))
-                            .label("Cancel")
-                            .debug_selector(|| "cancel-profile".into())
-                            .disabled(!dirty)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.focus.focus(window, cx);
-                                this.inputs.reset_profile(&this.state, window, cx);
-                                this.editing_image = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("save-profile")
-                            .primary()
-                            .min_w(px(102.))
-                            .label("Save profile")
-                            .disabled(!dirty || invalid_colour || changes.name.is_none())
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.save_profile(window, cx)),
-                            ),
                     ),
             );
         let preview = me.map(|member| {
@@ -1681,18 +1729,139 @@ impl SettingsView {
                         .label("Banner"),
                 )
         });
-        v_flex()
+        if !self.recovery_codes.is_empty() {
+            return v_flex()
+                .gap_4()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_color(theme.primary_hover)
+                        .child(IconName::Shield)
+                        .child(heading("Save your recovery codes")),
+                )
+                .child(div().text_sm().child(
+                    "You'll only see these once. Save them somewhere safe. Each code signs in once if you lose your authenticator.",
+                ))
+                .child(
+                    h_flex()
+                        .id("recovery-codes")
+                        .debug_selector(|| "recovery-codes".into())
+                        .aria_label("Recovery codes")
+                        .flex_wrap()
+                        .gap_x_6()
+                        .gap_y_2()
+                        .p_4()
+                        .rounded_lg()
+                        .bg(theme.muted)
+                        .font_family("Menlo")
+                        .children(
+                            self.recovery_codes
+                                .iter()
+                                .map(|code| div().w(px(150.)).child(code.clone())),
+                        ),
+                )
+                .child(
+                    Button::new("codes-saved")
+                        .self_end()
+                        .primary()
+                        .label("I've saved my codes")
+                        .debug_selector(|| "codes-saved".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.recovery_codes.clear();
+                            cx.notify();
+                        })),
+                )
+                .into_any_element();
+        }
+        let tab = |id: &'static str, label: &'static str, security: bool| {
+            let selected = self.account_security == security;
+            Button::new(id)
+                .ghost()
+                .toggled(selected)
+                .label(label)
+                .debug_selector(move || id.into())
+                .when(selected, |b| b.bg(theme.accent))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus.focus(window, cx);
+                    this.account_security = security;
+                    cx.notify();
+                }))
+        };
+        let tabs = h_flex()
+            .id("account-view")
+            .role(gpui::Role::Group)
+            .aria_label("Account view")
+            .self_start()
+            .rounded_lg()
+            .p_0p5()
+            .bg(theme.sidebar)
+            .child(tab("account-profile", "Profile", false))
+            .child(tab("account-security", "Security", true));
+        if !self.account_security {
+            return v_flex()
+                .gap_4()
+                .child(tabs)
+                .child(if stacked {
+                    v_flex().gap_3().children(preview).child(editor)
+                } else {
+                    h_flex()
+                        .items_start()
+                        .gap_6()
+                        .child(editor)
+                        .children(preview)
+                })
+                .into_any_element();
+        }
+        let server = &self.state.server.name;
+        let row = |icon: IconName, title: &'static str, detail: String, action: Button| {
+            h_flex()
+                .gap_3()
+                .py_3()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(div().text_color(theme.primary_hover).child(icon))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(detail),
+                        ),
+                )
+                .child(action)
+        };
+        let toggle = |form: &'static str, closed: &'static str| {
+            let id = format!("toggle-{form}");
+            Button::new(SharedString::from(id.clone()))
+                .outline()
+                .label(if self.security_form == Some(form) {
+                    "Close"
+                } else {
+                    closed
+                })
+                .debug_selector(move || id)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_security_form(form, window, cx)
+                }))
+        };
+        let form = |content: gpui::Div| {
+            content
+                .p_4()
+                .mt_3()
+                .rounded_lg()
+                .bg(theme.secondary.opacity(0.6))
+        };
+        let password = v_flex()
             .gap_3()
-            .child(if stacked {
-                v_flex().gap_3().children(preview).child(editor)
-            } else {
-                h_flex()
-                    .items_start()
-                    .gap_6()
-                    .child(editor)
-                    .children(preview)
-            })
-            .child(section("Password", cx))
             .child(
                 h_flex()
                     .gap_3()
@@ -1705,38 +1874,60 @@ impl SettingsView {
             .child(
                 Button::new("change-password")
                     .self_end()
-                    .outline()
+                    .primary()
                     .label("Change password")
                     .on_click(cx.listener(|this, _, window, cx| this.change_password(window, cx))),
-            )
-            .child(section("Two-factor sign-in", cx))
-            .child(totp)
-            .when(!self.recovery_codes.is_empty(), |el| {
-                el.child(
-                    div().text_sm().text_color(theme.warning).child(
-                        "Recovery codes, shown once. Each signs in once in place of a code.",
-                    ),
-                )
-                .child(
-                    div()
-                        .id("recovery-codes")
-                        .aria_label("Recovery codes")
-                        .p_2()
-                        .rounded_md()
-                        .bg(theme.muted)
-                        .font_family("Menlo")
-                        .child(self.recovery_codes.join("  ")),
-                )
-            })
-            .child(section("Session", cx))
+            );
+        let name = me.map_or(String::new(), |m| m.name.clone());
+        v_flex()
+            .gap_4()
+            .child(tabs)
             .child(
-                Button::new("sign-out")
-                    .self_start()
-                    .danger()
-                    .label("Sign out")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.chat.update(cx, |chat, cx| chat.sign_out(cx)).ok();
-                    })),
+                v_flex()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(row(
+                        IconName::Key,
+                        "Password",
+                        format!("Change the password you use on {server}."),
+                        toggle("password", "Change"),
+                    ))
+                    .when(self.security_form == Some("password"), |el| {
+                        el.child(form(password))
+                    })
+                    .child(row(
+                        IconName::Shield,
+                        "Two-factor sign-in",
+                        if self.totp_enabled {
+                            "On. Signing in also asks for a code from your authenticator app."
+                        } else {
+                            "Off. Use an authenticator app for extra protection."
+                        }
+                        .to_string(),
+                        toggle(
+                            "two-factor",
+                            if self.totp_enabled {
+                                "Manage"
+                            } else {
+                                "Set up"
+                            },
+                        ),
+                    ))
+                    .when(self.security_form == Some("two-factor"), |el| {
+                        el.child(form(totp))
+                    })
+                    .child(row(
+                        IconName::Monitor,
+                        "Session",
+                        format!("Signed in as {name} on {server}."),
+                        Button::new("sign-out")
+                            .outline()
+                            .text_color(theme.danger)
+                            .label("Sign out")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.chat.update(cx, |chat, cx| chat.sign_out(cx)).ok();
+                            })),
+                    )),
             )
             .into_any_element()
     }

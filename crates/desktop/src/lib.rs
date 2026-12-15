@@ -55,6 +55,7 @@ gpui_kit_assets::icon_assets!(
         HeadphoneOff,
         ScreenShare,
         MonitorStop,
+        Monitor,
         Video,
         VideoOff,
         PhoneOff,
