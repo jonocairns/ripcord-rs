@@ -372,7 +372,7 @@ struct ChatView: View {
                 if let preview = message.preview, let url = URL(string: preview.url) {
                     let imageURL = preview.image.flatMap(session.url(path:))
                     Link(destination: url) {
-                        PreviewCard(preview: preview, imageURL: imageURL).id(imageURL)
+                        PreviewCard(preview: preview, imageURL: imageURL, chat: chat).id(imageURL)
                     }
                     .accessibilityLabel([preview.title, preview.siteName].compactMap { $0 }.joined(separator: ", "))
                     .accessibilityIdentifier("preview-\(message.id)")
@@ -763,9 +763,11 @@ private extension View {
 private struct PreviewCard: View {
     let preview: LinkPreview
     let imageURL: URL?
-    @State private var image: UIImage?
+    let chat: ChatModel?
+    @State private var loaded: UIImage?
 
     var body: some View {
+        let image = loaded ?? imageURL.flatMap { chat?.cachedThumbnail(url: $0) }
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -801,7 +803,7 @@ private struct PreviewCard: View {
         .multilineTextAlignment(.leading)
         .attachmentCard()
         .task {
-            if let imageURL, image == nil { image = await Images.thumbnail(from: imageURL) }
+            if let imageURL, loaded == nil { loaded = await chat?.thumbnail(url: imageURL) }
         }
     }
 }
@@ -817,7 +819,7 @@ private struct Thumbnail: View {
 
     var body: some View {
         Group {
-            if let image = image ?? chat?.cachedThumbnail(of: file) {
+            if let image = image ?? chat?.cachedThumbnail(of: file, url: url) {
                 Image(uiImage: image).resizable().scaledToFit()
             } else {
                 RoundedRectangle(cornerRadius: 10).fill(RipcordTheme.raised)

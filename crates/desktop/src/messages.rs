@@ -492,11 +492,12 @@ impl MessageList {
             .as_ref()
             .map(|path| format!("{}{path}", self.origin))
             .filter(|url| {
-                let cache = self.thumbnails.read(cx);
-                !matches!(
-                    cache.entries.get(url).map(|entry| &entry.load),
-                    Some(Load::Failed(_))
-                )
+                self.thumbnails
+                    .read(cx)
+                    .entries
+                    .get(url)
+                    .and_then(|entry| entry.load.cached_error(Instant::now()))
+                    .is_none()
             });
         let label = match &preview.site_name {
             Some(site) => format!("{}, {site}", preview.title),
@@ -1338,7 +1339,33 @@ enum Load {
     /// Views to notify once it loads.
     Pending(Vec<EntityId>),
     Ready(Arc<RenderImage>),
-    Failed(ImageCacheError),
+    Failed {
+        error: ImageCacheError,
+        retry_at: Option<Instant>,
+    },
+}
+
+impl Load {
+    fn failed(error: anyhow::Error, now: Instant) -> Self {
+        // The image proxy can be busy. Let a later render retry without
+        // starting another fetch on every frame while it is unavailable.
+        let transient = error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+            e.status().is_none_or(|status| {
+                status.is_server_error() || matches!(status.as_u16(), 408 | 429)
+            })
+        });
+        Self::Failed {
+            error: ImageCacheError::Other(Arc::new(error)),
+            retry_at: transient.then(|| now + Duration::from_secs(10)),
+        }
+    }
+
+    fn cached_error(&self, now: Instant) -> Option<&ImageCacheError> {
+        match self {
+            Self::Failed { error, retry_at } if retry_at.is_none_or(|at| now < at) => Some(error),
+            _ => None,
+        }
+    }
 }
 
 impl Thumbnails {
@@ -1369,21 +1396,16 @@ impl Thumbnails {
     /// Drops failed loads, so they are fetched again, as after a reconnect.
     pub fn forget_failures(&mut self) {
         self.entries
-            .retain(|_, e| !matches!(e.load, Load::Failed(_)));
+            .retain(|_, e| !matches!(e.load, Load::Failed { .. }));
     }
 
-    fn finish(
-        &mut self,
-        url: String,
-        result: Result<RenderImage, ImageCacheError>,
-        cx: &mut Context<Self>,
-    ) {
+    fn finish(&mut self, url: String, result: anyhow::Result<RenderImage>, cx: &mut Context<Self>) {
         let Some(entry) = self.entries.get_mut(&url) else {
             return;
         };
         let load = match result {
             Ok(image) => Load::Ready(Arc::new(image)),
-            Err(error) => Load::Failed(error),
+            Err(error) => Load::failed(error, Instant::now()),
         };
         if let Load::Pending(views) = std::mem::replace(&mut entry.load, load) {
             for view in views {
@@ -1464,14 +1486,18 @@ impl ImageCache for Thumbnails {
         self.tick += 1;
         if let Some(entry) = self.entries.get_mut(&url) {
             entry.used = self.tick;
-            return match &mut entry.load {
-                Load::Ready(image) => Some(Ok(image.clone())),
-                Load::Failed(error) => Some(Err(error.clone())),
+            match &mut entry.load {
+                Load::Ready(image) => return Some(Ok(image.clone())),
+                Load::Failed { .. } => {
+                    if let Some(error) = entry.load.cached_error(Instant::now()) {
+                        return Some(Err(error.clone()));
+                    }
+                }
                 Load::Pending(views) => {
                     views.push(window.current_view());
-                    None
+                    return None;
                 }
-            };
+            }
         }
         self.entries.insert(
             url.clone(),
@@ -1483,9 +1509,7 @@ impl ImageCache for Thumbnails {
         let fetch = net::spawn(cx, fetch_thumbnail(self.http.clone(), url.clone()));
         let this = self.this.clone();
         cx.spawn(async move |cx| {
-            let result = fetch
-                .await
-                .map_err(|error| ImageCacheError::Other(Arc::new(error)));
+            let result = fetch.await;
             this.update(cx, |this, cx| this.finish(url, result, cx))
                 .ok();
         })
@@ -1497,6 +1521,31 @@ impl ImageCache for Thumbnails {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_thumbnail_failures_expire_but_missing_images_stay_hidden() {
+        let now = Instant::now();
+        let failure = |status: u16| {
+            let response = gpui::http_client::Response::builder()
+                .status(status)
+                .body("")
+                .unwrap();
+            let error = reqwest::Response::from(response)
+                .error_for_status()
+                .unwrap_err();
+            Load::failed(error.into(), now)
+        };
+        for status in [408, 429, 503] {
+            let load = failure(status);
+            assert!(load.cached_error(now).is_some());
+            assert!(load.cached_error(now + Duration::from_secs(10)).is_none());
+        }
+        assert!(
+            failure(404)
+                .cached_error(now + Duration::from_secs(60))
+                .is_some()
+        );
+    }
 
     fn state() -> State {
         let ready = serde_json::json!({
