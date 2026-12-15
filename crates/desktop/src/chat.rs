@@ -553,11 +553,11 @@ impl ChatView {
             cx.observe(&voice, |_, _, cx| cx.notify()),
             cx.observe(&composer, |_, _, cx| cx.notify()),
             cx.subscribe_in(&composer, window, |this, _, submit: &Submit, window, cx| {
-                if submit.1 != this.draft.serial {
+                if submit.serial != this.draft.serial {
                     return;
                 }
                 this.typed_at = None;
-                this.send(submit.0.clone(), window, cx)
+                this.send(submit.wire(), window, cx)
             }),
             cx.subscribe(&composer, |this, _, _: &Typed, cx| this.signal_typing(cx)),
             // The history page, the state watch and a scroll back to the
