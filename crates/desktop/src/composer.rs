@@ -162,6 +162,15 @@ impl Composer {
         cx.notify();
     }
 
+    /// Inserts `text` at the caret, keeping the draft and its tokens, and
+    /// gives the field its focus back.
+    pub fn insert(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.insert(text, window, cx);
+        });
+    }
+
     /// Emits the text in wire form. The text stays until the listener
     /// calls [`Composer::clear`], so a send that fails keeps the draft.
     pub fn submit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
