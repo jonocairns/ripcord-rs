@@ -316,7 +316,7 @@ pub(super) async fn send(
         }
         Destination::Existing(id) => id,
     };
-    require_contact(&mut tx, user, id).await?;
+    require_contact(&mut tx, user, id, false).await?;
     let message_id: i64 = sqlx::query_scalar("INSERT INTO direct_messages (channel_id, user_id, content, created_at) VALUES (?, ?, ?, ?) RETURNING id")
         .bind(id).bind(user).bind(content).bind(now_ms()).fetch_one(&mut *tx).await?;
     tx.commit().await?;
@@ -344,6 +344,7 @@ pub(super) async fn require_contact(
     conn: &mut SqliteConnection,
     user: i64,
     id: i64,
+    retracting_reaction: bool,
 ) -> ApiResult<()> {
     sqlx::query("SELECT 1 FROM channel_members m JOIN direct_channels d ON d.id = m.channel_id
                  JOIN users u ON u.id = m.user_id
@@ -351,9 +352,9 @@ pub(super) async fn require_contact(
                  AND EXISTS (SELECT 1 FROM channel_members WHERE channel_id = d.id AND user_id != m.user_id)
                  AND (d.user_low IS NULL OR (
                     (SELECT COUNT(*) FROM users WHERE id IN (d.user_low,d.user_high) AND NOT banned) = 2
-                    AND NOT EXISTS (SELECT 1 FROM direct_blocks WHERE user_id IN (d.user_low,d.user_high)
-                                    AND blocked_id IN (d.user_low,d.user_high))))")
-        .bind(id).bind(user).fetch_optional(conn).await?.ok_or_else(unavailable)?;
+                    AND (? OR NOT EXISTS (SELECT 1 FROM direct_blocks WHERE user_id IN (d.user_low,d.user_high)
+                                    AND blocked_id IN (d.user_low,d.user_high)))))")
+        .bind(id).bind(user).bind(retracting_reaction).fetch_optional(conn).await?.ok_or_else(unavailable)?;
     Ok(())
 }
 

@@ -164,7 +164,10 @@ pub async fn dispatch(
         }
         ListMessages::NAME => call::<ListMessages, _, _>(params, |p| messages::list(s, p)).await,
         ToggleReaction::NAME => {
-            call::<ToggleReaction, _, _>(params, |p| messages::toggle_reaction(s, p)).await
+            call::<ToggleReaction, _, _>(params, |p| messages::change_reaction(s, p, false)).await
+        }
+        RemoveReaction::NAME => {
+            call::<RemoveReaction, _, _>(params, |p| messages::change_reaction(s, p, true)).await
         }
         SignalTyping::NAME => call::<SignalTyping, _, _>(params, |p| messages::typing(s, p)).await,
         MarkChannelRead::NAME => {

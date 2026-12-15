@@ -117,6 +117,52 @@ final class DirectFlowTests: RipcordUITestCase {
     }
 
     @MainActor
+    func testEitherParticipantCanRetractTheirOwnBlockedReaction() async throws {
+        let device = try await Peer.connect(identity: identity).client
+        let sam = try await Peer.connect().client
+        defer {
+            device.close()
+            sam.close()
+        }
+        let me = device.state().me.id
+        let post = try await sam.sendDirect(peerId: me, content: "Meet at ten?")
+        _ = try await sam.toggleReaction(messageId: post.id, emoji: "👍")
+        try launchFresh()
+        signIn(identity)
+        tap("direct-\(post.channelId)")
+        let chip = app.buttons["reaction-👍"]
+        tap("reaction-👍")
+        await waitUntil(chip, NSPredicate(format: "label == '👍, 2'"))
+        try await device.setDirectBlock(userId: sam.state().me.id, blocked: true)
+        XCTAssertTrue(app.buttons["unblock-Sam"].waitForExistence(timeout: 10))
+        XCTAssertTrue(chip.isSelected && chip.isEnabled)
+        capture("ios-blocked-shared")
+        chip.tap()
+        await waitUntil(chip, NSPredicate(format: "label == '👍, 1'"))
+        XCTAssertFalse(chip.isSelected)
+        XCTAssertFalse(chip.isEnabled)
+        capture("ios-blocked-retracted")
+        tap("unblock-Sam")
+        await waitUntil(chip, NSPredicate(format: "isEnabled == true"))
+        chip.tap()
+        await waitUntil(chip, NSPredicate(format: "label == '👍, 2'"))
+        capture("ios-unblocked")
+
+        // An incoming block is private. Withdrawal still works, but tapping
+        // again must not add the reaction back or explain the refusal.
+        try await sam.setDirectBlock(userId: me, blocked: true)
+        chip.tap()
+        await waitUntil(chip, NSPredicate(format: "label == '👍, 1'"))
+        chip.tap()
+        XCTAssertTrue(app.alerts.staticTexts["This conversation is unavailable."].waitForExistence(timeout: 5))
+        tap("OK")
+        let after = try await sam.removeReaction(messageId: post.id, emoji: "👍")
+        XCTAssertTrue(after.reactions.isEmpty)
+        XCTAssertTrue(chip.waitForNonExistence(timeout: 10))
+        try await sam.setDirectBlock(userId: me, blocked: false)
+    }
+
+    @MainActor
     func testCancellingFailedEditRestoresDraftWithoutRetry() async throws {
         let device = try await Peer.connect(identity: identity).client
         let peer = try await Peer.connect(identity: "x-\(identity)").client

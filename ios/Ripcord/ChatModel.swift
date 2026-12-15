@@ -365,10 +365,13 @@ final class ChatModel {
 
     static let expiredPhoto = "The photo waited too long to be sent. Attach the photo again."
 
-    /// Adds or removes the user's reaction.
-    func toggleReaction(_ messageId: Int64, emoji: String) async {
+    func changeReaction(_ messageId: Int64, emoji: String, removeOnly: Bool = false) async {
         do {
-            let message = try await client.toggleReaction(messageId: messageId, emoji: emoji)
+            let message = if removeOnly {
+                try await client.removeReaction(messageId: messageId, emoji: emoji)
+            } else {
+                try await client.toggleReaction(messageId: messageId, emoji: emoji)
+            }
             list.apply(.updated(message: message))
         } catch {
             draft.errorMessage = MessageFailure(error, in: destination).message

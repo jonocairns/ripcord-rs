@@ -8,7 +8,8 @@
 //! `directs.markRead` rather than `channels.markRead` in DMs.
 //!
 //! A block in either direction makes one-to-one sends, edits, typing and
-//! reactions fail with `Forbidden`. Creating a group containing any blocked
+//! reaction toggles fail with `Forbidden`. Either participant can still
+//! remove their own reaction. Creating a group containing any blocked
 //! pair also fails with `Forbidden`, without identifying the pair. Existing
 //! groups are unaffected. DM sends with files are currently rejected.
 
@@ -79,6 +80,12 @@ method!(
     /// `REACT_TO_MESSAGES` and `VIEW_CHANNEL`; 120 per minute. Viewers get
     /// `message.updated`.
     ToggleReaction, "messages.toggleReaction", ToggleReactionParams => Message
+);
+method!(
+    /// Removes only the caller's reaction. Same permissions as toggling,
+    /// except a pair block is allowed. A repeat returns the current message
+    /// without adding a reaction or publishing another update.
+    RemoveReaction, "messages.removeReaction", ToggleReactionParams => Message
 );
 method!(
     /// Needs `SEND_MESSAGES` globally and in the channel. Viewers get

@@ -1631,7 +1631,9 @@ fn attach_edit_react_delete_page_back_and_read() {
         })
     });
     h.cx.update(|window, cx| {
-        list.update(cx, |l, cx| l.toggle_reaction(id, "👍".into(), window, cx))
+        list.update(cx, |l, cx| {
+            l.change_reaction(id, "👍".into(), false, window, cx)
+        })
     });
     h.wait_until("the reaction", |cx| {
         cx.update(|_, cx| {
@@ -2731,6 +2733,62 @@ fn chat_feedback_history_failure_and_upload_retry() {
     h.wait_until("another failed upload", |cx| counts(cx) == (1, 1));
     click(h.cx, "dismiss-upload-0");
     assert_eq!(counts(h.cx), (0, 1));
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn direct_block_leaves_only_my_reaction_clickable() {
+    let server = OwnServer::start();
+    let rt = tokio();
+    let auth = Auth::new(&server.url());
+    let mut tokens = register(&auth, &rt, "bob");
+    let bob = rt.block_on(Client::connect(auth, &mut tokens)).unwrap();
+    let mut h = open_app();
+    h.cx.simulate_accessibility_activation();
+    h.sign_in_at(&server.url(), "alice");
+    let chat = h.chat_view();
+    let (me, list) = h.cx.update(|_, cx| {
+        let c = chat.read(cx);
+        (c.state.me.id, c.messages.clone())
+    });
+    let message = rt
+        .block_on(bob.request::<SendDirect>(SendDirectParams {
+            peer_id: me,
+            content: "Meet at ten?".into(),
+            files: vec![],
+        }))
+        .unwrap();
+    rt.block_on(bob.request::<ToggleReaction>(ToggleReactionParams {
+        message_id: message.id,
+        emoji: "👍".into(),
+    }))
+    .unwrap();
+    let row: &'static str = format!("direct-{}", message.channel_id).leak();
+    let chip: &'static str = format!("react-{}-0", message.id).leak();
+    let picker: &'static str = format!("react-{}", message.id).leak();
+    h.wait_until("pair row", |cx| cx.debug_bounds(row).is_some());
+    h.click(row);
+    h.wait_until("peer chip", |cx| cx.debug_bounds(chip).is_some());
+    let both = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| list.read(cx).messages[0].reactions.len() == 2)
+    };
+    h.click(chip);
+    h.wait_until("both reacted", both);
+    h.click("direct-details");
+    h.click("details-block");
+    h.click("confirm-block");
+    h.wait_until("blocked", |cx| cx.debug_bounds("direct-unblock").is_some());
+    assert!(h.cx.debug_bounds(picker).is_none());
+    h.click(chip);
+    h.wait_until("only Bob's reaction remains", |cx| {
+        cx.update(|_, cx| matches!(list.read(cx).messages[0].reactions.as_slice(), [r] if r.user_id == bob.state().me.id))
+            && cx.debug_bounds(chip).is_none()
+    });
+    h.accessible("Button", "👍, 1");
+    h.click("direct-unblock");
+    h.wait_until("reactions restored", |cx| cx.debug_bounds(picker).is_some());
+    h.click(chip);
+    h.wait_until("added after unblocking", both);
 }
 
 #[test]

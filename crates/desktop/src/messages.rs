@@ -39,7 +39,7 @@ use ripcord_client::{
         ChannelKind, ErrorCode, Event, FileRef, LinkPreview, Message, Permission,
         methods::{
             DeleteMessage, EditMessage, EditMessageParams, ListMessages, ListMessagesParams,
-            MessageIdParams, RemovePreview, ToggleReaction, ToggleReactionParams,
+            MessageIdParams, RemovePreview, RemoveReaction, ToggleReaction, ToggleReactionParams,
         },
     },
 };
@@ -398,15 +398,20 @@ impl MessageList {
         format!("{}{}", self.origin, file.path())
     }
 
-    pub fn toggle_reaction(
+    pub fn change_reaction(
         &mut self,
         message_id: i64,
         emoji: String,
+        remove_only: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let params = ToggleReactionParams { message_id, emoji };
-        call::<ToggleReaction, _>(&self.client, params, window, cx, |_, _, _, _| {});
+        if remove_only {
+            call::<RemoveReaction, _>(&self.client, params, window, cx, |_, _, _, _| {});
+        } else {
+            call::<ToggleReaction, _>(&self.client, params, window, cx, |_, _, _, _| {});
+        }
     }
 
     pub fn delete(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
@@ -458,9 +463,10 @@ impl MessageList {
                                     .on_click(move |_, window, cx| {
                                         window.close_dialog(cx);
                                         list.update(cx, |this, cx| {
-                                            this.toggle_reaction(
+                                            this.change_reaction(
                                                 message_id,
                                                 emoji.clone(),
+                                                false,
                                                 window,
                                                 cx,
                                             )
@@ -841,6 +847,13 @@ impl MessageList {
                             .into_any_element(),
                     };
                     let emoji_for_click = emoji.clone();
+                    // The other person's block is private. Always send a removal
+                    // for a selected pair chip, even if we can still add locally.
+                    let remove_only = pair && reacted;
+                    let enabled = can_react
+                        || (remove_only
+                            && state.has_permission(Permission::SendMessages)
+                            && state.can_retract_pair_reaction(message.channel_id));
                     h_flex()
                         .id(("reaction", rx))
                         .role(gpui::Role::Button)
@@ -866,11 +879,18 @@ impl MessageList {
                         } else {
                             theme.secondary
                         })
-                        .when(can_react, |el| {
-                            el.cursor_pointer()
+                        .when(enabled, |el| {
+                            el.debug_selector(move || format!("react-{id}-{rx}"))
+                                .cursor_pointer()
                                 .hover(|el| el.border_color(theme.primary))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.toggle_reaction(id, emoji_for_click.clone(), window, cx)
+                                    this.change_reaction(
+                                        id,
+                                        emoji_for_click.clone(),
+                                        remove_only,
+                                        window,
+                                        cx,
+                                    )
                                 }))
                         })
                         .child(label)

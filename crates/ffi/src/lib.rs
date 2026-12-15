@@ -28,7 +28,7 @@ use ripcord_client::protocol::{
         ChangePassword, ChangePasswordParams, CreateGroup, CreateGroupParams, DeleteMessage,
         DeleteTempFile, EditMessage, EditMessageParams, LeaveGroup, LeaveGroupParams, ListMessages,
         ListMessagesParams, MarkChannelRead, MarkDirectRead, MarkDirectReadParams, MarkReadParams,
-        MessageIdParams, RemovePreview, RenameGroup, RenameGroupParams, SendDirect,
+        MessageIdParams, RemovePreview, RemoveReaction, RenameGroup, RenameGroupParams, SendDirect,
         SendDirectParams, SendMessage, SendMessageParams, SetDirectBlock, SetDirectBlockParams,
         SignalTyping, TempFileIdParams, ToggleReaction, ToggleReactionParams, TypingParams,
     },
@@ -436,6 +436,10 @@ impl Client {
         self.snapshot().can_send_direct(peer_id)
     }
 
+    pub fn can_retract_pair_reaction(&self, channel_id: i64) -> bool {
+        self.snapshot().can_retract_pair_reaction(channel_id)
+    }
+
     /// Whether the signed-in user has `permission` in a channel they can see,
     /// as the server checks it: the global permission, plus the matching
     /// channel permission in a private channel.
@@ -568,6 +572,16 @@ impl Client {
         emoji: String,
     ) -> Result<Message, RipcordError> {
         self.request::<ToggleReaction>(ToggleReactionParams { message_id, emoji })
+            .await
+    }
+
+    /// Withdraws the caller's reaction without toggling it back on if stale.
+    pub async fn remove_reaction(
+        &self,
+        message_id: i64,
+        emoji: String,
+    ) -> Result<Message, RipcordError> {
+        self.request::<RemoveReaction>(ToggleReactionParams { message_id, emoji })
             .await
     }
 

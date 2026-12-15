@@ -269,6 +269,17 @@ impl State {
             && self.members.get(&peer_id).is_some_and(|peer| !peer.banned)
     }
 
+    /// A pair block prevents contact, but not withdrawing an existing reaction.
+    pub fn can_retract_pair_reaction(&self, channel_id: i64) -> bool {
+        self.directs.get(&channel_id).is_some_and(|direct| {
+            direct.kind == ChannelKind::Direct
+                && direct.member_ids.iter().any(|&id| {
+                    id != self.me.id && self.members.get(&id).is_some_and(|peer| !peer.banned)
+                })
+                && self.has_permission(Permission::ReactToMessages)
+        })
+    }
+
     /// Whether the caller has `permission` in a channel they can see: the
     /// global permission, and in a private channel also the matching channel
     /// permission from `channel_permissions`, as the server checks. Sending
@@ -572,6 +583,8 @@ mod tests {
         assert!(!state.can_send_direct(8));
         assert!(!state.has_channel_permission(-2, Permission::SendMessages));
         assert!(!state.has_channel_permission(-2, Permission::ReactToMessages));
+        assert!(state.can_retract_pair_reaction(-2));
+        assert!(!state.can_retract_pair_reaction(-1));
         assert!(state.apply(change(false)));
         assert!(state.can_send_direct(8));
         assert!(state.has_channel_permission(-2, Permission::SendMessages));
@@ -593,6 +606,7 @@ mod tests {
         assert!(!state.has_channel_permission(-2, Permission::ManageMessages));
         assert!(!state.has_channel_permission(-2, Permission::SendMessages));
         assert!(!state.has_channel_permission(-1, Permission::ReactToMessages));
+        assert!(!state.can_retract_pair_reaction(-2));
         state.apply(Event::UserUpdated(member(ME, vec![OWNER_ROLE_ID])));
         assert!(!state.can_send_direct(ME));
         assert!(!state.can_send_direct(404));
@@ -609,6 +623,7 @@ mod tests {
             ..member(8, vec![])
         }));
         assert!(!state.has_channel_permission(-2, Permission::SendMessages));
+        assert!(!state.can_retract_pair_reaction(-2));
         assert!(state.has_channel_permission(-1, Permission::SendMessages));
         state.apply(Event::UserDeleted(Deleted { id: 8 }));
         assert!(!state.directs.contains_key(&-2));

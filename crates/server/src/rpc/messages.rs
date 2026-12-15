@@ -69,11 +69,16 @@ async fn lock_direct(state: &AppState, id: i64) -> Option<tokio::sync::RwLockWri
     }
 }
 
-async fn require_contact((state, session): Ctx<'_>, channel: i64) -> ApiResult<()> {
+async fn require_contact(
+    (state, session): Ctx<'_>,
+    channel: i64,
+    retracting_reaction: bool,
+) -> ApiResult<()> {
     directs::require_contact(
         &mut *state.db.read.acquire().await?,
         session.user_id,
         channel,
+        retracting_reaction,
     )
     .await
 }
@@ -183,7 +188,7 @@ pub async fn edit(ctx: Ctx<'_>, p: EditMessageParams) -> ApiResult<Message> {
             return Err(ApiError::forbidden("Only the author can edit this message"));
         }
         access::require(&state.db.read, session.user_id, Permission::SendMessages).await?;
-        require_contact(ctx, row.channel_id).await?;
+        require_contact(ctx, row.channel_id, false).await?;
         check_content(&p.content, false)?;
         sqlx::query("UPDATE direct_messages SET content = ?, updated_at = ? WHERE id = ?")
             .bind(p.content)
@@ -401,9 +406,10 @@ pub async fn list((state, session): Ctx<'_>, p: ListMessagesParams) -> ApiResult
     })
 }
 
-pub async fn toggle_reaction(
+pub async fn change_reaction(
     (state, session): Ctx<'_>,
     p: ToggleReactionParams,
+    remove_only: bool,
 ) -> ApiResult<Message> {
     let user_id = session.user_id;
     state.limits.reaction.check(
@@ -414,7 +420,7 @@ pub async fn toggle_reaction(
     let _lock = lock_direct(state, p.message_id).await;
     let row = row((state, session), p.message_id).await?;
     if row.id < 0 {
-        require_contact((state, session), row.channel_id).await?;
+        require_contact((state, session), row.channel_id, remove_only).await?;
     } else {
         access::require_channel(
             &state.db.read,
@@ -460,6 +466,9 @@ pub async fn toggle_reaction(
     .execute(&state.db.write)
     .await?;
     if removed.rows_affected() == 0 {
+        if remove_only {
+            return load(state, row.id).await;
+        }
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {table} (message_id, user_id, emoji, file_id, created_at)
              VALUES (?, ?, ?, ?, ?)",
@@ -487,7 +496,7 @@ pub async fn typing((state, session): Ctx<'_>, p: TypingParams) -> ApiResult<Emp
     });
     if p.channel_id < 0 {
         let _lock = state.visibility.read().await;
-        require_contact((state, session), p.channel_id).await?;
+        require_contact((state, session), p.channel_id, false).await?;
         directs::publish(state, p.channel_id, event).await?;
         return Ok(Empty {});
     }

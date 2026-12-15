@@ -193,6 +193,10 @@ pub async fn direct_chat(env: &Env) -> Result<()> {
         ErrorCode::NotFound,
     )?;
     expect_err(
+        other.conn.request::<RemoveReaction>(react.clone()).await,
+        ErrorCode::NotFound,
+    )?;
+    expect_err(
         other.conn.request::<SignalTyping>(typing).await,
         ErrorCode::Forbidden,
     )?;
@@ -220,17 +224,54 @@ pub async fn direct_chat(env: &Env) -> Result<()> {
         matches!(e, Event::MessageUpdated(m) if *m == reacted).then_some(())
     })
     .await?;
-    owner
-        .conn
-        .request::<SetDirectBlock>(SetDirectBlockParams {
-            user_id: a.ready.me.id,
-            blocked: true,
+    let both = a.conn.request::<ToggleReaction>(react.clone()).await?;
+    ensure(both.reactions.len() == 2, "expected two thumbs up")?;
+    for events in [&mut owner.events, &mut a.events] {
+        wait_for(events, |e| {
+            matches!(e, Event::MessageUpdated(m) if *m == both).then_some(())
         })
         .await?;
-    expect_err(
-        a.conn.request::<ToggleReaction>(react).await,
-        ErrorCode::Forbidden,
-    )?;
+    }
+    let block = |blocked| SetDirectBlockParams {
+        user_id: a.ready.me.id,
+        blocked,
+    };
+    owner.conn.request::<SetDirectBlock>(block(true)).await?;
+    for conn in [&owner.conn, &a.conn] {
+        let denied = expect_err(
+            conn.request::<ToggleReaction>(ToggleReactionParams {
+                message_id,
+                emoji: "🎉".into(),
+            })
+            .await,
+            ErrorCode::Forbidden,
+        )?;
+        ensure(
+            denied.message == "This conversation is unavailable",
+            "block direction disclosed",
+        )?;
+    }
+    for (conn, remaining) in [(&owner.conn, Some(a.ready.me.id)), (&a.conn, None)] {
+        let after = conn.request::<RemoveReaction>(react.clone()).await?;
+        ensure(
+            after.reactions.iter().map(|r| r.user_id).eq(remaining),
+            "removed the wrong reaction",
+        )?;
+        for events in [&mut owner.events, &mut a.events] {
+            ensure(
+                updated(events, message_id).await? == after,
+                "missing live removal",
+            )?;
+        }
+        ensure(
+            conn.request::<RemoveReaction>(react.clone()).await? == after,
+            "repeat changed reactions",
+        )?;
+        expect_err(
+            conn.request::<ToggleReaction>(react.clone()).await,
+            ErrorCode::Forbidden,
+        )?;
+    }
     expect_err(
         a.conn.request::<SignalTyping>(typing).await,
         ErrorCode::Forbidden,
@@ -239,6 +280,18 @@ pub async fn direct_chat(env: &Env) -> Result<()> {
         a.conn.request::<EditMessage>(edit).await,
         ErrorCode::Forbidden,
     )?;
+    owner.conn.request::<SetDirectBlock>(block(false)).await?;
+    let stale = a.conn.request::<RemoveReaction>(react.clone()).await?;
+    ensure(
+        stale.reactions.is_empty(),
+        "stale removal added a reaction after unblock",
+    )?;
+    let restored = owner.conn.request::<ToggleReaction>(react).await?;
+    ensure(
+        matches!(restored.reactions.as_slice(), [r] if r.user_id == owner.ready.me.id),
+        "could not react after unblock",
+    )?;
+    owner.conn.request::<SetDirectBlock>(block(true)).await?;
     a.conn.request::<DeleteMessage>(delete).await?;
     wait_for(&mut owner.events, |e| {
         matches!(e, Event::MessageDeleted(m) if m.id == message_id).then_some(())

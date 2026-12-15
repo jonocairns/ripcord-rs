@@ -198,7 +198,7 @@ struct ChatView: View {
         ) {
             if let message = reactingTo {
                 ReactionPicker(emojis: session.state?.emojis ?? [], url: session.url(of:)) { emoji in
-                    Task { await chat?.toggleReaction(message.id, emoji: emoji) }
+                    Task { await chat?.changeReaction(message.id, emoji: emoji) }
                 }
             }
         }
@@ -568,8 +568,11 @@ struct ChatView: View {
     private func reaction(
         _ chip: ReactionChip, message: Message, directory: Directory, canReact: Bool
     ) -> some View {
-        Button {
-            Task { await chat?.toggleReaction(message.id, emoji: chip.emoji) }
+        let removeOnly = chip.reacted && destination.isDirect && !destination.isGroup
+        let enabled = canReact
+            || (removeOnly && session.client?.canRetractPairReaction(channelId: message.channelId) == true)
+        return Button {
+            Task { await chat?.changeReaction(message.id, emoji: chip.emoji, removeOnly: removeOnly) }
         } label: {
             HStack(spacing: 4) {
                 if let custom = chip.custom, let emoji = directory.emojis[custom.id] {
@@ -590,7 +593,7 @@ struct ChatView: View {
         }
         .buttonStyle(.plain)
         // The server refuses reactions with a deleted custom emoji.
-        .disabled(!canReact || chip.deleted(emojis: directory.emojis))
+        .disabled(!enabled || chip.deleted(emojis: directory.emojis))
         .accessibilityLabel("\(chip.text), \(chip.count)")
         .accessibilityAddTraits(chip.reacted ? .isSelected : [])
         .accessibilityIdentifier("reaction-\(chip.text)")
