@@ -837,7 +837,11 @@ impl ChatView {
         let can_send = self.can_send();
         let participants = self.participants();
         let placeholder = if can_send {
-            format!("Message {}", self.chat_title())
+            if let Some(room) = self.selected.and_then(|id| self.state.channels.get(&id)) {
+                format!("Message #{}", room.name)
+            } else {
+                format!("Message {}", self.chat_title())
+            }
         } else if participants.is_some() {
             "You cannot send messages in this conversation".into()
         } else {
@@ -2630,6 +2634,7 @@ impl ChatView {
                 .children(failures)
                 .when(blocked, |el| {
                     el.child(div().text_sm().text_color(theme.muted_foreground)
+                        .debug_selector(|| "direct-blocked".into())
                         .child("You blocked this member. Unblock them on their profile to send messages."))
                 })
                 .when_some(self.draft.send_error.clone(), |el, error| {

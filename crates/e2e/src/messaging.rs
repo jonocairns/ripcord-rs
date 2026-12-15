@@ -405,7 +405,8 @@ pub async fn direct_groups(env: &Env) -> Result<()> {
     expect_err(
         a.conn.request::<ListMessages>(list(channel_id)).await,
         ErrorCode::Forbidden,
-    )
+    )?;
+    Ok(())
 }
 
 pub async fn direct_messages(env: &Env) -> Result<()> {
