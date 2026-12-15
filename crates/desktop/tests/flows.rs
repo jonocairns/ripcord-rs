@@ -670,6 +670,83 @@ fn an_owner_opens_every_admin_page() {
 
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
+fn an_owner_copies_and_revokes_an_invite() {
+    let mut h = open_app();
+    h.sign_in(&unique("ingrid"));
+    let chat = h.chat_view();
+    let token = std::env::var("RIPCORD_E2E_SECRET_TOKEN").expect("RIPCORD_E2E_SECRET_TOKEN");
+    let client: Arc<Client> = h.cx.update(|_, cx| chat.read(cx).client.clone());
+    tokio()
+        .block_on(client.request::<ClaimOwnership>(ClaimOwnershipParams { token }))
+        .unwrap();
+    let c = chat.clone();
+    h.wait_until("the owner role", |cx| {
+        cx.update(|_, cx| c.read(cx).state.is_owner())
+    });
+    h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
+    h.cx.run_until_parked();
+    let settings = h.cx.update(|_, cx| chat.read(cx).settings.clone()).unwrap();
+    h.cx.update(|w, cx| settings.update(cx, |s, cx| s.open(Page::Invites, w, cx)));
+    h.cx.run_until_parked();
+    let click = |cx: &mut VisualTestContext, selector: &'static str| {
+        let target = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_click(target, Default::default());
+        cx.run_until_parked();
+    };
+
+    // Creating copies the new code.
+    let uses =
+        h.cx.update(|_, cx| settings.read(cx).inputs.invite_uses.clone());
+    h.cx.update(|w, cx| uses.update(cx, |i, cx| i.set_value("2", w, cx)));
+    click(h.cx, "create-invite");
+    // Other flows share the server, so find this owner's new invite.
+    let me = h.cx.update(|_, cx| chat.read(cx).state.me.id);
+    let s = settings.clone();
+    let mine = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            s.read(cx)
+                .invites
+                .iter()
+                .find(|i| i.creator_id == me && i.max_uses == Some(2))
+                .cloned()
+        })
+    };
+    h.wait_until("the new invite", |cx| mine(cx).is_some());
+    let invite = mine(h.cx).unwrap();
+    let clipboard = |cx: &mut VisualTestContext| cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(clipboard(h.cx).as_deref(), Some(invite.code.as_str()));
+
+    // Copy puts an existing code back on the clipboard.
+    h.cx.write_to_clipboard(gpui::ClipboardItem::new_string("other".into()));
+    click(h.cx, format!("invite-copy-{}", invite.id).leak());
+    assert_eq!(clipboard(h.cx).as_deref(), Some(invite.code.as_str()));
+
+    // Revoke asks first; cancelling keeps the code, confirming removes it
+    // from the list and the server.
+    let revoke: &'static str = format!("invite-revoke-{}", invite.id).leak();
+    click(h.cx, revoke);
+    assert!(h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(h.cx.update(|_, cx| settings.read(cx).invites.iter().any(|i| i.id == invite.id)));
+    click(h.cx, revoke);
+    h.cx.simulate_keystrokes("tab enter");
+    h.wait_until("the revoked invite to go", |cx| {
+        cx.update(|_, cx| !s.read(cx).invites.iter().any(|i| i.id == invite.id))
+    });
+    let listed = tokio()
+        .block_on(
+            client.request::<ripcord_client::protocol::methods::ListInvites>(
+                ripcord_client::protocol::Empty {},
+            ),
+        )
+        .unwrap();
+    assert!(!listed.iter().any(|i| i.id == invite.id));
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
 fn a_saved_session_resumes_and_survives_two_factor_enrolment() {
     let mut h = open_app();
     let identity = unique("dana");
