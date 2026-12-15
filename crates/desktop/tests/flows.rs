@@ -2766,6 +2766,25 @@ fn direct_drafts_late_results_unread_and_reconnect() {
             composer.read(cx).wire(cx).is_empty() && list.read(cx).messages.len() == 3
         })
     });
+    let member: &'static str = format!("member-{peer}").leak();
+    h.click(member);
+    h.click("profile-block");
+    h.wait_until("blocked banner and disabled composer", |cx| {
+        cx.debug_bounds("direct-blocked").is_some()
+            && cx.update(|_, cx| {
+                chat.read(cx).state.blocked_user_ids.contains(&peer)
+                    && !input.read(cx).is_editable()
+            })
+    });
+    h.click(member);
+    h.click("profile-block");
+    h.wait_until("unblocked", |cx| {
+        cx.update(|_, cx| input.read(cx).is_editable())
+    });
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.select(Some(channel), window, cx)));
+    h.click(member);
+    h.click("profile-message");
+    assert_eq!(h.cx.update(|_, cx| chat.read(cx).selected), Some(pair));
     online.send_replace(false);
     h.wait_until("desktop disconnected", |cx| {
         cx.update(|_, cx| chat.read(cx).client.status() == Status::Reconnecting)
