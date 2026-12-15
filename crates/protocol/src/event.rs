@@ -255,6 +255,14 @@ mod tests {
                 emoji: "👍".into(),
                 created_at: 2,
             }],
+            preview: Some(crate::LinkPreview {
+                url: "https://example.org/a".into(),
+                title: "A page".into(),
+                site_name: Some("Example".into()),
+                description: None,
+                image: Some("/preview-image?url=x&sig=y".into()),
+                video: true,
+            }),
         };
         let emoji = Emoji {
             id: 4,

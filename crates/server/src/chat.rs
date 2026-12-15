@@ -191,6 +191,7 @@ pub async fn messages(state: &AppState, rows: Vec<MessageRow>) -> sqlx::Result<V
             updated_at: row.updated_at,
             files: files_of.remove(&row.id).unwrap_or_default(),
             reactions: reactions_of.remove(&row.id).unwrap_or_default(),
+            preview: None,
         })
         .collect())
 }
