@@ -66,8 +66,9 @@ pub struct MessageList {
     pub loading: bool,
     /// The newest page has arrived since the channel opened.
     pub loaded: bool,
-    /// Why the last page failed to load, until a page loads.
-    pub error: Option<String>,
+    /// Why the last page failed to load, and whether it was an older page
+    /// rather than the newest, until a page loads.
+    pub error: Option<(String, bool)>,
     /// Bumped on every reload, so a page that arrives after a channel switch
     /// or a newer reload is dropped.
     generation: u64,
@@ -151,7 +152,6 @@ impl MessageList {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         self.loading = false;
-        self.error = None;
         let Some(channel_id) = self.channel_id else {
             return;
         };
@@ -159,12 +159,30 @@ impl MessageList {
     }
 
     /// Fetches the page before the oldest loaded message, if there is one.
+    /// Scrolling to the top does not ask again after a failure; Retry does.
     pub fn load_older(&mut self, cx: &mut Context<Self>) {
+        if self.error.is_none() {
+            self.fetch_older(cx);
+        }
+    }
+
+    fn fetch_older(&mut self, cx: &mut Context<Self>) {
         let (Some(channel_id), Some(before)) = (self.channel_id, self.next_cursor.clone()) else {
             return;
         };
         if !self.loading {
             self.fetch(channel_id, Some(before), cx);
+        }
+    }
+
+    /// Asks again for the page that failed. The cursor only moves when a
+    /// page loads, so an older page is the same one, and the rows already
+    /// shown stay.
+    pub fn retry(&mut self, cx: &mut Context<Self>) {
+        match self.error {
+            Some((_, true)) => self.fetch_older(cx),
+            Some((_, false)) => self.reload(cx),
+            None => {}
         }
     }
 
@@ -193,7 +211,7 @@ impl MessageList {
                     Ok(page) => page,
                     Err(error) => {
                         tracing::warn!(%error, "loading messages");
-                        this.error = Some(crate::connect::describe(&error));
+                        this.error = Some((crate::connect::describe(&error), older));
                         cx.notify();
                         return;
                     }
@@ -791,7 +809,7 @@ impl MessageList {
                 .text_color(theme.muted_foreground)
                 .child(text)
         };
-        if let Some(error) = &self.error {
+        if let Some((error, _)) = &self.error {
             return v_flex()
                 .id("history-failed")
                 .role(gpui::Role::Alert)
@@ -814,7 +832,8 @@ impl MessageList {
                         .debug_selector(|| "retry-history".into())
                         .outline()
                         .label("Try again")
-                        .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                        .loading(self.loading)
+                        .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
                 )
                 .into_any_element();
         }
@@ -831,7 +850,7 @@ impl MessageList {
     /// A failed refresh or older page, above the rows already shown.
     fn render_error(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let theme = cx.theme();
-        let error = self.error.clone()?;
+        let (error, _) = self.error.clone()?;
         Some(
             h_flex()
                 .id("history-failed")
@@ -864,7 +883,8 @@ impl MessageList {
                         .debug_selector(|| "retry-history".into())
                         .outline()
                         .label("Retry")
-                        .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                        .loading(self.loading)
+                        .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
                 ),
         )
     }

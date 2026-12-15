@@ -18,7 +18,7 @@ use gpui_component::{
 use ripcord_client::{
     Auth, Client, Error,
     protocol::{
-        ServerInfo, Tokens, close,
+        ErrorCode, ServerInfo, Tokens, close,
         http::{LoginRequest, LoginResponse, Verify2faRequest},
     },
 };
@@ -58,6 +58,7 @@ impl EventEmitter<Connected> for ConnectView {}
 /// A message for the user from a failed call.
 pub fn describe(error: &Error) -> String {
     match error {
+        Error::Api(body) if body.code == ErrorCode::Forbidden => forbidden(&body.message),
         Error::Api(body) => body.message.clone(),
         Error::Http(_) => "Could not reach the server. Check the address.".into(),
         Error::Closed(Some(info)) if info.code == close::BANNED => {
@@ -65,6 +66,26 @@ pub fn describe(error: &Error) -> String {
         }
         Error::Closed(Some(info)) if !info.reason.is_empty() => info.reason.clone(),
         other => other.to_string(),
+    }
+}
+
+/// The server refuses with `Missing channel permission VIEW_CHANNEL`;
+/// people read what they could not do.
+fn forbidden(message: &str) -> String {
+    let Some(names) = message
+        .strip_prefix("Missing channel permission ")
+        .or_else(|| message.strip_prefix("Missing permission "))
+    else {
+        return message.to_owned();
+    };
+    match names {
+        "VIEW_CHANNEL" => "You don\u{2019}t have access to this channel.".into(),
+        "JOIN" => "You don\u{2019}t have permission to join this channel.".into(),
+        "WEBCAM" => "You don\u{2019}t have permission to use your camera here.".into(),
+        names => format!(
+            "You don\u{2019}t have permission to {}.",
+            names.to_lowercase().replace('_', " ")
+        ),
     }
 }
 

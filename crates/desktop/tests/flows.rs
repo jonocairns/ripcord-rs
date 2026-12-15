@@ -1715,8 +1715,10 @@ fn recovery_call(outage_secs: u64) {
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn chat_feedback_history_failure_and_upload_retry() {
+    // Its own server, so the channel holds only the rows this flow sends.
+    let server = OwnServer::start();
     let mut h = open_app();
-    h.sign_in(&unique("nia"));
+    h.sign_in_at(&server.url(), &unique("nia"));
     let chat = h.chat_view();
     let list = h.cx.update(|_, cx| chat.read(cx).messages.clone());
     let channel = h.cx.update(|_, cx| chat.read(cx).selected);
@@ -1737,6 +1739,10 @@ fn chat_feedback_history_failure_and_upload_retry() {
         cx.update(|_, cx| l.read(cx).error.is_some())
     });
     assert!(!h.cx.update(|_, cx| list.read(cx).loaded));
+    assert_eq!(
+        h.cx.update(|_, cx| list.read(cx).error.clone()).unwrap().0,
+        "You don\u{2019}t have access to this channel."
+    );
     click(h.cx, "retry-history");
     h.wait_until("the retried history error", |cx| {
         cx.update(|_, cx| l.read(cx).error.is_some() && !l.read(cx).loading)
@@ -1745,6 +1751,58 @@ fn chat_feedback_history_failure_and_upload_retry() {
     h.wait_until("the channel back", |cx| {
         cx.update(|_, cx| l.read(cx).loaded && l.read(cx).error.is_none())
     });
+
+    // An older page that fails is not asked for again each time the top row
+    // draws, and Retry asks for that same page, keeping the rows shown.
+    let client = h.cx.update(|_, cx| chat.read(cx).client.clone());
+    let rt = tokio();
+    for content in ["one", "two"] {
+        rt.block_on(client.request::<SendMessage>(SendMessageParams {
+            channel_id: channel.unwrap(),
+            content: content.into(),
+            files: Vec::new(),
+        }))
+        .unwrap();
+    }
+    h.wait_until("both rows", |cx| {
+        cx.update(|_, cx| {
+            l.read(cx)
+                .messages
+                .last()
+                .is_some_and(|m| m.content == "two")
+        })
+    });
+    let older_page = h.cx.update(|_, cx| {
+        list.update(cx, |l, cx| {
+            // Only a reload would put the server's text back.
+            let newest = l.messages.last_mut().unwrap();
+            newest.content = "kept".into();
+            let cursor = format!("{}.{}", newest.created_at, newest.id);
+            l.next_cursor = Some("not-a-cursor".into());
+            l.load_older(cx);
+            cursor
+        })
+    });
+    h.wait_until("the older page error", |cx| {
+        cx.update(|_, cx| l.read(cx).error.as_ref().is_some_and(|e| e.1) && !l.read(cx).loading)
+    });
+    // The page is available again, but the top row redrawing does not fetch it.
+    h.cx.update(|_, cx| list.update(cx, |l, _| l.next_cursor = Some(older_page)));
+    for _ in 0..10 {
+        h.cx.update(|window, _| window.refresh());
+        h.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    h.cx.run_until_parked();
+    assert!(h.cx.update(|_, cx| l.read(cx).error.is_some() && !l.read(cx).loading));
+    click(h.cx, "retry-history");
+    h.wait_until("the older page", |cx| {
+        cx.update(|_, cx| l.read(cx).error.is_none() && !l.read(cx).loading)
+    });
+    assert_eq!(
+        h.cx.update(|_, cx| l.read(cx).messages.last().unwrap().content.clone()),
+        "kept"
+    );
 
     // A failed upload stays by the composer; Retry uploads it again and
     // Dismiss drops it without touching the attachments.
