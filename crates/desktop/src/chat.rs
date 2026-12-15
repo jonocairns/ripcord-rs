@@ -5,11 +5,8 @@
 
 mod directs;
 
-use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
-    sync::Arc,
-};
+pub(crate) use directs::DirectNames;
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight, Hsla,
@@ -102,7 +99,7 @@ pub struct ChatView {
     server_url: String,
     dir: PathBuf,
     pub state: Arc<ripcord_client::State>,
-    ambiguous_names: HashSet<i64>,
+    direct_names: DirectNames,
     status: Status,
     /// The client's generation the open channel's history was loaded at.
     generation: u64,
@@ -592,7 +589,7 @@ impl ChatView {
             client,
             server_url,
             dir,
-            ambiguous_names: directs::ambiguous_names(&state),
+            direct_names: DirectNames::new(&state),
             state,
             selected: None,
             destination: None,
@@ -641,7 +638,7 @@ impl ChatView {
             .map(identity)
             .ne(self.state.members.values().map(identity))
         {
-            self.ambiguous_names = directs::ambiguous_names(&state);
+            self.direct_names = DirectNames::new(&state);
         }
         self.state = state;
         self.status = self.client.status();
@@ -700,16 +697,12 @@ impl ChatView {
                 voice.state_changed(&state, cx)
             }
         });
-        let reload = reconnected && self.selected == previous;
-        self.messages.update(cx, |messages, cx| {
-            messages.set_state(state, cx);
-            // The server does not replay what was sent while disconnected.
-            if reload {
-                messages.reload(cx);
-            }
-        });
+        self.update_conversation(window, cx);
+        // The server does not replay what was sent while disconnected.
+        if reconnected && self.selected == previous {
+            self.messages.update(cx, |messages, cx| messages.reload(cx));
+        }
         self.mark_read(window, cx);
-        self.update_composer(window, cx);
         if let Some(settings) = &self.settings {
             settings.update(cx, |settings, cx| {
                 settings.refresh(self.state.clone(), window, cx)
@@ -791,7 +784,7 @@ impl ChatView {
             self.messages
                 .update(cx, |messages, cx| messages.open(channel_id, cx));
         }
-        self.update_composer(window, cx);
+        self.update_conversation(window, cx);
         self.mark_read(window, cx);
         cx.notify();
     }
@@ -881,9 +874,17 @@ impl ChatView {
         .detach();
     }
 
-    fn update_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn update_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let can_send = self.can_send();
         let participants = self.destination.and_then(|d| self.participants(d));
+        let names = if participants.is_some() {
+            self.direct_names.clone()
+        } else {
+            DirectNames::default()
+        };
+        self.messages.update(cx, |messages, cx| {
+            messages.set_state(self.state.clone(), names.clone(), cx);
+        });
         let placeholder = if let Some(target) = self.destination.filter(|_| participants.is_some())
         {
             let name = self.direct_title(target);
@@ -900,7 +901,7 @@ impl ChatView {
             "You cannot send messages in this channel".into()
         };
         self.composer.update(cx, |composer, cx| {
-            composer.set_state(self.state.clone(), participants, cx);
+            composer.set_state(self.state.clone(), participants, names, cx);
             composer.set_placeholder(placeholder, window, cx);
             composer.set_disabled(!can_send, cx);
         });
@@ -2345,7 +2346,11 @@ impl ChatView {
             .partition(|m| !matches!(m.status, PresenceStatus::Offline | PresenceStatus::Unknown));
         let row = |member: &Member, cx: &Context<Self>| {
             let id = member.id;
-            let name = self.direct_member_name(id);
+            let name = if participants.is_some() {
+                self.direct_member_name(id)
+            } else {
+                member.name.clone()
+            };
             let trigger = Button::new(("member", id as u64))
                 .custom(
                     ButtonCustomVariant::new(cx)
@@ -2394,7 +2399,10 @@ impl ChatView {
                         ),
                 )
                 .child(
-                    self.direct_label(Destination::Peer(id), name)
+                    div()
+                        .truncate()
+                        .when(name != member.name, |el| el.text_ellipsis_start())
+                        .child(name)
                         .flex_1()
                         .text_sm()
                         .when(member.status == PresenceStatus::Offline, |el| {

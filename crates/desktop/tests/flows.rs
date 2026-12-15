@@ -21,8 +21,9 @@ use ripcord_client::{
             BanUser, ChannelIdParams, ClaimOwnership, ClaimOwnershipParams, CreateGroup,
             CreateGroupParams, DeleteChannel, LeaveGroup, LeaveGroupParams, ModerateUserParams,
             PasswordParams, SendDirect, SendDirectParams, SendMessage, SendMessageParams,
-            SetDirectBlock, SetDirectBlockParams, TotpConfirm, TotpConfirmParams, TotpSetup,
-            UpdateProfile, UpdateProfileParams, UpdateRole, UpdateRoleParams,
+            SetDirectBlock, SetDirectBlockParams, SignalTyping, TotpConfirm, TotpConfirmParams,
+            TotpSetup, TypingParams, UpdateProfile, UpdateProfileParams, UpdateRole,
+            UpdateRoleParams,
         },
         voice::{VoiceJoin, VoiceJoinParams, VoiceSource, VoiceWatch, VoiceWatchParams},
     },
@@ -3077,6 +3078,30 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
         "Label",
         "Messages from other conversations aren’t shared here.",
     );
+    rt.block_on(bob.request::<SignalTyping>(TypingParams { channel_id: group }))
+        .unwrap();
+    h.wait_until("typing identifies the right member", |cx| {
+        cx.update(|_, cx| list.read(cx).typing_line() == Some(format!("{bob_name} is typing…")))
+    });
+    let sent = rt
+        .block_on(bob.request::<SendMessage>(SendMessageParams {
+            channel_id: group,
+            content: format!("Hi <@{carol}>"),
+            files: vec![],
+        }))
+        .unwrap();
+    h.wait_until("group mention", |cx| {
+        cx.update(|_, cx| {
+            list.read(cx)
+                .messages
+                .last()
+                .is_some_and(|m| m.id == sent.id)
+        })
+    });
+    h.click("inbox-toggle");
+    h.accessible("ListItem", &format!("{bob_name}, "));
+    h.accessible("ListItem", &format!(": Hi @RipcordUser #{carol}"));
+    h.click("inbox-toggle");
     h.click("direct-details");
     assert!(
         h.cx.debug_bounds(format!("participant-{carol}").leak())
@@ -3409,12 +3434,46 @@ fn direct_search_keyboard_limit_and_members_without_channels() {
     h.click("confirm-recipients");
     h.wait_until("exactly nine recipients", |cx| {
         cx.update(|_, cx| {
-            chat.read(cx)
-                .state
-                .directs
-                .values()
-                .any(|d| d.member_ids.len() == 10 && d.member_ids.contains(&peer))
+            let c = chat.read(cx);
+            c.selected
+                .and_then(|id| c.state.directs.get(&id))
+                .is_some_and(|d| d.member_ids.len() == 10 && d.member_ids.contains(&peer))
         })
+    });
+    let (composer, mut expected) = h.cx.update(|window, cx| {
+        let c = chat.read(cx);
+        let group = &c.state.directs[&c.selected.unwrap()];
+        let expected = group
+            .member_ids
+            .iter()
+            .map(|&id| {
+                let label = match c.state.members[&id].name.as_str() {
+                    "RipcordUser" => format!("@RipcordUser #{id}"),
+                    name => format!("@{name}"),
+                };
+                (label, id)
+            })
+            .collect::<Vec<_>>();
+        let composer = c.composer.clone();
+        let input = composer.read(cx).input.clone();
+        input.update(cx, |i, cx| i.focus(window, cx));
+        (composer, expected)
+    });
+    expected.sort();
+    h.cx.simulate_input("@");
+    assert_eq!(
+        h.cx.update(|_, cx| composer.read(cx).completions()),
+        expected
+            .iter()
+            .map(|(label, _)| label.clone())
+            .collect::<Vec<_>>()
+    );
+    h.cx.simulate_keystrokes("up enter");
+    let (label, id) = expected.last().unwrap();
+    h.cx.update(|_, cx| {
+        let c = composer.read(cx);
+        assert_eq!(c.input.read(cx).value().trim(), label);
+        assert_eq!(c.wire(cx), format!("<@{id}>"));
     });
     h.click("direct-details");
     h.accessible("List", "Conversation members");

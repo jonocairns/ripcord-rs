@@ -23,6 +23,8 @@ use gpui_component::{
 };
 use ripcord_client::State;
 
+use crate::chat::DirectNames;
+
 /// Wire text (possibly empty for attachments) and the draft that emitted it.
 pub struct Submit(pub String, pub u64);
 
@@ -41,6 +43,7 @@ pub struct Composer {
     inline: bool,
     state: Arc<State>,
     participants: Option<Vec<i64>>,
+    names: DirectNames,
     draft_serial: u64,
     /// The server's HTTP origin, for custom emoji images.
     origin: String,
@@ -91,6 +94,7 @@ impl Composer {
             inline: false,
             state,
             participants: None,
+            names: DirectNames::default(),
             draft_serial: 0,
             origin,
             completion: None,
@@ -105,14 +109,16 @@ impl Composer {
         self
     }
 
-    pub fn set_state(
+    pub(crate) fn set_state(
         &mut self,
         state: Arc<State>,
         participants: Option<Vec<i64>>,
+        names: DirectNames,
         cx: &mut Context<Self>,
     ) {
         self.state = state;
         self.participants = participants;
+        self.names = names;
         if self.completion.is_some() {
             self.update_completion(cx);
         }
@@ -144,6 +150,7 @@ impl Composer {
             let candidates = candidates(
                 &self.state,
                 self.participants.as_deref(),
+                &self.names,
                 &self.origin,
                 trigger,
                 query,
@@ -256,11 +263,11 @@ pub fn completion_query(text: &str, cursor: usize) -> Option<(usize, char, &str)
     }
 }
 
-/// Up to eight members or custom emoji whose name starts with `query`,
-/// ignoring case.
+/// DM mentions include every match: all ten participants can share a name.
 fn candidates(
     state: &State,
     participants: Option<&[i64]>,
+    names: &DirectNames,
     origin: &str,
     trigger: char,
     query: &str,
@@ -273,7 +280,7 @@ fn candidates(
             .filter(|m| participants.is_none_or(|ids| ids.contains(&m.id)))
             .filter(|m| !m.banned && m.name.to_lowercase().starts_with(&query))
             .map(|m| Candidate {
-                label: format!("@{}", m.name),
+                label: format!("@{}", names.label(m)),
                 token: format!("<@{}>", m.id),
                 image: None,
             })
@@ -290,7 +297,9 @@ fn candidates(
             .collect(),
     };
     found.sort_by_key(|c| c.label.to_lowercase());
-    found.truncate(8);
+    if trigger != '@' || participants.is_none() {
+        found.truncate(8);
+    }
     found
 }
 
@@ -311,7 +320,7 @@ pub fn to_wire(content: &InputContent) -> String {
 
 /// Wire content as composer text, with each mention and custom emoji token
 /// as an inline token again, for editing a sent message.
-pub fn from_wire(wire: &str, state: &State) -> InputContent {
+pub(crate) fn from_wire(wire: &str, state: &State, names: &DirectNames) -> InputContent {
     let mut text = String::with_capacity(wire.len());
     let mut tokens = Vec::new();
     let mut rest = wire;
@@ -321,7 +330,7 @@ pub fn from_wire(wire: &str, state: &State) -> InputContent {
         let token = rest.find('>').map(|end| &rest[..=end]).and_then(|t| {
             let inner = t.strip_prefix('<')?.strip_suffix('>')?;
             let label = if let Some(id) = inner.strip_prefix('@') {
-                format!("@{}", state.members.get(&id.parse().ok()?)?.name)
+                format!("@{}", names.label(state.members.get(&id.parse().ok()?)?))
             } else {
                 let (name, _) = inner.strip_prefix(':')?.rsplit_once(':')?;
                 format!(":{name}:")
@@ -483,10 +492,23 @@ mod tests {
             "roles": [], "categories": [], "channels": [], "channelPermissions": [], "emojis": [], "readStates": [],
             "members": [{"id": 12, "name": "alice", "bio": null, "bannerColor": null, "roleIds": [], "banned": false, "status": "online", "createdAt": 1}]
         });
-        let state = State::new(serde_json::from_value(ready).unwrap());
+        let mut state = State::new(serde_json::from_value(ready).unwrap());
+        for id in 13..=21 {
+            let mut member = state.members[&12].clone();
+            member.id = id;
+            member.name = "Alice".into();
+            state.members.insert(id, member);
+        }
         let wire = "hi <@12> <:party:3> a<b <@404>";
-        let content = from_wire(wire, &state);
+        let channel = DirectNames::default();
+        let options = candidates(&state, None, &channel, "", '@', "ali");
+        assert_eq!(options.len(), 8);
+        assert_eq!(options[0].label, "@alice");
+        let content = from_wire(wire, &state, &channel);
         assert_eq!(content.text().as_ref(), "hi @alice :party: a<b <@404>");
+        assert_eq!(to_wire(&content), wire);
+        let content = from_wire(wire, &state, &DirectNames::new(&state));
+        assert_eq!(content.text().as_ref(), "hi @alice #12 :party: a<b <@404>");
         assert_eq!(to_wire(&content), wire);
     }
 }
