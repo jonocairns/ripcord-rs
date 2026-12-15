@@ -668,6 +668,225 @@ pub async fn live_messages(env: &Env) -> Result<()> {
     Ok(())
 }
 
+/// A dedicated server allows previews from exactly the local fixture port.
+pub async fn link_previews(env: &Env) -> Result<()> {
+    use crate::support::{start_server, stop_server};
+    use axum::{
+        Router,
+        response::{Html, Redirect},
+        routing::get,
+    };
+
+    const PIXEL: &[u8] =
+        b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let site = format!("http://{}", listener.local_addr()?);
+    let fixture_port = listener.local_addr()?.port().to_string();
+    let (hit, mut hits) = tokio::sync::mpsc::channel(1);
+    let (private, mut private_hits) = tokio::sync::mpsc::channel(1);
+    let app = Router::new()
+        .route(
+            "/private",
+            get(move || async move {
+                let _ = private.try_send(());
+                Html("<title>Private</title>")
+            }),
+        )
+        .route(
+            "/short",
+            get(|| async { Redirect::temporary("/watch/film") }),
+        )
+        .route(
+            "/watch/film",
+            get(|| async {
+                Html(
+                    r#"<head>
+            <meta property="og:title" content="Night &amp; Day">
+            <meta property="og:site_name" content="Cinema">
+            <meta property="og:type" content="video.movie">
+            <meta property="og:description" content="A short film">
+            <meta property="og:image" content="still.gif?a=1&amp;b=2">
+        </head>"#,
+                )
+            }),
+        )
+        .route(
+            "/watch/still.gif",
+            get(|| async { ([("content-type", "image/gif")], PIXEL) }),
+        )
+        .route(
+            "/plain",
+            get(move || async move {
+                let _ = hit.send(()).await;
+                Html("<head><meta property='og:description' content='No title'></head>")
+            }),
+        )
+        .route("/other", get(|| async { Html("<title>Article</title>") }));
+    let fixture = tokio::spawn(async move { axum::serve(listener, app).await });
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    let server = start_server(
+        &env.server_bin,
+        &env.work_dir.join("previews"),
+        port,
+        &env.work_dir.join("previews.log"),
+        &[("RIPCORD_E2E_PREVIEW_PORT", &fixture_port)],
+    )
+    .await?;
+    let origin = format!("http://127.0.0.1:{port}");
+    let auth = Auth::new(&origin);
+    let (_, author, ready, _) = connect(&auth, "author", "author-password").await?;
+    let (_, viewer, peer, mut events) = connect(&auth, "viewer", "viewer-password").await?;
+    let (_, _, third, _) = connect(&auth, "third", "third-password").await?;
+    // Even a fetch that never produces a card would disclose the private URL.
+    let pair = author
+        .request::<SendDirect>(SendDirectParams {
+            peer_id: peer.me.id,
+            content: format!("{site}/private?first"),
+            files: vec![],
+        })
+        .await?;
+    let group = author
+        .request::<CreateGroup>(CreateGroupParams {
+            user_ids: vec![peer.me.id, third.me.id],
+            name: None,
+        })
+        .await?;
+    for id in [pair.channel_id, group.id] {
+        let dm = send(&author, id, &format!("{site}/private?send={id}")).await?;
+        let edited = author
+            .request::<EditMessage>(EditMessageParams {
+                message_id: dm.id,
+                content: format!("{site}/private?edit={id}"),
+            })
+            .await?;
+        ensure(dm.preview.is_none() && edited.preview.is_none(), "DM preview")?;
+    }
+    let channel_id = ready
+        .channels
+        .iter()
+        .find(|c| c.kind == ChannelKind::Text)
+        .context("text channel")?
+        .id;
+    let link = format!("{site}/short");
+    let sent = send(&author, channel_id, &link).await?;
+    let message_id = sent.id;
+    ensure(
+        sent.preview.is_none() && created(&mut events, message_id).await? == sent,
+        "message arrives before its card",
+    )?;
+    let seen = updated(&mut events, message_id).await?;
+    let card = seen.preview.context("missing preview")?;
+    ensure(
+        card.url == link
+            && card.title == "Night & Day"
+            && card.video
+            && card.site_name.as_deref() == Some("Cinema")
+            && card.description.as_deref() == Some("A short film")
+            && seen.updated_at.is_none(),
+        format!("unexpected card: {card:?}"),
+    )?;
+    let path = card.image.context("missing image")?;
+    ensure(
+        path.starts_with("/preview-image?url=") && path.contains("&sig="),
+        "signed server image path",
+    )?;
+    let image = http()
+        .get(format!("{origin}{path}"))
+        .send()
+        .await?
+        .error_for_status()?;
+    ensure(
+        image.headers()["content-type"] == "image/gif"
+            && image.headers()["x-content-type-options"] == "nosniff"
+            && image.headers()["cache-control"]
+                .to_str()?
+                .contains("max-age=")
+            && image.bytes().await? == PIXEL,
+        "viewer receives the proxied GIF",
+    )?;
+    let bad = path.replace("still.gif", "other.gif");
+    ensure(
+        http().get(format!("{origin}{bad}")).send().await?.status() == 403,
+        "signature must bind the URL",
+    )?;
+    expect_err(
+        viewer
+            .request::<RemovePreview>(MessageIdParams { message_id })
+            .await,
+        ErrorCode::Forbidden,
+    )?;
+    let removed = author
+        .request::<RemovePreview>(MessageIdParams { message_id })
+        .await?;
+    ensure(
+        removed == sent && updated(&mut events, message_id).await? == removed,
+        "removal leaves the link intact for viewers",
+    )?;
+    ensure(
+        http().get(format!("{origin}{path}")).send().await?.status() == 404,
+        "removal invalidates the signed image path",
+    )?;
+    let edited = author
+        .request::<EditMessage>(EditMessageParams {
+            message_id,
+            content: format!("{site}/other"),
+        })
+        .await?;
+    ensure(
+        edited.preview.is_none() && updated(&mut events, message_id).await? == edited,
+        "removal survives an edit",
+    )?;
+
+    let plain = send(&author, channel_id, &format!("{site}/plain")).await?;
+    hits.recv()
+        .await
+        .context("server never fetched the untitled page")?;
+    // A later successful edit exercises refetching and lets the earlier
+    // requests finish before we check persisted history.
+    let changed = send(&author, channel_id, "no link").await?;
+    author
+        .request::<EditMessage>(EditMessageParams {
+            message_id: changed.id,
+            content: format!("[read]({site}/other)"),
+        })
+        .await?;
+    ensure(
+        updated(&mut events, changed.id).await?.preview.is_none(),
+        "edit arrives before the replacement card",
+    )?;
+    let article = updated(&mut events, changed.id).await?;
+    ensure(
+        article
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.title == "Article" && !p.video && p.image.is_none()),
+        "edit fetches a compact card",
+    )?;
+    let history = viewer
+        .request::<ListMessages>(ListMessagesParams {
+            channel_id,
+            before: None,
+            limit: None,
+        })
+        .await?
+        .messages;
+    ensure(
+        history.contains(&article)
+            && history.contains(&edited)
+            && plain.preview.is_none()
+            && history.contains(&plain),
+        "history retains the edit and keeps removed and untitled previews absent",
+    )?;
+    ensure(
+        private_hits.try_recv().is_err(),
+        "a DM send or edit triggered a preview fetch",
+    )?;
+    fixture.abort();
+    stop_server(server).await
+}
+
 pub async fn history_paging(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
     let olive = user(&auth, OWNER, &env.secret_token).await?;
