@@ -952,6 +952,8 @@ impl ChatView {
         let chat = cx.entity().downgrade();
         let thumbnails = self.thumbnails.clone();
         let reason = cx.new(|cx| InputState::new(window, cx).placeholder("Reason (optional)"));
+        // Whether the owner-only account actions are showing.
+        let owner_actions = cx.new(|_| false);
         let new_password = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("New password for them")
@@ -959,8 +961,14 @@ impl ChatView {
         });
         window.open_dialog(cx, move |dialog, _, cx| {
             let content = chat.upgrade().map(|view| {
-                view.read(cx)
-                    .render_management(user_id, &chat, &reason, &new_password, cx)
+                view.read(cx).render_management(
+                    user_id,
+                    &chat,
+                    &reason,
+                    &new_password,
+                    &owner_actions,
+                    cx,
+                )
             });
             dialog
                 .centered()
@@ -978,6 +986,7 @@ impl ChatView {
         chat: &WeakEntity<Self>,
         reason: &Entity<InputState>,
         new_password: &Entity<InputState>,
+        owner_actions: &Entity<bool>,
         cx: &gpui::App,
     ) -> gpui::AnyElement {
         let Some(member) = self.state.members.get(&user_id) else {
@@ -1001,6 +1010,7 @@ impl ChatView {
             let new_password = new_password.clone();
             Button::new(id)
                 .label(label)
+                .debug_selector(move || format!("moderate-{id}"))
                 .when(danger, |b| b.danger())
                 .when(!danger, |b| b.outline())
                 .on_click(move |_, window, cx| {
@@ -1008,10 +1018,10 @@ impl ChatView {
                         Some(reason.read(cx).value().trim().to_string()).filter(|r| !r.is_empty());
                     let password = new_password.read(cx).value().to_string();
                     chat.update(cx, |this, cx| match run {
-                        Action::Delete | Action::ResetTotp => {
-                            this.confirm_moderation(user_id, run, window, cx)
+                        Action::Kick | Action::Unban => {
+                            this.moderate(user_id, run, reason, password, window, cx)
                         }
-                        _ => this.moderate(user_id, run, reason, password, window, cx),
+                        _ => this.confirm_moderation(user_id, run, reason, password, window, cx),
                     })
                     .ok();
                 })
@@ -1029,7 +1039,25 @@ impl ChatView {
         v_flex()
             .gap_3()
             .child(profile_header(member, &self.server_url, cx).pr_6())
-            .child(section("Roles"))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .pt_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Roles"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Applies immediately"),
+                    ),
+            )
             .child(
                 h_flex().flex_wrap().gap_3().children(
                     roles
@@ -1040,6 +1068,7 @@ impl ChatView {
                             let chat = chat.clone();
                             let role_id = role.id;
                             Checkbox::new(("role", role.id as u64))
+                                .debug_selector(move || format!("member-role-{role_id}"))
                                 .label(role.name.clone())
                                 .checked(has)
                                 .on_click(move |checked, window, cx| {
@@ -1071,8 +1100,52 @@ impl ChatView {
                     }),
             )
             .when(state.is_owner(), |el| {
-                el.child(section("Account access"))
-                    .child(
+                let open = *owner_actions.read(cx);
+                let owner_actions = owner_actions.clone();
+                el.child(
+                    div().border_t_1().border_color(theme.border).pt_1().child(
+                        Button::new("owner-actions")
+                            .ghost()
+                            .w_full()
+                            .debug_selector(|| "owner-actions".into())
+                            .accessibility_label("Account access")
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .text_sm()
+                                    .child(
+                                        div().text_color(theme.primary_hover).child(IconName::Lock),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Account access"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Owner only"),
+                                    )
+                                    .child(if open {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    }),
+                            )
+                            .on_click(move |_, window, cx| {
+                                owner_actions.update(cx, |open, cx| {
+                                    *open = !*open;
+                                    cx.notify();
+                                });
+                                window.refresh();
+                            }),
+                    ),
+                )
+                .when(open, |el| {
+                    el.child(
                         h_flex()
                             .gap_2()
                             .child(
@@ -1094,16 +1167,20 @@ impl ChatView {
                             .child(action("reset-2fa", "Reset 2FA", false, Action::ResetTotp))
                             .child(action("delete", "Delete user", true, Action::Delete)),
                     )
+                })
             })
             .into_any_element()
     }
 
-    /// Asks before deleting a user or turning off their 2FA. The question
-    /// opens over the profile; a deletion closes both once it succeeds.
+    /// Asks before a ban, a password or 2FA reset, or a deletion, naming
+    /// the person and what happens to them. The question opens over the
+    /// profile; a deletion closes both once it succeeds.
     pub fn confirm_moderation(
         &mut self,
         user_id: i64,
         action: Action,
+        reason: Option<String>,
+        new_password: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1112,18 +1189,32 @@ impl ChatView {
             .members
             .get(&user_id)
             .map_or_else(|| "this user".to_string(), |m| m.name.clone());
-        let (title, detail, confirm) = match action {
+        let (title, mut detail, confirm) = match action {
+            Action::Ban => (
+                format!("Ban {name}?"),
+                format!("{name} will be signed out and can’t return until you unban them."),
+                "Ban",
+            ),
+            Action::ResetPassword => (
+                format!("Reset {name}’s password?"),
+                format!("{name} will be signed out and must change the password at next sign-in."),
+                "Reset password",
+            ),
             Action::Delete => (
                 format!("Delete {name}?"),
-                "This removes the account and all its messages.",
+                "This removes the account and all its messages. Ban instead to keep the conversation history."
+                    .to_string(),
                 "Delete",
             ),
             _ => (
                 format!("Reset 2FA for {name}?"),
-                "They can sign in with their password alone until they set it up again.",
+                format!("{name} can sign in with their password alone until they set it up again."),
                 "Reset 2FA",
             ),
         };
+        if let (Action::Ban, Some(reason)) = (action, &reason) {
+            detail = format!("{detail} Reason: {reason}");
+        }
         let chat = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, cx| {
             let chat = chat.clone();
@@ -1134,7 +1225,7 @@ impl ChatView {
                         div()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child(detail),
+                            .child(detail.clone()),
                     )
                     .child(
                         h_flex()
@@ -1150,19 +1241,24 @@ impl ChatView {
                                 Button::new("confirm-moderation")
                                     .danger()
                                     .label(confirm)
-                                    .on_click(move |_, window, cx| {
-                                        window.close_dialog(cx);
-                                        chat.update(cx, |this, cx| {
-                                            this.moderate(
-                                                user_id,
-                                                action,
-                                                None,
-                                                String::new(),
-                                                window,
-                                                cx,
-                                            )
-                                        })
-                                        .ok();
+                                    .debug_selector(|| "confirm-moderation".into())
+                                    .on_click({
+                                        let reason = reason.clone();
+                                        let new_password = new_password.clone();
+                                        move |_, window, cx| {
+                                            window.close_dialog(cx);
+                                            chat.update(cx, |this, cx| {
+                                                this.moderate(
+                                                    user_id,
+                                                    action,
+                                                    reason.clone(),
+                                                    new_password.clone(),
+                                                    window,
+                                                    cx,
+                                                )
+                                            })
+                                            .ok();
+                                        }
                                     }),
                             ),
                     ),
@@ -1179,10 +1275,28 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         let params = UserRoleParams { user_id, role_id };
-        if add {
-            call::<AddUserRole, _>(&self.client, params, window, cx, |_, _, _, _| {});
+        let name = self
+            .state
+            .members
+            .get(&user_id)
+            .map_or_else(|| "them".to_string(), |m| m.name.clone());
+        let role = self
+            .state
+            .roles
+            .get(&role_id)
+            .map_or_else(String::new, |r| r.name.clone());
+        let message = if add {
+            format!("{name} now has {role}")
         } else {
-            call::<RemoveUserRole, _>(&self.client, params, window, cx, |_, _, _, _| {});
+            format!("Removed {role} from {name}")
+        };
+        let done = move |_: &mut Self, _, window: &mut Window, cx: &mut Context<Self>| {
+            window.push_notification(Notification::success(message), cx)
+        };
+        if add {
+            call::<AddUserRole, _>(&self.client, params, window, cx, done);
+        } else {
+            call::<RemoveUserRole, _>(&self.client, params, window, cx, done);
         }
     }
 
