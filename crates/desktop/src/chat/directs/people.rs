@@ -8,6 +8,7 @@ use gpui::{
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
+    dialog::DialogId,
     h_flex,
     input::{Backspace, Enter, Input, InputEvent, InputState, MoveDown, MoveUp},
     live_region::LiveRegion,
@@ -15,12 +16,16 @@ use gpui_component::{
     v_flex,
 };
 use gpui_kit_assets::IconName;
-use ripcord_client::protocol::{ChannelKind, Member, Permission, PresenceStatus};
+use ripcord_client::protocol::{
+    ChannelKind, Member, Permission, PresenceStatus,
+    methods::{CreateGroup, CreateGroupParams},
+};
 
 use super::{
     ChatView, Destination, cancel, group_name, member_avatar, name_field, presence_color,
     presence_label,
 };
+use crate::{messages::MessageError, net};
 
 pub(super) enum Purpose {
     Members,
@@ -31,10 +36,13 @@ pub(super) enum Purpose {
 
 struct People {
     chat: WeakEntity<ChatView>,
+    dialog: DialogId,
     purpose: Purpose,
     search: Entity<InputState>,
     name: Entity<InputState>,
     selected: Vec<i64>,
+    creating: bool,
+    error: Option<String>,
     active: Option<i64>,
     active_row: usize,
     scroll: ScrollHandle,
@@ -58,12 +66,25 @@ impl ChatView {
         let chat = cx.entity();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search members"));
         let name = name_field(None, window, cx);
-        let people = cx.new(|cx: &mut Context<People>| People {
+        cx.new(|cx: &mut Context<People>| People {
             chat: chat.downgrade(),
+            dialog: {
+                let people = cx.entity();
+                window.open_dialog(cx, move |dialog, _, _| {
+                    dialog
+                        .centered()
+                        .title(title)
+                        .on_ok(|_, _, _| false)
+                        .w(px(480.))
+                        .child(people.clone())
+                })
+            },
             purpose,
             search: search.clone(),
             name,
             selected: Vec::new(),
+            creating: false,
+            error: None,
             active: None,
             active_row: 0,
             scroll: ScrollHandle::new(),
@@ -78,13 +99,6 @@ impl ChatView {
                 }),
             ],
         });
-        window.open_dialog(cx, move |dialog, _, _| {
-            dialog
-                .centered()
-                .title(title)
-                .w(px(480.))
-                .child(people.clone())
-        });
         search.update(cx, |input, cx| input.focus(window, cx));
     }
 }
@@ -98,6 +112,9 @@ impl People {
     }
 
     fn toggle(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.creating {
+            return;
+        }
         if self.selected.contains(&id) {
             self.selected.retain(|&other| other != id);
         } else if self.selected.len() + self.locked().len() < 9 {
@@ -105,6 +122,7 @@ impl People {
         } else {
             return;
         }
+        self.error = None;
         self.active = Some(id);
         self.search.update(cx, |input, cx| {
             if !input.value().is_empty() {
@@ -113,6 +131,61 @@ impl People {
             input.focus(window, cx);
         });
         cx.notify();
+    }
+
+    fn create_group(&mut self, user_ids: Vec<i64>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat.upgrade() else {
+            return;
+        };
+        let chat = chat.read(cx);
+        if self.creating || !user_ids.iter().all(|&id| chat.state.can_send_direct(id)) {
+            return;
+        }
+        let navigation = chat.navigation;
+        let client = chat.client.clone();
+        let params = CreateGroupParams {
+            user_ids,
+            name: group_name(&self.name, cx),
+        };
+        self.creating = true;
+        self.error = None;
+        cx.notify();
+        let done = net::spawn(
+            cx,
+            async move { client.request::<CreateGroup>(params).await },
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let result = done.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(group) => {
+                    // A dismissed picker can still be alive during its exit animation.
+                    if !window.has_active_dialog(cx) {
+                        return;
+                    }
+                    window.close_dialog_by_id(this.dialog, cx);
+                    this.chat
+                        .update(cx, |chat, cx| {
+                            if chat.navigation == navigation {
+                                chat.created_group = Some(group.id);
+                                chat.open_created_group(window, cx);
+                            }
+                        })
+                        .ok();
+                }
+                Err(error) => {
+                    this.creating = false;
+                    this.error = Some(match MessageError::from_request(&error, true) {
+                        MessageError::Unavailable => {
+                            "Can’t start this group. Try different recipients.".into()
+                        }
+                        MessageError::Retryable(message) => message,
+                    });
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn search_field(&self, results: &[&Member], cx: &Context<Self>) -> impl IntoElement {
@@ -152,6 +225,7 @@ impl People {
             })
             .child(
                 Input::new(&self.search)
+                    .disabled(self.creating)
                     .aria_label("Search members")
                     .prefix(Icon::new(gpui_component::IconName::Search).small())
                     .when(
@@ -250,6 +324,7 @@ impl People {
             let name = chat.direct_member_name(id);
             Button::new(("remove", id as u64))
                 .small()
+                .disabled(self.creating)
                 .custom(
                     ButtonCustomVariant::new(cx)
                         .color(theme.primary)
@@ -268,20 +343,18 @@ impl People {
         let confirm = Button::new("confirm-recipients")
             .primary()
             .label(if group { "Start new group" } else { "Message" })
+            .loading(self.creating)
             .disabled(!eligible || self.selected.is_empty() || (group && ids.len() < 2))
             .debug_selector(|| "confirm-recipients".into())
             .on_click(cx.listener(move |this, _, window, cx| {
-                let name = group_name(&this.name, cx);
-                window.close_dialog(cx);
-                this.chat
-                    .update(cx, |chat, cx| {
-                        if group {
-                            chat.create_group(ids.clone(), name, window, cx);
-                        } else if let Some(&peer) = ids.first() {
-                            chat.message_peer(peer, window, cx);
-                        }
-                    })
-                    .ok();
+                if group {
+                    this.create_group(ids.clone(), window, cx);
+                } else if let Some(&peer) = ids.first() {
+                    window.close_dialog(cx);
+                    this.chat
+                        .update(cx, |chat, cx| chat.message_peer(peer, window, cx))
+                        .ok();
+                }
             }));
         v_flex()
             .flex_none()
@@ -293,7 +366,22 @@ impl People {
                 el.child(h_flex().flex_wrap().gap_1().children(chips))
             })
             .when(group, |el| {
-                el.child(Input::new(&self.name).aria_label("Group name (optional)"))
+                el.child(
+                    Input::new(&self.name)
+                        .disabled(self.creating)
+                        .aria_label("Group name (optional)"),
+                )
+            })
+            .when_some(self.error.clone(), |el, message| {
+                el.child(
+                    div()
+                        .id("create-group-error")
+                        .debug_selector(|| "create-group-error".into())
+                        .role(gpui::Role::Alert)
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .child(gpui::text!(message)),
+                )
             })
             .when(duplicate, |el| {
                 el.child(
@@ -444,7 +532,7 @@ impl Render for People {
                 .px_2()
                 .gap_3()
                 .toggled(checked)
-                .disabled(full && !checked)
+                .disabled(self.creating || (full && !checked))
                 .accessibility_label(format!("{name}, {status}"))
                 .debug_selector(move || format!("recipient-{id}"))
                 .tooltip(name)

@@ -23,10 +23,7 @@ use gpui_kit_assets::IconName;
 use jiff::{Timestamp, ZonedDateTime};
 use ripcord_client::protocol::{
     ChannelKind, DirectSummary, Member, Permission, PresenceStatus,
-    methods::{
-        CreateGroup, CreateGroupParams, LeaveGroup, LeaveGroupParams, RenameGroup,
-        RenameGroupParams,
-    },
+    methods::{LeaveGroup, LeaveGroupParams, RenameGroup, RenameGroupParams},
 };
 
 use super::{
@@ -765,40 +762,14 @@ impl ChatView {
         });
     }
 
-    fn create_group(
-        &mut self,
-        user_ids: Vec<i64>,
-        name: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !(2..=9).contains(&user_ids.len())
-            || !user_ids.iter().all(|&id| self.state.can_send_direct(id))
-        {
-            return;
-        }
-        let navigation = self.navigation;
-        let params = CreateGroupParams { user_ids, name };
-        call::<CreateGroup, _>(
-            &self.client,
-            params,
-            window,
-            cx,
-            move |this, group, window, cx| {
-                if this.navigation == navigation {
-                    this.created_group = Some(group.id);
-                    this.open_created_group(window, cx);
-                }
-            },
-        );
-    }
-
     // The membership event and create reply can arrive in either order.
     pub(super) fn open_created_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.created_group
-            && self.state.directs.contains_key(&id)
-        {
-            self.select(Some(id), window, cx);
+        if let Some(id) = self.created_group {
+            if window.has_active_dialog(cx) {
+                self.created_group = None;
+            } else if self.state.directs.contains_key(&id) {
+                self.select(Some(id), window, cx);
+            }
         }
     }
 

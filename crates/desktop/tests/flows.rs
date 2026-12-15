@@ -3059,6 +3059,124 @@ fn direct_drafts_late_results_unread_and_reconnect() {
 
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
+fn direct_group_retry_keeps_the_fork_and_respects_later_navigation() {
+    let server = OwnServer::start();
+    let rt = tokio();
+    let auth = Auth::new(&server.url());
+    let connect = |name| {
+        let mut tokens = register(&auth, &rt, name);
+        rt.block_on(Client::connect(auth.clone(), &mut tokens))
+            .unwrap()
+    };
+    let bob = connect("bob");
+    let peer = bob.state().me.id;
+    let carol = connect("carol").state().me.id;
+    let dave = connect("dave").state().me.id;
+    // Only the server knows that two of Alice’s recipients cannot share a group.
+    rt.block_on(bob.request::<SetDirectBlock>(SetDirectBlockParams {
+        user_id: carol,
+        blocked: true,
+    }))
+    .unwrap();
+    let mut h = open_app();
+    h.cx.simulate_accessibility_activation();
+    h.sign_in_at(&server.url(), "alice");
+    let chat = h.chat_view();
+    let channel = h.cx.update(|window, cx| {
+        let channel = chat.read(cx).selected.unwrap();
+        chat.update(cx, |c, cx| c.message_peer(peer, window, cx));
+        channel
+    });
+    h.click("direct-details");
+    h.click("start-new-group");
+    h.click(format!("recipient-{carol}").leak());
+    let pick_dave: &'static str = format!("recipient-{dave}").leak();
+    h.click(pick_dave);
+    h.cx.simulate_keystrokes("tab tab tab");
+    h.cx.simulate_input("Saturday");
+    h.click("confirm-recipients");
+    h.wait_until("server rejected the group", |cx| {
+        cx.debug_bounds("create-group-error").is_some()
+    });
+    h.accessible("Label", "Can’t start this group. Try different recipients.");
+    assert!(h.cx.debug_bounds(format!("locked-{peer}").leak()).is_some());
+    assert!(h.cx.debug_bounds(format!("remove-{dave}").leak()).is_some());
+    h.click(format!("remove-{carol}").leak());
+    assert!(h.cx.debug_bounds("create-group-error").is_none());
+
+    // Send both activations before the executor can deliver the first reply.
+    let submit = |window: &mut gpui::Window, cx: &mut gpui::App| {
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        window.dispatch_keystroke(keystroke.clone(), cx);
+        window.dispatch_event(
+            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+            cx,
+        );
+    };
+    h.cx.simulate_keystrokes("tab tab tab tab");
+    h.cx.update(|window, cx| {
+        submit(window, cx);
+        submit(window, cx);
+        assert!(window.has_active_dialog(cx));
+    });
+    h.wait_until("corrected group opened", |cx| {
+        cx.update(|window, cx| {
+            !window.has_active_dialog(cx) && chat.read(cx).selected.is_some_and(|id| id < 0)
+        })
+    });
+    let group = h.cx.update(|_, cx| {
+        let c = chat.read(cx);
+        let group = &c.state.directs[&c.selected.unwrap()];
+        assert_eq!(group.name.as_deref(), Some("Saturday"));
+        assert_eq!(group.member_ids.len(), 3);
+        assert!(group.member_ids.contains(&peer) && group.member_ids.contains(&dave));
+        group.id
+    });
+
+    // A reply may close its own picker under a newer dialog, but must leave
+    // both the new dialog and the conversation behind it alone.
+    let pick_bob: &'static str = format!("recipient-{peer}").leak();
+    let start = |h: &mut Harness| {
+        h.click("new-message");
+        h.click(pick_bob);
+        h.click(pick_dave);
+        h.cx.simulate_keystrokes("tab tab tab tab tab");
+        h.cx.update(submit);
+    };
+    start(&mut h);
+    let other = h
+        .cx
+        .update(|window, cx| window.open_dialog(cx, |dialog, _, _| dialog.title("Another dialog")));
+    h.wait_until("second group created behind another dialog", |cx| {
+        cx.debug_bounds("confirm-recipients").is_none()
+            && cx.update(|_, cx| chat.read(cx).state.directs.len() >= 2)
+    });
+    h.accessible("Dialog", "Another dialog");
+    h.cx.update(|window, cx| {
+        assert_eq!(chat.read(cx).selected, Some(group));
+        assert_eq!(chat.read(cx).state.directs.len(), 2);
+        window.close_dialog_by_id(other, cx);
+    });
+    start(&mut h);
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.select(Some(channel), window, cx)));
+    h.wait_until("third group created after navigation", |cx| {
+        cx.update(|window, cx| {
+            !window.has_active_dialog(cx) && chat.read(cx).state.directs.len() == 3
+        })
+    });
+    assert_eq!(h.cx.update(|_, cx| chat.read(cx).selected), Some(channel));
+
+    // Dismissal alone does not change the chat's navigation serial.
+    start(&mut h);
+    h.cx.update(|window, cx| window.close_dialog(cx));
+    h.wait_until("group arrived after dismissal", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.directs.len() == 4)
+    });
+    assert_eq!(h.cx.update(|_, cx| chat.read(cx).selected), Some(channel));
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
 fn direct_profile_group_picker_block_and_leave_during_a_call() {
     let server = OwnServer::start();
     let rt = tokio();
