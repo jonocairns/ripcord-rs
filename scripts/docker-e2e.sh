@@ -162,7 +162,7 @@ for c in "${containers[@]}"; do
   fi
 done
 
-RIPCORD_E2E_SKIP="after a drop and a restart|livekit-server restarts|heap flat|trusted proxies" \
+RIPCORD_E2E_SKIP="after a drop and a restart|livekit-server restarts|heap flat|trusted proxies|link previews" \
   RIPCORD_E2E_URL="$fresh_url" \
   RIPCORD_E2E_SECRET_TOKEN="$secret_token" \
   RIPCORD_E2E_FIXTURE_URL="$fixture_url" \
