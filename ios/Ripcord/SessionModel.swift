@@ -299,7 +299,7 @@ final class SessionModel {
         voice?.connectionChanged(status, state: snapshot)
         // The server does not replay the events missed while reconnecting.
         if let chat, chat.generation != client.generation() {
-            Task { await chat.reload(startingOver: chat.destination.isDirect) }
+            Task { await chat.reload() }
         }
     }
 
@@ -308,7 +308,7 @@ final class SessionModel {
     fileprivate func apply(_ event: MessageEvent) {
         guard let chat else { return }
         if case .lagged = event {
-            Task { await chat.reload(startingOver: chat.destination.isDirect) }
+            Task { await chat.reload() }
         } else {
             chat.apply(event, myId: state?.me.id)
         }
