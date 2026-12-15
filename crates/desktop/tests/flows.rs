@@ -1222,8 +1222,9 @@ fn messages_arrive_send_and_survive_a_restart() {
         .unwrap();
     let mut bob_events = bob_client.events();
 
+    let (proxy, online) = rt.block_on(signalling_proxy(server.port));
     let mut h = open_app();
-    h.sign_in_at(&server.url(), &unique("alice"));
+    h.sign_in_at(&proxy, &unique("alice"));
     let chat = h.chat_view();
     let voice = h.cx.update(|_, cx| chat.read(cx).voice.clone());
     let (_sounds, cues) = h.sounds(&voice);
@@ -1334,9 +1335,8 @@ fn messages_arrive_send_and_survive_a_restart() {
     h.wait_until("reconnecting", |cx| {
         cx.update(|_, cx| c.read(cx).client.status() == Status::Reconnecting)
     });
-    // Stay down through three failed retries (0.5, 1 and 2 s, give or take
-    // 20%), so the next one waits at least 3.2 s and bob can send first.
-    std::thread::sleep(Duration::from_millis(4500));
+    // Hold only the desktop offline while Bob sends directly to the restarted server.
+    online.send_replace(false);
     server.run();
     let mut bob_tokens = register(&auth, &rt, &bob);
     let bob_client = rt.block_on(Client::connect(auth, &mut bob_tokens)).unwrap();
@@ -1346,6 +1346,7 @@ fn messages_arrive_send_and_survive_a_restart() {
         Status::Reconnecting,
         "the app reconnected before bob sent, so this proves nothing"
     );
+    online.send_replace(true);
     shown(
         &mut h,
         "sent during the gap",
