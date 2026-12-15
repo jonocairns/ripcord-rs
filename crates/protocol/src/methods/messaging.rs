@@ -1,13 +1,46 @@
 //! Request methods for messages, files, custom emoji, images, and read state.
 //! Channel-scoped events from these reach only members who can see the
 //! channel.
+//!
+//! DMs share `messages.*` using negative channel and message ids. Only
+//! current participants have access; `MANAGE_MESSAGES` never permits editing
+//! or deleting another participant's messages or attachments. Use
+//! `directs.markRead` rather than `channels.markRead` in DMs.
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Emoji, Empty, Member, Message, MessagePage, Method, ReadState, ServerInfo,
+    DirectSummary, Emoji, Empty, Member, Message, MessagePage, Method, ReadState, ServerInfo,
     StorageOverflowAction, StorageSettings,
 };
+
+method!(
+    /// Send to a peer, creating the one-to-one conversation only on success.
+    /// Needs `SEND_MESSAGES`, like `messages.send` in an existing DM.
+    SendDirect, "directs.send", SendDirectParams => Message
+);
+method!(
+    /// Always starts a new group, without copying any history.
+    CreateGroup, "directs.createGroup", CreateGroupParams => DirectSummary
+);
+method!(
+    /// Any group participant can change or clear the name.
+    RenameGroup, "directs.renameGroup", RenameGroupParams => DirectSummary
+);
+method!(
+    /// The caller's sessions get `direct.removed`, the rest `direct.updated`.
+    LeaveGroup, "directs.leaveGroup", LeaveGroupParams => Empty
+);
+method!(
+    /// Advance only through the message seen. The caller's sessions alone
+    /// get `channel.readState`.
+    MarkDirectRead, "directs.markRead", MarkDirectReadParams => ReadState
+);
+method!(
+    /// Change the caller's outgoing block. Only their own connections get
+    /// `direct.blockChanged`. Existing groups are not affected.
+    SetDirectBlock, "directs.setBlock", SetDirectBlockParams => Empty
+);
 
 method!(
     /// Needs `SEND_MESSAGES` globally and in the channel; 60 sends and edits
@@ -106,6 +139,53 @@ method!(
     /// unchanged.
     UpdateStorageSettings, "server.updateStorage", UpdateStorageParams => StorageSettings
 );
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendDirectParams {
+    pub peer_id: i64,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateGroupParams {
+    /// Two to nine distinct participants, excluding the caller.
+    pub user_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameGroupParams {
+    pub channel_id: i64,
+    /// Absent clears the group name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaveGroupParams {
+    pub channel_id: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkDirectReadParams {
+    pub channel_id: i64,
+    pub message_id: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDirectBlockParams {
+    pub user_id: i64,
+    pub blocked: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -238,4 +318,27 @@ pub struct UpdateStorageParams {
     pub quota_per_user: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overflow_action: Option<StorageOverflowAction>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn direct_requests_keep_negative_ids_and_distinguish_a_cleared_name() {
+        let send: SendDirectParams = from_value(json!({"peerId": 8, "content": "hi"})).unwrap();
+        assert!(send.files.is_empty());
+        let create: CreateGroupParams = from_value(json!({"userIds": [8, 9]})).unwrap();
+        assert_eq!(create.user_ids, [8, 9]);
+        let rename: RenameGroupParams = from_value(json!({"channelId": -1})).unwrap();
+        assert_eq!(rename.name, None);
+        let seen = MarkDirectReadParams {
+            channel_id: -1,
+            message_id: i64::MIN,
+        };
+        let wire = to_value(seen).unwrap();
+        assert_eq!(wire, json!({"channelId": -1, "messageId": i64::MIN}));
+        assert_eq!(from_value::<MarkDirectReadParams>(wire).unwrap(), seen);
+    }
 }

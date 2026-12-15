@@ -862,6 +862,8 @@ pub struct Channel {
 pub enum ChannelKind {
     Text,
     Voice,
+    Direct,
+    GroupDirect,
     Unknown,
 }
 

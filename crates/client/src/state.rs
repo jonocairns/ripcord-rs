@@ -1,8 +1,12 @@
-use std::collections::BTreeMap;
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use ripcord_protocol::{
-    Category, Channel, ChannelAccess, ChannelPermission, Emoji, Event, Me, Member, MemberGrants,
-    OWNER_ROLE_ID, Permission, ReadState, Ready, Role, ServerInfo, VoiceMember, can_use_channel,
+    Category, Channel, ChannelAccess, ChannelKind, ChannelPermission, DirectSummary, Emoji, Event,
+    Me, Member, MemberGrants, Message, OWNER_ROLE_ID, Permission, ReadState, Ready, Role,
+    ServerInfo, VoiceMember, can_use_channel,
 };
 
 /// What the client knows about the server: the `ready` snapshot with every
@@ -20,6 +24,12 @@ pub struct State {
     pub categories: BTreeMap<i64, Category>,
     /// The channels the caller can see; the server sends no others.
     pub channels: BTreeMap<i64, Channel>,
+    /// False on older servers, even though the inbox is also empty there.
+    pub supports_directs: bool,
+    /// Conversations the caller belongs to. Never listed in `channels`.
+    pub directs: BTreeMap<i64, DirectSummary>,
+    /// The caller's outgoing blocks. Incoming blocks are not disclosed.
+    pub blocked_user_ids: BTreeSet<i64>,
     /// The caller's permissions in each private channel they can see. Public
     /// channels grant every channel permission, so they are not listed.
     pub channel_permissions: Vec<ChannelAccess>,
@@ -38,7 +48,15 @@ fn by_id<T>(items: Vec<T>, id: impl Fn(&T) -> i64) -> BTreeMap<i64, T> {
 }
 
 impl State {
-    pub fn new(ready: Ready) -> State {
+    pub fn new(mut ready: Ready) -> State {
+        let supports_directs = ready.directs.is_some();
+        let mut directs = by_id(ready.directs.unwrap_or_default(), |d| d.id);
+        directs.retain(|_, d| d.kind.is_direct() && d.member_ids.contains(&ready.me.id));
+        ready.channels.retain(|c| !c.kind.is_direct());
+        ready.voice.retain(|v| v.channel_id >= 0);
+        ready
+            .read_states
+            .retain(|r| r.channel_id >= 0 || directs.contains_key(&r.channel_id));
         State {
             server: ready.server,
             me: ready.me,
@@ -46,6 +64,9 @@ impl State {
             members: by_id(ready.members, |m| m.id),
             categories: by_id(ready.categories, |c| c.id),
             channels: by_id(ready.channels, |c| c.id),
+            supports_directs,
+            directs,
+            blocked_user_ids: ready.blocked_user_ids.into_iter().collect(),
             channel_permissions: ready.channel_permissions,
             emojis: by_id(ready.emojis, |e| e.id),
             read_states: by_id(ready.read_states, |r| r.channel_id),
@@ -67,6 +88,18 @@ impl State {
             },
             Event::UserDeleted(deleted) => {
                 self.voice.remove(&deleted.id);
+                self.blocked_user_ids.remove(&deleted.id);
+                self.directs.retain(|id, direct| {
+                    if !direct.member_ids.contains(&deleted.id) {
+                        return true;
+                    }
+                    if direct.kind == ChannelKind::Direct || deleted.id == self.me.id {
+                        self.read_states.remove(id);
+                        return false;
+                    }
+                    direct.member_ids.retain(|user| *user != deleted.id);
+                    true
+                });
                 return self.members.remove(&deleted.id).is_some();
             }
             Event::ServerUpdated(server) => self.server = server,
@@ -83,6 +116,9 @@ impl State {
             // `channel.created` means the caller can see the channel now, so
             // it is an upsert like `channel.updated`.
             Event::ChannelCreated(channel) | Event::ChannelUpdated(channel) => {
+                if channel.kind.is_direct() {
+                    return false;
+                }
                 self.channels.insert(channel.id, channel);
             }
             Event::ChannelDeleted(deleted) => {
@@ -93,13 +129,45 @@ impl State {
                 return self.channels.remove(&deleted.id).is_some();
             }
             Event::ChannelPermissions(update) => self.channel_permissions = update.channels,
-            Event::ChannelReadState(read_state) => {
-                self.read_states.insert(read_state.channel_id, read_state);
+            Event::DirectUpdated(direct) => {
+                if !self.supports_directs || !direct.kind.is_direct() {
+                    return false;
+                }
+                if !direct.member_ids.contains(&self.me.id) {
+                    return self.remove_direct(direct.id);
+                }
+                self.directs.insert(direct.id, direct);
             }
-            Event::MessageCreated(message) => {
-                if message.user_id == self.me.id || !self.channels.contains_key(&message.channel_id)
+            Event::DirectRemoved(deleted) => return self.remove_direct(deleted.id),
+            Event::DirectBlockChanged(change) => {
+                return if change.blocked {
+                    self.blocked_user_ids.insert(change.user_id)
+                } else {
+                    self.blocked_user_ids.remove(&change.user_id)
+                };
+            }
+            Event::ChannelReadState(read_state) => {
+                let id = read_state.channel_id;
+                if id < 0
+                    && (!self.directs.contains_key(&id)
+                        || self.direct_cursor(id) > read_state.last_read_message_id)
                 {
                     return false;
+                }
+                self.read_states.insert(id, read_state);
+            }
+            Event::MessageCreated(message) => {
+                // Our own sends bump the inbox too, but never mark unseen
+                // messages read. Only a caller-scoped read event does that.
+                let mut bumped = false;
+                if let Some(direct) = self.directs.get_mut(&message.channel_id)
+                    && direct.last_message_at < Some(message.created_at)
+                {
+                    direct.last_message_at = Some(message.created_at);
+                    bumped = true;
+                }
+                if !self.is_unread_message(&message) {
+                    return bumped;
                 }
                 let read_state = self
                     .read_states
@@ -123,6 +191,9 @@ impl State {
             | Event::VoiceWatcher(_)
             | Event::Unknown => return false,
             Event::VoiceJoined(seat) | Event::VoiceStateUpdated(seat) => {
+                if seat.channel_id < 0 {
+                    return false;
+                }
                 self.voice.insert(seat.user_id, seat);
             }
             Event::VoiceLeft(left) => {
@@ -137,6 +208,31 @@ impl State {
             }
         }
         true
+    }
+
+    fn remove_direct(&mut self, id: i64) -> bool {
+        if self.directs.remove(&id).is_none() {
+            return false;
+        }
+        self.read_states.remove(&id);
+        true
+    }
+
+    fn direct_cursor(&self, id: i64) -> Option<i64> {
+        self.read_states
+            .get(&id)
+            .and_then(|r| r.last_read_message_id)
+    }
+
+    pub(crate) fn is_unread_message(&self, message: &Message) -> bool {
+        if message.user_id == self.me.id {
+            return false;
+        }
+        let id = message.channel_id;
+        if id < 0 {
+            return self.directs.contains_key(&id) && self.direct_cursor(id) < Some(message.id);
+        }
+        self.channels.contains_key(&id)
     }
 
     /// The caller's member entry, which holds their roles and presence.
@@ -158,13 +254,35 @@ impl State {
         })
     }
 
+    /// Picker eligibility and one-to-one sends. Only the server can check a
+    /// block in the opposite direction. Existing groups ignore pair blocks.
+    pub fn can_send_direct(&self, peer_id: i64) -> bool {
+        self.supports_directs
+            && peer_id != self.me.id
+            && !self.blocked_user_ids.contains(&peer_id)
+            && self.members.get(&peer_id).is_some_and(|peer| !peer.banned)
+            && self.has_permission(Permission::SendMessages)
+    }
+
     /// Whether the caller has `permission` in a channel they can see: the
     /// global permission, and in a private channel also the matching channel
     /// permission from `channel_permissions`, as the server checks. Sending
     /// pairs with SEND_MESSAGES, joining voice with JOIN, screen sharing with
     /// SHARE_SCREEN, the webcam with WEBCAM, and everything else with
-    /// VIEW_CHANNEL. Owners hold everything.
+    /// VIEW_CHANNEL. In DMs only chat permissions apply, even for Owners.
     pub fn has_channel_permission(&self, channel_id: i64, permission: Permission) -> bool {
+        if let Some(direct) = self.directs.get(&channel_id) {
+            return match permission {
+                Permission::SendMessages if direct.kind == ChannelKind::Direct => direct
+                    .member_ids
+                    .iter()
+                    .any(|&peer| self.can_send_direct(peer)),
+                Permission::SendMessages
+                | Permission::ReactToMessages
+                | Permission::UploadFiles => self.has_permission(permission),
+                _ => false,
+            };
+        }
         let (Some(channel), Some(me)) = (self.channels.get(&channel_id), self.my_member()) else {
             return false;
         };
@@ -203,13 +321,19 @@ impl State {
         channels.sort_by_key(|c| (c.position, c.id));
         channels
     }
+
+    /// Inbox order, newest first. An empty group starts at creation time.
+    pub fn visible_directs(&self) -> Vec<&DirectSummary> {
+        let mut directs: Vec<_> = self.directs.values().collect();
+        directs.sort_by_key(|d| Reverse((d.last_message_at.unwrap_or(d.created_at), d.id)));
+        directs
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use ripcord_protocol::{
-        ChannelKind, ChannelPermissionsUpdate, Deleted, PROTOCOL_VERSION, PresenceStatus,
-        PresenceUpdate,
+        ChannelPermissionsUpdate, Deleted, PROTOCOL_VERSION, PresenceStatus, PresenceUpdate,
     };
 
     use super::*;
@@ -271,9 +395,8 @@ mod tests {
         }
     }
 
-    /// The caller holds the Member role; the moderator role is unassigned.
-    fn state(my_roles: Vec<i64>) -> State {
-        State::new(Ready {
+    fn ready(my_roles: Vec<i64>) -> Ready {
+        Ready {
             protocol_version: PROTOCOL_VERSION,
             server: server("before"),
             me: Me {
@@ -290,29 +413,206 @@ mod tests {
             members: vec![member(ME, my_roles), member(8, vec![MEMBER_ROLE])],
             categories: vec![],
             channels: vec![channel(10, false, 2), channel(11, true, 1)],
+            directs: Some(vec![]),
+            blocked_user_ids: vec![],
             channel_permissions: vec![],
             emojis: vec![],
             read_states: vec![],
             voice: vec![],
+        }
+    }
+
+    fn state(my_roles: Vec<i64>) -> State {
+        State::new(ready(my_roles))
+    }
+
+    fn direct(id: i64, kind: ChannelKind) -> DirectSummary {
+        DirectSummary {
+            id,
+            kind,
+            name: None,
+            member_ids: vec![ME, 8],
+            last_message_at: None,
+            created_at: 1,
+        }
+    }
+
+    fn message(user_id: i64, channel_id: i64, id: i64, created_at: i64) -> Event {
+        Event::MessageCreated(Message {
+            id,
+            channel_id,
+            user_id,
+            content: "hi".into(),
+            editable: true,
+            created_at,
+            updated_at: None,
+            files: vec![],
+            reactions: vec![],
         })
+    }
+
+    #[test]
+    fn ready_replaces_the_inbox_and_advertises_support_even_without_channels() {
+        let mut snapshot = ready(vec![MEMBER_ROLE]);
+        snapshot.channels.clear();
+        snapshot.directs = Some(vec![direct(-3, ChannelKind::Direct)]);
+        snapshot.read_states.push(ReadState {
+            channel_id: -3,
+            last_read_message_id: Some(-6),
+            unread_count: 2,
+        });
+        let mut state = State::new(snapshot.clone());
+        assert_eq!(state.read_states[&-3].unread_count, 2);
+        assert_eq!(state.visible_directs()[0].id, -3);
+        assert!(state.visible_channels().is_empty());
+        assert!(state.can_send_direct(8));
+
+        snapshot.directs = Some(vec![]);
+        state.apply(Event::Ready(Box::new(snapshot.clone())));
+        assert!(state.supports_directs && state.directs.is_empty());
+        assert!(state.read_states.is_empty());
+        snapshot.directs = None;
+        state.apply(Event::Ready(Box::new(snapshot)));
+        assert!(!state.supports_directs);
+        assert!(!state.can_send_direct(8));
+    }
+
+    #[test]
+    fn direct_messages_bump_the_inbox_and_only_unseen_peer_messages_count() {
+        let mut state = state(vec![MEMBER_ROLE]);
+        state.apply(Event::DirectUpdated(direct(-3, ChannelKind::Direct)));
+        state.apply(Event::DirectUpdated(direct(-2, ChannelKind::GroupDirect)));
+        assert_eq!(state.visible_directs()[0].id, -2);
+        assert!(state.apply(message(8, -3, i64::MIN, 2)));
+        assert_eq!(state.visible_directs()[0].id, -3);
+        assert_eq!(state.read_states[&-3].unread_count, 1);
+        assert!(state.apply(message(ME, -2, -5, 3)));
+        assert_eq!(state.visible_directs()[0].id, -2);
+        assert!(!state.read_states.contains_key(&-2));
+        assert!(state.apply(message(ME, -3, -4, 4)));
+        assert_eq!(state.read_states[&-3].unread_count, 1);
+
+        let seen = ReadState {
+            channel_id: -3,
+            last_read_message_id: Some(-3),
+            unread_count: 0,
+        };
+        assert!(state.apply(Event::ChannelReadState(seen)));
+        assert!(!state.apply(Event::ChannelReadState(ReadState {
+            last_read_message_id: Some(-4),
+            unread_count: 1,
+            ..seen
+        })));
+        let late = message(8, -3, -3, 3);
+        assert_eq!(state.sound(&late), None);
+        assert!(!state.apply(late));
+        assert_eq!(state.directs[&-3].last_message_at, Some(4));
+        assert_eq!(state.read_states[&-3], seen);
+        assert!(state.apply(message(8, -3, -1, 5)));
+        assert_eq!(state.read_states[&-3].unread_count, 1);
+    }
+
+    #[test]
+    fn losing_membership_drops_reads_and_late_events_without_touching_voice() {
+        let mut state = state(vec![OWNER_ROLE_ID]);
+        let seat = VoiceMember {
+            channel_id: 10,
+            user_id: ME,
+            state: Default::default(),
+        };
+        state.apply(Event::VoiceJoined(seat));
+        let mut group = direct(-1, ChannelKind::GroupDirect);
+        state.apply(Event::DirectUpdated(group.clone()));
+        state.apply(message(8, -1, -2, 2));
+        group.name = Some("later".into());
+        group.last_message_at = Some(2);
+        state.apply(Event::DirectUpdated(group.clone()));
+        assert_eq!(state.directs[&-1].name.as_deref(), Some("later"));
+        let read = state.read_states[&-1];
+        assert_eq!(read.unread_count, 1);
+        assert!(!state.apply(Event::VoiceJoined(VoiceMember {
+            channel_id: -1,
+            ..seat
+        })));
+        assert!(state.apply(Event::DirectRemoved(Deleted { id: -1 })));
+        assert!(!state.has_channel_permission(-1, Permission::SendMessages));
+        assert!(!state.apply(Event::ChannelReadState(read)));
+        let late = message(8, -1, -1, 3);
+        assert_eq!(state.sound(&late), None);
+        assert!(!state.apply(late));
+        group.member_ids = vec![8];
+        assert!(!state.apply(Event::DirectUpdated(group)));
+        assert!(state.directs.is_empty() && state.read_states.is_empty());
+        assert_eq!(state.my_voice(), Some(&seat));
+    }
+
+    #[test]
+    fn outgoing_blocks_sync_across_devices_and_only_restrict_new_picks_and_pairs() {
+        use ripcord_protocol::methods::SetDirectBlockParams;
+        let mut snapshot = ready(vec![OWNER_ROLE_ID]);
+        snapshot.blocked_user_ids = vec![8];
+        snapshot.directs = Some(vec![
+            direct(-2, ChannelKind::Direct),
+            direct(-1, ChannelKind::GroupDirect),
+        ]);
+        let mut state = State::new(snapshot);
+        let change = |blocked| {
+            Event::DirectBlockChanged(SetDirectBlockParams {
+                user_id: 8,
+                blocked,
+            })
+        };
+        assert!(state.blocked_user_ids.contains(&8));
+        assert!(!state.can_send_direct(8));
+        assert!(!state.has_channel_permission(-2, Permission::SendMessages));
+        assert!(state.apply(change(false)));
+        assert!(state.can_send_direct(8));
+        assert!(state.has_channel_permission(-2, Permission::SendMessages));
+        assert!(state.apply(change(true)));
+        assert!(!state.apply(change(true)));
+        assert!(!state.has_channel_permission(-2, Permission::SendMessages));
+        assert!(state.has_channel_permission(-1, Permission::SendMessages));
+        assert!(state.apply(message(8, -1, -1, 2)));
+        assert_eq!(state.read_states[&-1].unread_count, 1);
+        state.apply(Event::UserDeleted(Deleted { id: 8 }));
+        assert!(state.blocked_user_ids.is_empty());
+    }
+
+    #[test]
+    fn dm_chat_permissions_follow_roles_and_peer_eligibility_but_never_moderation() {
+        let mut state = state(vec![MODERATOR_ROLE]);
+        state.apply(Event::DirectUpdated(direct(-2, ChannelKind::Direct)));
+        state.apply(Event::DirectUpdated(direct(-1, ChannelKind::GroupDirect)));
+        assert!(!state.has_channel_permission(-2, Permission::ManageMessages));
+        assert!(!state.has_channel_permission(-2, Permission::SendMessages));
+        assert!(!state.has_channel_permission(-1, Permission::ReactToMessages));
+        state.apply(Event::UserUpdated(member(ME, vec![OWNER_ROLE_ID])));
+        assert!(!state.can_send_direct(ME));
+        assert!(!state.can_send_direct(404));
+        for id in [-1, -2] {
+            assert!(state.has_channel_permission(id, Permission::SendMessages));
+            assert!(state.has_channel_permission(id, Permission::ReactToMessages));
+            assert!(state.has_channel_permission(id, Permission::UploadFiles));
+            assert!(!state.has_channel_permission(id, Permission::ManageMessages));
+            assert!(!state.has_channel_permission(id, Permission::ManageChannels));
+            assert!(!state.has_channel_permission(id, Permission::JoinVoiceChannels));
+        }
+        state.apply(Event::UserUpdated(Member {
+            banned: true,
+            ..member(8, vec![])
+        }));
+        assert!(!state.has_channel_permission(-2, Permission::SendMessages));
+        assert!(state.has_channel_permission(-1, Permission::SendMessages));
+        state.apply(Event::UserDeleted(Deleted { id: 8 }));
+        assert!(!state.directs.contains_key(&-2));
+        assert_eq!(state.directs[&-1].member_ids, [ME]);
+        assert_eq!(state.directs[&-1].kind, ChannelKind::GroupDirect);
     }
 
     #[test]
     fn others_messages_count_as_unread_until_a_read_state_arrives() {
         let mut state = state(vec![MEMBER_ROLE]);
-        let message = |user_id, channel_id| {
-            Event::MessageCreated(ripcord_protocol::Message {
-                id: 1,
-                channel_id,
-                user_id,
-                content: "hi".into(),
-                editable: true,
-                created_at: 1,
-                updated_at: None,
-                files: vec![],
-                reactions: vec![],
-            })
-        };
+        let message = |user_id, channel_id| message(user_id, channel_id, 1, 1);
         assert!(state.apply(message(8, 10)));
         assert!(state.apply(message(8, 10)));
         assert!(!state.apply(message(ME, 10)));

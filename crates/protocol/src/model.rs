@@ -27,6 +27,13 @@ pub struct Ready {
     pub categories: Vec<Category>,
     #[serde(default)]
     pub channels: Vec<Channel>,
+    /// Only the caller's conversations, never included in `channels`.
+    /// Absent on servers without DMs; an empty list means an empty inbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directs: Option<Vec<DirectSummary>>,
+    /// Only the caller's outgoing DM blocks, never who blocked them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_user_ids: Vec<i64>,
     /// The caller's permissions in each private channel in `channels`.
     /// Public channels grant every channel permission, so they are left out.
     #[serde(default)]
@@ -34,7 +41,7 @@ pub struct Ready {
     /// The server's custom emoji.
     #[serde(default)]
     pub emojis: Vec<Emoji>,
-    /// The caller's read state in each text or voice channel in `channels`.
+    /// The caller's read state in `channels` and `directs`.
     #[serde(default)]
     pub read_states: Vec<ReadState>,
     /// Everyone in the voice channels in `channels`.
@@ -151,12 +158,40 @@ fn default_voice_bitrate() -> i64 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "camelCase")]
 pub enum ChannelKind {
     Text,
     Voice,
+    Direct,
+    GroupDirect,
     #[serde(other)]
     Unknown,
+}
+
+impl ChannelKind {
+    pub fn is_direct(self) -> bool {
+        matches!(self, Self::Direct | Self::GroupDirect)
+    }
+}
+
+/// A membership-only chat, separate from channel administration and voice.
+/// Conversation and DM message ids are negative and increase with creation
+/// order. Use `None`, not a sentinel id, for an unset read cursor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectSummary {
+    pub id: i64,
+    /// `Direct` or `GroupDirect`. A shrinking group stays a group.
+    pub kind: ChannelKind,
+    /// Optional group name. One-to-one chats use the peer's profile.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Current participants, including the caller.
+    pub member_ids: Vec<i64>,
+    /// Epoch milliseconds, absent for an empty conversation.
+    #[serde(default)]
+    pub last_message_at: Option<i64>,
+    pub created_at: i64,
 }
 
 /// The channel permissions a user holds in one channel.

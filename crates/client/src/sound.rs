@@ -40,7 +40,9 @@ impl State {
     /// snapshots and echoes of our own controls must stay silent.
     pub(crate) fn sound(&self, event: &Event) -> Option<(Option<i64>, Sound)> {
         if let Event::MessageCreated(message) = event {
-            return (message.user_id != self.me.id).then_some((None, Sound::Message));
+            return self
+                .is_unread_message(message)
+                .then_some((None, Sound::Message));
         }
         let channel = self.my_voice()?.channel_id;
         let peer = |id| self.voice.get(&id).filter(|s| s.channel_id == channel);
