@@ -117,6 +117,42 @@ final class DirectFlowTests: RipcordUITestCase {
     }
 
     @MainActor
+    func testCancellingFailedEditRestoresDraftWithoutRetry() async throws {
+        let device = try await Peer.connect(identity: identity).client
+        let peer = try await Peer.connect(identity: "x-\(identity)").client
+        defer {
+            device.close()
+            peer.close()
+        }
+        let original = try await device.sendDirect(peerId: peer.state().me.id, content: "Original")
+        try launchFresh()
+        signIn(identity)
+        tap("direct-\(original.channelId)")
+        let row = message(containing: "Original")
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        composer.tap()
+        composer.typeText("Unsent draft")
+        tap("dismissKeyboard")
+        row.press(forDuration: 1)
+        tap("Edit")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        app.typeText(" revised")
+
+        // The other device deletes the target before this edit reaches the server.
+        try await device.deleteMessage(messageId: original.id)
+        tap("sendMessage")
+        XCTAssertTrue(app.alerts.staticTexts["Message not found"].waitForExistence(timeout: 5))
+        tap("OK")
+        XCTAssertEqual(composer.value as? String, "Original revised")
+        XCTAssertEqual(app.buttons["sendMessage"].label, "Retry")
+        tap("cancelEdit")
+        XCTAssertEqual(composer.value as? String, "Unsent draft")
+        XCTAssertEqual(app.buttons["sendMessage"].label, "Send message")
+        let history = try await peer.listMessages(channelId: original.channelId, before: nil, limit: nil)
+        XCTAssertTrue(history.messages.isEmpty)
+    }
+
+    @MainActor
     func testCompactInboxKeepsOldUnreadAndSixRecentConversations() async throws {
         let device = try await Peer.connect(identity: identity)
         // Split 100 messages across two posters to stay below the per-user rate limit.

@@ -26,13 +26,24 @@ struct PendingFile: Identifiable {
 @MainActor
 @Observable
 final class ChatDraft {
-    var text = ""
-    var editing: Message?
-    var pending: [PendingFile] = []
+    // An edit and the unsent message behind it are separate operations, even
+    // with identical text. A late failure belongs only to the submitted revision.
+    private(set) var revision = 0
+    var retryRevision: Int?
+    var showRetry: Bool { retryRevision == revision }
+
+    var text = "" {
+        didSet { if editing == nil && text != oldValue { revision += 1 } }
+    }
+    var editing: Message? {
+        didSet { if editing != oldValue { revision += 1 } }
+    }
+    var pending: [PendingFile] = [] {
+        didSet { if editing == nil { revision += 1 } }
+    }
     var uploading = 0
     var sending = false
     var errorMessage: String?
-    var showRetry = false
 
     var input: String {
         get { editing?.content ?? text }
@@ -309,7 +320,8 @@ final class ChatModel {
         let content = sent.trimmingCharacters(in: .whitespacesAndNewlines)
         let files = draft.editing == nil && !destination.isDirect ? draft.pending.map(\.id) : []
         guard !content.isEmpty || !files.isEmpty else { return false }
-        draft.showRetry = false
+        let revision = draft.revision
+        draft.retryRevision = nil
         let now = Date.now
         if !files.isEmpty, draft.pending.contains(where: { $0.expired(now: now) }) {
             draft.pending.removeAll { $0.expired(now: now) }
@@ -344,7 +356,7 @@ final class ChatModel {
             return false
         } catch {
             let failure = MessageFailure(error, in: destination)
-            draft.showRetry = failure != .unavailable
+            if failure != .unavailable { draft.retryRevision = revision }
             draft.errorMessage = failure.message
             return false
         }

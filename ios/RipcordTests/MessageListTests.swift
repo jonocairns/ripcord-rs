@@ -179,6 +179,50 @@ final class MessageListTests: XCTestCase {
         XCTAssertFalse(list.hasOlder)
     }
 
+    @MainActor
+    func testLateFailureCannotOfferRetryForAnotherOperationWithIdenticalText() {
+        let draft = ChatDraft()
+        draft.input = "Same text"
+        let send = draft.revision
+        draft.editing = message(1, "Same text")
+        draft.retryRevision = send
+        XCTAssertFalse(draft.showRetry)
+
+        let firstEdit = draft.revision
+        draft.editing = message(2, "Same text")
+        draft.retryRevision = firstEdit
+        XCTAssertFalse(draft.showRetry)
+
+        let secondEdit = draft.revision
+        draft.editing = nil
+        draft.retryRevision = secondEdit
+        XCTAssertFalse(draft.showRetry)
+    }
+
+    @MainActor
+    func testChangingInputBeforeOrAfterFailureInvalidatesRetry() {
+        let draft = ChatDraft()
+        draft.input = "Original draft"
+        let send = draft.revision
+        draft.input = "New draft"
+        draft.retryRevision = send
+        XCTAssertFalse(draft.showRetry)
+        draft.retryRevision = draft.revision
+        XCTAssertTrue(draft.showRetry)
+        draft.input = "Different draft"
+        XCTAssertFalse(draft.showRetry)
+
+        draft.editing = message(1)
+        let edit = draft.revision
+        draft.input = "New edit"
+        draft.retryRevision = edit
+        XCTAssertFalse(draft.showRetry)
+        draft.retryRevision = draft.revision
+        XCTAssertTrue(draft.showRetry)
+        draft.input = "Different edit"
+        XCTAssertFalse(draft.showRetry)
+    }
+
     func testTokensRenderAsReadableText() throws {
         let text = MessageText.attributed(
             "Hi <@12>, <@99> and <:old:3><:gone:9>\n**done** `x_y`",
