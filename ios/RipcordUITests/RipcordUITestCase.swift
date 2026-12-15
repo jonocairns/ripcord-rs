@@ -45,7 +45,7 @@ class RipcordUITestCase: XCTestCase {
         passwordField.tap()
         passwordField.typeText("\(password ?? "\(identity)-password")\n")
         XCTAssertTrue(
-            app.buttons["channel-General Text"].waitForExistence(timeout: 20), app.debugDescription)
+            app.buttons["serverMenu"].waitForExistence(timeout: 20), app.debugDescription)
     }
 
     /// Opens a text channel and waits for its history.

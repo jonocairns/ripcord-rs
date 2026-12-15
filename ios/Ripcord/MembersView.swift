@@ -39,12 +39,14 @@ extension PresenceStatus {
     }
 }
 
-/// The member list, opened from a chat.
+/// Opened from a chat or directly from the server menu.
 struct MembersView: View {
     let session: SessionModel
-    let destination: ChatDestination
+    var destination: ChatDestination? = nil
+    var blockedOnly = false
     let open: (ChatDestination) -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var search = ""
     @State private var renaming = false
     @State private var name = ""
     @State private var leaving = false
@@ -52,31 +54,52 @@ struct MembersView: View {
 
     var body: some View {
         NavigationStack {
-            if let state = session.state, let room = destination.room(in: state) {
-                let groups = MemberGroups(state.members.filter { room.memberIds?.contains($0.id) ?? true })
+            if let state = session.state {
+                let ids = destination?.room(in: state)?.memberIds
+                let members = state.members.filter {
+                    (ids?.contains($0.id) ?? true) && (search.isEmpty || $0.name.localizedStandardContains(search))
+                }
                 List {
-                    if let ids = room.memberIds {
+                    if let ids {
                         Section {
                             NavigationLink {
                                 DirectPicker(session: session, including: ids, open: open)
                             } label: {
-                                Label("Add people", systemImage: "person.badge.plus")
+                                Label("Start new group", systemImage: "person.2.badge.plus")
                             }
-                            .disabled(ids.count >= 10)
-                            .accessibilityIdentifier("addPeople")
+                            .disabled(ids.count >= 10 || session.client?.hasPermission(permission: .sendMessages) != true)
+                            .accessibilityIdentifier("startNewGroup")
                             if case .group(let id) = destination {
                                 groupControls(id, state: state)
                             }
                         }.listRowBackground(RipcordTheme.surface)
                     }
-                    section("Online", groups.online)
-                    section("Away", groups.away)
-                    section("Offline", groups.offline)
+                    if blockedOnly {
+                        let blocked = members.filter { state.blockedUserIds.contains($0.id) }
+                        if blocked.isEmpty {
+                            ContentUnavailableView("No blocked members", systemImage: "person.2")
+                                .listRowBackground(Color.clear)
+                        }
+                        ForEach(blocked, id: \.id) { member in
+                            row(member, state: state)
+                        }.listRowBackground(RipcordTheme.surface)
+                    } else {
+                        let groups = MemberGroups(members)
+                        section("Online", groups.online, state: state)
+                        section("Away", groups.away, state: state)
+                        section("Offline", groups.offline, state: state)
+                        if !search.isEmpty && members.allSatisfy(\.banned) {
+                            ContentUnavailableView.search(text: search).listRowBackground(Color.clear)
+                        }
+                    }
                     if let failure { Text(failure).foregroundStyle(RipcordTheme.danger) }
+                }
+                .safeAreaInset(edge: .top) {
+                    if destination == nil && !blockedOnly { MemberSearch(text: $search) }
                 }
                 .scrollContentBackground(.hidden)
                 .background(RipcordTheme.background)
-                .navigationTitle("Members")
+                .navigationTitle(blockedOnly ? "Blocked members" : "Members")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
@@ -125,23 +148,11 @@ struct MembersView: View {
     }
 
     /// A group with its count, left out when empty.
-    @ViewBuilder private func section(_ title: String, _ members: [Member]) -> some View {
+    @ViewBuilder private func section(_ title: String, _ members: [Member], state: ClientState) -> some View {
         if !members.isEmpty {
             Section {
                 ForEach(members, id: \.id) { member in
-                    HStack {
-                        row(member)
-                        if let state = session.state, state.supportsDirects, member.id != state.me.id {
-                            Spacer()
-                            if destination != .peer(member.id) {
-                                Button("Message", systemImage: "bubble.left") { open(.peer(member.id)) }
-                                    .labelStyle(.iconOnly)
-                                    .disabled(session.client?.canSendDirect(peerId: member.id) != true)
-                                    .accessibilityIdentifier("messageMember-\(member.name)")
-                            }
-                            BlockButton(session: session, member: member)
-                        }
-                    }.buttonStyle(.borderless)
+                    row(member, state: state)
                 }
             } header: {
                 Text("\(title) — \(members.count)")
@@ -151,24 +162,132 @@ struct MembersView: View {
         }
     }
 
-    private func row(_ member: Member) -> some View {
+    private func row(_ member: Member, state: ClientState) -> some View {
+        let blocked = state.blockedUserIds.contains(member.id)
+        return HStack(spacing: 4) {
+            MemberLabel(session: session, member: member, blocked: blocked)
+            Spacer(minLength: 0)
+            if state.supportsDirects, member.id != state.me.id {
+                if destination != .peer(member.id), session.client?.canSendDirect(peerId: member.id) == true {
+                    Button { open(.peer(member.id)) } label: {
+                        Image(systemName: "bubble.left").frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("Message \(member.name)")
+                    .accessibilityIdentifier("messageMember-\(member.name)")
+                }
+                BlockButton(session: session, member: member, blocked: blocked)
+            }
+        }.buttonStyle(.borderless)
+    }
+}
+
+struct MemberLabel: View {
+    let session: SessionModel
+    let member: Member
+    let blocked: Bool
+
+    var body: some View {
+        let status = blocked ? "Blocked" : member.status.label
         HStack(spacing: 12) {
             MemberAvatar(
                 name: member.name, userId: member.id,
                 imageURL: member.avatar.flatMap(session.url(of:))
             )
             .overlay(alignment: .bottomTrailing) {
-                Circle().fill(member.status.color)
-                    .frame(width: 12, height: 12)
-                    .overlay(Circle().stroke(RipcordTheme.surface, lineWidth: 2))
+                if !blocked {
+                    Circle().fill(member.status.color)
+                        .frame(width: 12, height: 12)
+                        .overlay(Circle().stroke(RipcordTheme.surface, lineWidth: 2))
+                }
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(member.name).font(.body.weight(.medium)).foregroundStyle(RipcordTheme.text)
-                Text(member.status.label).font(.caption).foregroundStyle(RipcordTheme.muted)
+                Text(status).font(.caption).foregroundStyle(RipcordTheme.muted)
             }
         }
+        .multilineTextAlignment(.leading)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(member.name), \(member.status.label)")
+        .accessibilityLabel("\(member.name), \(status)")
         .accessibilityIdentifier("member-\(member.name)")
+    }
+}
+
+struct MemberSearch: View {
+    @Binding var text: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").accessibilityHidden(true)
+            TextField(
+                "Find a member", text: $text,
+                prompt: Text("Find a member").foregroundColor(RipcordTheme.muted)
+            )
+            .foregroundStyle(RipcordTheme.text)
+            .autocorrectionDisabled().textInputAutocapitalization(.never)
+            .submitLabel(.search)
+            .accessibilityIdentifier("memberSearch")
+            if !text.isEmpty {
+                Button { text = "" } label: {
+                    Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
+                }.accessibilityLabel("Clear search")
+            }
+        }
+        .foregroundStyle(RipcordTheme.muted)
+        .padding(.leading, 12).frame(minHeight: 44)
+        .background(RipcordTheme.raised, in: RoundedRectangle(cornerRadius: 14))
+        .padding(.horizontal, 16).padding(.vertical, 8)
+        .background(RipcordTheme.background)
+    }
+}
+
+struct BlockButton: View {
+    let session: SessionModel
+    let member: Member
+    let blocked: Bool
+    @State private var confirming = false
+    @State private var failure: String?
+
+    var body: some View {
+        Group {
+            if blocked {
+                Button("Unblock") { change(false) }
+                    .font(.callout.weight(.medium)).foregroundStyle(RipcordTheme.accent)
+                    .frame(minHeight: 44)
+                    .accessibilityLabel("Unblock \(member.name)")
+                    .accessibilityIdentifier("unblock-\(member.name)")
+            } else {
+                Menu {
+                    Button("Block", systemImage: "hand.raised", role: .destructive) { confirming = true }
+                } label: {
+                    Image(systemName: "ellipsis").frame(width: 44, height: 44)
+                        .foregroundStyle(RipcordTheme.muted)
+                }
+                .accessibilityLabel("More actions for \(member.name)")
+                .accessibilityIdentifier("memberActions-\(member.name)")
+            }
+        }
+        .alert("Block \(member.name)?", isPresented: $confirming) {
+            Button("Cancel", role: .cancel) {}
+            Button("Block member", role: .destructive) { change(true) }
+        } message: {
+            Text("You won’t be able to message each other or start new groups together. Existing groups won’t change.")
+        }
+        .alert(
+            "Couldn't change block",
+            isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(failure ?? "")
+        }
+    }
+
+    private func change(_ blocked: Bool) {
+        guard let client = session.client else { return }
+        Task {
+            do { try await client.setDirectBlock(userId: member.id, blocked: blocked) } catch {
+                failure = SessionModel.message(for: error)
+            }
+        }
     }
 }

@@ -4,9 +4,14 @@ import SwiftUI
 /// voice channel. Text channels open their chat and voice channels their
 /// call. The voice bar stays under every screen while in a call.
 struct ChannelListView: View {
+    private enum Sheet: Identifiable {
+        case picker, members, blocked
+        var id: Self { self }
+    }
+
     let session: SessionModel
     @State private var path: [ChatDestination] = []
-    @State private var picking = false
+    @State private var sheet: Sheet?
     @ScaledMetric(relativeTo: .body) private var channelIconSize = 17
 
     /// Channels without a category first, then each category in order, each
@@ -71,6 +76,13 @@ struct ChannelListView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
+                        Button("Members", systemImage: "person.2") { sheet = .members }
+                        if session.state?.supportsDirects == true {
+                            Button("Blocked members", systemImage: "person.crop.circle.badge.minus") {
+                                sheet = .blocked
+                            }
+                        }
+                        Divider()
                         Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
                             Task { await session.signOut() }
                         }
@@ -93,32 +105,44 @@ struct ChannelListView: View {
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { voiceBar }
-        .sheet(isPresented: $picking) {
-            NavigationStack {
-                DirectPicker(session: session) { destination in
-                    picking = false
-                    path = [destination]
-                }
+        .sheet(item: $sheet) { route in
+            switch route {
+            case .picker:
+                NavigationStack { DirectPicker(session: session, open: open) }
+            case .members, .blocked:
+                MembersView(session: session, blockedOnly: route == .blocked, open: open)
             }
         }
         // Includes leaving a group on another device, even under a voice screen.
         .onChange(of: session.state) { _, state in
             guard let state else { return }
             path.removeAll { $0.room(in: state) == nil }
-            if !state.supportsDirects { picking = false }
+            if !state.supportsDirects && sheet != .members { sheet = nil }
         }
     }
 
+    private func open(_ destination: ChatDestination) {
+        sheet = nil
+        path = [destination]
+    }
+
     private func inbox(_ state: ClientState) -> some View {
-        VStack(spacing: 0) {
+        let canSend = session.client?.hasPermission(permission: .sendMessages) == true
+        return VStack(spacing: 0) {
             HStack {
                 Text("Direct Messages").font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer()
-                Button("New message", systemImage: "square.and.pencil") { picking = true }
+                Button("New message", systemImage: "square.and.pencil") { sheet = .picker }
                     .labelStyle(.iconOnly).frame(width: 44, height: 44)
+                    .disabled(!canSend)
                     .accessibilityIdentifier("newMessage")
             }
             .padding(.leading, 8)
+            if !canSend {
+                Text("You don’t have permission to send messages on this server.")
+                    .font(.callout).foregroundStyle(RipcordTheme.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8)
+            }
             ForEach(state.directs, id: \.id) { direct in
                 let others = direct.others(in: state)
                 let group = direct.kind == .groupDirect
