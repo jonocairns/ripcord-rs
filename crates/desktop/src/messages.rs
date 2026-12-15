@@ -480,7 +480,12 @@ impl MessageList {
         self.editor = Some((message.channel_id, editor.downgrade()));
         let view = editor.clone();
         let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
-            dialog.title("Edit message").w(px(560.)).child(view.clone())
+            dialog
+                .title("Edit message")
+                // Enter also confirms the dialog. Only the save reply can close it.
+                .on_ok(|_, _, _| false)
+                .w(px(560.))
+                .child(view.clone())
         });
         editor.update(cx, |editor, cx| {
             let participants = state
