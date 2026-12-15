@@ -11,10 +11,10 @@ use ripcord_protocol::{
 };
 use serde_json::json;
 
-use super::Ctx;
+use super::{Ctx, directs};
 use crate::{
     access,
-    chat::{self, MARKDOWN, MESSAGE_COLUMNS, MessageRow},
+    chat::{self, MARKDOWN, MessageRow},
     db::{activity, now_ms},
     error::{ApiError, ApiResult},
     files,
@@ -31,7 +31,7 @@ fn not_found(what: &str) -> ApiError {
     ApiError::new(ErrorCode::NotFound, format!("{what} not found"))
 }
 
-fn check_content(content: &str, has_files: bool) -> ApiResult<()> {
+pub(super) fn check_content(content: &str, has_files: bool) -> ApiResult<()> {
     if content.chars().count() > MAX_CONTENT_CHARS {
         return Err(ApiError::field(
             ErrorCode::BadRequest,
@@ -50,6 +50,10 @@ fn check_content(content: &str, has_files: bool) -> ApiResult<()> {
 }
 
 async fn row(state: &AppState, message_id: i64) -> ApiResult<MessageRow> {
+    // Channel-only operations must not reveal whether a DM exists.
+    if message_id < 0 {
+        return Err(not_found("Message"));
+    }
     chat::message_row(&state.db.read, message_id)
         .await?
         .ok_or_else(|| not_found("Message"))
@@ -76,13 +80,29 @@ async fn require_author_or_moderator(
         .map_err(|_| ApiError::forbidden(format!("You do not have permission to {action}")))
 }
 
-pub async fn send((state, session): Ctx<'_>, p: SendMessageParams) -> ApiResult<Message> {
+pub(super) async fn require_send((state, session): Ctx<'_>) -> ApiResult<()> {
     let user_id = session.user_id;
     state.limits.send_message.check(
         &format!("user:{user_id}"),
         "Too many messages. Please slow down.",
     )?;
     access::require(&state.db.read, user_id, Permission::SendMessages).await?;
+    Ok(())
+}
+
+pub async fn send(ctx: Ctx<'_>, p: SendMessageParams) -> ApiResult<Message> {
+    require_send(ctx).await?;
+    if p.channel_id < 0 {
+        return directs::send(
+            ctx,
+            directs::Destination::Existing(p.channel_id),
+            p.content,
+            p.files,
+        )
+        .await;
+    }
+    let (state, session) = ctx;
+    let user_id = session.user_id;
     access::require_channel(
         &state.db.read,
         user_id,
@@ -224,13 +244,19 @@ fn parse_cursor(cursor: &str) -> ApiResult<(i64, i64)> {
 }
 
 pub async fn list((state, session): Ctx<'_>, p: ListMessagesParams) -> ApiResult<MessagePage> {
-    access::require_channel(
-        &state.db.read,
-        session.user_id,
-        p.channel_id,
-        ChannelPermission::ViewChannel,
-    )
-    .await?;
+    let _lock = state.visibility.read().await;
+    let direct = p.channel_id < 0;
+    if direct {
+        directs::require_member(&state.db.read, session.user_id, p.channel_id).await?;
+    } else {
+        access::require_channel(
+            &state.db.read,
+            session.user_id,
+            p.channel_id,
+            ChannelPermission::ViewChannel,
+        )
+        .await?;
+    }
     let limit = match p.limit {
         Some(0) => {
             return Err(ApiError::field(
@@ -245,9 +271,10 @@ pub async fn list((state, session): Ctx<'_>, p: ListMessagesParams) -> ApiResult
     let before = p.before.as_deref().map(parse_cursor).transpose()?;
     let (at, id) = before.unwrap_or((i64::MAX, i64::MAX));
     let mut rows: Vec<MessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {MESSAGE_COLUMNS} FROM messages
+        "{}
          WHERE channel_id = ? AND (created_at < ? OR (created_at = ? AND id < ?))
-         ORDER BY created_at DESC, id DESC LIMIT ?"
+         ORDER BY created_at DESC, id DESC LIMIT ?",
+        chat::message_select(direct)
     )))
     .bind(p.channel_id)
     .bind(at)

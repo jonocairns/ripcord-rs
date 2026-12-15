@@ -194,6 +194,12 @@ async fn main() -> Result<()> {
         messaging::live_messages(&env),
     )
     .await;
+    run(
+        "direct messages: first send, privacy, reads and blocking",
+        f,
+        messaging::direct_messages(&env),
+    )
+    .await;
     run("message history paging", f, messaging::history_paging(&env)).await;
     run(
         "reactions with a custom emoji",

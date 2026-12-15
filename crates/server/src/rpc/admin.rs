@@ -270,6 +270,7 @@ pub async fn ban(ctx: Ctx<'_>, p: ModerateUserParams) -> ApiResult<Empty> {
         ));
     }
     can_moderate(ctx, p.user_id).await?;
+    let visibility = state.visibility.write().await;
     let mut tx = state.db.write.begin().await?;
     sqlx::query("UPDATE users SET banned = 1, ban_reason = ?, banned_at = ? WHERE id = ?")
         .bind(&p.reason)
@@ -292,6 +293,7 @@ pub async fn ban(ctx: Ctx<'_>, p: ModerateUserParams) -> ApiResult<Empty> {
         p.reason.as_deref().unwrap_or(""),
         None,
     );
+    drop(visibility);
     crate::voice::evict(state, p.user_id, false).await;
     publish_user(state, p.user_id).await?;
     Ok(Empty {})

@@ -15,8 +15,14 @@ use sqlx::SqlitePool;
 use crate::{files, markdown, state::AppState};
 
 pub const MARKDOWN: &str = "markdown";
-pub const MESSAGE_COLUMNS: &str =
-    "id, channel_id, user_id, content, content_format, editable, created_at, updated_at";
+pub fn message_select(direct: bool) -> &'static str {
+    if direct {
+        "SELECT id, channel_id, user_id, content, 'markdown' AS content_format, 1 AS editable,
+                created_at, updated_at FROM direct_messages"
+    } else {
+        "SELECT id, channel_id, user_id, content, content_format, editable, created_at, updated_at FROM messages"
+    }
+}
 
 #[derive(Debug, sqlx::FromRow)]
 pub struct MessageRow {
@@ -32,7 +38,8 @@ pub struct MessageRow {
 
 pub async fn message_row(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<MessageRow>> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?"
+        "{} WHERE id = ?",
+        message_select(id < 0)
     )))
     .bind(id)
     .fetch_optional(pool)
@@ -235,21 +242,17 @@ pub async fn read_states(
     user_id: i64,
     channel_ids: &[i64],
 ) -> sqlx::Result<Vec<ReadState>> {
-    let only = match channel_ids {
-        [one] => Some(*one),
-        _ => None,
-    };
     let counts: HashMap<i64, i64> = sqlx::query_as(
         "SELECT m.channel_id, COUNT(*) FROM messages m
          LEFT JOIN channel_read_states rs ON rs.channel_id = m.channel_id AND rs.user_id = ?1
-         WHERE m.user_id != ?1 AND (?2 IS NULL OR m.channel_id = ?2)
+         WHERE m.user_id != ?1 AND m.channel_id IN (SELECT value FROM json_each(?2))
            AND (rs.user_id IS NULL
              OR (rs.last_read_message_id IS NOT NULL AND m.id > rs.last_read_message_id)
              OR (rs.last_read_message_id IS NULL AND m.created_at > rs.last_read_at))
          GROUP BY m.channel_id",
     )
     .bind(user_id)
-    .bind(only)
+    .bind(ids_json(channel_ids.iter().copied()))
     .fetch_all(pool)
     .await?
     .into_iter()

@@ -142,6 +142,7 @@ async fn owner_acting_on_other(
 pub async fn delete(ctx: Ctx<'_>, p: UserIdParams) -> ApiResult<Empty> {
     let (state, session) = ctx;
     owner_acting_on_other(ctx, p.user_id, "You cannot delete your own account").await?;
+    let visibility = state.visibility.write().await;
     // The account's roles, overrides, tokens, messages, and invites go with
     // it through the foreign keys.
     let mut tx = state.db.write.begin().await?;
@@ -165,6 +166,7 @@ pub async fn delete(ctx: Ctx<'_>, p: UserIdParams) -> ApiResult<Empty> {
         "Your account was deleted by a server owner.",
         None,
     );
+    drop(visibility);
     crate::voice::evict(state, p.user_id, false).await;
     state
         .hub
@@ -177,6 +179,7 @@ pub async fn reset_password(ctx: Ctx<'_>, p: ResetPasswordParams) -> ApiResult<E
     owner_acting_on_other(ctx, p.user_id, "You cannot reset your own password").await?;
     check_len("newPassword", &p.new_password, 8, 128)?;
     let hash = password::hash(p.new_password).await?;
+    let _visibility = state.visibility.write().await;
     let mut tx = state.db.write.begin().await?;
     sqlx::query("UPDATE users SET password = ?, must_change_password = 1 WHERE id = ?")
         .bind(hash)

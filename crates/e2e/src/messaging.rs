@@ -163,6 +163,128 @@ fn sample(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i % 251) as u8).collect()
 }
 
+pub async fn direct_messages(env: &Env) -> Result<()> {
+    let auth = Auth::new(&env.url);
+    let mut owner = user(&auth, OWNER, &env.secret_token).await?;
+    let a = user(&auth, "pair-a", &env.secret_token).await?;
+    let b = user(&auth, "pair-b", &env.secret_token).await?;
+    let first = |peer_id, text: &str| SendDirectParams {
+        peer_id,
+        content: text.into(),
+        files: vec![],
+    };
+    expect_err(
+        a.conn
+            .request::<SendDirect>(first(b.ready.me.id, " "))
+            .await,
+        ErrorCode::BadRequest,
+    )?;
+    let (_, ready, _) = auth.connect(&b.tokens.token).await?;
+    ensure(ready.directs == Some(vec![]), "invalid send created a DM")?;
+    let (one, two) = tokio::try_join!(
+        a.conn
+            .request::<SendDirect>(first(b.ready.me.id, "hello **there**")),
+        b.conn.request::<SendDirect>(first(a.ready.me.id, "hi")),
+    )?;
+    let channel_id = one.channel_id;
+    ensure(
+        channel_id == two.channel_id && one.id != two.id,
+        "racing sends split the pair",
+    )?;
+    let list = ListMessagesParams {
+        channel_id,
+        limit: None,
+        before: None,
+    };
+    let page = b.conn.request::<ListMessages>(list.clone()).await?;
+    ensure(
+        page.messages.len() == 2 && page.messages.contains(&one) && page.messages.contains(&two),
+        "lost first send",
+    )?;
+    expect_err(
+        owner.conn.request::<ListMessages>(list).await,
+        ErrorCode::Forbidden,
+    )?;
+    expect_err(
+        send(&owner.conn, channel_id, "owner").await,
+        ErrorCode::Forbidden,
+    )?;
+    let (_, ready, _) = auth.connect(&owner.tokens.token).await?;
+    ensure(
+        ready.directs == Some(vec![])
+            && ready.read_states.iter().all(|r| r.channel_id != channel_id),
+        "owner discovered pair",
+    )?;
+    let (_, ready, mut events) = auth.connect(&b.tokens.token).await?;
+    ensure(
+        ready
+            .directs
+            .as_ref()
+            .is_some_and(|ds| ds.len() == 1 && ds[0].id == channel_id)
+            && ready.channels.iter().all(|c| c.id != channel_id),
+        "DM missing or visible in channel management",
+    )?;
+    let late = send(&a.conn, channel_id, "later").await?;
+    created(&mut events, late.id).await?;
+    let seen = |message_id| MarkDirectReadParams {
+        channel_id,
+        message_id,
+    };
+    let read = b.conn.request::<MarkDirectRead>(seen(one.id)).await?;
+    ensure(read.unread_count == 1, "marked unseen message read")?;
+    wait_for(&mut events, |e| {
+        matches!(e, Event::ChannelReadState(r) if *r == read).then_some(())
+    })
+    .await?;
+    b.conn.request::<MarkDirectRead>(seen(late.id)).await?;
+    let stale = b.conn.request::<MarkDirectRead>(seen(one.id)).await?;
+    ensure(
+        stale.last_read_message_id == Some(late.id) && stale.unread_count == 0,
+        "cursor regressed",
+    )?;
+    let block = |blocked| SetDirectBlockParams {
+        user_id: a.ready.me.id,
+        blocked,
+    };
+    b.conn.request::<SetDirectBlock>(block(true)).await?;
+    wait_for(&mut events, |e| {
+        matches!(e, Event::DirectBlockChanged(p) if *p == block(true)).then_some(())
+    })
+    .await?;
+    expect_err(
+        send(&a.conn, channel_id, "blocked").await,
+        ErrorCode::Forbidden,
+    )?;
+    expect_err(
+        b.conn
+            .request::<SendDirect>(first(a.ready.me.id, "blocked"))
+            .await,
+        ErrorCode::Forbidden,
+    )?;
+    let (_, ready, _) = auth.connect(&b.tokens.token).await?;
+    ensure(
+        ready.blocked_user_ids == vec![a.ready.me.id] && ready.read_states.contains(&stale),
+        "reconnect lost block or read",
+    )?;
+    b.conn.request::<SetDirectBlock>(block(false)).await?;
+    send(&a.conn, channel_id, "unblocked").await?;
+    let marker = channel(&owner, "pair-marker", false).await?;
+    let before = collect_until(
+        &mut owner.events,
+        |e| matches!(e, Event::ChannelCreated(c) if c.id == marker),
+    )
+    .await?;
+    ensure(
+        !before.iter().any(|e| match e {
+            Event::DirectUpdated(_) | Event::DirectBlockChanged(_) => true,
+            Event::MessageCreated(m) => m.channel_id == channel_id,
+            Event::ChannelReadState(r) => r.channel_id == channel_id,
+            _ => false,
+        }),
+        "owner got private events",
+    )
+}
+
 pub async fn live_messages(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
     let olive = user(&auth, OWNER, &env.secret_token).await?;

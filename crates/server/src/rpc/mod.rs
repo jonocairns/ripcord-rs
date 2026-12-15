@@ -5,6 +5,7 @@
 mod account;
 mod admin;
 mod channels;
+pub(crate) mod directs;
 mod media;
 mod messages;
 mod roles;
@@ -138,6 +139,13 @@ pub async fn dispatch(
         }
         DeleteChannelOverride::NAME => {
             call::<DeleteChannelOverride, _, _>(params, |p| channels::delete_override(s, p)).await
+        }
+        SetDirectBlock::NAME => {
+            call::<SetDirectBlock, _, _>(params, |p| directs::block(s, p)).await
+        }
+        SendDirect::NAME => call::<SendDirect, _, _>(params, |p| directs::first_send(s, p)).await,
+        MarkDirectRead::NAME => {
+            call::<MarkDirectRead, _, _>(params, |p| directs::mark_read(s, p)).await
         }
         SendMessage::NAME => call::<SendMessage, _, _>(params, |p| messages::send(s, p)).await,
         EditMessage::NAME => call::<EditMessage, _, _>(params, |p| messages::edit(s, p)).await,
