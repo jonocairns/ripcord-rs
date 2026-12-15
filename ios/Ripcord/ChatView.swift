@@ -778,7 +778,6 @@ struct ChatView: View {
                 .focused($composing)
                 .accessibilityIdentifier("messageInput")
                 .onChange(of: draft.text) { old, new in
-                    draft.showRetry = false
                     // Typing in the draft, not loading a message to edit or
                     // clearing after a send.
                     if editing == nil, !new.isEmpty, new != old { chat.typed() }

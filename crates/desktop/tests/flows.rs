@@ -137,6 +137,17 @@ impl Harness {
         self.cx.run_until_parked();
     }
 
+    fn edit_message(&mut self, id: i64, text: &str) {
+        let edit: &'static str = format!("edit-{id}").leak();
+        let at = self.cx.debug_bounds(edit).unwrap().center();
+        self.cx.simulate_mouse_move(at, None, Default::default());
+        self.click(edit);
+        self.cx.dispatch_action(gpui_component::input::SelectAll);
+        self.cx
+            .write_to_clipboard(gpui::ClipboardItem::new_string(text.into()));
+        self.cx.dispatch_action(gpui_component::input::Paste);
+    }
+
     fn sounds(
         &mut self,
         voice: &Entity<ripcord_desktop::voice::Voice>,
@@ -1608,13 +1619,15 @@ fn attach_edit_react_delete_page_back_and_read() {
     };
 
     // Edit, react to, and delete it.
-    h.cx.update(|window, cx| list.update(cx, |l, cx| l.edit(id, "look again".into(), window, cx)));
+    h.edit_message(id, "look again");
+    h.cx.simulate_keystrokes("enter");
     h.wait_until("the edit", |cx| {
-        cx.update(|_, cx| {
-            l.read(cx)
-                .messages
-                .iter()
-                .any(|m| m.id == id && m.content == "look again" && m.updated_at.is_some())
+        cx.update(|window, cx| {
+            !window.has_active_dialog(cx)
+                && l.read(cx)
+                    .messages
+                    .iter()
+                    .any(|m| m.id == id && m.content == "look again" && m.updated_at.is_some())
         })
     });
     h.cx.update(|window, cx| {
@@ -2718,6 +2731,86 @@ fn chat_feedback_history_failure_and_upload_retry() {
     h.wait_until("another failed upload", |cx| counts(cx) == (1, 1));
     click(h.cx, "dismiss-upload-0");
     assert_eq!(counts(h.cx), (0, 1));
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn direct_edit_keeps_rejected_and_newer_input() {
+    let server = OwnServer::start();
+    let rt = tokio();
+    let auth = Auth::new(&server.url());
+    let mut tokens = register(&auth, &rt, "bob");
+    let bob = rt.block_on(Client::connect(auth, &mut tokens)).unwrap();
+    let mut h = open_app();
+    h.cx.simulate_accessibility_activation();
+    h.sign_in_at(&server.url(), "alice");
+    let chat = h.chat_view();
+    let list = h.cx.update(|window, cx| {
+        chat.update(cx, |c, cx| {
+            c.message_peer(bob.state().me.id, window, cx);
+            c.send("original".into(), window, cx);
+            c.messages.clone()
+        })
+    });
+    h.wait_until("own DM", |cx| {
+        cx.update(|_, cx| {
+            let list = list.read(cx);
+            list.loaded
+                && list
+                    .messages
+                    .first()
+                    .is_some_and(|m| m.content == "original")
+        })
+    });
+    let id = h.cx.update(|window, cx| {
+        window.clear_notifications(cx);
+        list.read(cx).messages[0].id
+    });
+    let too_long = "x".repeat(4001);
+    h.edit_message(id, &too_long);
+    h.cx.simulate_keystrokes("enter");
+    h.wait_until("server rejected the edit", |cx| {
+        cx.update(|window, cx| !window.notifications(cx).is_empty())
+    });
+    h.accessible("Dialog", "Edit message");
+    h.cx.update(|window, cx| {
+        assert_eq!(
+            window.focused_input(cx).unwrap().value(cx).as_ref(),
+            too_long
+        );
+        assert_eq!(list.read(cx).messages[0].content, "original");
+    });
+
+    // Dispatch the next input before running the executor that delivers the reply.
+    h.cx.simulate_keystrokes("backspace");
+    let enter = gpui::Keystroke::parse("enter").unwrap();
+    h.cx.update(|window, cx| window.dispatch_keystroke(enter.clone(), cx));
+    h.cx.update(|window, cx| window.dispatch_keystroke(gpui::Keystroke::parse("y").unwrap(), cx));
+    let limit = "x".repeat(4000);
+    h.wait_until("the corrected edit saved", |cx| {
+        cx.update(|_, cx| list.read(cx).messages[0].content == limit)
+    });
+    h.cx.update(|window, cx| {
+        assert_eq!(
+            window.focused_input(cx).unwrap().value(cx).as_ref(),
+            format!("{limit}y")
+        );
+    });
+
+    h.cx.dispatch_action(gpui_component::input::SelectAll);
+    h.cx.simulate_input("amended");
+    h.cx.update(|window, cx| window.dispatch_keystroke(enter, cx));
+    let other = h
+        .cx
+        .update(|window, cx| window.open_dialog(cx, |dialog, _, _| dialog.title("Another dialog")));
+    h.wait_until("the final edit saved", |cx| {
+        cx.update(|_, cx| list.read(cx).messages[0].content == "amended")
+    });
+    h.accessible("Dialog", "Another dialog");
+    h.cx.update(|window, cx| window.close_dialog_by_id(other, cx));
+    h.wait_until("the editor closed on success", |cx| {
+        cx.update(|window, cx| !window.has_active_dialog(cx))
+    });
 }
 
 #[test]

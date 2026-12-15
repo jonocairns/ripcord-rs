@@ -409,20 +409,6 @@ impl MessageList {
         call::<ToggleReaction, _>(&self.client, params, window, cx, |_, _, _, _| {});
     }
 
-    pub fn edit(
-        &mut self,
-        message_id: i64,
-        content: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let params = EditMessageParams {
-            message_id,
-            content,
-        };
-        call::<EditMessage, _>(&self.client, params, window, cx, |_, _, _, _| {});
-    }
-
     pub fn delete(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let params = MessageIdParams { message_id };
         call::<DeleteMessage, _>(&self.client, params, window, cx, |_, _, _, _| {});
@@ -495,6 +481,10 @@ impl MessageList {
         let origin = self.origin.clone();
         let editor = cx.new(|cx| Composer::new(state.clone(), origin, window, cx));
         self.editor = Some((message.channel_id, editor.downgrade()));
+        let view = editor.clone();
+        let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
+            dialog.title("Edit message").w(px(560.)).child(view.clone())
+        });
         editor.update(cx, |editor, cx| {
             let participants = state
                 .directs
@@ -509,20 +499,31 @@ impl MessageList {
         cx.subscribe_in(
             &editor,
             window,
-            move |this, _, submit: &Submit, window, cx| {
-                if !submit.0.is_empty() {
-                    this.edit(message_id, submit.0.clone(), window, cx);
+            move |this, editor, submit: &Submit, window, cx| {
+                let content = submit.wire();
+                if content.is_empty() {
+                    return;
                 }
-                window.close_dialog(cx);
+                let params = EditMessageParams {
+                    message_id,
+                    content,
+                };
+                let input = editor.read(cx).input.clone();
+                let submitted = submit.content.clone();
+                call::<EditMessage, _>(
+                    &this.client,
+                    params,
+                    window,
+                    cx,
+                    move |_, _, window, cx| {
+                        if input.read(cx).content() == submitted {
+                            window.close_dialog_by_id(dialog_id, cx);
+                        }
+                    },
+                );
             },
         )
         .detach();
-        window.open_dialog(cx, move |dialog, _, _| {
-            dialog
-                .title("Edit message")
-                .w(px(560.))
-                .child(editor.clone())
-        });
     }
 
     fn confirm_delete(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
@@ -872,6 +873,7 @@ impl MessageList {
                 });
         let action = |key: &'static str, label: &'static str, icon: IconName| {
             Button::new(SharedString::from(format!("{key}-{id}")))
+                .debug_selector(move || format!("{key}-{id}"))
                 .ghost()
                 .small()
                 .icon(icon)
