@@ -413,18 +413,7 @@ fn an_owner_sets_the_server_password_and_registration_from_access() {
     let identity = unique("oscar");
     h.sign_in(&identity);
     let chat = h.chat_view();
-    let token = std::env::var("RIPCORD_E2E_SECRET_TOKEN").expect("RIPCORD_E2E_SECRET_TOKEN");
     let client: Arc<Client> = h.cx.update(|_, cx| chat.read(cx).client.clone());
-    tokio()
-        .block_on(client.request::<ClaimOwnership>(ClaimOwnershipParams { token }))
-        .unwrap();
-    let c = chat.clone();
-    h.wait_until("the owner role", |cx| {
-        cx.update(|_, cx| c.read(cx).state.is_owner())
-    });
-    let open =
-        h.cx.update(|_, cx| chat.read(cx).state.server.allow_new_users);
-    let _restore = RestoreAccess(client.clone(), open);
     h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
     h.cx.run_until_parked();
     let settings = h.cx.update(|_, cx| chat.read(cx).settings.clone()).unwrap();
@@ -436,6 +425,22 @@ fn an_owner_sets_the_server_password_and_registration_from_access() {
         cx.run_until_parked();
     };
     let server = |h: &mut Harness| h.cx.update(|_, cx| chat.read(cx).state.server.clone());
+
+    // Typing the token enables Claim, which makes this member an owner.
+    let token = std::env::var("RIPCORD_E2E_SECRET_TOKEN").expect("RIPCORD_E2E_SECRET_TOKEN");
+    let claim_token =
+        h.cx.update(|_, cx| settings.read(cx).inputs.claim_token.clone());
+    h.cx.update(|w, cx| claim_token.update(cx, |i, cx| i.focus(w, cx)));
+    h.cx.simulate_input(&token);
+    h.cx.run_until_parked();
+    click(h.cx, "claim");
+    let c = chat.clone();
+    h.wait_until("the owner role", |cx| {
+        cx.update(|_, cx| c.read(cx).state.is_owner())
+    });
+    let open =
+        h.cx.update(|_, cx| chat.read(cx).state.server.allow_new_users);
+    let _restore = RestoreAccess(client.clone(), open);
 
     // Details and access are separate: the password is not part of Save.
     assert!(h.cx.debug_bounds("save-server").is_some());
@@ -450,7 +455,18 @@ fn an_owner_sets_the_server_password_and_registration_from_access() {
     let input =
         h.cx.update(|_, cx| settings.read(cx).inputs.server_password.clone());
     h.cx.update(|w, cx| input.update(cx, |i, cx| i.set_value("shared-secret", w, cx)));
-    h.cx.run_until_parked();
+    // Cancelling a Details draft keeps the pending password.
+    let server_name =
+        h.cx.update(|_, cx| settings.read(cx).inputs.server_name.clone());
+    h.cx.update(|w, cx| server_name.update(cx, |i, cx| i.set_value("Draft name", w, cx)));
+    click(h.cx, "overview-details");
+    click(h.cx, "cancel-server");
+    assert_eq!(
+        h.cx.update(|_, cx| server_name.read(cx).value().to_string()),
+        server(&mut h).name
+    );
+    click(h.cx, "overview-access");
+    assert_eq!(h.cx.update(|_, cx| input.read(cx).value()), "shared-secret");
     click(h.cx, "set-server-password");
     h.wait_until("the server password", |cx| {
         cx.update(|_, cx| chat.read(cx).state.server.has_password)

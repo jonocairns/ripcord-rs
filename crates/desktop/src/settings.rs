@@ -144,8 +144,6 @@ impl Inputs {
                 cx,
             )
         });
-        self.server_password
-            .update(cx, |i, cx| i.set_value("", window, cx));
     }
 }
 
@@ -307,6 +305,7 @@ impl SettingsView {
             &inputs.banner,
             &inputs.server_name,
             &inputs.server_password,
+            &inputs.claim_token,
             &inputs.channel_name,
             &inputs.channel_topic,
             &inputs.role_name,
@@ -1817,6 +1816,7 @@ impl SettingsView {
                 .child(field("Secret token", &self.inputs.claim_token))
                 .child(
                     Button::new("claim")
+                        .debug_selector(|| "claim".into())
                         .self_end()
                         .primary()
                         .label("Claim")
@@ -1871,6 +1871,7 @@ impl SettingsView {
                         .gap_2()
                         .child(
                             Button::new("cancel-server")
+                                .debug_selector(|| "cancel-server".into())
                                 .outline()
                                 .min_w(px(84.))
                                 .label("Cancel")
