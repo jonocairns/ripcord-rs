@@ -25,20 +25,49 @@ final class VoiceFlowTests: RipcordUITestCase {
         return (Int(match.1)!, Int(match.2)!, Int(match.3)!)
     }
 
+    // CI keeps only the first line. Report fixed states, never raw labels or errors.
+    @MainActor
+    private func watchState() -> String {
+        let watch = app.buttons["watch-Tone"]
+        var action = "absent"
+        if watch.exists {
+            switch watch.label {
+            case "Watch Tone’s screen": action = "watch"
+            case "Stop watching Tone’s screen": action = "stop"
+            default: action = "other"
+            }
+            action += " enabled=\(watch.isEnabled) hittable=\(watch.isHittable)"
+        }
+        return "action=\(action) panel=\(element("screenVideo").exists) stop=\(app.buttons["stopWatching"].exists) "
+            + "peer=\(element("voiceMember-Tone").exists) bar=\(app.buttons["openVoice"].exists) "
+            + "error=\(element("voiceError").exists)"
+    }
+
+    @MainActor
+    private func waitForWatchState(
+        _ target: XCUIElement, _ predicate: NSPredicate, timeout: TimeInterval, phase: String
+    ) {
+        let ready = XCTNSPredicateExpectation(predicate: predicate, object: target)
+        if XCTWaiter().wait(for: [ready], timeout: timeout) != .completed {
+            XCTFail("\(phase) timed out: \(watchState())")
+        }
+    }
+
     /// Sample twice after the event under test: the previous track's final
     /// frame or a stalled subscription must not count as recovered video.
     @MainActor
-    private func assertVideoFlowing() async throws {
+    private func assertVideoFlowing(_ phase: String) async throws {
         let video = element("screenVideo")
-        XCTAssertTrue(video.waitForExistence(timeout: 20), app.debugDescription)
-        XCTAssertEqual(video.label, "Screen shared by Tone")
-        await waitUntil(video, NSPredicate(format: "value CONTAINS ' frames'"), timeout: 20)
-        let first = try XCTUnwrap(decoded(video), String(describing: video.value))
-        XCTAssertGreaterThan(first.width, 0)
-        XCTAssertGreaterThan(first.height, 0)
+        XCTAssertTrue(video.waitForExistence(timeout: 20), "\(phase) missing panel: \(watchState())")
+        XCTAssertTrue(video.label == "Screen shared by Tone", "\(phase) wrong screen label: \(watchState())")
+        waitForWatchState(
+            video, NSPredicate(format: "value CONTAINS ' frames'"), timeout: 20, phase: "\(phase) frames")
+        let first = try XCTUnwrap(decoded(video), "\(phase) missing first sample: \(watchState())")
+        XCTAssertGreaterThan(first.width, 0, phase)
+        XCTAssertGreaterThan(first.height, 0, phase)
         try await Task.sleep(for: .seconds(2))
-        let later = try XCTUnwrap(decoded(video), String(describing: video.value))
-        XCTAssertGreaterThan(later.frames, first.frames, "the share's frames stopped")
+        let later = try XCTUnwrap(decoded(video), "\(phase) missing second sample: \(watchState())")
+        XCTAssertGreaterThan(later.frames, first.frames, "\(phase) frames stopped: \(watchState())")
     }
 
     @MainActor
@@ -66,12 +95,12 @@ final class VoiceFlowTests: RipcordUITestCase {
 
         // Watching the share decodes frames that keep coming.
         let watch = app.buttons["watch-Tone"]
-        XCTAssertTrue(watch.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(watch.waitForExistence(timeout: 10), "Initial watch: \(watchState())")
         watch.tap()
-        try await assertVideoFlowing()
+        try await assertVideoFlowing("Initial watch")
         capture("screen-share")
         app.buttons["stopWatching"].tap()
-        XCTAssertTrue(element("screenVideo").waitForNonExistence(timeout: 10))
+        XCTAssertTrue(element("screenVideo").waitForNonExistence(timeout: 10), "Stop watch: \(watchState())")
 
         await waitForValue(microphone, "Unmuted")
         microphone.tap()
@@ -149,9 +178,9 @@ final class VoiceFlowTests: RipcordUITestCase {
         XCTAssertTrue(app.buttons["toggleMicrophone"].waitForExistence(timeout: 20), app.debugDescription)
         await waitForValue(tone, "Speaking", timeout: 20)
         let watch = app.buttons["watch-Tone"]
-        XCTAssertTrue(watch.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(watch.waitForExistence(timeout: 10), "Before outage: \(watchState())")
         watch.tap()
-        try await assertVideoFlowing()
+        try await assertVideoFlowing("Before outage")
 
         let control = URL(fileURLWithPath: try fixture("RIPCORD_CONTROL_DIR"))
         let down = control.appendingPathComponent("proxy-down")
@@ -180,7 +209,7 @@ final class VoiceFlowTests: RipcordUITestCase {
         let mine = app.descendants(matching: .any).matching(identifier: "voiceMember-RipcordUser")
         XCTAssertTrue(mine.firstMatch.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertEqual(mine.count, 1, app.debugDescription)
-        try await assertVideoFlowing()
+        try await assertVideoFlowing("Short reconnect")
         XCTAssertTrue(app.buttons["toggleMicrophone"].exists, "the call ended after the reconnect")
 
         // Outlast the server's 60-second seat grace. Our new room sees
@@ -190,30 +219,36 @@ final class VoiceFlowTests: RipcordUITestCase {
         try peer.write(contentsOf: mute)
         try await resumeCall()
         let video = element("screenVideo")
-        await waitForValue(video, "Waiting for video")
-        XCTAssertFalse(watch.exists)
+        waitForWatchState(
+            video, NSPredicate(format: "value == 'Waiting for video'"), timeout: 15, phase: "Muted replacement")
+        XCTAssertFalse(watch.exists, "Muted replacement offered Watch: \(watchState())")
         // Keep the replacement muted past the old 15-second watch timeout.
         try await Task.sleep(for: .seconds(20))
-        XCTAssertTrue(video.exists, "lost the watch while the publisher was reconnecting")
+        XCTAssertTrue(video.exists, "Lost the muted replacement after 20s: \(watchState())")
         try peer.write(contentsOf: unmute)
-        try await assertVideoFlowing()
+        try await assertVideoFlowing("Post-grace unmute")
 
         // Muting a publication already being watched is a normal stop.
         try peer.write(contentsOf: mute)
-        XCTAssertTrue(video.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(video.waitForNonExistence(timeout: 5), "Publisher mute: \(watchState())")
         try peer.write(contentsOf: unmute)
-        XCTAssertTrue(watch.waitForExistence(timeout: 10))
-        XCTAssertFalse(video.exists)
+        // The same identifier also belongs to Stop watching. Tap only Watch.
+        let rewatch = app.buttons.matching(identifier: "watch-Tone")
+            .matching(NSPredicate(format: "label == %@", "Watch Tone’s screen")).firstMatch
+        waitForWatchState(
+            rewatch, NSPredicate(format: "exists == true AND isEnabled == true AND isHittable == true"),
+            timeout: 10, phase: "Re-watch action")
+        XCTAssertFalse(video.exists, "Panel returned before re-watch: \(watchState())")
 
         // An explicit stop during the outage wins over recovery.
-        watch.tap()
-        try await assertVideoFlowing()
+        rewatch.tap()
+        try await assertVideoFlowing("Manual re-watch")
         try Data().write(to: down)
         try await Task.sleep(for: .seconds(3))
         app.buttons["stopWatching"].tap()
         try await resumeCall()
-        XCTAssertTrue(watch.waitForExistence(timeout: 20), app.debugDescription)
-        XCTAssertFalse(video.exists)
+        XCTAssertTrue(watch.waitForExistence(timeout: 20), "After explicit stop: \(watchState())")
+        XCTAssertFalse(video.exists, "Panel returned after explicit stop: \(watchState())")
         app.buttons["leaveVoice"].tap()
         XCTAssertTrue(app.buttons["toggleMicrophone"].waitForNonExistence(timeout: 10))
     }
