@@ -46,6 +46,7 @@ final class SessionModel {
 
     /// The latest snapshot of the signed-in session.
     private(set) var state: ClientState?
+    private(set) var directory = MemberDirectory([])
     private(set) var status = ConnectionStatus.connected
     /// The voice call of the signed-in session.
     private(set) var voice: VoiceModel?
@@ -252,7 +253,7 @@ final class SessionModel {
     /// Reopen with fresh history, but keep the same composer. The first
     /// direct.updated event also takes this path to load the pair's history.
     func openChat(_ destination: ChatDestination) -> ChatModel? {
-        guard let client, let state, let room = destination.room(in: state) else { return nil }
+        guard let client, let state, let room = destination.room(in: state, directory: directory) else { return nil }
         let draft = drafts[destination] ?? ChatDraft()
         drafts[destination] = draft
         let chat = ChatModel(destination: destination, channelId: room.id, draft: draft, client: client)
@@ -296,7 +297,8 @@ final class SessionModel {
         }
         self.status = status
         let snapshot = client.state()
-        drafts = drafts.filter { destination, _ in destination.room(in: snapshot) != nil }
+        if snapshot.members != state?.members { directory = MemberDirectory(snapshot.members) }
+        drafts = drafts.filter { destination, _ in destination.room(in: snapshot, directory: directory) != nil }
         if let chat, drafts[chat.destination] == nil { self.chat = nil }
         state = snapshot
         save(SavedSession(serverURL: clientURL, tokens: client.tokens()))
@@ -329,6 +331,7 @@ final class SessionModel {
         chat = nil
         drafts = [:]
         state = nil
+        directory = MemberDirectory([])
         status = .connected
         saved = nil
         do {

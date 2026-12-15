@@ -1,5 +1,20 @@
 import SwiftUI
 
+struct MemberDirectory {
+    let all: [Member]
+    let byId: [Int64: Member]
+    let directNames: [Int64: String]
+    /// Keep the disambiguating suffix out of avatar initials and server channels.
+    let profileNames: [Int64: String]
+
+    init(_ members: [Member]) {
+        all = members.distinguishingNames()
+        byId = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })
+        directNames = byId.mapValues(\.name)
+        profileNames = Dictionary(uniqueKeysWithValues: members.map { ($0.id, $0.name) })
+    }
+}
+
 extension Array where Element == Member {
     /// Resolve duplicates across the whole directory before filtering. The same
     /// name must identify the same person in search, chips and confirmations.
@@ -72,10 +87,11 @@ struct MembersView: View {
     var body: some View {
         NavigationStack {
             if let state = session.state {
-                let room = destination?.room(in: state)
+                let room = destination?.room(in: state, directory: session.directory)
                 let ids = room?.memberIds
-                let members = state.members.distinguishingNames().filter {
-                    (ids?.contains($0.id) ?? true) && (search.isEmpty || $0.name.localizedStandardContains(search))
+                let participants = ids?.compactMap { session.directory.byId[$0] } ?? session.directory.all
+                let members = participants.filter {
+                    search.isEmpty || $0.name.localizedStandardContains(search)
                 }
                 List {
                     if let room, let ids {
@@ -218,7 +234,7 @@ struct MemberLabel: View {
         let status = blocked ? "Blocked" : (member.banned ? "Banned" : member.status.label)
         HStack(spacing: 12) {
             MemberAvatar(
-                name: member.name, userId: member.id,
+                name: session.directory.profileNames[member.id] ?? member.name, userId: member.id,
                 imageURL: member.avatar.flatMap(session.url(of:))
             )
             .overlay(alignment: .bottomTrailing) {

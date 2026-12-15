@@ -18,7 +18,7 @@ enum ChatDestination: Hashable {
     }
 
     /// Explain a refusal from the core using only facts visible to this account.
-    func sendRestriction(in state: ClientState) -> (reason: String, unblock: Member?) {
+    func sendRestriction(in state: ClientState, directory: MemberDirectory) -> (reason: String, unblock: Member?) {
         switch self {
         case .channel:
             return ("You don't have permission to send messages in this channel.", nil)
@@ -27,7 +27,7 @@ enum ChatDestination: Hashable {
                 return ("Everyone else has left this group.", nil)
             }
         case .peer(let id):
-            guard let peer = state.members.first(where: { $0.id == id }) else {
+            guard let peer = directory.byId[id] else {
                 return ("This conversation is unavailable.", nil)
             }
             if state.blockedUserIds.contains(id) { return ("You blocked \(peer.name).", peer) }
@@ -36,14 +36,13 @@ enum ChatDestination: Hashable {
         return ("You don’t have permission to send messages on this server.", nil)
     }
 
-    func room(in state: ClientState) -> ChatRoom? {
+    func room(in state: ClientState, directory: MemberDirectory) -> ChatRoom? {
         switch self {
         case .channel(let id):
             guard let channel = state.channels.first(where: { $0.id == id }) else { return nil }
             return ChatRoom(id: id, name: channel.name, topic: channel.topic, memberIds: nil)
         case .peer(let peer):
-            guard state.supportsDirects, peer != state.me.id,
-                let member = state.members.first(where: { $0.id == peer })
+            guard state.supportsDirects, peer != state.me.id, let member = directory.byId[peer]
             else { return nil }
             let pair = state.directs.first { $0.kind == .direct && $0.memberIds.contains(peer) }
             return ChatRoom(
@@ -53,7 +52,7 @@ enum ChatDestination: Hashable {
             guard let group = state.directs.first(where: { $0.id == id && $0.kind == .groupDirect })
             else { return nil }
             return ChatRoom(
-                id: id, name: group.title(in: state), topic: group.memberCount,
+                id: id, name: group.title(excluding: state.me.id, directory: directory), topic: group.memberCount,
                 memberIds: group.memberIds)
         }
     }
@@ -94,15 +93,9 @@ extension DirectSummary {
         Date(timeIntervalSince1970: Double(lastMessageAt ?? createdAt) / 1000)
     }
 
-    func others(in state: ClientState) -> [Member] {
-        memberIds.filter { $0 != state.me.id }.compactMap { id in
-            state.members.first { $0.id == id }
-        }
-    }
-
-    func title(in state: ClientState) -> String {
+    func title(excluding me: Int64, directory: MemberDirectory) -> String {
         if kind == .groupDirect, let name { return name }
-        let names = others(in: state).map(\.name)
+        let names = memberIds.filter { $0 != me }.compactMap { directory.byId[$0]?.name }
         return names.isEmpty ? "Only you" : names.joined(separator: ", ")
     }
 }

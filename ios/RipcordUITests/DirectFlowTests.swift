@@ -180,6 +180,45 @@ final class DirectFlowTests: RipcordUITestCase {
     }
 
     @MainActor
+    func testDuplicateNamesIdentifyTheRightBlockedPeer() async throws {
+        // The server gives newly registered accounts the same display name.
+        let device = try await Peer.connect(identity: identity).client
+        let first = try await Peer.connect(identity: "x-\(identity)").client
+        let second = try await Peer.connect(identity: "y-\(identity)").client
+        defer {
+            device.close()
+            first.close()
+            second.close()
+        }
+        let a = first.state().me.id
+        let b = second.state().me.id
+        let group = try await device.createGroup(userIds: [a, b], name: nil)
+        let one = try await first.sendDirect(peerId: device.state().me.id, content: "First")
+        let two = try await second.sendDirect(peerId: device.state().me.id, content: "Second")
+        try await device.setDirectBlock(userId: a, blocked: true)
+        try await device.setDirectBlock(userId: b, blocked: true)
+        try launchFresh()
+        signIn(identity)
+        let groupRow = app.buttons["direct-\(group.id)"]
+        for (id, pair) in [(a, one), (b, two)] {
+            let name = "RipcordUser #\(id)"
+            XCTAssertTrue(groupRow.label.contains(name))
+            XCTAssertTrue(app.buttons["direct-\(pair.channelId)"].label.contains(name))
+        }
+        capture("direct-duplicates")
+        tap("direct-\(two.channelId)")
+        let unblock = app.buttons["unblock-RipcordUser #\(b)"]
+        XCTAssertTrue(unblock.waitForExistence(timeout: 5))
+        XCTAssertEqual(unblock.label, "Unblock RipcordUser #\(b)")
+        XCTAssertTrue(app.buttons["chatTitle"].label.contains("RipcordUser #\(b)"))
+        XCTAssertTrue(app.descendants(matching: .any)["readOnly"].label.contains("You blocked RipcordUser #\(b)."))
+        capture("direct-duplicate-blocked")
+        unblock.tap()
+        try await waitForState(device) { $0.blockedUserIds == [a] }
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+    }
+
+    @MainActor
     func testIncomingFirstMessageKeepsUnsentDraft() async throws {
         let device = try await Peer.connect(identity: identity).client
         let sam = try await Peer.connect().client

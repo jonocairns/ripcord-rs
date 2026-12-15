@@ -19,11 +19,10 @@ struct DirectPicker: View {
         if let state = session.state, state.supportsDirects {
             let original = Set(including ?? []).subtracting([state.me.id])
             let selected = original.union(picked)
-            let members = state.members.distinguishingNames()
             VStack(spacing: 0) {
                 MemberSearch(text: $search).focused($searching)
-                results(state, members: members, original: original, full: selected.count >= 9)
-                actions(state, members: members, selected: selected)
+                results(state, original: original, full: selected.count >= 9)
+                actions(state, selected: selected)
             }
             .background(RipcordTheme.background)
             .navigationTitle(including == nil ? "New message" : "Start new group")
@@ -44,9 +43,9 @@ struct DirectPicker: View {
         }
     }
 
-    private func results(_ state: ClientState, members: [Member], original: Set<Int64>, full: Bool) -> some View {
+    private func results(_ state: ClientState, original: Set<Int64>, full: Bool) -> some View {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matches = members.filter {
+        let matches = session.directory.all.filter {
             $0.id != state.me.id && (query.isEmpty || $0.name.localizedStandardContains(query))
         }
         let locked = matches.filter { original.contains($0.id) }
@@ -126,7 +125,7 @@ struct DirectPicker: View {
         .accessibilityIdentifier("recipient-\(member.name)")
     }
 
-    private func actions(_ state: ClientState, members: [Member], selected: Set<Int64>) -> some View {
+    private func actions(_ state: ClientState, selected: Set<Int64>) -> some View {
         let group = including != nil || selected.count > 1
         let canSend = session.client?.hasPermission(permission: .sendMessages) == true
         let eligible = selected.allSatisfy { session.client?.canSendDirect(peerId: $0) == true }
@@ -144,7 +143,7 @@ struct DirectPicker: View {
                         .foregroundStyle(RipcordTheme.muted)
                     Spacer()
                 } else {
-                    chips(members, fixed: selected.subtracting(picked).sorted())
+                    chips(fixed: selected.subtracting(picked).sorted())
                 }
                 Text("\(selected.count) of 9").font(.subheadline.weight(.medium)).monospacedDigit()
                     .foregroundStyle(RipcordTheme.muted).fixedSize()
@@ -190,12 +189,12 @@ struct DirectPicker: View {
         .font(.callout).padding(.horizontal).padding(.vertical, 10).background(RipcordTheme.sidebar)
     }
 
-    private func chips(_ members: [Member], fixed: [Int64]) -> some View {
+    private func chips(fixed: [Int64]) -> some View {
         ScrollViewReader { scroll in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack {
                     ForEach(fixed + picked, id: \.self) { id in
-                        let label = members.first { $0.id == id }?.name ?? "Unavailable member"
+                        let label = session.directory.byId[id]?.name ?? "Unavailable member"
                         let locked = fixed.contains(id)
                         let chip = HStack(spacing: 6) {
                             Text(label).lineLimit(1).truncationMode(.middle).frame(maxWidth: 160)

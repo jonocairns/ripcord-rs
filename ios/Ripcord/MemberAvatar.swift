@@ -48,10 +48,10 @@ struct DirectAvatar: View {
                 let others = memberIds.filter { $0 != state.me.id }
                 let faces = group ? Array((others + [state.me.id]).prefix(2)) : others
                 ForEach(faces, id: \.self) { id in
-                    if let member = state.members.first(where: { $0.id == id }) {
+                    if let member = session.directory.byId[id] {
                         let offset: CGFloat = id == faces.first ? -7 : 7
                         MemberAvatar(
-                            name: member.name, userId: id,
+                            name: session.directory.profileNames[id] ?? member.name, userId: id,
                             imageURL: member.avatar.flatMap(session.url(of:))
                         )
                         .overlay(Circle().strokeBorder(RipcordTheme.sidebar, lineWidth: 2))

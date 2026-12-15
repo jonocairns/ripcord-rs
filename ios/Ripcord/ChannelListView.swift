@@ -125,7 +125,7 @@ struct ChannelListView: View {
         // Includes leaving a group on another device, even under a voice screen.
         .onChange(of: session.state) { _, state in
             guard let state else { return }
-            path.removeAll { $0.room(in: state) == nil }
+            path.removeAll { $0.room(in: state, directory: session.directory) == nil }
             if !state.supportsDirects && sheet != .members { sheet = nil }
         }
     }
@@ -197,7 +197,8 @@ struct ChannelListView: View {
 
     @ViewBuilder private func directRow(_ direct: DirectSummary, state: ClientState, unread: Int64) -> some View {
         let group = direct.kind == .groupDirect
-        let peer = group ? nil : direct.others(in: state).first
+        let peerId = direct.memberIds.first { $0 != state.me.id }
+        let peer = group ? nil : peerId.flatMap { session.directory.byId[$0] }
         let destination: ChatDestination? = group ? .group(direct.id) : peer.map { .peer($0.id) }
         if let destination {
             let date = direct.lastActivity
@@ -205,7 +206,8 @@ struct ChannelListView: View {
                 HStack(spacing: 12) {
                     DirectAvatar(session: session, memberIds: direct.memberIds, group: group)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(direct.title(in: state)).font(.body.weight(unread > 0 ? .bold : .medium))
+                        Text(direct.title(excluding: state.me.id, directory: session.directory))
+                            .font(.body.weight(unread > 0 ? .bold : .medium))
                             .lineLimit(1).truncationMode(.middle)
                         HStack {
                             Text(peer?.directStatus(in: state) ?? direct.memberCount)

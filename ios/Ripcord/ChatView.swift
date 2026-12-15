@@ -32,7 +32,11 @@ struct ChatView: View {
     @ScaledMetric(relativeTo: .body) private var composerIconSize = 17
 
     private var channel: ChatRoom? {
-        session.state.flatMap { destination.room(in: $0) }
+        session.state.flatMap { destination.room(in: $0, directory: session.directory) }
+    }
+
+    private var names: [Int64: String] {
+        destination.isDirect ? session.directory.directNames : session.directory.profileNames
     }
 
     private var canSend: Bool {
@@ -63,7 +67,7 @@ struct ChatView: View {
         Group {
             if let channel {
                 ScrollViewReader { proxy in
-                    let scroll = history(channel, directory: Directory(session.state), proxy: proxy)
+                    let scroll = history(channel, directory: Directory(session.state, names: names), proxy: proxy)
                     if destination.isDirect {
                         // Keep the viewport used by the read markers entirely
                         // above the composer, including on iOS 17.
@@ -422,8 +426,8 @@ struct ChatView: View {
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 5))
             : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
         let avatar = MemberAvatar(
-            name: name, userId: message.userId,
-            imageURL: directory.members[message.userId]?.avatar.flatMap(session.url(of:)))
+            name: session.directory.profileNames[message.userId] ?? name, userId: message.userId,
+            imageURL: session.directory.byId[message.userId]?.avatar.flatMap(session.url(of:)))
         VStack(alignment: .leading, spacing: 6) {
             layout {
                 if dynamicTypeSize.isAccessibilitySize {
@@ -675,7 +679,7 @@ struct ChatView: View {
                 .accessibilityIdentifier("jumpToLatest")
                 .padding(.horizontal, 12).padding(.vertical, 6)
             }
-            if let line = chat?.typing.line(names: Directory(session.state).names, now: .now) {
+            if let line = chat?.typing.line(names: names, now: .now) {
                 Text(line)
                     .font(.caption).foregroundStyle(RipcordTheme.muted)
                     .padding(.horizontal, 16).padding(.top, 4)
@@ -703,7 +707,7 @@ struct ChatView: View {
                 }
                 composer(channel, chat: chat)
             } else if !canSend, let state = session.state {
-                let restriction = destination.sendRestriction(in: state)
+                let restriction = destination.sendRestriction(in: state, directory: session.directory)
                 HStack {
                     Label(restriction.reason, systemImage: "lock")
                         .fixedSize(horizontal: false, vertical: true)
@@ -858,8 +862,8 @@ struct ChatView: View {
             token.hasPrefix("@"), draft.input.hasSuffix(String(token)), let state = session.state
         {
             let query = String(token.dropFirst())
-            let matches = state.members.filter {
-                !$0.banned && $0.id != state.me.id && participants.contains($0.id)
+            let matches = participants.compactMap { session.directory.byId[$0] }.filter {
+                !$0.banned && $0.id != state.me.id
                     && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query))
             }
             if !matches.isEmpty {
@@ -880,16 +884,14 @@ struct ChatView: View {
 /// What a message row looks up by id: authors and custom emoji.
 private struct Directory {
     var myId: Int64?
-    var members: [Int64: Member] = [:]
-    var names: [Int64: String] = [:]
+    let names: [Int64: String]
     var emojis: [Int64: Emoji] = [:]
     var emojiNames: [Int64: String] = [:]
 
-    init(_ state: ClientState?) {
+    init(_ state: ClientState?, names: [Int64: String]) {
+        self.names = names
         guard let state else { return }
         myId = state.me.id
-        members = Dictionary(state.members.map { ($0.id, $0) }) { first, _ in first }
-        names = members.mapValues(\.name)
         emojis = Dictionary(state.emojis.map { ($0.id, $0) }) { first, _ in first }
         emojiNames = emojis.mapValues(\.name)
     }
