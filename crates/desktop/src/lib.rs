@@ -55,7 +55,9 @@ gpui_kit_assets::icon_assets!(
         MonitorStop,
         Video,
         VideoOff,
-        PhoneOff
+        PhoneOff,
+        Signal,
+        AudioLines
     ]
 );
 
