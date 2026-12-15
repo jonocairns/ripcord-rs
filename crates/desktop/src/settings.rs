@@ -193,6 +193,8 @@ pub struct SettingsView {
     security_form: Option<&'static str>,
     pub channel: Option<i64>,
     pub overrides: Vec<ChannelOverride>,
+    /// Whether the open channel's editor shows Access rather than details.
+    channel_access: bool,
     channel_drafts: HashMap<i64, (String, String)>,
     channel_scroll: gpui::ScrollHandle,
     role_scroll: gpui::ScrollHandle,
@@ -372,6 +374,7 @@ impl SettingsView {
             security_form: None,
             channel: None,
             overrides: Vec::new(),
+            channel_access: false,
             channel_drafts: HashMap::new(),
             channel_scroll: gpui::ScrollHandle::new(),
             role_scroll: gpui::ScrollHandle::new(),
@@ -1268,6 +1271,7 @@ impl SettingsView {
             .channel_topic
             .update(cx, |i, cx| i.set_value(topic, window, cx));
         self.channel = Some(channel_id);
+        self.channel_access = false;
         self.overrides.clear();
         self.load_overrides(window, cx);
         cx.notify();
