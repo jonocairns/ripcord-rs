@@ -144,6 +144,9 @@ pub async fn dispatch(
         DeleteMessage::NAME => {
             call::<DeleteMessage, _, _>(params, |p| messages::delete(s, p)).await
         }
+        RemovePreview::NAME => {
+            call::<RemovePreview, _, _>(params, |p| messages::remove_preview(s, p)).await
+        }
         ListMessages::NAME => call::<ListMessages, _, _>(params, |p| messages::list(s, p)).await,
         ToggleReaction::NAME => {
             call::<ToggleReaction, _, _>(params, |p| messages::toggle_reaction(s, p)).await

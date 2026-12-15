@@ -25,8 +25,8 @@ pub use access::{MemberGrants, can_use_channel};
 pub use error::{ErrorBody, ErrorCode};
 pub use event::{ChannelPermissionsUpdate, Deleted, Event, PresenceUpdate};
 pub use messaging::{
-    Emoji, FileAccessChanged, FileRef, Message, MessageDeleted, MessagePage, Reaction, ReadState,
-    StorageOverflowAction, StorageSettings, TempFile, Typing,
+    Emoji, FileAccessChanged, FileRef, LinkPreview, Message, MessageDeleted, MessagePage, Reaction,
+    ReadState, StorageOverflowAction, StorageSettings, TempFile, Typing,
 };
 pub use method::{Empty, Method};
 pub use model::{
