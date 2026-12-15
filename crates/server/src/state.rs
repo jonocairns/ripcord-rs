@@ -38,6 +38,7 @@ pub struct Limits {
     pub two_factor_account: RateLimiter,
     pub refresh_ip: RateLimiter,
     pub logout_ip: RateLimiter,
+    pub preview_image_ip: RateLimiter,
     /// Shared by every request that checks the caller's current password.
     pub password_check: RateLimiter,
     pub secret_token: RateLimiter,
@@ -70,6 +71,7 @@ impl AppState {
             two_factor_account: RateLimiter::new(10, quarter_hour),
             refresh_ip: RateLimiter::new(60, minute),
             logout_ip: RateLimiter::new(60, minute),
+            preview_image_ip: RateLimiter::new(120, minute),
             password_check: RateLimiter::new(10, minute),
             secret_token: RateLimiter::new(5, quarter_hour),
             upload: RateLimiter::new(60, minute),

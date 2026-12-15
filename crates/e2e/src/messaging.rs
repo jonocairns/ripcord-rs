@@ -372,6 +372,10 @@ pub async fn link_previews(env: &Env) -> Result<()> {
         removed == sent && updated(&mut events, message_id).await? == removed,
         "removal leaves the link intact for viewers",
     )?;
+    ensure(
+        http().get(format!("{origin}{path}")).send().await?.status() == 404,
+        "removal invalidates the signed image path",
+    )?;
     let edited = author
         .request::<EditMessage>(EditMessageParams {
             message_id,

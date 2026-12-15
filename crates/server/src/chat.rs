@@ -196,7 +196,7 @@ pub async fn messages(state: &AppState, rows: Vec<MessageRow>) -> sqlx::Result<V
                 .metadata
                 .as_deref()
                 .filter(|_| !row.preview_removed)
-                .and_then(|raw| preview::from_metadata(&state.auth_secret, raw)),
+                .and_then(|raw| preview::from_metadata(&state.auth_secret, row.id, raw)),
         })
         .collect())
 }

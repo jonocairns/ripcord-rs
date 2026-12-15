@@ -146,7 +146,7 @@ pub fn metadata(posted: &str, base: &Url, html: &[u8]) -> Option<String> {
 }
 
 /// v2.8 wrote one array slot per URL, including nulls for failed fetches.
-pub fn from_metadata(secret: &str, raw: &str) -> Option<LinkPreview> {
+pub fn from_metadata(secret: &str, message_id: i64, raw: &str) -> Option<LinkPreview> {
     let entries: Vec<Value> = serde_json::from_str(raw).ok()?;
     entries.iter().find_map(|item| {
         let url = item["url"].as_str()?;
@@ -155,7 +155,7 @@ pub fn from_metadata(secret: &str, raw: &str) -> Option<LinkPreview> {
         let image = item["images"].as_array().and_then(|images| {
             images.iter().find_map(|image| {
                 let url = base.join(image.as_str()?).ok().filter(web_url)?;
-                Some(image_path(secret, url.as_str()))
+                Some(image_path(secret, message_id, url.as_str()))
             })
         });
         Some(LinkPreview {
@@ -219,7 +219,7 @@ mod tests {
             stored[0]["images"][0],
             "https://site.test/final/poster.jpg?a=1&b=2"
         );
-        let card = from_metadata("key", &raw).unwrap();
+        let card = from_metadata("key", 42, &raw).unwrap();
         assert_eq!(card.url, "https://short.test");
         assert_eq!(card.title, "Film & TV");
         assert_eq!(card.site_name.as_deref(), Some("Example"));
@@ -231,7 +231,7 @@ mod tests {
     fn requires_a_title_and_falls_back_to_twitter_then_html() {
         let url = Url::parse("https://site.test").unwrap();
         let card = |html: &[u8]| {
-            from_metadata("key", &metadata(url.as_str(), &url, html)?).map(|p| p.title)
+            from_metadata("key", 42, &metadata(url.as_str(), &url, html)?).map(|p| p.title)
         };
         assert_eq!(
             card(b"<title> A &amp; B </title>").as_deref(),
@@ -252,15 +252,15 @@ mod tests {
         let raw = r#"[null, {"title":null}, {"url":"https://a.test","title":" "},
             {"url":"https://b.test","title":"B","videos":[{}],"images":[null,"/a.jpg"]},
             {"url":"https://c.test","title":"C"}]"#;
-        let card = from_metadata("key", raw).unwrap();
+        let card = from_metadata("key", 42, raw).unwrap();
         assert_eq!(card.title, "B");
         assert!(card.video);
         assert!(
             card.image
                 .unwrap()
-                .starts_with("/preview-image?url=https%3A%2F%2Fb.test%2Fa.jpg&sig=")
+                .starts_with("/preview-image?url=https%3A%2F%2Fb.test%2Fa.jpg&messageId=42&sig=")
         );
-        assert!(from_metadata("key", "null").is_none());
-        assert!(from_metadata("key", "garbage").is_none());
+        assert!(from_metadata("key", 42, "null").is_none());
+        assert!(from_metadata("key", 42, "garbage").is_none());
     }
 }
