@@ -101,6 +101,27 @@ fn open_app_in(dir: PathBuf) -> Harness {
 }
 
 impl Harness {
+    fn accessible(&mut self, role: &str, expected: &str) {
+        self.cx.update(|window, _| window.refresh());
+        self.cx.run_until_parked();
+        let tree: serde_json::Value = self.cx.update(|window, _| {
+            serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap()
+        });
+        let nodes: Vec<_> = tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|node| &node["aria"])
+            .filter(|aria| aria["role"] == role)
+            .collect();
+        assert!(
+            nodes.iter().any(|aria| ["label", "value"]
+                .iter()
+                .any(|key| aria[*key].as_str().is_some_and(|s| s.contains(expected)))),
+            "expected {role} with {expected} in {nodes:?}"
+        );
+    }
+
     fn click(&mut self, selector: &'static str) {
         self.cx.update(|window, _| window.refresh());
         self.cx.run_until_parked();
@@ -2863,7 +2884,19 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     let pair = h.cx.update(|_, cx| chat.read(cx).selected.unwrap());
     let input = h.cx.update(|_, cx| composer.read(cx).input.clone());
     h.cx.update(|window, cx| input.update(cx, |i, cx| i.set_value("pair draft", window, cx)));
+    h.cx.simulate_accessibility_activation();
     h.click("start-new-group");
+    h.accessible(
+        "Label",
+        "This starts a separate group. Previous messages stay here.",
+    );
+    h.accessible(
+        "Label",
+        &format!(
+            "{}, already in this conversation",
+            bob.state().members[&peer].name
+        ),
+    );
     assert!(h.cx.debug_bounds(format!("locked-{peer}").leak()).is_some());
     assert!(
         h.cx.debug_bounds(format!("recipient-{peer}").leak())
@@ -3035,16 +3068,40 @@ fn direct_search_keyboard_limit_and_members_without_channels() {
         rt.block_on(olive.request::<DeleteChannel>(ChannelIdParams { channel_id }))
             .unwrap();
     }
-    for i in 0..9 {
+    for i in 0..8 {
         register(&auth, &rt, &format!("friend{i}"));
     }
+    let mut last = register(&auth, &rt, "friend8");
     let mut h = open_app();
+    h.cx.simulate_accessibility_activation();
     h.cx.simulate_resize(gpui::size(gpui::px(820.), gpui::px(560.)));
     h.sign_in_at(&server.url(), "sam");
     let chat = h.chat_view();
     h.click("empty-new-message");
+    // All nine share the default display name. The last jumps to the top on connecting.
+    h.cx.simulate_input("RipcordUser");
+    h.cx.simulate_keystrokes("down down down down down down down down");
+    h.accessible(
+        "Status",
+        "RipcordUser, Offline, not selected. Result 9 of 9",
+    );
+    let friend = rt.block_on(Client::connect(auth, &mut last)).unwrap();
+    let id = friend.state().me.id;
+    h.wait_until("last result online", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.members[&id].status == PresenceStatus::Online)
+    });
+    h.accessible("Status", "RipcordUser, Online, not selected. Result 1 of 9");
+    h.cx.simulate_keystrokes("enter");
+    assert!(h.cx.debug_bounds(format!("remove-{id}").leak()).is_some());
+    h.accessible("Status", "RipcordUser, Online, selected.");
+    h.cx.simulate_keystrokes("backspace");
+    drop(friend);
+    h.wait_until("friend offline again", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.members[&id].status == PresenceStatus::Offline)
+    });
     h.cx.simulate_input("absent");
     assert!(h.cx.debug_bounds("no-members").is_some());
+    h.accessible("Status", "No matches");
     h.cx.dispatch_action(gpui_component::input::SelectAll);
     h.cx.simulate_input("LiV");
     assert!(
@@ -3062,6 +3119,7 @@ fn direct_search_keyboard_limit_and_members_without_channels() {
     for _ in 0..9 {
         h.cx.simulate_keystrokes("down enter");
     }
+    h.accessible("Status", "9 of 9 selected. Limit reached");
     assert!(h.cx.update(|_, cx| chat.read(cx).state.directs.is_empty()));
     h.click("confirm-recipients");
     h.wait_until("exactly nine recipients", |cx| {
@@ -3100,6 +3158,8 @@ fn direct_search_keyboard_limit_and_members_without_channels() {
     );
     let block: &'static str = format!("block-{peer}").leak();
     h.click(block);
+    h.accessible("Dialog", "Block Olive?");
+    h.accessible("Label", "Existing groups won’t change.");
     h.click("cancel-direct");
     assert!(h.cx.update(|_, cx| chat.read(cx).state.blocked_user_ids.is_empty()));
     h.click(block);

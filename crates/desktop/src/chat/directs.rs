@@ -379,18 +379,29 @@ impl ChatView {
         let name = self.member_name(id);
         window.open_dialog(cx, move |dialog, _, _| {
             let chat = chat.clone();
-            dialog.centered().title("Block member?").w(px(410.)).child(
-                v_flex().key_context("PeopleDialog").gap_4()
-                    .child(div().text_sm().child(format!("You and {name} won’t be able to message each other directly or start new groups together. Existing groups won’t change.")))
-                    .child(h_flex().gap_2().justify_end().child(cancel()).child(
-                        Button::new("confirm-block").danger().label("Block member")
-                            .debug_selector(|| "confirm-block".into())
-                            .on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
-                                chat.update(cx, |this, cx| this.set_block(id, true, window, cx)).ok();
-                            }),
-                    )),
-            )
+            let consequences = format!(
+                "You and {name} won’t be able to message each other directly or start new groups together. Existing groups won’t change."
+            );
+            let confirm = Button::new("confirm-block")
+                .danger()
+                .label("Block member")
+                .debug_selector(|| "confirm-block".into())
+                .on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    chat.update(cx, |this, cx| this.set_block(id, true, window, cx))
+                        .ok();
+                });
+            dialog
+                .centered()
+                .title(format!("Block {name}?"))
+                .w(px(410.))
+                .child(
+                    v_flex()
+                        .key_context("PeopleDialog")
+                        .gap_4()
+                        .child(div().text_sm().child(gpui::text!(consequences)))
+                        .child(h_flex().gap_2().justify_end().child(cancel()).child(confirm)),
+                )
         });
     }
 

@@ -10,6 +10,7 @@ use gpui_component::{
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{Backspace, Enter, Input, InputEvent, InputState, MoveDown, MoveUp},
+    live_region::LiveRegion,
     tooltip::Tooltip,
     v_flex,
 };
@@ -33,7 +34,8 @@ struct People {
     search: Entity<InputState>,
     name: Entity<InputState>,
     selected: Vec<i64>,
-    cursor: usize,
+    active: Option<i64>,
+    active_row: usize,
     scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -61,13 +63,14 @@ impl ChatView {
             search: search.clone(),
             name,
             selected: Vec::new(),
-            cursor: 0,
+            active: None,
+            active_row: 0,
             scroll: ScrollHandle::new(),
             _subscriptions: vec![
                 cx.observe(&chat, |_, _, cx| cx.notify()),
                 cx.subscribe(&search, |this, _, event, cx| {
                     if matches!(event, InputEvent::Change) {
-                        this.cursor = 0;
+                        this.active = None;
                         this.scroll.scroll_to_item(0);
                     }
                     cx.notify();
@@ -101,6 +104,7 @@ impl People {
         } else {
             return;
         }
+        self.active = Some(id);
         self.search.update(cx, |input, cx| {
             if !input.value().is_empty() {
                 input.set_value("", window, cx);
@@ -112,25 +116,24 @@ impl People {
 
     fn search_field(&self, results: &[&Member], cx: &Context<Self>) -> impl IntoElement {
         let count = results.len();
-        let active = results.get(self.cursor).map(|m| m.id);
+        let previous = results.get(self.active_row.saturating_sub(1)).map(|m| m.id);
+        let next = results.get(self.active_row + 1).map(|m| m.id);
         let picking = matches!(self.purpose, Purpose::Message | Purpose::Fork(_));
         div()
             .flex_none()
             .when(picking, |el| {
-                el.capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
-                    this.cursor = this.cursor.saturating_sub(1);
-                    this.scroll.scroll_to_item(this.cursor);
+                el.capture_action(cx.listener(move |this, _: &MoveUp, _, cx| {
+                    this.active = previous;
                     cx.stop_propagation();
                     cx.notify();
                 }))
                 .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
-                    this.cursor = (this.cursor + 1).min(count.saturating_sub(1));
-                    this.scroll.scroll_to_item(this.cursor);
+                    this.active = next.or(this.active);
                     cx.stop_propagation();
                     cx.notify();
                 }))
-                .capture_action(cx.listener(move |this, _: &Enter, window, cx| {
-                    if let Some(id) = active {
+                .capture_action(cx.listener(|this, _: &Enter, window, cx| {
+                    if let Some(id) = this.active {
                         this.toggle(id, window, cx);
                     }
                     cx.stop_propagation();
@@ -295,16 +298,15 @@ impl People {
                         .debug_selector(|| "duplicate-group".into())
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child("Same people as another group. A name helps tell them apart."),
+                        .child(gpui::text!(
+                            "Same people as another group. A name helps tell them apart."
+                        )),
                 )
             })
             .when(!eligible, |el| {
-                el.child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.danger)
-                        .child("Someone is unavailable. Choose different recipients."),
-                )
+                el.child(div().text_sm().text_color(theme.danger).child(gpui::text!(
+                    "Someone is unavailable. Choose different recipients."
+                )))
             })
             .child(
                 h_flex()
@@ -314,7 +316,7 @@ impl People {
                             .flex_1()
                             .text_sm()
                             .text_color(theme.muted_foreground)
-                            .child(count),
+                            .child(gpui::text!(count)),
                     )
                     .child(cancel())
                     .child(confirm),
@@ -359,10 +361,22 @@ impl Render for People {
                 m.id,
             )
         });
-        self.cursor = self.cursor.min(members.len().saturating_sub(1));
+        // Presence and names can reorder the results between an arrow press and Enter.
+        if !directory {
+            let row = self
+                .active
+                .and_then(|id| members.iter().position(|m| m.id == id))
+                .unwrap_or(0);
+            if row != self.active_row {
+                self.scroll.scroll_to_item(row);
+                self.active_row = row;
+            }
+            self.active = members.get(row).map(|m| m.id);
+        }
         let focused = self.search.focus_handle(cx).is_focused(window);
-        let full = self.selected.len() + self.locked().len() == 9;
-        let rows = members.iter().enumerate().map(|(ix, member)| {
+        let count = self.selected.len() + self.locked().len();
+        let full = count == 9;
+        let rows = members.iter().map(|member| {
             let id = member.id;
             let status = presence_label(member.status);
             let identity = h_flex()
@@ -413,7 +427,7 @@ impl Render for People {
                     .into_any_element();
             }
             let checked = self.selected.contains(&id);
-            let highlight = focused && self.cursor == ix;
+            let highlight = focused && self.active == Some(id);
             let button = Button::new(("recipient", id as u64))
                 .custom(
                     ButtonCustomVariant::new(cx)
@@ -458,11 +472,42 @@ impl Render for People {
         } else {
             "No other members are available to message."
         };
+        let announcement = if !focused {
+            String::new()
+        } else if members.is_empty() {
+            empty.to_owned()
+        } else if directory {
+            match members.len() {
+                1 => "1 result".to_owned(),
+                n => format!("{n} results"),
+            }
+        } else {
+            let member = members[self.active_row];
+            let selection = if self.selected.contains(&member.id) {
+                "selected"
+            } else {
+                "not selected"
+            };
+            let limit = if full { " Limit reached." } else { "" };
+            format!(
+                "{}, {}, {selection}. Result {} of {}. {count} of 9 selected.{limit}",
+                member.name,
+                presence_label(member.status),
+                self.active_row + 1,
+                members.len()
+            )
+        };
         v_flex()
             .key_context("PeopleDialog")
             .image_cache(chat.thumbnails.clone())
             .gap_3()
             .h((window.viewport_size().height - px(110.)).clamp(px(360.), px(490.)))
+            .child(
+                LiveRegion::new("people-status", announcement)
+                    .absolute()
+                    .size_0()
+                    .overflow_hidden(),
+            )
             .when(directory, |el| {
                 let tabs = [
                     ("all-members", "All members".to_owned(), false),
@@ -500,16 +545,14 @@ impl Render for People {
                         div()
                             .text_sm()
                             .text_color(theme.muted_foreground)
-                            .child("You don’t have permission to send messages."),
+                            .child(gpui::text!("You don’t have permission to send messages.")),
                     )
                 })
             })
             .when(matches!(self.purpose, Purpose::Fork(_)), |el| {
-                el.child(
-                    div()
-                        .text_base()
-                        .child("This starts a separate group. Previous messages stay here."),
-                )
+                el.child(div().text_base().child(gpui::text!(
+                    "This starts a separate group. Previous messages stay here."
+                )))
             })
             .when(!self.locked().is_empty(), |el| {
                 el.child(
@@ -522,7 +565,7 @@ impl Render for People {
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
                                 .child(Icon::new(IconName::Lock).size_3())
-                                .child("Already in this conversation"),
+                                .child(gpui::text!("Already in this conversation")),
                         )
                         .child(
                             h_flex()
@@ -533,6 +576,8 @@ impl Render for People {
                                     div()
                                         .id(("locked", id as u64))
                                         .debug_selector(move || format!("locked-{id}"))
+                                        .role(gpui::Role::Label)
+                                        .aria_label(format!("{name}, already in this conversation"))
                                         .px_2()
                                         .py_1()
                                         .bg(theme.secondary)
