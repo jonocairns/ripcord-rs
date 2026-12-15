@@ -289,6 +289,9 @@ impl ChatView {
 
     pub(super) fn direct_controls(&self, cx: &Context<Self>) -> Option<gpui::Div> {
         let participants = self.participants()?;
+        let unavailable = participants
+            .iter()
+            .any(|&id| id != self.state.me.id && !self.state.can_send_direct(id));
         let group = self
             .selected
             .and_then(|id| self.state.directs.get(&id))
@@ -303,9 +306,13 @@ impl ChatView {
                         .small()
                         .icon(IconName::Plus)
                         .accessibility_label("Add people")
-                        .tooltip("Add people in a new group")
+                        .tooltip(if unavailable {
+                            "Someone in this conversation is unavailable for a new group"
+                        } else {
+                            "Add people in a new group"
+                        })
                         .debug_selector(|| "add-people".into())
-                        .disabled(participants.len() >= 10 || !self.can_send())
+                        .disabled(unavailable || participants.len() >= 10 || !self.can_send())
                         .on_click(
                             cx.listener(|this, _, window, cx| this.open_picker(true, window, cx)),
                         ),

@@ -2876,16 +2876,40 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     h.wait_until("cleared name", |cx| {
         cx.update(|_, cx| chat.read(cx).state.directs[&group].name.is_none())
     });
+    let pick_bob: &'static str = format!("recipient-{peer}").leak();
+    let pick_carol: &'static str = format!("recipient-{carol}").leak();
+    h.click("new-message");
+    h.click(pick_bob);
+    h.click("confirm-recipients");
+    assert_eq!(h.cx.update(|_, cx| chat.read(cx).selected), Some(pair));
+    assert_eq!(
+        h.cx.update(|_, cx| composer.read(cx).wire(cx)),
+        "pair draft"
+    );
+    h.click("new-message");
+    h.click(pick_bob);
+    h.click(pick_carol);
+    h.click("confirm-recipients");
+    h.wait_until("second independent group", |cx| {
+        cx.update(|_, cx| {
+            let c = chat.read(cx);
+            c.selected
+                .and_then(|id| c.state.directs.get(&id))
+                .is_some_and(|d| {
+                    d.id != group && d.kind == ChannelKind::GroupDirect && d.member_ids.len() == 3
+                })
+                && list.read(cx).loaded
+                && list.read(cx).messages.is_empty()
+        })
+    });
     h.click(member);
     h.click("profile-block");
     h.wait_until("outgoing block", |cx| {
         cx.update(|_, cx| chat.read(cx).state.blocked_user_ids.contains(&peer))
     });
     h.click("new-message");
-    assert!(
-        h.cx.debug_bounds(format!("recipient-{peer}").leak())
-            .is_none()
-    );
+    assert!(h.cx.debug_bounds(pick_carol).is_some());
+    assert!(h.cx.debug_bounds(pick_bob).is_none());
     h.cx.simulate_keystrokes("escape");
     h.cx.run_until_parked();
     h.cx.update(|window, cx| chat.update(cx, |c, cx| c.send("still a group".into(), window, cx)));
