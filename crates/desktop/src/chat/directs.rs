@@ -1,6 +1,8 @@
 //! Direct conversations share the channel timeline and composer, but not
 //! the channel directory, roles, file delivery or voice navigation.
 
+mod people;
+
 use gpui::{
     AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
@@ -9,7 +11,6 @@ use gpui::{
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
-    checkbox::Checkbox,
     h_flex,
     input::InputState,
     v_flex,
@@ -24,6 +25,7 @@ use ripcord_client::protocol::{
 };
 
 use super::{ChatView, Destination, call, member_avatar, presence_color, presence_label};
+use people::Purpose;
 
 impl ChatView {
     pub(super) fn pair_id(&self, peer: i64) -> Option<i64> {
@@ -111,8 +113,6 @@ impl ChatView {
 
     pub(super) fn render_inbox(&self, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
         let theme = cx.theme();
-        // Without a text channel there is otherwise no way back to server
-        // profiles (including Unblock) from the participant-only rail.
         let back = self.destination.is_some()
             && !self
                 .state
@@ -124,10 +124,11 @@ impl ChatView {
                 .px_2()
                 .py_1()
                 .flex_none()
-                .justify_between()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
                 .when(back, |el| {
                     el.child(
-                        Button::new("server-members")
+                        Button::new("back-to-server")
                             .ghost()
                             .small()
                             .icon(IconName::ArrowLeft)
@@ -138,24 +139,29 @@ impl ChatView {
                             ),
                     )
                 })
+                .child("Direct Messages")
+                .into_any_element(),
+            h_flex()
+                .flex_none()
+                .pb_1()
+                .justify_between()
                 .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Direct Messages"),
-                )
-                .child(
-                    Button::new("new-message")
+                    self.new_message_button("new-message", cx)
                         .ghost()
                         .small()
-                        .icon(IconName::Plus)
-                        .accessibility_label("New message")
-                        .tooltip("New message")
-                        .debug_selector(|| "new-message".into())
-                        .disabled(!self.state.has_permission(Permission::SendMessages))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.open_picker(false, window, cx)),
-                        ),
+                        .icon(IconName::Plus),
+                )
+                .child(
+                    Button::new("server-members")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Users)
+                        .label("Members")
+                        .tooltip("Find server members and manage blocked people")
+                        .debug_selector(|| "server-members".into())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_people(Purpose::Members, window, cx)
+                        })),
                 )
                 .into_any_element(),
         ];
@@ -287,11 +293,22 @@ impl ChatView {
         rows
     }
 
+    pub(super) fn new_message_button(&self, id: &'static str, cx: &Context<Self>) -> Button {
+        Button::new(id)
+            .label("New message")
+            .debug_selector(move || id.into())
+            .disabled(!self.state.has_permission(Permission::SendMessages))
+            .on_click(
+                cx.listener(|this, _, window, cx| this.open_people(Purpose::Message, window, cx)),
+            )
+    }
+
     pub(super) fn direct_controls(&self, cx: &Context<Self>) -> Option<gpui::Div> {
-        let participants = self.participants()?;
+        let mut participants = self.participants()?;
+        participants.retain(|&id| id != self.state.me.id);
         let unavailable = participants
             .iter()
-            .any(|&id| id != self.state.me.id && !self.state.can_send_direct(id));
+            .any(|&id| !self.state.can_send_direct(id));
         let group = self
             .selected
             .and_then(|id| self.state.directs.get(&id))
@@ -301,21 +318,23 @@ impl ChatView {
                 .flex_none()
                 .gap_1()
                 .child(
-                    Button::new("add-people")
+                    Button::new("start-new-group")
                         .ghost()
                         .small()
                         .icon(IconName::Plus)
-                        .accessibility_label("Add people")
+                        .label("Start new group")
                         .tooltip(if unavailable {
                             "Someone in this conversation is unavailable for a new group"
+                        } else if participants.len() >= 9 {
+                            "Groups can have up to 10 members"
                         } else {
-                            "Add people in a new group"
+                            "Start a separate group without sharing previous messages"
                         })
-                        .debug_selector(|| "add-people".into())
-                        .disabled(unavailable || participants.len() >= 10 || !self.can_send())
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.open_picker(true, window, cx)),
-                        ),
+                        .debug_selector(|| "start-new-group".into())
+                        .disabled(unavailable || participants.len() >= 9 || !self.can_send())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_people(Purpose::Fork(participants.clone()), window, cx)
+                        })),
                 )
                 .when_some(group, |el, group| {
                     let id = group.id;
@@ -345,140 +364,33 @@ impl ChatView {
         )
     }
 
-    fn open_picker(&mut self, adding: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.navigation += 1;
-        self.created_group = None;
+    pub(super) fn change_block(
+        &self,
+        id: i64,
+        block: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !block {
+            self.set_block(id, false, window, cx);
+            return;
+        }
         let chat = cx.entity().downgrade();
-        let mut initial = if adding {
-            self.participants().unwrap_or_default()
-        } else {
-            vec![]
-        };
-        initial.retain(|&id| id != self.state.me.id);
-        let selected = cx.new(|_| initial.clone());
-        let name = name_field(None, window, cx);
-        window.open_dialog(cx, move |dialog, window, cx| {
-            let Some(view) = chat.upgrade() else {
-                return dialog;
-            };
-            let this = view.read(cx);
-            let ids = selected.read(cx).clone();
-            let group = adding || ids.len() > 1;
-            let eligible = ids.iter().all(|&id| this.state.can_send_direct(id));
-            let valid = !ids.is_empty()
-                && ids.len() <= 9
-                && eligible
-                && (!adding || (ids.len() >= 2 && ids.iter().any(|id| !initial.contains(id))));
-            let mut members: Vec<_> = this
-                .state
-                .members
-                .values()
-                .filter(|m| this.state.can_send_direct(m.id))
-                .collect();
-            members.sort_by_key(|m| m.name.to_lowercase());
-            let picks = members.into_iter().map(|member| {
-                let id = member.id;
-                let selected = selected.clone();
-                let checked = ids.contains(&id);
-                Checkbox::new(("recipient", id as u64))
-                    .checked(checked)
-                    .debug_selector(move || format!("recipient-{id}"))
-                    .label(format!(
-                        "{} · {}",
-                        member.name,
-                        presence_label(member.status)
-                    ))
-                    .disabled((ids.len() >= 9 && !checked) || initial.contains(&id))
-                    .on_click(move |checked, window, cx| {
-                        selected.update(cx, |ids, cx| {
-                            ids.retain(|&member| member != id);
-                            if *checked && ids.len() < 9 {
-                                ids.push(id);
-                            }
-                            cx.notify();
-                        });
-                        window.refresh();
-                    })
-            });
-            let recipients = ids
-                .iter()
-                .map(|&id| this.member_name(id))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let title = if adding {
-                "Start new group"
-            } else {
-                "New message"
-            };
-            let footer = if group { "Start new group" } else { "Message" };
+        let name = self.member_name(id);
+        window.open_dialog(cx, move |dialog, _, _| {
             let chat = chat.clone();
-            let name = name.clone();
-            let to = if ids.is_empty() {
-                "Choose up to 9 people".into()
-            } else {
-                format!("To: {recipients}")
-            };
-            let explanation = "You’ll start a separate group with no previous messages or files.";
-            let unavailable =
-                "Someone is unavailable. Start a new message with different recipients.";
-            let content = v_flex()
-                .gap_3()
-                .child(div().text_sm().child(to))
-                .child(
-                    v_flex()
-                        .id("recipients")
-                        .max_h((window.viewport_size().height * 0.35).min(px(300.)))
-                        .overflow_y_scroll()
-                        .gap_2()
-                        .children(picks),
-                )
-                .when(group, |el| {
-                    el.child(crate::connect::field(
-                        "Group name (optional, up to 64 characters)",
-                        &name,
-                    ))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(explanation),
-                    )
-                })
-                .when(!eligible, |el| {
-                    el.child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().danger)
-                            .child(unavailable),
-                    )
-                });
-            let confirm = Button::new("confirm-recipients")
-                .primary()
-                .label(footer)
-                .disabled(!valid)
-                .debug_selector(|| "confirm-recipients".into())
-                .on_click(move |_, window, cx| {
-                    let name = group_name(&name, cx);
-                    window.close_dialog(cx);
-                    chat.update(cx, |this, cx| {
-                        if group {
-                            this.create_group(ids.clone(), name, window, cx);
-                        } else if let Some(&peer) = ids.first() {
-                            this.message_peer(peer, window, cx);
-                        }
-                    })
-                    .ok();
-                });
-            let actions = h_flex()
-                .justify_end()
-                .gap_2()
-                .child(cancel())
-                .child(confirm);
-            dialog
-                .centered()
-                .title(title)
-                .w(px(444.))
-                .child(content.child(actions))
+            dialog.centered().title("Block member?").w(px(410.)).child(
+                v_flex().key_context("PeopleDialog").gap_4()
+                    .child(div().text_sm().child(format!("You and {name} won’t be able to message each other directly or start new groups together. Existing groups won’t change.")))
+                    .child(h_flex().gap_2().justify_end().child(cancel()).child(
+                        Button::new("confirm-block").danger().label("Block member")
+                            .debug_selector(|| "confirm-block".into())
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                chat.update(cx, |this, cx| this.set_block(id, true, window, cx)).ok();
+                            }),
+                    )),
+            )
         });
     }
 
@@ -611,6 +523,7 @@ fn cancel() -> Button {
     Button::new("cancel-direct")
         .ghost()
         .label("Cancel")
+        .debug_selector(|| "cancel-direct".into())
         .on_click(|_, window, cx| window.close_dialog(cx))
 }
 
@@ -622,7 +535,7 @@ fn name_field(
     cx.new(|cx| {
         InputState::new(window, cx)
             .default_value(name.unwrap_or_default())
-            .placeholder("Group name")
+            .placeholder("Group name (optional, up to 64 characters)")
             .validate(|text, _| text.chars().count() <= 64)
     })
 }

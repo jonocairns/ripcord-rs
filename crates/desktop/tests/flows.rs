@@ -18,9 +18,10 @@ use ripcord_client::{
         ChannelKind, ErrorCode, Event, Permission, PresenceStatus, Tokens,
         http::{LoginMode, LoginRequest, LoginResponse},
         methods::{
-            ClaimOwnership, ClaimOwnershipParams, PasswordParams, SendMessage, SendMessageParams,
-            SetDirectBlock, SetDirectBlockParams, TotpConfirm, TotpConfirmParams, TotpSetup,
-            UpdateProfile, UpdateProfileParams,
+            ChannelIdParams, ClaimOwnership, ClaimOwnershipParams, DeleteChannel, PasswordParams,
+            SendMessage, SendMessageParams, SetDirectBlock, SetDirectBlockParams, TotpConfirm,
+            TotpConfirmParams, TotpSetup, UpdateProfile, UpdateProfileParams, UpdateRole,
+            UpdateRoleParams,
         },
         voice::{VoiceJoin, VoiceJoinParams, VoiceSource, VoiceWatch, VoiceWatchParams},
     },
@@ -1065,7 +1066,7 @@ impl OwnServer {
             .env("RIPCORD_HOST", "127.0.0.1")
             .env("RIPCORD_PORT", self.port.to_string())
             .env("RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE", "1000")
-            .stdout(std::process::Stdio::null())
+            .stdout(std::fs::File::create(self.data.0.join("startup")).unwrap())
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
@@ -2769,6 +2770,7 @@ fn direct_drafts_late_results_unread_and_reconnect() {
     let member: &'static str = format!("member-{peer}").leak();
     h.click(member);
     h.click("profile-block");
+    h.click("confirm-block");
     h.wait_until("blocked banner and disabled composer", |cx| {
         cx.debug_bounds("direct-blocked").is_some()
             && cx.update(|_, cx| {
@@ -2861,8 +2863,16 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     let pair = h.cx.update(|_, cx| chat.read(cx).selected.unwrap());
     let input = h.cx.update(|_, cx| composer.read(cx).input.clone());
     h.cx.update(|window, cx| input.update(cx, |i, cx| i.set_value("pair draft", window, cx)));
-    h.click("add-people");
+    h.click("start-new-group");
+    assert!(h.cx.debug_bounds(format!("locked-{peer}").leak()).is_some());
+    assert!(
+        h.cx.debug_bounds(format!("recipient-{peer}").leak())
+            .is_none()
+    );
+    h.click("confirm-recipients");
     h.click(format!("recipient-{carol}").leak());
+    // Tab past the removable chip to the optional name. Enter must not discard the fork.
+    h.cx.simulate_keystrokes("tab tab enter");
     h.click("confirm-recipients");
     h.wait_until("new group selected", |cx| {
         cx.update(|_, cx| {
@@ -2899,7 +2909,16 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     let pick_carol: &'static str = format!("recipient-{carol}").leak();
     h.click("new-message");
     h.click(pick_bob);
-    h.click("confirm-recipients");
+    assert_eq!(h.cx.update(|_, cx| chat.read(cx).selected), Some(group));
+    h.cx.simulate_keystrokes("tab tab tab");
+    let keystroke = gpui::Keystroke::parse("enter").unwrap();
+    h.cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    h.cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    h.cx.run_until_parked();
     assert_eq!(h.cx.update(|_, cx| chat.read(cx).selected), Some(pair));
     assert_eq!(
         h.cx.update(|_, cx| composer.read(cx).wire(cx)),
@@ -2908,6 +2927,11 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     h.click("new-message");
     h.click(pick_bob);
     h.click(pick_carol);
+    assert!(h.cx.debug_bounds("duplicate-group").is_some());
+    h.click(format!("remove-{peer}").leak());
+    assert!(h.cx.debug_bounds("duplicate-group").is_none());
+    h.click(pick_bob);
+    assert!(h.cx.debug_bounds("duplicate-group").is_some());
     h.click("confirm-recipients");
     h.wait_until("second independent group", |cx| {
         cx.update(|_, cx| {
@@ -2923,6 +2947,7 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     });
     h.click(member);
     h.click("profile-block");
+    h.click("confirm-block");
     h.wait_until("outgoing block", |cx| {
         cx.update(|_, cx| chat.read(cx).state.blocked_user_ids.contains(&peer))
     });
@@ -2979,4 +3004,113 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
         })
     });
     h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn direct_search_keyboard_limit_and_members_without_channels() {
+    let server = OwnServer::start();
+    let rt = tokio();
+    let auth = Auth::new(&server.url());
+    let mut tokens = register(&auth, &rt, "olive");
+    let olive = rt
+        .block_on(Client::connect(auth.clone(), &mut tokens))
+        .unwrap();
+    let peer = olive.state().me.id;
+    let token = std::fs::read_to_string(server.data.0.join("startup"))
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("Secret token: "))
+        .unwrap()
+        .to_owned();
+    rt.block_on(olive.request::<ClaimOwnership>(ClaimOwnershipParams { token }))
+        .unwrap();
+    rt.block_on(olive.request::<UpdateProfile>(UpdateProfileParams {
+        name: Some("Olive".into()),
+        bio: None,
+        banner_color: None,
+    }))
+    .unwrap();
+    for &channel_id in olive.state().channels.keys() {
+        rt.block_on(olive.request::<DeleteChannel>(ChannelIdParams { channel_id }))
+            .unwrap();
+    }
+    for i in 0..9 {
+        register(&auth, &rt, &format!("friend{i}"));
+    }
+    let mut h = open_app();
+    h.cx.simulate_resize(gpui::size(gpui::px(820.), gpui::px(560.)));
+    h.sign_in_at(&server.url(), "sam");
+    let chat = h.chat_view();
+    h.click("empty-new-message");
+    h.cx.simulate_input("absent");
+    assert!(h.cx.debug_bounds("no-members").is_some());
+    h.cx.dispatch_action(gpui_component::input::SelectAll);
+    h.cx.simulate_input("LiV");
+    assert!(
+        h.cx.debug_bounds(format!("recipient-{peer}").leak())
+            .is_some()
+    );
+    let remove: &'static str = format!("remove-{peer}").leak();
+    h.cx.simulate_keystrokes("enter");
+    assert!(h.cx.debug_bounds(remove).is_some());
+    h.cx.simulate_keystrokes("backspace");
+    assert!(h.cx.debug_bounds(remove).is_none());
+    // Olive is the only online peer. Walk beyond the viewport and attempt a tenth.
+    h.cx.simulate_keystrokes("enter");
+    assert!(h.cx.debug_bounds(remove).is_some());
+    for _ in 0..9 {
+        h.cx.simulate_keystrokes("down enter");
+    }
+    assert!(h.cx.update(|_, cx| chat.read(cx).state.directs.is_empty()));
+    h.click("confirm-recipients");
+    h.wait_until("exactly nine recipients", |cx| {
+        cx.update(|_, cx| {
+            chat.read(cx)
+                .state
+                .directs
+                .values()
+                .any(|d| d.member_ids.len() == 10 && d.member_ids.contains(&peer))
+        })
+    });
+    h.click("leave-group");
+    h.click("confirm-leave");
+    let state = olive.state();
+    let role = state.roles.values().find(|r| r.is_default).unwrap();
+    rt.block_on(olive.request::<UpdateRole>(UpdateRoleParams {
+        role_id: role.id,
+        name: role.name.clone(),
+        color: role.color.clone(),
+        permissions: vec![],
+    }))
+    .unwrap();
+    h.wait_until("no channels, DMs or send permission", |cx| {
+        cx.update(|_, cx| {
+            let state = &chat.read(cx).state;
+            state.directs.is_empty()
+                && state.channels.is_empty()
+                && !state.has_permission(Permission::SendMessages)
+        })
+    });
+    h.click("server-members");
+    h.cx.simulate_input("oli");
+    assert!(
+        h.cx.debug_bounds(format!("message-{peer}").leak())
+            .is_none()
+    );
+    let block: &'static str = format!("block-{peer}").leak();
+    h.click(block);
+    h.click("cancel-direct");
+    assert!(h.cx.update(|_, cx| chat.read(cx).state.blocked_user_ids.is_empty()));
+    h.click(block);
+    h.click("confirm-block");
+    h.wait_until("blocked", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.blocked_user_ids.contains(&peer))
+    });
+    h.click("blocked-members");
+    h.click(block);
+    h.wait_until("empty blocked list", |cx| {
+        cx.debug_bounds("no-members").is_some()
+            && cx.update(|_, cx| chat.read(cx).state.blocked_user_ids.is_empty())
+    });
 }
