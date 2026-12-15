@@ -19,11 +19,11 @@ use ripcord_client::{
         http::{LoginMode, LoginRequest, LoginResponse},
         methods::{
             BanUser, ChannelIdParams, ClaimOwnership, ClaimOwnershipParams, CreateGroup,
-            CreateGroupParams, DeleteChannel, LeaveGroup, LeaveGroupParams, ModerateUserParams,
-            PasswordParams, SendDirect, SendDirectParams, SendMessage, SendMessageParams,
-            SetDirectBlock, SetDirectBlockParams, SignalTyping, TotpConfirm, TotpConfirmParams,
-            TotpSetup, TypingParams, UpdateProfile, UpdateProfileParams, UpdateRole,
-            UpdateRoleParams,
+            CreateGroupParams, DeleteChannel, DeleteUser, LeaveGroup, LeaveGroupParams,
+            ModerateUserParams, PasswordParams, SendDirect, SendDirectParams, SendMessage,
+            SendMessageParams, SetDirectBlock, SetDirectBlockParams, SignalTyping, ToggleReaction,
+            ToggleReactionParams, TotpConfirm, TotpConfirmParams, TotpSetup, TypingParams,
+            UpdateProfile, UpdateProfileParams, UpdateRole, UpdateRoleParams, UserIdParams,
         },
         voice::{VoiceJoin, VoiceJoinParams, VoiceSource, VoiceWatch, VoiceWatchParams},
     },
@@ -3318,6 +3318,84 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
         })
     });
     h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn deleting_a_former_reactor_refreshes_the_open_group() {
+    let server = OwnServer::start();
+    let rt = tokio();
+    let auth = Auth::new(&server.url());
+    let connect = |name| {
+        let mut tokens = register(&auth, &rt, name);
+        rt.block_on(Client::connect(auth.clone(), &mut tokens))
+            .unwrap()
+    };
+    let owner = connect("owner");
+    server.claim(&owner, &rt);
+    let peer = connect("olive");
+    let user_id = peer.state().me.id;
+    let mut h = open_app();
+    h.sign_in_at(&server.url(), "sam");
+    let chat = h.chat_view();
+    let (me, list) = h.cx.update(|_, cx| {
+        let c = chat.read(cx);
+        (c.state.me.id, c.messages.clone())
+    });
+    let pair = rt
+        .block_on(owner.request::<SendDirect>(SendDirectParams {
+            peer_id: me,
+            content: "still unread".into(),
+            files: vec![],
+        }))
+        .unwrap()
+        .channel_id;
+    let channel_id = rt
+        .block_on(owner.request::<CreateGroup>(CreateGroupParams {
+            user_ids: vec![me, user_id],
+            name: None,
+        }))
+        .unwrap()
+        .id;
+    let message_id = rt
+        .block_on(owner.request::<SendMessage>(SendMessageParams {
+            channel_id,
+            content: "keep me".into(),
+            files: vec![],
+        }))
+        .unwrap()
+        .id;
+    rt.block_on(peer.request::<ToggleReaction>(ToggleReactionParams {
+        message_id,
+        emoji: "👍".into(),
+    }))
+    .unwrap();
+    rt.block_on(peer.request::<LeaveGroup>(LeaveGroupParams { channel_id }))
+        .unwrap();
+    let row: &'static str = format!("direct-{channel_id}").leak();
+    h.wait_until("group row", |cx| cx.debug_bounds(row).is_some());
+    h.click(row);
+    let reaction_count = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            list.read(cx)
+                .messages
+                .iter()
+                .find(|m| m.id == message_id)
+                .map(|m| m.reactions.len())
+        })
+    };
+    h.wait_until("reaction survives leaving", |cx| {
+        reaction_count(cx) == Some(1)
+    });
+    rt.block_on(owner.request::<DeleteUser>(UserIdParams { user_id }))
+        .unwrap();
+    h.wait_until("only the reaction disappears", |cx| {
+        reaction_count(cx) == Some(0)
+    });
+    assert_eq!(
+        h.cx.update(|_, cx| chat.read(cx).state.read_states[&pair].unread_count),
+        1
+    );
 }
 
 #[test]
