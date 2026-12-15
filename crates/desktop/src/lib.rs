@@ -31,6 +31,8 @@ gpui_kit_assets::icon_assets!(
         ChevronRight,
         ChevronDown,
         Ellipsis,
+        AppWindow,
+        Gauge,
         MessageSquare,
         Trash,
         UserRound,

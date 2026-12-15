@@ -28,8 +28,9 @@ use ripcord_desktop::{
     app::{RipcordApp, Screen},
     chat::{Action, ChatView},
     connect::ConnectView,
-    media::ShareSource,
+    media::{ShareSource, capture::Source},
     settings::Page,
+    voice::open_picker,
 };
 use ripcord_e2e::peer::{Media, Peer};
 
@@ -1862,8 +1863,45 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
 
     // A share reaches walt and shows as sharing; stopping and starting again
     // keeps the one published track, so walt never unsubscribes from it.
+    let click = |cx: &mut VisualTestContext, selector: &'static str| {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let target = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_click(target, Default::default());
+        cx.run_until_parked();
+    };
+    let sharing = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| voice.read(cx).read(|s| s.sharing.is_some()) == Some(true))
+    };
     for round in 0..2 {
-        h.cx.update(|_, cx| voice.update(cx, |v, cx| v.share(ShareSource::Synthetic, cx)));
+        if round == 0 {
+            // Picking a source only selects it; the button names what it
+            // will share and starts it.
+            let sources = vec![
+                Source {
+                    source: ShareSource::Synthetic,
+                    name: "Test pattern".into(),
+                },
+                Source {
+                    source: ShareSource::Window(u32::MAX),
+                    name: "Notes".into(),
+                },
+            ];
+            let weak = voice.downgrade();
+            h.cx.update(|window, cx| open_picker(weak, sources, window, cx));
+            let labelled = |cx: &mut VisualTestContext, label: &str| {
+                cx.update(|window, _| window.debug_a11y_tree_json().unwrap())
+                    .contains(&format!("\"{label}\""))
+            };
+            click(h.cx, "share-source-1");
+            assert!(labelled(h.cx, "Share window"));
+            click(h.cx, "share-source-0");
+            assert!(labelled(h.cx, "Share test pattern"));
+            assert!(!sharing(h.cx), "selecting a source does not share it");
+            click(h.cx, "share-start");
+        } else {
+            h.cx.update(|_, cx| voice.update(cx, |v, cx| v.share(ShareSource::Synthetic, cx)));
+        }
         rt.block_on(walt.wait_more_frames(me, TrackSource::Screenshare, 30, WAIT))
             .unwrap_or_else(|e| panic!("share round {round}: {e:#}"));
         h.wait_until("sharing on the server", |cx| {
@@ -1896,7 +1934,13 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
                 Err(_) => false,
             });
         }
-        h.cx.update(|_, cx| voice.update(cx, |v, cx| v.stop_sharing(cx)));
+        if round == 0 {
+            // The sender sees what is live and stops it from there.
+            h.wait_until("the live banner", |cx| sharing(cx));
+            click(h.cx, "stop-sharing");
+        } else {
+            h.cx.update(|_, cx| voice.update(cx, |v, cx| v.stop_sharing(cx)));
+        }
         h.wait_until("not sharing on the server", |cx| {
             cx.update(|_, cx| {
                 c.read(cx)
@@ -1933,6 +1977,10 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     h.wait_until("walt's share on the stage", |cx| {
         cx.update(|_, cx| stage.read(cx).frame.is_some())
     });
+    // The frame rate is a detail the viewer turns on.
+    assert!(!h.cx.update(|_, cx| stage.read(cx).show_fps));
+    click(h.cx, "stage-fps");
+    assert!(h.cx.update(|_, cx| stage.read(cx).show_fps));
     h.cx.update(|_, cx| voice.update(cx, |v, cx| v.watch(None, cx)));
     h.wait_until("the stage cleared", |cx| {
         cx.update(|_, cx| stage.read(cx).frame.is_none())
