@@ -167,7 +167,7 @@ pub async fn direct_messages(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
     let mut owner = user(&auth, OWNER, &env.secret_token).await?;
     let a = user(&auth, "pair-a", &env.secret_token).await?;
-    let b = user(&auth, "pair-b", &env.secret_token).await?;
+    let mut b = user(&auth, "pair-b", &env.secret_token).await?;
     let first = |peer_id, text: &str| SendDirectParams {
         peer_id,
         content: text.into(),
@@ -191,6 +191,18 @@ pub async fn direct_messages(env: &Env) -> Result<()> {
         channel_id == two.channel_id && one.id != two.id,
         "racing sends split the pair",
     )?;
+    let prior = collect_until(
+        &mut b.events,
+        |e| matches!(e, Event::DirectUpdated(d) if d.id == channel_id),
+    )
+    .await?;
+    ensure(
+        !prior
+            .iter()
+            .any(|e| matches!(e, Event::MessageCreated(m) if m.channel_id == channel_id)),
+        "message arrived before the inbox entry",
+    )?;
+    created(&mut b.events, one.id).await?;
     let list = ListMessagesParams {
         channel_id,
         limit: None,
@@ -226,6 +238,23 @@ pub async fn direct_messages(env: &Env) -> Result<()> {
     )?;
     let late = send(&a.conn, channel_id, "later").await?;
     created(&mut events, late.id).await?;
+    let mut before = None;
+    for expected in [late.id, one.id.max(two.id), one.id.min(two.id)] {
+        let page = b
+            .conn
+            .request::<ListMessages>(ListMessagesParams {
+                channel_id,
+                before,
+                limit: Some(1),
+            })
+            .await?;
+        ensure(
+            matches!(page.messages.as_slice(), [m] if m.id == expected),
+            "DM paging skipped or repeated a message",
+        )?;
+        before = page.next_cursor;
+    }
+    ensure(before.is_none(), "cursor past the first message")?;
     let seen = |message_id| MarkDirectReadParams {
         channel_id,
         message_id,
@@ -268,6 +297,29 @@ pub async fn direct_messages(env: &Env) -> Result<()> {
     )?;
     b.conn.request::<SetDirectBlock>(block(false)).await?;
     send(&a.conn, channel_id, "unblocked").await?;
+    owner
+        .conn
+        .request::<BanUser>(ModerateUserParams {
+            user_id: a.ready.me.id,
+            reason: None,
+        })
+        .await?;
+    expect_err(
+        send(&b.conn, channel_id, "banned").await,
+        ErrorCode::Forbidden,
+    )?;
+    expect_err(
+        b.conn
+            .request::<SendDirect>(first(a.ready.me.id, "banned"))
+            .await,
+        ErrorCode::Forbidden,
+    )?;
+    owner
+        .conn
+        .request::<UnbanUser>(UserIdParams {
+            user_id: a.ready.me.id,
+        })
+        .await?;
     let marker = channel(&owner, "pair-marker", false).await?;
     let before = collect_until(
         &mut owner.events,
