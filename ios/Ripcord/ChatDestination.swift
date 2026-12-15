@@ -18,7 +18,8 @@ enum ChatDestination: Hashable {
             guard let channel = state.channels.first(where: { $0.id == id }) else { return nil }
             return ChatRoom(id: id, name: channel.name, topic: channel.topic, memberIds: nil)
         case .peer(let peer):
-            guard state.supportsDirects, let member = state.members.first(where: { $0.id == peer })
+            guard state.supportsDirects, peer != state.me.id,
+                let member = state.members.first(where: { $0.id == peer })
             else { return nil }
             let pair = state.directs.first { $0.kind == .direct && $0.memberIds.contains(peer) }
             let blocked = state.blockedUserIds.contains(peer)
