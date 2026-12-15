@@ -25,8 +25,17 @@ use ripcord_client::State;
 
 use crate::chat::DirectNames;
 
-/// Wire text (possibly empty for attachments) and the draft that emitted it.
-pub struct Submit(pub String, pub u64);
+/// Keep the exact input, including tokens and whitespace, until the reply.
+pub struct Submit {
+    pub content: InputContent,
+    pub serial: u64,
+}
+
+impl Submit {
+    pub fn wire(&self) -> String {
+        to_wire(&self.content).trim().to_owned()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
@@ -199,11 +208,13 @@ impl Composer {
         });
     }
 
-    /// Emits the text in wire form. The text stays until the listener
-    /// calls [`Composer::clear`], so a send that fails keeps the draft.
+    /// Leave the text in place so a failed request keeps the draft.
     pub fn submit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.completion = None;
-        cx.emit(Submit(self.wire(cx), self.draft_serial));
+        cx.emit(Submit {
+            content: self.input.read(cx).content(),
+            serial: self.draft_serial,
+        });
     }
 
     /// The text in wire form, trimmed.
