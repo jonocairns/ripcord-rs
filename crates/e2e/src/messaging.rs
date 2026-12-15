@@ -761,7 +761,10 @@ pub async fn link_previews(env: &Env) -> Result<()> {
                 content: format!("{site}/private?edit={id}"),
             })
             .await?;
-        ensure(dm.preview.is_none() && edited.preview.is_none(), "DM preview")?;
+        ensure(
+            dm.preview.is_none() && edited.preview.is_none(),
+            "DM preview",
+        )?;
     }
     let channel_id = ready
         .channels
