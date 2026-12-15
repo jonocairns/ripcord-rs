@@ -207,8 +207,12 @@ final class DirectFlowTests: RipcordUITestCase {
             state.readStates.contains { $0.channelId == id && $0.lastReadMessageId == last.id }
         }
         let start = message(containing: "First page")
-        for _ in 0..<15 where !start.exists { app.scrollViews.firstMatch.swipeDown(velocity: .fast) }
-        XCTAssertTrue(start.waitForExistence(timeout: 5))
+        // The eager stack exposes loaded rows to XCTest even off screen.
+        for _ in 0..<15 {
+            if start.exists && start.isHittable { break }
+            app.scrollViews.firstMatch.swipeDown(velocity: .fast)
+        }
+        await waitUntil(start, NSPredicate(format: "isHittable == true"), timeout: 5)
         XCTAssertTrue(app.buttons["jumpToLatest"].waitForExistence(timeout: 5))
         let hidden = try await poster.sendMessage(channelId: id, content: "Below the fold", files: [])
         XCTAssertTrue(message(containing: "Below the fold").waitForExistence(timeout: 10))
