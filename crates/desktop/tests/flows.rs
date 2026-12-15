@@ -1424,6 +1424,83 @@ async fn signalling_proxy(port: u16) -> (String, tokio::sync::watch::Sender<bool
 
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
+fn an_owner_manages_a_member_with_named_confirmations() {
+    let mut h = open_app();
+    h.sign_in(&unique("nadia"));
+    let chat = h.chat_view();
+    let token = std::env::var("RIPCORD_E2E_SECRET_TOKEN").expect("RIPCORD_E2E_SECRET_TOKEN");
+    let client: Arc<Client> = h.cx.update(|_, cx| chat.read(cx).client.clone());
+    let rt = tokio();
+    rt.block_on(client.request::<ClaimOwnership>(ClaimOwnershipParams { token }))
+        .unwrap();
+    let c = chat.clone();
+    h.wait_until("the owner role", |cx| {
+        cx.update(|_, cx| c.read(cx).state.is_owner())
+    });
+    let bob_tokens = register(&Auth::new(&url()), &rt, &unique("bob"));
+    let bob = rt
+        .block_on(Client::connect(Auth::new(&url()), &mut bob_tokens.clone()))
+        .unwrap()
+        .state()
+        .me
+        .id;
+    let member = |h: &mut Harness| {
+        h.cx.update(|_, cx| chat.read(cx).state.members.get(&bob).cloned())
+    };
+    h.wait_until("bob", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.members.contains_key(&bob))
+    });
+    h.cx.update(|w, cx| chat.update(cx, |c, cx| c.open_management(bob, w, cx)));
+    h.cx.run_until_parked();
+    let click = |cx: &mut VisualTestContext, selector: &'static str| {
+        let target = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_click(target, Default::default());
+        cx.run_until_parked();
+    };
+
+    // A role change applies as soon as it is clicked, both ways.
+    let role = member(&mut h).unwrap().role_ids[0];
+    let selector: &'static str = format!("member-role-{role}").leak();
+    for has in [false, true] {
+        click(h.cx, selector);
+        h.wait_until("the role change", |cx| {
+            cx.update(|_, cx| chat.read(cx).state.members[&bob].role_ids.contains(&role) == has)
+        });
+    }
+
+    // Owner actions wait behind Account access.
+    assert!(h.cx.debug_bounds("moderate-delete").is_none());
+    click(h.cx, "owner-actions");
+    assert!(h.cx.debug_bounds("moderate-delete").is_some());
+
+    // Ban asks first, by name; dismissing it leaves bob alone.
+    click(h.cx, "moderate-ban");
+    assert!(h.cx.debug_bounds("confirm-moderation").is_some());
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("confirm-moderation").is_none());
+    assert!(!member(&mut h).unwrap().banned);
+    click(h.cx, "moderate-ban");
+    click(h.cx, "confirm-moderation");
+    h.wait_until("bob banned", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.members[&bob].banned)
+    });
+    // Unban needs no confirmation.
+    click(h.cx, "moderate-unban");
+    h.wait_until("bob unbanned", |cx| {
+        cx.update(|_, cx| !chat.read(cx).state.members[&bob].banned)
+    });
+
+    // Delete asks first too, then removes him.
+    click(h.cx, "moderate-delete");
+    click(h.cx, "confirm-moderation");
+    h.wait_until("bob deleted", |cx| {
+        cx.update(|_, cx| !chat.read(cx).state.members.contains_key(&bob))
+    });
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
 fn voice_recovers_after_signalling_loss_and_server_restart() {
     recovery_call(3);
 }
