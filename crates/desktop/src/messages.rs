@@ -5,7 +5,8 @@
 //! Message content is Markdown with `<@id>` and `<:name:id>` tokens.
 //! [`to_markdown`] turns the tokens into link and image syntax that the
 //! plugins here render. Raw HTML is off, and the only images that load are
-//! custom emoji and attachments from the server, all through [`Thumbnails`].
+//! custom emoji, attachments and preview images from the server, all through
+//! [`Thumbnails`].
 
 use std::{
     collections::HashMap,
@@ -35,10 +36,10 @@ use jiff::{Timestamp, civil, tz::TimeZone};
 use ripcord_client::{
     Client, State,
     protocol::{
-        Event, FileRef, Message, Permission,
+        Event, FileRef, LinkPreview, Message, Permission,
         methods::{
             DeleteMessage, EditMessage, EditMessageParams, ListMessages, ListMessagesParams,
-            MessageIdParams, ToggleReaction, ToggleReactionParams,
+            MessageIdParams, RemovePreview, ToggleReaction, ToggleReactionParams,
         },
     },
 };
@@ -506,6 +507,152 @@ impl MessageList {
         });
     }
 
+    fn link_preview(
+        &self,
+        id: i64,
+        preview: &LinkPreview,
+        removable: bool,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let theme = cx.theme();
+        let url = preview.url.clone();
+        let image_url = preview
+            .image
+            .as_ref()
+            .map(|path| format!("{}{path}", self.origin))
+            .filter(|url| {
+                self.thumbnails
+                    .read(cx)
+                    .entries
+                    .get(url)
+                    .and_then(|entry| entry.load.cached_error(Instant::now()))
+                    .is_none()
+            });
+        let label = match &preview.site_name {
+            Some(site) => format!("{}, {site}", preview.title),
+            None => preview.title.clone(),
+        };
+        let text = v_flex()
+            .flex_1()
+            .min_w_0()
+            .text_sm()
+            .line_height(px(20.))
+            .when_some(preview.site_name.clone(), |el, site| {
+                el.child(
+                    div()
+                        .mb_1()
+                        .text_xs()
+                        .line_height(px(16.))
+                        .text_color(theme.muted_foreground)
+                        .truncate()
+                        .child(site),
+                )
+            })
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .group_hover("preview", |s| s.underline())
+                    .child(preview.title.clone()),
+            )
+            .when_some(preview.description.clone(), |el, description| {
+                el.child(
+                    div()
+                        .mt_0p5()
+                        .line_clamp(if image_url.is_some() { 2 } else { 4 })
+                        .text_ellipsis()
+                        .text_color(theme.muted_foreground)
+                        .child(description),
+                )
+            });
+        let card = h_flex()
+            .id(("preview", id as u64))
+            .debug_selector(move || format!("preview-{id}"))
+            .group("preview")
+            .role(gpui::Role::Link)
+            .aria_label(SharedString::from(label))
+            .tab_index(0)
+            .focus_visible(|el| el.border_color(theme.primary))
+            .cursor_pointer()
+            .on_click(move |_, _, cx| cx.open_url(&url))
+            .items_start()
+            .gap_3()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .child(text)
+            .when_some(image_url, |el, url| {
+                let image = img(url).rounded_sm().object_fit(ObjectFit::Cover);
+                if preview.video {
+                    el.flex_col().items_stretch().gap(px(10.)).child(
+                        h_flex()
+                            .relative()
+                            .w_full()
+                            .aspect_ratio(16. / 9.)
+                            .justify_center()
+                            .child(image.absolute().top_0().left_0().size_full())
+                            .child(
+                                h_flex()
+                                    .justify_center()
+                                    .w(px(52.))
+                                    .h(px(37.))
+                                    .rounded(px(10.))
+                                    .bg(gpui::rgb(0xff0033))
+                                    .text_color(gpui::white())
+                                    .child("▶"),
+                            ),
+                    )
+                } else {
+                    el.child(image.flex_none().size(px(64.)))
+                }
+            });
+        // Sibling controls so removing a preview never opens the link.
+        div()
+            .relative()
+            .mt_1p5()
+            .w(px(360.))
+            .max_w_full()
+            .child(card)
+            .when(removable, |el| {
+                el.child(
+                    h_flex()
+                        .id(("remove-preview", id as u64))
+                        .debug_selector(move || format!("remove-preview-{id}"))
+                        .role(gpui::Role::Button)
+                        .aria_label("Remove preview")
+                        .tab_index(0)
+                        .absolute()
+                        .top(px(-9.))
+                        .right(px(-9.))
+                        .size(px(22.))
+                        .justify_center()
+                        .rounded_full()
+                        .bg(theme.secondary)
+                        .border_1()
+                        .border_color(theme.border)
+                        .opacity(0.)
+                        .group_hover("message-row", |s| s.opacity(1.))
+                        .focus_visible(|s| s.opacity(1.).border_color(theme.primary))
+                        .hover(|s| s.bg(theme.accent))
+                        .cursor_pointer()
+                        .child("×")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let params = MessageIdParams { message_id: id };
+                            call::<RemovePreview, _>(
+                                &this.client,
+                                params,
+                                window,
+                                cx,
+                                |_, _, _, _| {},
+                            );
+                        })),
+                )
+            })
+    }
+
     fn render_message(&self, ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(message) = self.messages.get(ix) else {
             return div().into_any_element();
@@ -748,6 +895,9 @@ impl MessageList {
                     .children(body)
                     // A continued row has no header to carry it.
                     .when(continued && edited, |el| el.child(edited_mark()))
+                    .when_some(message.preview.as_ref(), |el, preview| {
+                        el.child(self.link_preview(id, preview, can_delete, cx))
+                    })
                     .children(attachments)
                     .when(!message.reactions.is_empty(), |el| {
                         el.child(h_flex().flex_wrap().gap_1().mt_1().children(reaction_chips))
@@ -1208,8 +1358,8 @@ pub fn human_size(bytes: i64) -> String {
 /// it loads without a cache like this.
 pub struct Thumbnails {
     this: WeakEntity<Self>,
-    /// `{origin}/public/`: nothing else is fetched.
-    allowed: String,
+    /// Only stored files and proxied preview images on this server.
+    allowed: [String; 2],
     http: reqwest::Client,
     entries: HashMap<String, Thumbnail>,
     tick: u64,
@@ -1224,7 +1374,33 @@ enum Load {
     /// Views to notify once it loads.
     Pending(Vec<EntityId>),
     Ready(Arc<RenderImage>),
-    Failed(ImageCacheError),
+    Failed {
+        error: ImageCacheError,
+        retry_at: Option<Instant>,
+    },
+}
+
+impl Load {
+    fn failed(error: anyhow::Error, now: Instant) -> Self {
+        // The image proxy can be busy. Let a later render retry without
+        // starting another fetch on every frame while it is unavailable.
+        let transient = error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+            e.status().is_none_or(|status| {
+                status.is_server_error() || matches!(status.as_u16(), 408 | 429)
+            })
+        });
+        Self::Failed {
+            error: ImageCacheError::Other(Arc::new(error)),
+            retry_at: transient.then(|| now + Duration::from_secs(10)),
+        }
+    }
+
+    fn cached_error(&self, now: Instant) -> Option<&ImageCacheError> {
+        match self {
+            Self::Failed { error, retry_at } if retry_at.is_none_or(|at| now < at) => Some(error),
+            _ => None,
+        }
+    }
 }
 
 impl Thumbnails {
@@ -1237,7 +1413,10 @@ impl Thumbnails {
     pub fn new(origin: &str, cx: &mut Context<Self>) -> Self {
         Self {
             this: cx.entity().downgrade(),
-            allowed: format!("{origin}/public/"),
+            allowed: [
+                format!("{origin}/public/"),
+                format!("{origin}/preview-image?"),
+            ],
             http: reqwest::Client::new(),
             entries: HashMap::new(),
             tick: 0,
@@ -1252,21 +1431,16 @@ impl Thumbnails {
     /// Drops failed loads, so they are fetched again, as after a reconnect.
     pub fn forget_failures(&mut self) {
         self.entries
-            .retain(|_, e| !matches!(e.load, Load::Failed(_)));
+            .retain(|_, e| !matches!(e.load, Load::Failed { .. }));
     }
 
-    fn finish(
-        &mut self,
-        url: String,
-        result: Result<RenderImage, ImageCacheError>,
-        cx: &mut Context<Self>,
-    ) {
+    fn finish(&mut self, url: String, result: anyhow::Result<RenderImage>, cx: &mut Context<Self>) {
         let Some(entry) = self.entries.get_mut(&url) else {
             return;
         };
         let load = match result {
             Ok(image) => Load::Ready(Arc::new(image)),
-            Err(error) => Load::Failed(error),
+            Err(error) => Load::failed(error, Instant::now()),
         };
         if let Load::Pending(views) = std::mem::replace(&mut entry.load, load) {
             for view in views {
@@ -1339,7 +1513,7 @@ impl ImageCache for Thumbnails {
             )))));
         };
         let url = uri.to_string();
-        if !url.starts_with(&self.allowed) {
+        if !self.allowed.iter().any(|prefix| url.starts_with(prefix)) {
             return Some(Err(ImageCacheError::Other(Arc::new(anyhow::anyhow!(
                 "only server images load"
             )))));
@@ -1347,14 +1521,18 @@ impl ImageCache for Thumbnails {
         self.tick += 1;
         if let Some(entry) = self.entries.get_mut(&url) {
             entry.used = self.tick;
-            return match &mut entry.load {
-                Load::Ready(image) => Some(Ok(image.clone())),
-                Load::Failed(error) => Some(Err(error.clone())),
+            match &mut entry.load {
+                Load::Ready(image) => return Some(Ok(image.clone())),
+                Load::Failed { .. } => {
+                    if let Some(error) = entry.load.cached_error(Instant::now()) {
+                        return Some(Err(error.clone()));
+                    }
+                }
                 Load::Pending(views) => {
                     views.push(window.current_view());
-                    None
+                    return None;
                 }
-            };
+            }
         }
         self.entries.insert(
             url.clone(),
@@ -1366,9 +1544,7 @@ impl ImageCache for Thumbnails {
         let fetch = net::spawn(cx, fetch_thumbnail(self.http.clone(), url.clone()));
         let this = self.this.clone();
         cx.spawn(async move |cx| {
-            let result = fetch
-                .await
-                .map_err(|error| ImageCacheError::Other(Arc::new(error)));
+            let result = fetch.await;
             this.update(cx, |this, cx| this.finish(url, result, cx))
                 .ok();
         })
@@ -1380,6 +1556,31 @@ impl ImageCache for Thumbnails {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_thumbnail_failures_expire_but_missing_images_stay_hidden() {
+        let now = Instant::now();
+        let failure = |status: u16| {
+            let response = gpui::http_client::Response::builder()
+                .status(status)
+                .body("")
+                .unwrap();
+            let error = reqwest::Response::from(response)
+                .error_for_status()
+                .unwrap_err();
+            Load::failed(error.into(), now)
+        };
+        for status in [408, 429, 503] {
+            let load = failure(status);
+            assert!(load.cached_error(now).is_some());
+            assert!(load.cached_error(now + Duration::from_secs(10)).is_none());
+        }
+        assert!(
+            failure(404)
+                .cached_error(now + Duration::from_secs(60))
+                .is_some()
+        );
+    }
 
     fn state() -> State {
         let ready = serde_json::json!({

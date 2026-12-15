@@ -80,9 +80,9 @@ struct MessageList: Equatable {
         sinceReload?.append(event)
         switch event {
         case .created(let message):
-            if let index = messages.firstIndex(where: { $0.id == message.id }) {
-                messages[index] = message
-            } else if !(hasOlder && message.id < messages.first?.id ?? .min) {
+            // The send result can arrive after the live preview update.
+            guard !messages.contains(where: { $0.id == message.id }) else { return }
+            if !(hasOlder && message.id < messages.first?.id ?? .min) {
                 // One older than the loaded history arrives with its page.
                 let index = messages.firstIndex { $0.id > message.id } ?? messages.endIndex
                 messages.insert(message, at: index)
