@@ -15,7 +15,7 @@ use livekit::prelude::TrackSource;
 use ripcord_client::{
     Auth, Client, Sound, Status,
     protocol::{
-        ChannelKind, ErrorCode, Event, Permission, PresenceStatus, Tokens,
+        ChannelKind, ErrorCode, Event, LinkPreview, Message, Permission, PresenceStatus, Tokens,
         http::{LoginMode, LoginRequest, LoginResponse},
         methods::{
             ChannelIdParams, ClaimOwnership, ClaimOwnershipParams, DeleteChannel, PasswordParams,
@@ -1414,6 +1414,61 @@ fn an_owner_picks_a_role_colour_from_a_swatch() {
             role.color == "#70d7aa" && role.name == crew
         })
     });
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn preview_opens_the_link_and_leaves_the_message_on_removal() {
+    let server = OwnServer::start();
+    let mut h = open_app();
+    h.sign_in_at(&server.url(), &unique("sam"));
+    let chat = h.chat_view();
+    let list = h.cx.update(|_, cx| chat.read(cx).messages.clone());
+    h.wait_until("history", |cx| cx.update(|_, cx| list.read(cx).loaded));
+
+    // Deliver the events directly so the test never needs an external page.
+    let mut message = h.cx.update(|_, cx| Message {
+        id: 101,
+        channel_id: list.read(cx).channel_id.unwrap(),
+        user_id: chat.read(cx).state.me.id,
+        content: "https://example.org/track".into(),
+        editable: true,
+        created_at: 0,
+        updated_at: None,
+        files: vec![],
+        reactions: vec![],
+        preview: None,
+    });
+    let deliver = |h: &mut Harness, event| {
+        h.cx.update(|_, cx| list.update(cx, |l, cx| l.apply(&event, cx)));
+        h.cx.run_until_parked();
+    };
+    deliver(&mut h, Event::MessageCreated(message.clone()));
+    assert!(h.cx.debug_bounds("preview-101").is_none());
+    message.preview = Some(LinkPreview {
+        url: message.content.clone(),
+        title: "Track alerts".into(),
+        site_name: None,
+        description: None,
+        image: None,
+        video: false,
+    });
+    deliver(&mut h, Event::MessageUpdated(message.clone()));
+    assert!(h.cx.debug_bounds("remove-preview-101").is_some());
+    let card = h.cx.debug_bounds("preview-101").unwrap();
+    h.cx.simulate_click(card.center(), Default::default());
+    assert_eq!(
+        h.cx.opened_url().as_deref(),
+        Some("https://example.org/track")
+    );
+
+    message.preview = None;
+    deliver(&mut h, Event::MessageUpdated(message.clone()));
+    assert!(h.cx.debug_bounds("preview-101").is_none());
+    assert_eq!(
+        h.cx.update(|_, cx| list.read(cx).messages.last().cloned()),
+        Some(message)
+    );
 }
 
 #[test]
