@@ -166,7 +166,7 @@ fn sample(len: usize) -> Vec<u8> {
 pub async fn direct_chat(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
     let mut owner = user(&auth, OWNER, &env.secret_token).await?;
-    let a = user(&auth, "dm-author", &env.secret_token).await?;
+    let mut a = user(&auth, "dm-author", &env.secret_token).await?;
     let other = user(&auth, "dm-outside", &env.secret_token).await?;
     let message = a
         .conn
@@ -216,6 +216,10 @@ pub async fn direct_chat(env: &Env) -> Result<()> {
         matches!(reacted.reactions.as_slice(), [r] if r.user_id == owner.ready.me.id && r.emoji == "👍"),
         "missing DM reaction",
     )?;
+    wait_for(&mut a.events, |e| {
+        matches!(e, Event::MessageUpdated(m) if *m == reacted).then_some(())
+    })
+    .await?;
     owner
         .conn
         .request::<SetDirectBlock>(SetDirectBlockParams {
