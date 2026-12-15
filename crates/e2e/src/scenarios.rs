@@ -8,7 +8,7 @@ use ripcord_client::{
     Auth, Error,
     protocol::{
         Empty, ErrorCode, Event, Method, PresenceStatus, close,
-        http::{LoginResponse, Verify2faRequest},
+        http::{LoginMode, LoginResponse, Verify2faRequest},
         methods::*,
     },
 };
@@ -220,6 +220,15 @@ pub async fn join_password_and_invites(env: &Env) -> Result<()> {
     let LoginResponse::Ok(jo) = auth.login(&with_password("jo", Some("let-me-in"))).await? else {
         bail!("jo has no 2FA");
     };
+    for (identity, mode) in [("jo", LoginMode::SignIn), ("joy", LoginMode::Register)] {
+        let mut request = with_password(identity, None);
+        request.mode = Some(mode);
+        let missing = expect_err(auth.login(&request).await, ErrorCode::Forbidden)?;
+        ensure(
+            missing.field.as_deref() == Some("serverPassword"),
+            format!("{mode:?} needs the join password"),
+        )?;
+    }
 
     olive
         .request::<UpdateServerSettings>(UpdateServerSettingsParams {
@@ -258,6 +267,17 @@ pub async fn join_password_and_invites(env: &Env) -> Result<()> {
         invite.code == "e2e-once" && invite.max_uses == Some(1),
         format!("invite: {invite:?}"),
     )?;
+    let mut register = login_request("ivy", "ivy-password");
+    register.mode = Some(LoginMode::Register);
+    let closed = expect_err(auth.login(&register).await, ErrorCode::Forbidden)?;
+    ensure(
+        closed.field.as_deref() == Some("invite"),
+        "Create account on a closed server names the invite field",
+    )?;
+    // Sign in with an invite neither registers nor spends it.
+    let mut sign_in = with_invite("ivy", "e2e-once");
+    sign_in.mode = Some(LoginMode::SignIn);
+    expect_err(auth.login(&sign_in).await, ErrorCode::NotFound)?;
     auth.login(&with_invite("ivy", "e2e-once")).await?;
     let used_up = expect_err(
         auth.login(&with_invite("ike", "e2e-once")).await,
@@ -310,6 +330,41 @@ pub async fn join_password_and_invites(env: &Env) -> Result<()> {
             ..Default::default()
         })
         .await?;
+    Ok(())
+}
+
+/// Sign in never registers and Create account never signs in. The join
+/// password and invite checks for both are in `join_password_and_invites`.
+pub async fn separate_sign_in_and_registration(env: &Env) -> Result<()> {
+    let auth = Auth::new(&env.url);
+    ensure(
+        auth.info().await?.separate_registration,
+        "the server advertises separate registration",
+    )?;
+    let request = |identity: &str, mode: LoginMode| {
+        let mut request = login_request(identity, &format!("{identity}-password"));
+        request.mode = Some(mode);
+        request
+    };
+
+    let unknown = expect_err(
+        auth.login(&request("sid", LoginMode::SignIn)).await,
+        ErrorCode::NotFound,
+    )?;
+    ensure(
+        unknown.field.as_deref() == Some("identity"),
+        "an unknown username names the identity field",
+    )?;
+    auth.login(&request("sid", LoginMode::Register)).await?;
+    let taken = expect_err(
+        auth.login(&request("sid", LoginMode::Register)).await,
+        ErrorCode::Conflict,
+    )?;
+    ensure(
+        taken.field.as_deref() == Some("identity"),
+        "a taken username names the identity field",
+    )?;
+    auth.login(&request("sid", LoginMode::SignIn)).await?;
     Ok(())
 }
 

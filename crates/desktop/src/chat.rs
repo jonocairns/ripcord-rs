@@ -2012,36 +2012,16 @@ impl ChatView {
     }
 
     fn render_must_change_password(&self, cx: &Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(theme.background)
+        let body = v_flex()
+            .gap_4()
+            .child(crate::connect::field(
+                "Current password",
+                &self.current_password,
+            ))
+            .child(crate::connect::field("New password", &self.new_password))
             .child(
                 v_flex()
-                    .w(px(380.))
-                    .p_6()
-                    .gap_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.sidebar)
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
-                            .child("Choose a new password"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child("An owner reset your password. Set your own to continue."),
-                    )
-                    .child(Input::new(&self.current_password).aria_label("Current password"))
-                    .child(Input::new(&self.new_password).aria_label("New password"))
+                    .gap_2()
                     .child(
                         Button::new("change-password")
                             .primary()
@@ -2056,7 +2036,13 @@ impl ChatView {
                             .label("Sign out")
                             .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
                     ),
-            )
+            );
+        crate::connect::auth_screen(
+            "Choose a new password".into(),
+            Some("An owner reset your password. Set your own to continue.".into()),
+            body,
+            cx,
+        )
     }
 }
 

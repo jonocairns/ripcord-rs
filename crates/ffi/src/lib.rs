@@ -22,7 +22,7 @@ use ripcord_client::protocol::{
     Category, Channel, ChannelAccess, ChannelKind, ChannelPermission, Emoji, Empty, ErrorCode,
     Event, FileRef, Me, Member, Message, MessagePage, Method, Permission, PresenceStatus, Reaction,
     ReadState, Role, ServerInfo, TempFile, Tokens, VoiceMember, VoiceSource, VoiceState,
-    http::{LoginRequest, LoginResponse, Verify2faRequest},
+    http::{LoginMode, LoginRequest, LoginResponse, Verify2faRequest},
     methods::{
         ChangePassword, ChangePasswordParams, DeleteMessage, DeleteTempFile, EditMessage,
         EditMessageParams, ListMessages, ListMessagesParams, MarkChannelRead, MarkReadParams,
@@ -708,6 +708,8 @@ pub struct ServerInfo {
     pub has_password: bool,
     pub allow_new_users: bool,
     pub logo: Option<FileRef>,
+    #[uniffi(default)]
+    pub separate_registration: bool,
 }
 
 #[uniffi::remote(Record)]
@@ -963,6 +965,14 @@ pub struct LoginRequest {
     pub invite: Option<String>,
     #[uniffi(default)]
     pub server_password: Option<String>,
+    #[uniffi(default)]
+    pub mode: Option<LoginMode>,
+}
+
+#[uniffi::remote(Enum)]
+pub enum LoginMode {
+    SignIn,
+    Register,
 }
 
 #[uniffi::remote(Enum)]

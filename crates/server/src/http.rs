@@ -13,7 +13,7 @@ use axum::{
 };
 use ripcord_protocol::{
     Empty, ErrorCode, Event, ServerInfo, Tokens,
-    http::{LoginRequest, LoginResponse, RefreshRequest, Verify2faRequest},
+    http::{LoginMode, LoginRequest, LoginResponse, RefreshRequest, Verify2faRequest},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
@@ -271,9 +271,23 @@ async fn login(
     check_join_password(&state, req.server_password.as_deref()).await?;
 
     let ip = ip.to_string();
-    let user = match user_by_identity(&state, &req.identity).await? {
-        Some(user) => user,
-        None => {
+    let user = match (user_by_identity(&state, &req.identity).await?, req.mode) {
+        (Some(_), Some(LoginMode::Register)) => {
+            return Err(ApiError::field(
+                ErrorCode::Conflict,
+                "identity",
+                "That username is taken. Sign in if it's yours, or choose another.",
+            ));
+        }
+        (None, Some(LoginMode::SignIn)) => {
+            return Err(ApiError::field(
+                ErrorCode::NotFound,
+                "identity",
+                "No account has that username. Check the spelling, or create an account.",
+            ));
+        }
+        (Some(user), _) => user,
+        (None, _) => {
             register(&state, &req, &ip).await?;
             user_by_identity(&state, &req.identity)
                 .await?

@@ -15,8 +15,8 @@ use livekit::prelude::TrackSource;
 use ripcord_client::{
     Auth, Client, Sound, Status,
     protocol::{
-        ChannelKind, Event, Permission, PresenceStatus, Tokens,
-        http::{LoginRequest, LoginResponse},
+        ChannelKind, ErrorCode, Event, Permission, PresenceStatus, Tokens,
+        http::{LoginMode, LoginRequest, LoginResponse},
         methods::{
             ClaimOwnership, ClaimOwnershipParams, PasswordParams, SendMessage, SendMessageParams,
             TotpConfirm, TotpConfirmParams, TotpSetup, UpdateProfile, UpdateProfileParams,
@@ -164,12 +164,22 @@ impl Harness {
             .update(|window, cx| view.update(cx, |view, cx| view.submit(window, cx)));
     }
 
-    /// Server step, then login with `identity`, ending on the step after it.
+    /// Server step, then Create account for the new `identity`, ending on
+    /// the step after it.
     fn sign_in(&mut self, identity: &str) -> Entity<ConnectView> {
         self.sign_in_at(&url(), identity)
     }
 
     fn sign_in_at(&mut self, server: &str, identity: &str) -> Entity<ConnectView> {
+        self.enter(server, identity, true)
+    }
+
+    /// Server step, then Sign in as the existing `identity`.
+    fn sign_in_again(&mut self, identity: &str) -> Entity<ConnectView> {
+        self.enter(&url(), identity, false)
+    }
+
+    fn enter(&mut self, server: &str, identity: &str, register: bool) -> Entity<ConnectView> {
         let view = self.connect_view();
         self.type_into(|v| &v.url, &view, server);
         self.submit(&view);
@@ -177,6 +187,8 @@ impl Harness {
         self.wait_until("the login step", |cx| {
             cx.update(|_, cx| v.read(cx).step() == "login")
         });
+        self.cx
+            .update(|_, cx| view.update(cx, |view, cx| view.set_register(register, cx)));
         self.type_into(|v| &v.identity, &view, identity);
         self.type_into(|v| &v.password, &view, PASSWORD);
         self.submit(&view);
@@ -213,6 +225,55 @@ fn register(
         LoginResponse::Ok(tokens) => tokens,
         other => panic!("expected tokens, got {other:?}"),
     }
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn sign_in_and_create_account_are_separate_choices() {
+    let mut h = open_app();
+    h.cx.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(760.)));
+    let identity = unique("tess");
+    let click = |h: &mut Harness, selector: &'static str| {
+        let at = h.cx.debug_bounds(selector).unwrap().center();
+        h.cx.simulate_click(at, Default::default());
+        h.cx.run_until_parked();
+    };
+    let failed = |h: &mut Harness, view: &Entity<ConnectView>, what: &str| {
+        let v = view.clone();
+        h.wait_until(what, |cx| {
+            cx.update(|_, cx| !v.read(cx).is_busy() && v.read(cx).error().is_some())
+        });
+        assert_eq!(h.cx.update(|_, cx| view.read(cx).step()), "login");
+    };
+
+    // Sign in with an unknown username is refused without creating it.
+    let view = h.sign_in_again(&identity);
+    failed(&mut h, &view, "the unknown-username error");
+    assert!(h.cx.update(|_, cx| view.read(cx).has_choice()));
+    let rt = tokio();
+    let sign_in = LoginRequest {
+        identity: identity.clone(),
+        password: PASSWORD.into(),
+        mode: Some(LoginMode::SignIn),
+        ..Default::default()
+    };
+    assert!(matches!(
+        rt.block_on(Auth::new(&url()).login(&sign_in)),
+        Err(ripcord_client::Error::Api(body)) if body.code == ErrorCode::NotFound
+    ));
+
+    // The error offers Create account, which then creates it.
+    click(&mut h, "switch-mode");
+    h.submit(&view);
+    let chat = h.chat_view();
+    h.cx.update(|_, cx| chat.update(cx, |chat, cx| chat.sign_out(cx)));
+
+    // Create account with a taken username is refused; Sign in then works.
+    let view = h.sign_in(&identity);
+    failed(&mut h, &view, "the taken-username error");
+    click(&mut h, "mode-sign-in");
+    h.submit(&view);
+    h.chat_view();
 }
 
 #[test]
@@ -363,7 +424,7 @@ fn two_factor_sign_in_with_a_code_and_a_recovery_code() {
 
     // With an authenticator code.
     let mut h = open_app();
-    let view = h.sign_in(&carol);
+    let view = h.sign_in_again(&carol);
     let v = view.clone();
     h.wait_until("the 2FA step", |cx| {
         cx.update(|_, cx| v.read(cx).step() == "2fa")
@@ -374,7 +435,7 @@ fn two_factor_sign_in_with_a_code_and_a_recovery_code() {
     h.cx.update(|_, cx| chat.update(cx, |chat, cx| chat.sign_out(cx)));
 
     // A wrong code is refused; then a recovery code works.
-    let view = h.sign_in(&carol);
+    let view = h.sign_in_again(&carol);
     let v = view.clone();
     h.wait_until("the 2FA step", |cx| {
         cx.update(|_, cx| v.read(cx).step() == "2fa")
@@ -1384,7 +1445,7 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     seated(false, "the seat to go on sign-out");
 
     let mut h = open_app();
-    h.sign_in(&vera);
+    h.sign_in_again(&vera);
     let chat = h.chat_view();
     let voice = h.cx.update(|_, cx| chat.read(cx).voice.clone());
     join(&mut h, &voice);
