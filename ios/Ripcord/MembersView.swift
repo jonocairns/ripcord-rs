@@ -1,5 +1,22 @@
 import SwiftUI
 
+extension Array where Element == Member {
+    /// Resolve duplicates across the whole directory before filtering. The same
+    /// name must identify the same person in search, chips and confirmations.
+    func distinguishingNames() -> [Member] {
+        let counts = reduce(into: [String: Int]()) { counts, member in
+            counts[member.name.localizedLowercase, default: 0] += 1
+        }
+        return map { member in
+            var display = member
+            if counts[member.name.localizedLowercase] != 1 {
+                display.name += " #\(member.id)"
+            }
+            return display
+        }
+    }
+}
+
 /// The server's members grouped online, away (idle included), and offline,
 /// each by name. Banned members are left out.
 struct MemberGroups: Equatable {
@@ -56,7 +73,7 @@ struct MembersView: View {
         NavigationStack {
             if let state = session.state {
                 let ids = destination?.room(in: state)?.memberIds
-                let members = state.members.filter {
+                let members = state.members.distinguishingNames().filter {
                     (ids?.contains($0.id) ?? true) && (search.isEmpty || $0.name.localizedStandardContains(search))
                 }
                 List {

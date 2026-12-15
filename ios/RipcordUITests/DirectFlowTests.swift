@@ -19,12 +19,28 @@ final class DirectFlowTests: RipcordUITestCase {
     }
 
     @MainActor
-    private func waitForState(_ client: Client, _ matches: (ClientState) -> Bool) async throws {
+    private func waitForState(
+        _ client: Client,
+        failure: () -> String = { "The second client did not receive the expected state change" },
+        _ matches: (ClientState) -> Bool
+    ) async throws {
         for _ in 0..<100 {
             if matches(client.state()) { return }
             try await Task.sleep(for: .milliseconds(100))
         }
-        XCTFail("The second client did not receive the expected state change")
+        XCTFail(failure())
+    }
+
+    @MainActor
+    private func waitForRead(through messageId: Int64, in channelId: Int64, on device: Client) async throws {
+        try await waitForState(device, failure: {
+            let read = device.state().readStates.first { $0.channelId == channelId }
+            let row = self.app.descendants(matching: .any)["message-\(messageId)"]
+            return "Expected read through \(messageId), got \(String(describing: read?.lastReadMessageId)); "
+                + "row \(row.frame), history \(self.app.scrollViews.firstMatch.frame)"
+        }) { state in
+            state.readStates.contains { $0.channelId == channelId && $0.lastReadMessageId == messageId }
+        }
     }
 
     @MainActor
@@ -78,9 +94,7 @@ final class DirectFlowTests: RipcordUITestCase {
         capture("direct-inbox")
         tap(row)
         XCTAssertTrue(message(containing: "Got it!").waitForExistence(timeout: 10))
-        try await waitForState(otherDevice) { state in
-            state.readStates.contains { $0.channelId == pair.id && $0.lastReadMessageId == reply.id }
-        }
+        try await waitForRead(through: reply.id, in: pair.id, on: otherDevice)
         send("Thanks, Sam")
         XCTAssertTrue(message(containing: "Thanks, Sam").waitForExistence(timeout: 10))
         tap("dismissKeyboard")
@@ -232,6 +246,11 @@ final class DirectFlowTests: RipcordUITestCase {
         XCTAssertFalse(app.buttons["confirmRecipients"].isEnabled)
         capture("picker-locked")
         tap("recipient-Ava")
+        let search = app.textFields["memberSearch"]
+        search.tap()
+        search.typeText("Ben")
+        XCTAssertTrue(app.buttons["recipient-Ben"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.descendants(matching: .any)["included-Sam"].isHittable)
         XCTAssertTrue(app.buttons["remove-Ava"].exists)
         XCTAssertFalse(app.buttons["remove-Sam"].exists)
         capture("direct-group-picker")
@@ -312,10 +331,10 @@ final class DirectFlowTests: RipcordUITestCase {
         try launchFresh(serverURL: fixture("RIPCORD_PROXY_URL"))
         signIn(identity)
         tap("direct-\(id)")
-        XCTAssertTrue(message(containing: "Note number 52").waitForExistence(timeout: 10))
-        try await waitForState(device) { state in
-            state.readStates.contains { $0.channelId == id && $0.lastReadMessageId == last.id }
-        }
+        let latest = message(containing: "Note number 52")
+        XCTAssertTrue(latest.waitForExistence(timeout: 10))
+        try await waitForRead(through: last.id, in: id, on: device)
+        XCTAssertTrue(latest.isHittable, "Latest row \(latest.frame), history \(app.scrollViews.firstMatch.frame)")
         let start = message(containing: "First page")
         // The eager stack exposes loaded rows to XCTest even off screen.
         for _ in 0..<15 {
@@ -345,5 +364,15 @@ final class DirectFlowTests: RipcordUITestCase {
         try FileManager.default.removeItem(at: down)
         XCTAssertTrue(message(containing: "While offline").waitForExistence(timeout: 30))
         XCTAssertFalse(message(containing: "Below the fold").exists)
+
+        // Even at the bottom, less than half of this message fits on screen.
+        let tall = try await poster.sendMessage(
+            channelId: id, content: String(repeating: "Another line\n", count: 160) + "Last line", files: [])
+        let longRow = message(containing: "Last line")
+        XCTAssertTrue(longRow.waitForExistence(timeout: 10))
+        try await waitForRead(through: tall.id, in: id, on: device)
+        let history = app.scrollViews.firstMatch.frame
+        XCTAssertGreaterThan(longRow.frame.height, history.height * 2)
+        XCTAssertTrue((history.minY...history.maxY).contains(longRow.frame.maxY))
     }
 }
