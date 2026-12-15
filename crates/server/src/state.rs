@@ -24,6 +24,9 @@ pub struct AppState {
     /// See [`Config::trusted_proxies`].
     pub trusted_proxies: Vec<ipnet::IpNet>,
     pub files: FileStore,
+    pub previews: crate::preview::Previews,
+    /// Order message updates and deletions with background preview results.
+    pub message_updates: tokio::sync::Mutex<()>,
     /// Voice seats and the LiveKit child. See `voice`.
     pub voice: Voice,
 }
@@ -74,9 +77,12 @@ impl AppState {
             reaction: RateLimiter::new(120, minute),
             voice_join: RateLimiter::new(60, minute),
         };
-        Ok(Arc::new(AppState {
+        let (previews, jobs) = crate::preview::Previews::new(config.preview_test_port)?;
+        let state = Arc::new(AppState {
             db,
             auth_secret,
+            previews,
+            message_updates: tokio::sync::Mutex::new(()),
             hub: Hub::default(),
             visibility: tokio::sync::RwLock::new(()),
             totp_replay: ReplayGuard::default(),
@@ -85,6 +91,8 @@ impl AppState {
             trusted_proxies: config.trusted_proxies.clone(),
             files: FileStore::open(&config.data_dir)?,
             voice: Voice::new(&config.data_dir)?,
-        }))
+        });
+        tokio::spawn(crate::preview::run(Arc::downgrade(&state), jobs));
+        Ok(state)
     }
 }
