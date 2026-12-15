@@ -452,6 +452,7 @@ mod tests {
             updated_at: None,
             files: vec![],
             reactions: vec![],
+            preview: None,
         })
     }
 

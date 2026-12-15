@@ -15,12 +15,13 @@ use livekit::prelude::TrackSource;
 use ripcord_client::{
     Auth, Client, Sound, Status,
     protocol::{
-        ChannelKind, ErrorCode, Event, Permission, PresenceStatus, Tokens,
+        ChannelKind, ErrorCode, Event, LinkPreview, Message, Permission, PresenceStatus, Tokens,
         http::{LoginMode, LoginRequest, LoginResponse},
         methods::{
-            ClaimOwnership, ClaimOwnershipParams, PasswordParams, SendMessage, SendMessageParams,
-            SetDirectBlock, SetDirectBlockParams, TotpConfirm, TotpConfirmParams, TotpSetup,
-            UpdateProfile, UpdateProfileParams,
+            ChannelIdParams, ClaimOwnership, ClaimOwnershipParams, DeleteChannel, PasswordParams,
+            SendMessage, SendMessageParams, SetDirectBlock, SetDirectBlockParams, TotpConfirm,
+            TotpConfirmParams, TotpSetup, UpdateProfile, UpdateProfileParams, UpdateRole,
+            UpdateRoleParams,
         },
         voice::{VoiceJoin, VoiceJoinParams, VoiceSource, VoiceWatch, VoiceWatchParams},
     },
@@ -100,6 +101,27 @@ fn open_app_in(dir: PathBuf) -> Harness {
 }
 
 impl Harness {
+    fn accessible(&mut self, role: &str, expected: &str) {
+        self.cx.update(|window, _| window.refresh());
+        self.cx.run_until_parked();
+        let tree: serde_json::Value = self.cx.update(|window, _| {
+            serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap()
+        });
+        let nodes: Vec<_> = tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|node| &node["aria"])
+            .filter(|aria| aria["role"] == role)
+            .collect();
+        assert!(
+            nodes.iter().any(|aria| ["label", "value"]
+                .iter()
+                .any(|key| aria[*key].as_str().is_some_and(|s| s.contains(expected)))),
+            "expected {role} with {expected} in {nodes:?}"
+        );
+    }
+
     fn click(&mut self, selector: &'static str) {
         self.cx.update(|window, _| window.refresh());
         self.cx.run_until_parked();
@@ -1065,7 +1087,7 @@ impl OwnServer {
             .env("RIPCORD_HOST", "127.0.0.1")
             .env("RIPCORD_PORT", self.port.to_string())
             .env("RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE", "1000")
-            .stdout(std::process::Stdio::null())
+            .stdout(std::fs::File::create(self.data.0.join("startup")).unwrap())
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
@@ -1392,6 +1414,61 @@ fn an_owner_picks_a_role_colour_from_a_swatch() {
             role.color == "#70d7aa" && role.name == crew
         })
     });
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn preview_opens_the_link_and_leaves_the_message_on_removal() {
+    let server = OwnServer::start();
+    let mut h = open_app();
+    h.sign_in_at(&server.url(), &unique("sam"));
+    let chat = h.chat_view();
+    let list = h.cx.update(|_, cx| chat.read(cx).messages.clone());
+    h.wait_until("history", |cx| cx.update(|_, cx| list.read(cx).loaded));
+
+    // Deliver the events directly so the test never needs an external page.
+    let mut message = h.cx.update(|_, cx| Message {
+        id: 101,
+        channel_id: list.read(cx).channel_id.unwrap(),
+        user_id: chat.read(cx).state.me.id,
+        content: "https://example.org/track".into(),
+        editable: true,
+        created_at: 0,
+        updated_at: None,
+        files: vec![],
+        reactions: vec![],
+        preview: None,
+    });
+    let deliver = |h: &mut Harness, event| {
+        h.cx.update(|_, cx| list.update(cx, |l, cx| l.apply(&event, cx)));
+        h.cx.run_until_parked();
+    };
+    deliver(&mut h, Event::MessageCreated(message.clone()));
+    assert!(h.cx.debug_bounds("preview-101").is_none());
+    message.preview = Some(LinkPreview {
+        url: message.content.clone(),
+        title: "Track alerts".into(),
+        site_name: None,
+        description: None,
+        image: None,
+        video: false,
+    });
+    deliver(&mut h, Event::MessageUpdated(message.clone()));
+    assert!(h.cx.debug_bounds("remove-preview-101").is_some());
+    let card = h.cx.debug_bounds("preview-101").unwrap();
+    h.cx.simulate_click(card.center(), Default::default());
+    assert_eq!(
+        h.cx.opened_url().as_deref(),
+        Some("https://example.org/track")
+    );
+
+    message.preview = None;
+    deliver(&mut h, Event::MessageUpdated(message.clone()));
+    assert!(h.cx.debug_bounds("preview-101").is_none());
+    assert_eq!(
+        h.cx.update(|_, cx| list.read(cx).messages.last().cloned()),
+        Some(message)
+    );
 }
 
 #[test]
@@ -2769,6 +2846,7 @@ fn direct_drafts_late_results_unread_and_reconnect() {
     let member: &'static str = format!("member-{peer}").leak();
     h.click(member);
     h.click("profile-block");
+    h.click("confirm-block");
     h.wait_until("blocked banner and disabled composer", |cx| {
         cx.debug_bounds("direct-blocked").is_some()
             && cx.update(|_, cx| {
@@ -2861,8 +2939,28 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     let pair = h.cx.update(|_, cx| chat.read(cx).selected.unwrap());
     let input = h.cx.update(|_, cx| composer.read(cx).input.clone());
     h.cx.update(|window, cx| input.update(cx, |i, cx| i.set_value("pair draft", window, cx)));
-    h.click("add-people");
+    h.cx.simulate_accessibility_activation();
+    h.click("start-new-group");
+    h.accessible(
+        "Label",
+        "This starts a separate group. Previous messages stay here.",
+    );
+    h.accessible(
+        "Label",
+        &format!(
+            "{}, already in this conversation",
+            bob.state().members[&peer].name
+        ),
+    );
+    assert!(h.cx.debug_bounds(format!("locked-{peer}").leak()).is_some());
+    assert!(
+        h.cx.debug_bounds(format!("recipient-{peer}").leak())
+            .is_none()
+    );
+    h.click("confirm-recipients");
     h.click(format!("recipient-{carol}").leak());
+    // Tab past the removable chip to the optional name. Enter must not discard the fork.
+    h.cx.simulate_keystrokes("tab tab enter");
     h.click("confirm-recipients");
     h.wait_until("new group selected", |cx| {
         cx.update(|_, cx| {
@@ -2899,7 +2997,16 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     let pick_carol: &'static str = format!("recipient-{carol}").leak();
     h.click("new-message");
     h.click(pick_bob);
-    h.click("confirm-recipients");
+    assert_eq!(h.cx.update(|_, cx| chat.read(cx).selected), Some(group));
+    h.cx.simulate_keystrokes("tab tab tab");
+    let keystroke = gpui::Keystroke::parse("enter").unwrap();
+    h.cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    h.cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    h.cx.run_until_parked();
     assert_eq!(h.cx.update(|_, cx| chat.read(cx).selected), Some(pair));
     assert_eq!(
         h.cx.update(|_, cx| composer.read(cx).wire(cx)),
@@ -2908,6 +3015,11 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     h.click("new-message");
     h.click(pick_bob);
     h.click(pick_carol);
+    assert!(h.cx.debug_bounds("duplicate-group").is_some());
+    h.click(format!("remove-{peer}").leak());
+    assert!(h.cx.debug_bounds("duplicate-group").is_none());
+    h.click(pick_bob);
+    assert!(h.cx.debug_bounds("duplicate-group").is_some());
     h.click("confirm-recipients");
     h.wait_until("second independent group", |cx| {
         cx.update(|_, cx| {
@@ -2923,6 +3035,7 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     });
     h.click(member);
     h.click("profile-block");
+    h.click("confirm-block");
     h.wait_until("outgoing block", |cx| {
         cx.update(|_, cx| chat.read(cx).state.blocked_user_ids.contains(&peer))
     });
@@ -2979,4 +3092,140 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
         })
     });
     h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn direct_search_keyboard_limit_and_members_without_channels() {
+    let server = OwnServer::start();
+    let rt = tokio();
+    let auth = Auth::new(&server.url());
+    let mut tokens = register(&auth, &rt, "olive");
+    let olive = rt
+        .block_on(Client::connect(auth.clone(), &mut tokens))
+        .unwrap();
+    let peer = olive.state().me.id;
+    let token = std::fs::read_to_string(server.data.0.join("startup"))
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("Secret token: "))
+        .unwrap()
+        .to_owned();
+    rt.block_on(olive.request::<ClaimOwnership>(ClaimOwnershipParams { token }))
+        .unwrap();
+    rt.block_on(olive.request::<UpdateProfile>(UpdateProfileParams {
+        name: Some("Olive".into()),
+        bio: None,
+        banner_color: None,
+    }))
+    .unwrap();
+    for &channel_id in olive.state().channels.keys() {
+        rt.block_on(olive.request::<DeleteChannel>(ChannelIdParams { channel_id }))
+            .unwrap();
+    }
+    for i in 0..8 {
+        register(&auth, &rt, &format!("friend{i}"));
+    }
+    let mut last = register(&auth, &rt, "friend8");
+    let mut h = open_app();
+    h.cx.simulate_accessibility_activation();
+    h.cx.simulate_resize(gpui::size(gpui::px(820.), gpui::px(560.)));
+    h.sign_in_at(&server.url(), "sam");
+    let chat = h.chat_view();
+    h.click("empty-new-message");
+    // All nine share the default display name. The last jumps to the top on connecting.
+    h.cx.simulate_input("RipcordUser");
+    h.cx.simulate_keystrokes("down down down down down down down down");
+    h.accessible(
+        "Status",
+        "RipcordUser, Offline, not selected. Result 9 of 9",
+    );
+    let friend = rt.block_on(Client::connect(auth, &mut last)).unwrap();
+    let id = friend.state().me.id;
+    h.wait_until("last result online", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.members[&id].status == PresenceStatus::Online)
+    });
+    h.accessible("Status", "RipcordUser, Online, not selected. Result 1 of 9");
+    h.cx.simulate_keystrokes("enter");
+    assert!(h.cx.debug_bounds(format!("remove-{id}").leak()).is_some());
+    h.accessible("Status", "RipcordUser, Online, selected.");
+    h.cx.simulate_keystrokes("backspace");
+    drop(friend);
+    h.wait_until("friend offline again", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.members[&id].status == PresenceStatus::Offline)
+    });
+    h.cx.simulate_input("absent");
+    assert!(h.cx.debug_bounds("no-members").is_some());
+    h.accessible("Status", "No matches");
+    h.cx.dispatch_action(gpui_component::input::SelectAll);
+    h.cx.simulate_input("LiV");
+    assert!(
+        h.cx.debug_bounds(format!("recipient-{peer}").leak())
+            .is_some()
+    );
+    let remove: &'static str = format!("remove-{peer}").leak();
+    h.cx.simulate_keystrokes("enter");
+    assert!(h.cx.debug_bounds(remove).is_some());
+    h.cx.simulate_keystrokes("backspace");
+    assert!(h.cx.debug_bounds(remove).is_none());
+    // Olive is the only online peer. Walk beyond the viewport and attempt a tenth.
+    h.cx.simulate_keystrokes("enter");
+    assert!(h.cx.debug_bounds(remove).is_some());
+    for _ in 0..9 {
+        h.cx.simulate_keystrokes("down enter");
+    }
+    h.accessible("Status", "9 of 9 selected. Limit reached");
+    assert!(h.cx.update(|_, cx| chat.read(cx).state.directs.is_empty()));
+    h.click("confirm-recipients");
+    h.wait_until("exactly nine recipients", |cx| {
+        cx.update(|_, cx| {
+            chat.read(cx)
+                .state
+                .directs
+                .values()
+                .any(|d| d.member_ids.len() == 10 && d.member_ids.contains(&peer))
+        })
+    });
+    h.click("leave-group");
+    h.click("confirm-leave");
+    let state = olive.state();
+    let role = state.roles.values().find(|r| r.is_default).unwrap();
+    rt.block_on(olive.request::<UpdateRole>(UpdateRoleParams {
+        role_id: role.id,
+        name: role.name.clone(),
+        color: role.color.clone(),
+        permissions: vec![],
+    }))
+    .unwrap();
+    h.wait_until("no channels, DMs or send permission", |cx| {
+        cx.update(|_, cx| {
+            let state = &chat.read(cx).state;
+            state.directs.is_empty()
+                && state.channels.is_empty()
+                && !state.has_permission(Permission::SendMessages)
+        })
+    });
+    h.click("server-members");
+    h.cx.simulate_input("oli");
+    assert!(
+        h.cx.debug_bounds(format!("message-{peer}").leak())
+            .is_none()
+    );
+    let block: &'static str = format!("block-{peer}").leak();
+    h.click(block);
+    h.accessible("Dialog", "Block Olive?");
+    h.accessible("Label", "Existing groups won’t change.");
+    h.click("cancel-direct");
+    assert!(h.cx.update(|_, cx| chat.read(cx).state.blocked_user_ids.is_empty()));
+    h.click(block);
+    h.click("confirm-block");
+    h.wait_until("blocked", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.blocked_user_ids.contains(&peer))
+    });
+    h.click("blocked-members");
+    h.click(block);
+    h.wait_until("empty blocked list", |cx| {
+        cx.debug_bounds("no-members").is_some()
+            && cx.update(|_, cx| chat.read(cx).state.blocked_user_ids.is_empty())
+    });
 }

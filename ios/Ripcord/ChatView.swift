@@ -424,14 +424,22 @@ struct ChatView: View {
         }
     }
 
-    /// A message's attachments, then its reactions.
+    /// A message's link preview, attachments, then reactions.
     @ViewBuilder private func extras(_ message: Message, directory: Directory, canReact: Bool)
         -> some View
     {
         let chips = ReactionChip.chips(message.reactions, me: directory.myId)
-        if !message.files.isEmpty || !chips.isEmpty {
+        if message.preview != nil || !message.files.isEmpty || !chips.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 if !destination.isDirect {
+                    if let preview = message.preview, let url = URL(string: preview.url) {
+                        let imageURL = preview.image.flatMap(session.url(path:))
+                        Link(destination: url) {
+                            PreviewCard(preview: preview, imageURL: imageURL, chat: chat).id(imageURL)
+                        }
+                        .accessibilityLabel([preview.title, preview.siteName].compactMap { $0 }.joined(separator: ", "))
+                        .accessibilityIdentifier("preview-\(message.id)")
+                    }
                     ForEach(message.files, id: \.id) { file in
                         attachment(file)
                     }
@@ -479,10 +487,7 @@ struct ChatView: View {
                         }
                         Spacer(minLength: 0)
                     }
-                    .padding(10)
-                    .frame(maxWidth: 260, alignment: .leading)
-                    .background(RipcordTheme.surface, in: RoundedRectangle(cornerRadius: 10))
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(RipcordTheme.border.opacity(0.5)))
+                    .attachmentCard()
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("attachment-\(file.originalName)")
@@ -554,6 +559,13 @@ struct ChatView: View {
         if !message.content.isEmpty {
             Button("Copy Text", systemImage: "doc.on.doc") {
                 UIPasteboard.general.string = String(text.characters)
+            }
+        }
+        if !destination.isDirect, message.preview != nil,
+            mine || session.can(.manageMessages, in: message.channelId)
+        {
+            Button("Remove Preview", systemImage: "xmark.rectangle") {
+                Task { await chat?.removePreview(message.id) }
             }
         }
         if mine {
@@ -820,6 +832,64 @@ private struct Directory {
     }
 }
 
+private extension View {
+    func attachmentCard() -> some View {
+        padding(10)
+            .frame(maxWidth: 260, alignment: .leading)
+            .background(RipcordTheme.surface, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(RipcordTheme.border.opacity(0.5)))
+            .contentShape(Rectangle())
+    }
+}
+
+private struct PreviewCard: View {
+    let preview: LinkPreview
+    let imageURL: URL?
+    let chat: ChatModel?
+    @State private var loaded: UIImage?
+
+    var body: some View {
+        let image = loaded ?? imageURL.flatMap { chat?.cachedThumbnail(url: $0) }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    if let site = preview.siteName {
+                        Text(site).font(.caption).foregroundStyle(RipcordTheme.muted)
+                            .lineLimit(1).padding(.bottom, 2)
+                    }
+                    Text(preview.title).font(.subheadline.weight(.semibold))
+                        .foregroundStyle(RipcordTheme.text).lineLimit(2)
+                    if let description = preview.description {
+                        Text(description).font(.footnote).foregroundStyle(RipcordTheme.muted)
+                            .lineLimit(image == nil ? 4 : 2)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if let image, !preview.video {
+                    Image(uiImage: image).resizable().scaledToFill()
+                        .frame(width: 64, height: 64)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+            }
+            if let image, preview.video {
+                Color.clear.aspectRatio(16 / 9, contentMode: .fit)
+                    .overlay { Image(uiImage: image).resizable().scaledToFill() }
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                    .overlay {
+                        Image(systemName: "play.fill").foregroundStyle(.white)
+                            .frame(width: 52, height: 37)
+                            .background(Color(red: 1, green: 0, blue: 0.2), in: RoundedRectangle(cornerRadius: 10))
+                    }
+            }
+        }
+        .multilineTextAlignment(.leading)
+        .attachmentCard()
+        .task {
+            if let imageURL, loaded == nil { loaded = await chat?.thumbnail(url: imageURL) }
+        }
+    }
+}
+
 /// An image attachment's thumbnail, decoded small and cached by the chat, or
 /// a placeholder while it loads or when it cannot.
 private struct Thumbnail: View {
@@ -831,7 +901,7 @@ private struct Thumbnail: View {
 
     var body: some View {
         Group {
-            if let image = image ?? chat?.cachedThumbnail(of: file) {
+            if let image = image ?? chat?.cachedThumbnail(of: file, url: url) {
                 Image(uiImage: image).resizable().scaledToFit()
             } else {
                 RoundedRectangle(cornerRadius: 10).fill(RipcordTheme.raised)

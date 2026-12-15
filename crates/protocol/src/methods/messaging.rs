@@ -64,6 +64,12 @@ method!(
     DeleteMessage, "messages.delete", MessageIdParams => Empty
 );
 method!(
+    /// Removes the message's link preview for good, even if the link is
+    /// edited later. The author or a `MANAGE_MESSAGES` holder, with
+    /// `VIEW_CHANNEL`. Viewers get `message.updated`.
+    RemovePreview, "messages.removePreview", MessageIdParams => Message
+);
+method!(
     /// A page of history, newest first. Needs `VIEW_CHANNEL`. Leaves read
     /// state alone; use `channels.markRead`.
     ListMessages, "messages.list", ListMessagesParams => MessagePage

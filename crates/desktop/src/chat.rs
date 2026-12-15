@@ -1135,8 +1135,7 @@ impl ChatView {
                             "Stop direct messages and new groups together."
                         };
                         let toggle = Button::new("profile-block")
-                            .outline()
-                            .flex_1()
+                            .ghost()
                             .debug_selector(|| "profile-block".into())
                             .label(if blocked { "Unblock" } else { "Block" })
                             .tooltip(help)
@@ -1144,7 +1143,7 @@ impl ChatView {
                                 state.dismiss(window, cx);
                                 block
                                     .update(cx, |this, cx| {
-                                        this.set_block(id, !blocked, window, cx);
+                                        this.change_block(id, !blocked, window, cx);
                                     })
                                     .ok();
                             }));
@@ -2530,15 +2529,22 @@ impl ChatView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("No text channels you can see"),
                     )
-                    .child(div().text_sm().text_color(theme.muted_foreground).child(
+                    .child({
                         if self.state.supports_directs
                             && self.state.has_permission(Permission::SendMessages)
                         {
-                            "Choose New message to start a conversation."
+                            self.new_message_button("empty-new-message", cx)
+                                .primary()
+                                .icon(IconName::MessageSquare)
+                                .into_any_element()
                         } else {
-                            "Ask a server admin for access to a text channel."
-                        },
-                    ))
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("Ask a server admin for access to a text channel.")
+                                .into_any_element()
+                        }
+                    })
                     .into_any_element(),
             })
             .when(self.destination.is_some(), |el| {

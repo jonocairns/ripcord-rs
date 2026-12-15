@@ -41,6 +41,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/logout", post(logout))
         .layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT))
         .route("/ws", get(gateway::upgrade))
+        .route("/preview-image", get(crate::preview::image))
         .merge(crate::file_routes::routes())
         .route("/rtc", any(voice::livekit::proxy))
         .route("/rtc/{*rest}", any(voice::livekit::proxy))
