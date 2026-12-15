@@ -851,9 +851,7 @@ impl MessageList {
                     // for a selected pair chip, even if we can still add locally.
                     let remove_only = pair && reacted;
                     let enabled = can_react
-                        || (remove_only
-                            && state.has_permission(Permission::SendMessages)
-                            && state.can_retract_pair_reaction(message.channel_id));
+                        || (remove_only && state.can_retract_pair_reaction(message.channel_id));
                     h_flex()
                         .id(("reaction", rx))
                         .role(gpui::Role::Button)

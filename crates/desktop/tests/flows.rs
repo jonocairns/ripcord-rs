@@ -2743,6 +2743,7 @@ fn direct_block_leaves_only_my_reaction_clickable() {
     let auth = Auth::new(&server.url());
     let mut tokens = register(&auth, &rt, "bob");
     let bob = rt.block_on(Client::connect(auth, &mut tokens)).unwrap();
+    server.claim(&bob, &rt);
     let mut h = open_app();
     h.cx.simulate_accessibility_activation();
     h.sign_in_at(&server.url(), "alice");
@@ -2779,6 +2780,21 @@ fn direct_block_leaves_only_my_reaction_clickable() {
     h.click("confirm-block");
     h.wait_until("blocked", |cx| cx.debug_bounds("direct-unblock").is_some());
     assert!(h.cx.debug_bounds(picker).is_none());
+    let state = bob.state();
+    let role = state.roles.values().find(|r| r.is_default).unwrap();
+    let permissions = |permissions| {
+        rt.block_on(bob.request::<UpdateRole>(UpdateRoleParams {
+            role_id: role.id,
+            name: role.name.clone(),
+            color: role.color.clone(),
+            permissions,
+        }))
+        .unwrap();
+    };
+    permissions(vec![Permission::ReactToMessages]);
+    h.wait_until("react-only role", |cx| {
+        cx.update(|_, cx| !chat.read(cx).state.has_permission(Permission::SendMessages))
+    });
     h.click(chip);
     h.wait_until("only Bob's reaction remains", |cx| {
         cx.update(|_, cx| matches!(list.read(cx).messages[0].reactions.as_slice(), [r] if r.user_id == bob.state().me.id))
@@ -2786,6 +2802,13 @@ fn direct_block_leaves_only_my_reaction_clickable() {
     });
     h.accessible("Button", "👍, 1");
     h.click("direct-unblock");
+    h.wait_until("unblocked without send permission", |cx| {
+        cx.debug_bounds("direct-restriction").is_some()
+            && cx.debug_bounds("direct-unblock").is_none()
+    });
+    assert!(h.cx.debug_bounds(chip).is_none());
+    assert!(h.cx.debug_bounds(picker).is_none());
+    permissions(role.permissions.clone());
     h.wait_until("reactions restored", |cx| cx.debug_bounds(picker).is_some());
     h.click(chip);
     h.wait_until("added after unblocking", both);
