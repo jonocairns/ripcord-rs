@@ -20,14 +20,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use ripcord_client::protocol::{
     Category, Channel, ChannelAccess, ChannelKind, ChannelPermission, Emoji, Empty, ErrorCode,
-    Event, FileRef, Me, Member, Message, MessagePage, Method, Permission, PresenceStatus, Reaction,
-    ReadState, Role, ServerInfo, TempFile, Tokens, VoiceMember, VoiceSource, VoiceState,
+    Event, FileRef, LinkPreview, Me, Member, Message, MessagePage, Method, Permission,
+    PresenceStatus, Reaction, ReadState, Role, ServerInfo, TempFile, Tokens, VoiceMember,
+    VoiceSource, VoiceState,
     http::{LoginMode, LoginRequest, LoginResponse, Verify2faRequest},
     methods::{
         ChangePassword, ChangePasswordParams, DeleteMessage, DeleteTempFile, EditMessage,
         EditMessageParams, ListMessages, ListMessagesParams, MarkChannelRead, MarkReadParams,
-        MessageIdParams, SendMessage, SendMessageParams, SignalTyping, TempFileIdParams,
-        ToggleReaction, ToggleReactionParams, TypingParams,
+        MessageIdParams, RemovePreview, SendMessage, SendMessageParams, SignalTyping,
+        TempFileIdParams, ToggleReaction, ToggleReactionParams, TypingParams,
     },
     voice::{
         VoiceJoin, VoiceJoinOutput, VoiceJoinParams, VoiceLeave, VoiceRestoreOrJoin,
@@ -571,6 +572,14 @@ impl Client {
         Ok(())
     }
 
+    /// Removes the link preview from the caller's own message, or anyone's
+    /// with `ManageMessages`. The `Updated` event follows.
+    pub async fn remove_preview(&self, message_id: i64) -> Result<(), RipcordError> {
+        self.request::<RemovePreview>(MessageIdParams { message_id })
+            .await?;
+        Ok(())
+    }
+
     /// Marks a channel read up to its newest message. The state's read
     /// states update when the server confirms it to every connection.
     pub async fn mark_read(&self, channel_id: i64) -> Result<ReadState, RipcordError> {
@@ -755,6 +764,17 @@ pub struct Message {
     pub updated_at: Option<i64>,
     pub files: Vec<FileRef>,
     pub reactions: Vec<Reaction>,
+    pub preview: Option<LinkPreview>,
+}
+
+#[uniffi::remote(Record)]
+pub struct LinkPreview {
+    pub url: String,
+    pub title: String,
+    pub site_name: Option<String>,
+    pub description: Option<String>,
+    pub image: Option<String>,
+    pub video: bool,
 }
 
 #[uniffi::remote(Record)]

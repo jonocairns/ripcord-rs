@@ -9,18 +9,19 @@
 
 use std::collections::HashMap;
 
-use ripcord_protocol::{Emoji, FileRef, Message, Reaction, ReadState};
+use ripcord_protocol::{Emoji, Event, FileRef, Message, Reaction, ReadState};
 use sqlx::SqlitePool;
 
-use crate::{files, markdown, state::AppState};
+use crate::{access, files, markdown, preview, state::AppState};
 
 pub const MARKDOWN: &str = "markdown";
 pub fn message_select(direct: bool) -> &'static str {
     if direct {
         "SELECT id, channel_id, user_id, content, 'markdown' AS content_format, 1 AS editable,
-                created_at, updated_at FROM direct_messages"
+                created_at, updated_at, NULL AS metadata, 0 AS preview_removed FROM direct_messages"
     } else {
-        "SELECT id, channel_id, user_id, content, content_format, editable, created_at, updated_at FROM messages"
+        "SELECT id, channel_id, user_id, content, content_format, editable,
+                created_at, updated_at, metadata, preview_removed FROM messages"
     }
 }
 
@@ -31,6 +32,8 @@ pub struct MessageRow {
     pub user_id: i64,
     pub content: Option<String>,
     pub content_format: Option<String>,
+    pub metadata: Option<String>,
+    pub preview_removed: bool,
     pub editable: Option<bool>,
     pub created_at: i64,
     pub updated_at: Option<i64>,
@@ -198,6 +201,11 @@ pub async fn messages(state: &AppState, rows: Vec<MessageRow>) -> sqlx::Result<V
             updated_at: row.updated_at,
             files: files_of.remove(&row.id).unwrap_or_default(),
             reactions: reactions_of.remove(&row.id).unwrap_or_default(),
+            preview: row
+                .metadata
+                .as_deref()
+                .filter(|_| !row.preview_removed)
+                .and_then(|raw| preview::from_metadata(&state.auth_secret, row.id, raw)),
         })
         .collect())
 }
@@ -207,6 +215,19 @@ pub async fn message(state: &AppState, id: i64) -> sqlx::Result<Option<Message>>
         return Ok(None);
     };
     Ok(messages(state, vec![row]).await?.pop())
+}
+
+pub async fn publish_update(state: &AppState, id: i64) -> sqlx::Result<Option<Message>> {
+    let Some(message) = message(state, id).await? else {
+        return Ok(None);
+    };
+    access::send_to_viewers(
+        state,
+        message.channel_id,
+        Event::MessageUpdated(message.clone()),
+    )
+    .await?;
+    Ok(Some(message))
 }
 
 /// Every custom emoji, or one.
