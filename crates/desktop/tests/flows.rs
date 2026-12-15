@@ -2785,3 +2785,155 @@ fn direct_drafts_late_results_unread_and_reconnect() {
         })
     });
 }
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn direct_profile_group_picker_block_and_leave_during_a_call() {
+    let server = OwnServer::start();
+    let rt = tokio();
+    let auth = Auth::new(&server.url());
+    let mut tokens = register(&auth, &rt, &unique("bob"));
+    let bob = rt
+        .block_on(Client::connect(auth.clone(), &mut tokens))
+        .unwrap();
+    let peer = bob.state().me.id;
+    let mut tokens = register(&auth, &rt, &unique("carol"));
+    let carol = rt
+        .block_on(Client::connect(auth, &mut tokens))
+        .unwrap()
+        .state()
+        .me
+        .id;
+    let mut h = open_app();
+    h.cx.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(760.)));
+    h.sign_in_at(&server.url(), &unique("alice"));
+    let chat = h.chat_view();
+    let (voice, room, composer, list) = h.cx.update(|_, cx| {
+        let c = chat.read(cx);
+        let room = c
+            .ordered_channels()
+            .into_iter()
+            .find(|c| c.kind == ChannelKind::Voice)
+            .unwrap()
+            .id;
+        (
+            c.voice.clone(),
+            room,
+            c.composer.clone(),
+            c.messages.clone(),
+        )
+    });
+    h.cx.update(|window, cx| voice.update(cx, |v, cx| v.join(room, window, cx)));
+    h.wait_until("joined voice", |cx| {
+        cx.update(|_, cx| voice.read(cx).session.is_some())
+    });
+    let member: &'static str = format!("member-{peer}").leak();
+    let other: &'static str = format!("member-{carol}").leak();
+    h.click(member);
+    h.click("profile-message");
+    assert!(h.cx.debug_bounds(other).is_none());
+    assert!(h.cx.update(|_, cx| chat.read(cx).state.directs.is_empty()));
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.send("private".into(), window, cx)));
+    h.wait_until("first send opens pair", |cx| {
+        cx.update(|_, cx| {
+            chat.read(cx).selected.is_some_and(|id| id < 0) && list.read(cx).messages.len() == 1
+        })
+    });
+    let pair = h.cx.update(|_, cx| chat.read(cx).selected.unwrap());
+    let input = h.cx.update(|_, cx| composer.read(cx).input.clone());
+    h.cx.update(|window, cx| input.update(cx, |i, cx| i.set_value("pair draft", window, cx)));
+    h.click("add-people");
+    h.click(format!("recipient-{carol}").leak());
+    h.click("confirm-recipients");
+    h.wait_until("new group selected", |cx| {
+        cx.update(|_, cx| {
+            let c = chat.read(cx);
+            c.selected
+                .and_then(|id| c.state.directs.get(&id))
+                .is_some_and(|d| d.kind == ChannelKind::GroupDirect && d.member_ids.len() == 3)
+                && list.read(cx).loaded
+        })
+    });
+    let group = h.cx.update(|_, cx| chat.read(cx).selected.unwrap());
+    assert_ne!(pair, group);
+    assert!(
+        h.cx.update(
+            |_, cx| list.read(cx).messages.is_empty() && composer.read(cx).wire(cx).is_empty()
+        )
+    );
+    h.click("rename-group");
+    h.click("rename-input");
+    h.cx.simulate_input("Weekend");
+    h.click("save-group-name");
+    h.wait_until("renamed group", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.directs[&group].name.as_deref() == Some("Weekend"))
+    });
+    h.click("rename-group");
+    h.click("rename-input");
+    h.cx.dispatch_action(gpui_component::input::SelectAll);
+    h.cx.dispatch_action(gpui_component::input::Backspace);
+    h.click("save-group-name");
+    h.wait_until("cleared name", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.directs[&group].name.is_none())
+    });
+    h.click(member);
+    h.click("profile-block");
+    h.wait_until("outgoing block", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.blocked_user_ids.contains(&peer))
+    });
+    h.click("new-message");
+    assert!(
+        h.cx.debug_bounds(format!("recipient-{peer}").leak())
+            .is_none()
+    );
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.send("still a group".into(), window, cx)));
+    h.wait_until("existing group unaffected", |cx| {
+        cx.update(|_, cx| {
+            list.read(cx)
+                .messages
+                .iter()
+                .any(|m| m.content == "still a group")
+        })
+    });
+    let pair_row: &'static str = format!("direct-{pair}").leak();
+    h.click(pair_row);
+    assert!(!h.cx.update(|_, cx| input.read(cx).is_editable()));
+    assert_eq!(
+        h.cx.update(|_, cx| composer.read(cx).wire(cx)),
+        "pair draft"
+    );
+    h.click(member);
+    h.click("profile-block");
+    h.wait_until("unblocked", |cx| {
+        cx.update(|_, cx| input.read(cx).is_editable())
+    });
+    h.click(format!("direct-{group}").leak());
+    h.click("leave-group");
+    assert!(h.cx.update(|_, cx| chat.read(cx).state.directs.contains_key(&group)));
+    h.click("confirm-leave");
+    h.wait_until("group removed without ending voice", |cx| {
+        cx.update(|_, cx| {
+            let c = chat.read(cx);
+            !c.state.directs.contains_key(&group)
+                && c.selected != Some(group)
+                && list.read(cx).channel_id != Some(group)
+                && voice.read(cx).session.is_some()
+                && c.state
+                    .my_voice()
+                    .is_some_and(|seat| seat.channel_id == room)
+        })
+    });
+    h.click(pair_row);
+    h.wait_until("original conversation intact", |cx| {
+        cx.update(|_, cx| {
+            list.read(cx)
+                .messages
+                .first()
+                .is_some_and(|m| m.content == "private")
+                && composer.read(cx).wire(cx) == "pair draft"
+        })
+    });
+    h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
+}

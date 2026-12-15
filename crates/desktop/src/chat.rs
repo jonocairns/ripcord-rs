@@ -106,6 +106,7 @@ pub struct ChatView {
     pub selected: Option<i64>,
     destination: Option<Destination>,
     navigation: u64,
+    created_group: Option<i64>,
     pub composer: Entity<Composer>,
     pub messages: Entity<MessageList>,
     pub thumbnails: Entity<Thumbnails>,
@@ -558,6 +559,7 @@ impl ChatView {
             selected: None,
             destination: None,
             navigation: 0,
+            created_group: None,
             composer,
             messages,
             thumbnails,
@@ -634,6 +636,7 @@ impl ChatView {
             self.selected = Some(id);
             self.messages.update(cx, |list, cx| list.open(Some(id), cx));
         }
+        self.open_created_group(window, cx);
         if reconnected {
             self.last_direct_mark = None;
             self.thumbnails.update(cx, |t, _| t.forget_failures());
@@ -706,6 +709,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         self.navigation += 1;
+        self.created_group = None;
         if self.destination != destination {
             let mut old = std::mem::take(&mut self.draft);
             if let Some(key) = self.destination.filter(|d| d.available(&self.state)) {
@@ -1019,6 +1023,8 @@ impl ChatView {
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigation += 1;
+        self.created_group = None;
         let client = self.client.clone();
         let state = self.state.clone();
         let origin = self.server_url.clone();
@@ -2440,6 +2446,7 @@ impl ChatView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(self.chat_title()),
                     )
+                    .children(self.direct_controls(cx))
                     .when_some(channel.and_then(|c| c.topic.clone()), |el, topic| {
                         el.child(
                             div()
