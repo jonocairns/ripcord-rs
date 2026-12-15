@@ -1,5 +1,7 @@
 import Foundation
 import Observation
+import PhotosUI
+import SwiftUI
 import UIKit
 import os
 
@@ -19,28 +21,43 @@ struct PendingFile: Identifiable {
     }
 }
 
-/// One open text channel: its loaded history, kept current by the message
-/// events, who is typing in it, the composer's pending uploads, and the
-/// requests that send, edit, delete, and react to messages.
+/// Kept by the session per destination, unlike the history and image cache.
+/// In-flight operations always finish against this object, even after a pop.
+@MainActor
+@Observable
+final class ChatDraft {
+    var text = ""
+    var editing: Message?
+    var pending: [PendingFile] = []
+    var uploading = 0
+    var sending = false
+    var errorMessage: String?
+    var sendFailed = false
+
+    var input: String {
+        get { editing?.content ?? text }
+        set {
+            if editing != nil { editing?.content = newValue } else { text = newValue }
+        }
+    }
+}
+
+/// The open chat's history, typing indicators and requests.
 @MainActor
 @Observable
 final class ChatModel {
     static let pageSize: UInt32 = 50
 
-    let channelId: Int64
+    let destination: ChatDestination
+    let channelId: Int64?
+    let draft: ChatDraft
     private(set) var list = MessageList()
     private(set) var loadingOlder = false
     /// Whether the last older page failed to load.
     private(set) var olderFailed = false
     /// Why the newest page could not load, while nothing is shown.
     private(set) var loadError: String?
-    /// Why the last request failed.
-    var errorMessage: String?
     private(set) var typing = TypingIndicator()
-    /// Uploads for the next message, in the order they finished.
-    private(set) var pending: [PendingFile] = []
-    /// Uploads still in flight.
-    private(set) var uploading = 0
     /// The client's connection generation the last reload asked at. The
     /// server does not replay missed events, so a newer generation needs a
     /// reload.
@@ -66,8 +83,10 @@ final class ChatModel {
         return cache
     }()
 
-    init(channelId: Int64, client: Client) {
+    init(destination: ChatDestination, channelId: Int64?, draft: ChatDraft, client: Client) {
+        self.destination = destination
         self.channelId = channelId
+        self.draft = draft
         self.client = client
         generation = client.generation()
     }
@@ -80,6 +99,10 @@ final class ChatModel {
         reloads += 1
         let reload = reloads
         generation = client.generation()
+        guard let channelId else {
+            list.mergeNewest(MessagePage(messages: [], nextCursor: nil))
+            return
+        }
         list.reloadStarted(startingOver: startingOver)
         do {
             let page = try await client.listMessages(
@@ -98,13 +121,13 @@ final class ChatModel {
             return
         }
         // The user may have left before the history arrived.
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !destination.isDirect else { return }
         await markRead()
     }
 
     /// Loads the next older page.
     func loadOlder() async {
-        guard let cursor = list.olderCursor, !loadingOlder else { return }
+        guard let channelId, let cursor = list.olderCursor, !loadingOlder else { return }
         loadingOlder = true
         olderFailed = false
         defer { loadingOlder = false }
@@ -147,7 +170,7 @@ final class ChatModel {
         }
         list.apply(event)
         if case .created(let message) = event { typing.stopped(message.userId) }
-        if case .created(let message) = event, message.userId != myId {
+        if !destination.isDirect, case .created(let message) = event, message.userId != myId {
             // One request for a burst of messages.
             markReadTask?.cancel()
             markReadTask = Task { [weak self] in
@@ -181,6 +204,7 @@ final class ChatModel {
     /// Tells the channel the user is typing, at most every 3 seconds, as
     /// desktop does.
     func typed() {
+        guard let channelId else { return }
         if let typingSignalled, Date.now.timeIntervalSince(typingSignalled) < 3 { return }
         typingSignalled = .now
         Task { [client, channelId, log] in
@@ -211,11 +235,21 @@ final class ChatModel {
         thumbnails.object(forKey: NSNumber(value: file.id))
     }
 
-    /// Uploads a file for the next message, shown in the composer as
-    /// `preview`.
-    func attach(name: String, data: Data, preview: UIImage?) async {
-        uploading += 1
-        defer { uploading -= 1 }
+    /// Count photo preparation as well as the upload, so a send cannot
+    /// overtake the selected photo while it is being decoded.
+    func attach(_ item: PhotosPickerItem) async {
+        guard !destination.isDirect else { return }
+        draft.uploading += 1
+        defer { draft.uploading -= 1 }
+        let photo = await Task.detached(priority: .userInitiated) {
+            () -> (jpeg: Data, preview: UIImage)? in
+            guard let data = try? await item.loadTransferable(type: Data.self) else { return nil }
+            return Images.preparePhoto(data)
+        }.value
+        guard let photo else {
+            draft.errorMessage = "Couldn't read the photo."
+            return
+        }
         #if DEBUG
             // Makes the upload refresh the tokens, as after the access token
             // expires.
@@ -224,16 +258,16 @@ final class ChatModel {
             }
         #endif
         do {
-            let file = try await client.upload(fileName: name, bytes: data)
-            pending.append(PendingFile(file: file, preview: preview, uploadedAt: .now))
+            let file = try await client.upload(fileName: "photo.jpg", bytes: photo.jpeg)
+            draft.pending.append(PendingFile(file: file, preview: photo.preview, uploadedAt: .now))
         } catch {
-            errorMessage = SessionModel.message(for: error)
+            draft.errorMessage = SessionModel.message(for: error)
         }
     }
 
     /// Drops a pending upload and deletes it from the server.
     func removePending(_ id: String) {
-        pending.removeAll { $0.id == id }
+        draft.pending.removeAll { $0.id == id }
         Task { [client, log] in
             do {
                 try await client.deleteTempFile(fileId: id)
@@ -243,47 +277,56 @@ final class ChatModel {
         }
     }
 
-    /// Sends Markdown `content` with the pending uploads; false if it
-    /// failed. Uploads the server has deleted for age are dropped, and the
-    /// message waits for the user to attach them again.
-    func send(_ content: String) async -> Bool {
+    /// Capture the submitted text, edit target and files before suspending.
+    /// Never clear new input, or retry an ambiguous failure automatically.
+    /// True means a new message was sent, so follow the latest message.
+    func submit() async -> Bool {
+        guard !draft.sending, draft.editing != nil || draft.uploading == 0 else { return false }
+        let sent = draft.input
+        let content = sent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let files = draft.editing == nil && !destination.isDirect ? draft.pending.map(\.id) : []
+        guard !content.isEmpty || !files.isEmpty else { return false }
+        draft.sendFailed = false
         let now = Date.now
-        if pending.contains(where: { $0.expired(now: now) }) {
-            pending.removeAll { $0.expired(now: now) }
-            errorMessage = Self.expiredPhoto
+        if !files.isEmpty, draft.pending.contains(where: { $0.expired(now: now) }) {
+            draft.pending.removeAll { $0.expired(now: now) }
+            draft.errorMessage = Self.expiredPhoto
             return false
         }
-        let files = pending.map(\.id)
+        draft.sending = true
+        defer { draft.sending = false }
         do {
-            let message = try await client.sendMessage(
-                channelId: channelId, content: content, files: files)
-            pending.removeAll { files.contains($0.id) }
+            if let edit = draft.editing {
+                let message = try await client.editMessage(messageId: edit.id, content: content)
+                list.apply(.updated(message: message))
+                if draft.editing == edit { draft.editing = nil }
+                return false
+            }
+            let message: Message
+            if let channelId {
+                message = try await client.sendMessage(channelId: channelId, content: content, files: files)
+            } else if case .peer(let peer) = destination {
+                message = try await client.sendDirect(peerId: peer, content: content)
+            } else {
+                return false
+            }
+            draft.pending.removeAll { files.contains($0.id) }
+            if draft.text == sent { draft.text = "" }
             list.apply(.created(message: message))
             return true
         } catch RipcordError.Api(.notFound, _, _, _) where !files.isEmpty {
             // The server let an upload go before its time was up.
-            pending.removeAll { files.contains($0.id) }
-            errorMessage = Self.expiredPhoto
+            draft.pending.removeAll { files.contains($0.id) }
+            draft.errorMessage = Self.expiredPhoto
             return false
         } catch {
-            errorMessage = SessionModel.message(for: error)
+            draft.sendFailed = true
+            draft.errorMessage = SessionModel.message(for: error)
             return false
         }
     }
 
     static let expiredPhoto = "The photo waited too long to be sent. Attach the photo again."
-
-    /// Replaces a message's content; false if it failed.
-    func edit(_ messageId: Int64, content: String) async -> Bool {
-        do {
-            let message = try await client.editMessage(messageId: messageId, content: content)
-            list.apply(.updated(message: message))
-            return true
-        } catch {
-            errorMessage = SessionModel.message(for: error)
-            return false
-        }
-    }
 
     /// Adds or removes the user's reaction.
     func toggleReaction(_ messageId: Int64, emoji: String) async {
@@ -291,22 +334,29 @@ final class ChatModel {
             let message = try await client.toggleReaction(messageId: messageId, emoji: emoji)
             list.apply(.updated(message: message))
         } catch {
-            errorMessage = SessionModel.message(for: error)
+            draft.errorMessage = SessionModel.message(for: error)
         }
     }
 
     func delete(_ messageId: Int64) async {
+        guard let channelId else { return }
         do {
             try await client.deleteMessage(messageId: messageId)
             list.apply(.deleted(id: messageId, channelId: channelId))
         } catch {
-            errorMessage = SessionModel.message(for: error)
+            draft.errorMessage = SessionModel.message(for: error)
         }
     }
 
-    private func markRead() async {
+    func markRead(through messageId: Int64? = nil) async {
+        guard let channelId else { return }
         do {
-            _ = try await client.markRead(channelId: channelId)
+            if destination.isDirect {
+                guard let messageId else { return }
+                _ = try await client.markDirectRead(channelId: channelId, messageId: messageId)
+            } else {
+                _ = try await client.markRead(channelId: channelId)
+            }
         } catch {
             log.error("marking the channel read failed: \(String(describing: error))")
         }

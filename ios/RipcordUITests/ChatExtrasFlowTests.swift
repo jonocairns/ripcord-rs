@@ -95,6 +95,18 @@ final class ChatExtrasFlowTests: RipcordUITestCase {
         XCTAssertTrue(pending.waitForNonExistence(timeout: 5))
 
         pickPhoto()
+        // Leave as soon as the picker returns. The upload (or its result)
+        // belongs to General Text, never the direct draft opened next.
+        app.navigationBars.buttons.firstMatch.tap()
+        app.buttons["newMessage"].tap()
+        XCTAssertTrue(app.buttons["recipient-Ava"].waitForExistence(timeout: 10))
+        app.buttons["recipient-Ava"].tap()
+        app.buttons["confirmRecipients"].tap()
+        XCTAssertTrue(composer.waitForExistence(timeout: 10))
+        XCTAssertFalse(pending.exists)
+        XCTAssertFalse(app.buttons["attachPhoto"].exists)
+        app.navigationBars.buttons.firstMatch.tap()
+        openChannel("General Text")
         XCTAssertTrue(pending.waitForExistence(timeout: 20), app.debugDescription)
         let send = app.buttons["sendMessage"]
         await waitUntil(send, NSPredicate(format: "isEnabled == true"), timeout: 20)

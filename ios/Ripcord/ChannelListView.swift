@@ -5,8 +5,8 @@ import SwiftUI
 /// call. The voice bar stays under every screen while in a call.
 struct ChannelListView: View {
     let session: SessionModel
-    /// The open channels' ids.
-    @State private var path: [Int64] = []
+    @State private var path: [ChatDestination] = []
+    @State private var picking = false
     @ScaledMetric(relativeTo: .body) private var channelIconSize = 17
 
     /// Channels without a category first, then each category in order, each
@@ -36,6 +36,9 @@ struct ChannelListView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(RipcordTheme.dangerSurface, in: RoundedRectangle(cornerRadius: 10))
                             .accessibilityIdentifier("reconnecting")
+                    }
+                    if let state = session.state, state.supportsDirects {
+                        inbox(state)
                     }
                     ForEach(sections, id: \.category?.id) { section in
                         VStack(alignment: .leading, spacing: 0) {
@@ -78,19 +81,100 @@ struct ChannelListView: View {
                     .accessibilityIdentifier("serverMenu")
                 }
             }
-            .navigationDestination(for: Int64.self) { channelId in
-                if session.state?.channels.first(where: { $0.id == channelId })?.kind == .voice {
+            .navigationDestination(for: ChatDestination.self) { destination in
+                if case .channel(let channelId) = destination,
+                    session.state?.channels.first(where: { $0.id == channelId })?.kind == .voice
+                {
                     VoiceChannelView(session: session, channelId: channelId)
                 } else {
-                    ChatView(session: session, channelId: channelId)
+                    ChatView(session: session, destination: destination) { path = [$0] }
+                        .id(destination)
                 }
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { voiceBar }
-        // A channel that disappears, such as one made private, closes its chat.
-        .onChange(of: session.state?.channels) { _, channels in
-            let visible = Set(channels?.map(\.id) ?? [])
-            path.removeAll { !visible.contains($0) }
+        .sheet(isPresented: $picking) {
+            NavigationStack {
+                DirectPicker(session: session) { destination in
+                    picking = false
+                    path = [destination]
+                }
+            }
+        }
+        // Includes leaving a group on another device, even under a voice screen.
+        .onChange(of: session.state) { _, state in
+            guard let state else { return }
+            path.removeAll { $0.room(in: state) == nil }
+            if !state.supportsDirects { picking = false }
+        }
+    }
+
+    private func inbox(_ state: ClientState) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Direct Messages").font(.headline).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button("New message", systemImage: "square.and.pencil") { picking = true }
+                    .labelStyle(.iconOnly).frame(width: 44, height: 44)
+                    .accessibilityIdentifier("newMessage")
+            }
+            .padding(.leading, 8)
+            ForEach(state.directs, id: \.id) { direct in
+                let others = direct.others(in: state)
+                let group = direct.kind == .groupDirect
+                let name = direct.title(in: state)
+                let count = state.readStates.first { $0.channelId == direct.id }?.unreadCount ?? 0
+                if group || !others.isEmpty {
+                    NavigationLink(value: group ? ChatDestination.group(direct.id) : .peer(others[0].id)) {
+                        HStack(spacing: 12) {
+                            ZStack {
+                                if others.isEmpty { Image(systemName: "person.2") }
+                                ForEach(others.prefix(2), id: \.id) { member in
+                                    let offset: CGFloat = member.id == others.first?.id ? -6 : 6
+                                    MemberAvatar(
+                                        name: member.name, userId: member.id,
+                                        imageURL: member.avatar.flatMap(session.url(of:))
+                                    )
+                                    .scaleEffect(group ? 0.72 : 1)
+                                    .offset(x: group ? offset : 0, y: group ? offset : 0)
+                                }
+                            }
+                            .frame(width: 44, height: 44)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(name).lineLimit(1).font(.body.weight(count > 0 ? .bold : .medium))
+                                if group {
+                                    Text("\(direct.memberIds.count) members")
+                                        .font(.caption).foregroundStyle(RipcordTheme.muted)
+                                } else if let peer = others.first {
+                                    Text(
+                                        state.blockedUserIds.contains(peer.id) ? "Blocked" : peer.status.label
+                                    )
+                                    .font(.caption).foregroundStyle(peer.status.color)
+                                }
+                            }
+                            Spacer()
+                            badge(count)
+                        }
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                        .accessibilityElement(children: .combine)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("direct-\(direct.id)")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func badge(_ unread: Int64) -> some View {
+        if unread > 0 {
+            Text(unread > 99 ? "99+" : "\(unread)")
+                .font(.caption.weight(.bold)).monospacedDigit()
+                .foregroundStyle(RipcordTheme.onAccent)
+                .padding(.horizontal, 7)
+                .frame(minWidth: 22, minHeight: 22)
+                .background(RipcordTheme.accent, in: Capsule())
+                .accessibilityLabel("\(unread) unread")
         }
     }
 
@@ -111,15 +195,7 @@ struct ChannelListView: View {
                     .accessibilityLabel("Private")
             }
             Spacer()
-            if unread > 0 {
-                Text(unread > 99 ? "99+" : "\(unread)")
-                    .font(.caption.weight(.bold)).monospacedDigit()
-                    .foregroundStyle(RipcordTheme.onAccent)
-                    .padding(.horizontal, 7)
-                    .frame(minWidth: 22, minHeight: 22)
-                    .background(RipcordTheme.accent, in: Capsule())
-                    .accessibilityLabel("\(unread) unread")
-            }
+            badge(unread)
         }
         .padding(.horizontal, 8).padding(.vertical, 10)
         .frame(minHeight: 44)
@@ -127,7 +203,7 @@ struct ChannelListView: View {
         .accessibilityElement(children: .combine)
         .accessibilityHint(channel.kind == .voice ? "Voice channel" : "Text channel")
 
-        NavigationLink(value: channel.id) { label }
+        NavigationLink(value: ChatDestination.channel(channel.id)) { label }
             .buttonStyle(.plain)
             .accessibilityIdentifier("channel-\(channel.name)")
         if channel.kind == .voice {
@@ -168,7 +244,7 @@ struct ChannelListView: View {
                 voice: voice,
                 channelName: session.state?.channels.first { $0.id == channelId }?.name ?? "Voice"
             ) {
-                if path.last != channelId { path.append(channelId) }
+                if path.last != .channel(channelId) { path.append(.channel(channelId)) }
             }
         }
     }

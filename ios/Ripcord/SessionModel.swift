@@ -50,7 +50,8 @@ final class SessionModel {
     /// The voice call of the signed-in session.
     private(set) var voice: VoiceModel?
 
-    @ObservationIgnored private var client: Client?
+    @ObservationIgnored private(set) var client: Client?
+    @ObservationIgnored private var drafts: [ChatDestination: ChatDraft] = [:]
     /// The chat on screen, if any.
     @ObservationIgnored private weak var chat: ChatModel?
     /// The server `client` is connected to.
@@ -248,20 +249,26 @@ final class SessionModel {
         }
     }
 
-    /// A chat for a text channel, which hears the message events for it
-    /// while it is open. Load it with `ChatModel.reload`.
-    func openChat(channelId: Int64) -> ChatModel? {
-        guard let client else { return nil }
-        let chat = ChatModel(channelId: channelId, client: client)
+    /// Reopen with fresh history, but keep the same composer. The first
+    /// direct.updated event also takes this path to load the pair's history.
+    func openChat(_ destination: ChatDestination) -> ChatModel? {
+        guard let client, let state, let room = destination.room(in: state) else { return nil }
+        let draft = drafts[destination] ?? ChatDraft()
+        drafts[destination] = draft
+        let chat = ChatModel(destination: destination, channelId: room.id, draft: draft, client: client)
         self.chat = chat
         return chat
     }
 
+    func closeChat(_ closing: ChatModel?) {
+        if chat === closing { chat = nil }
+    }
+
     /// Whether the signed-in user has `permission` in a channel, such as
     /// `.sendMessages`, `.reactToMessages`, or `.uploadFiles`.
-    func can(_ permission: Permission, in channelId: Int64) -> Bool {
+    func can(_ permission: Permission, in channelId: Int64?) -> Bool {
         // Reading `state` makes views that ask update when it changes.
-        guard state != nil, let client else { return false }
+        guard state != nil, let client, let channelId else { return false }
         return client.hasChannelPermission(channelId: channelId, permission: permission)
     }
 
@@ -284,13 +291,15 @@ final class SessionModel {
         }
         self.status = status
         let snapshot = client.state()
+        drafts = drafts.filter { destination, _ in destination.room(in: snapshot) != nil }
+        if let chat, drafts[chat.destination] == nil { self.chat = nil }
         state = snapshot
         save(SavedSession(serverURL: clientURL, tokens: client.tokens()))
         // A reconnect takes the voice seat back.
         voice?.connectionChanged(status, state: snapshot)
         // The server does not replay the events missed while reconnecting.
         if let chat, chat.generation != client.generation() {
-            Task { await chat.reload() }
+            Task { await chat.reload(startingOver: chat.destination.isDirect) }
         }
     }
 
@@ -299,7 +308,7 @@ final class SessionModel {
     fileprivate func apply(_ event: MessageEvent) {
         guard let chat else { return }
         if case .lagged = event {
-            Task { await chat.reload() }
+            Task { await chat.reload(startingOver: chat.destination.isDirect) }
         } else {
             chat.apply(event, myId: state?.me.id)
         }
@@ -313,6 +322,7 @@ final class SessionModel {
         client?.close()
         client = nil
         chat = nil
+        drafts = [:]
         state = nil
         status = .connected
         saved = nil

@@ -94,6 +94,13 @@ final class VoiceFlowTests: RipcordUITestCase {
         app.navigationBars.buttons.firstMatch.tap()
         openChannel("General Text")
         XCTAssertTrue(app.buttons["toggleMicrophone"].exists, app.debugDescription)
+        app.navigationBars.buttons.firstMatch.tap()
+        app.buttons["newMessage"].tap()
+        XCTAssertTrue(app.buttons["recipient-Ava"].waitForExistence(timeout: 10))
+        app.buttons["recipient-Ava"].tap()
+        app.buttons["confirmRecipients"].tap()
+        XCTAssertTrue(composer.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["toggleMicrophone"].exists, app.debugDescription)
 
         app.buttons["leaveVoice"].tap()
         XCTAssertTrue(app.buttons["toggleMicrophone"].waitForNonExistence(timeout: 10))
