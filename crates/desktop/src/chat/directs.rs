@@ -3,6 +3,8 @@
 
 mod people;
 
+use std::collections::{HashMap, HashSet};
+
 use gpui::{
     AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
@@ -34,7 +36,39 @@ use people::Purpose;
 
 const RECENT: usize = 6;
 
+// Resolve against the whole directory so search, blocking and group membership
+// never change which suffix identifies a person.
+pub(super) fn ambiguous_names(state: &ripcord_client::State) -> HashSet<i64> {
+    let mut seen = HashMap::new();
+    let mut ambiguous = HashSet::new();
+    for member in state.members.values() {
+        if let Some(other) = seen.insert(member.name.to_lowercase(), member.id) {
+            ambiguous.extend([other, member.id]);
+        }
+    }
+    ambiguous
+}
+
 impl ChatView {
+    pub(super) fn direct_member_name(&self, id: i64) -> String {
+        let name = self.member_name(id);
+        if self.ambiguous_names.contains(&id) {
+            format!("{name} #{id}")
+        } else {
+            name
+        }
+    }
+
+    pub(super) fn direct_label(&self, target: Destination, name: String) -> gpui::Div {
+        let keep_suffix =
+            matches!(target, Destination::Peer(id) if self.ambiguous_names.contains(&id));
+        div()
+            .min_w_0()
+            .truncate()
+            .when(keep_suffix, |el| el.text_ellipsis_start())
+            .child(name)
+    }
+
     pub(super) fn destination_for(&self, id: i64) -> Destination {
         self.state
             .directs
@@ -95,11 +129,15 @@ impl ChatView {
             Destination::Room(id) if self.state.directs.get(&id)?.member_ids.len() == 1 => {
                 ("Everyone else has left this group.".into(), None)
             }
-            Destination::Peer(id) if self.state.blocked_user_ids.contains(&id) => {
-                (format!("You blocked {}.", self.member_name(id)), Some(id))
-            }
+            Destination::Peer(id) if self.state.blocked_user_ids.contains(&id) => (
+                format!("You blocked {}.", self.direct_member_name(id)),
+                Some(id),
+            ),
             Destination::Peer(id) if self.state.members.get(&id)?.banned => (
-                format!("{} is banned from this server.", self.member_name(id)),
+                format!(
+                    "{} is banned from this server.",
+                    self.direct_member_name(id)
+                ),
                 None,
             ),
             _ if !self.state.has_permission(Permission::SendMessages) => (
@@ -125,7 +163,7 @@ impl ChatView {
                             .small()
                             .outline()
                             .label("Unblock")
-                            .accessibility_label(format!("Unblock {}", self.member_name(id)))
+                            .accessibility_label(format!("Unblock {}", self.direct_member_name(id)))
                             .debug_selector(|| "direct-unblock".into())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.change_block(id, false, window, cx)
@@ -146,7 +184,7 @@ impl ChatView {
             .member_ids
             .iter()
             .filter(|&&id| id != self.state.me.id)
-            .map(|&id| self.member_name(id))
+            .map(|&id| self.direct_member_name(id))
             .collect::<Vec<_>>()
             .join(", ");
         if names.is_empty() {
@@ -158,7 +196,7 @@ impl ChatView {
 
     pub(super) fn direct_title(&self, target: Destination) -> String {
         match target {
-            Destination::Peer(id) => self.member_name(id),
+            Destination::Peer(id) => self.direct_member_name(id),
             Destination::Room(id) => self.direct_name(&self.state.directs[&id]),
         }
     }
@@ -329,6 +367,7 @@ impl ChatView {
         }
         let now = ZonedDateTime::now();
         let mut recent = 0;
+        let mut has_more = false;
         let directs = if open {
             self.state.visible_directs()
         } else {
@@ -336,15 +375,18 @@ impl ChatView {
         };
         for direct in directs {
             let id = direct.id;
+            let selected = self.selected == Some(id);
             let unread = unread(&id);
             if unread == 0 {
                 recent += 1;
-                if recent > RECENT && !self.show_all_directs {
-                    continue;
+                if recent > RECENT && !selected {
+                    has_more = true;
+                    if !self.show_all_directs {
+                        continue;
+                    }
                 }
             }
             let name = self.direct_name(direct);
-            let selected = self.selected == Some(id);
             let target = self.destination_for(id);
             let (face, detail) = self.direct_identity(
                 target,
@@ -397,13 +439,11 @@ impl ChatView {
                             .flex_1()
                             .min_w_0()
                             .child(
-                                div()
-                                    .truncate()
+                                self.direct_label(target, name)
                                     .text_sm()
                                     .when(unread > 0 || selected, |el| {
                                         el.font_weight(FontWeight::BOLD)
-                                    })
-                                    .child(name),
+                                    }),
                             )
                             .child(
                                 h_flex()
@@ -431,7 +471,7 @@ impl ChatView {
                     .into_any_element(),
             );
         }
-        if recent > RECENT {
+        if has_more {
             rows.push(
                 Button::new("show-all-directs")
                     .ghost()
@@ -477,6 +517,7 @@ impl ChatView {
         let (face, detail) = self.direct_identity(target, cx.theme().background, cx);
         Button::new("direct-details")
             .ghost()
+            .flex_shrink_1()
             .min_w_0()
             .h(px(42.))
             .px_1()
@@ -485,12 +526,9 @@ impl ChatView {
             .debug_selector(|| "direct-details".into())
             .child(face)
             .child(
-                div()
-                    .min_w_0()
-                    .truncate()
+                self.direct_label(target, name)
                     .text_base()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(name),
+                    .font_weight(FontWeight::SEMIBOLD),
             )
             .child(
                 div()
@@ -531,7 +569,14 @@ impl ChatView {
             return div().child("This conversation is unavailable.");
         };
         let theme = cx.theme();
-        let name = self.direct_title(target);
+        let name = match target {
+            Destination::Room(id)
+                if self.state.directs[&id].name.is_none() && participants.len() > 1 =>
+            {
+                format!("{} members", participants.len())
+            }
+            _ => self.direct_title(target),
+        };
         let members = v_flex()
             .id("direct-participants")
             .role(gpui::Role::List)
@@ -540,7 +585,7 @@ impl ChatView {
             .overflow_y_scroll()
             .children(participants.iter().map(|&id| {
                 let member = self.state.members.get(&id);
-                let name = self.member_name(id);
+                let name = self.direct_member_name(id);
                 let detail = if id == self.state.me.id {
                     "You"
                 } else if member.is_some_and(|m| m.banned) {
@@ -560,7 +605,10 @@ impl ChatView {
                     .gap_3()
                     .text_sm()
                     .child(member_avatar(member, &name, id, &self.server_url, 30.))
-                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                    .child(
+                        self.direct_label(Destination::Peer(id), name.clone())
+                            .flex_1(),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -676,7 +724,7 @@ impl ChatView {
             return;
         }
         let chat = cx.entity().downgrade();
-        let name = self.member_name(id);
+        let name = self.direct_member_name(id);
         window.open_dialog(cx, move |dialog, _, _| {
             let chat = chat.clone();
             let consequences = format!(
