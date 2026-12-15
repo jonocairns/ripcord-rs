@@ -311,7 +311,7 @@ pub async fn direct_messages(env: &Env) -> Result<()> {
             && ready.read_states.iter().all(|r| r.channel_id != channel_id),
         "owner discovered pair",
     )?;
-    let (_, ready, mut events) = auth.connect(&b.tokens.token).await?;
+    let (second_device, ready, mut events) = auth.connect(&b.tokens.token).await?;
     ensure(
         ready
             .directs
@@ -324,8 +324,7 @@ pub async fn direct_messages(env: &Env) -> Result<()> {
     created(&mut events, late.id).await?;
     let mut before = None;
     for expected in [late.id, one.id.max(two.id), one.id.min(two.id)] {
-        let page = b
-            .conn
+        let page = second_device
             .request::<ListMessages>(ListMessagesParams {
                 channel_id,
                 before,
