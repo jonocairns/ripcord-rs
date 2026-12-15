@@ -539,6 +539,10 @@ impl ChatView {
         let messages = cx
             .new(|cx| MessageList::new(client.clone(), server_url.clone(), thumbnails.clone(), cx));
         let scroller = messages.read(cx).scroller.clone();
+        let root = window
+            .root::<gpui_component::Root>()
+            .flatten()
+            .expect("Ripcord window root");
         let voice = cx.new(|cx| Voice::new(client.clone(), server_url.clone(), dir.clone(), cx));
         let _subscriptions = vec![
             cx.subscribe_in(&voice, window, |_, _, problem: &Problem, window, cx| {
@@ -558,6 +562,13 @@ impl ChatView {
             // latest message can each be the last thing needed to mark a DM.
             cx.observe_in(&scroller, window, |this, _, window, cx| {
                 this.mark_read(window, cx)
+            }),
+            // The dialog layer notifies Root on dismissal, including Escape,
+            // clicking outside, and closing the last of several dialogs.
+            cx.observe_in(&root, window, |this, _, window, cx| {
+                if this.selected.is_some_and(|id| id < 0) {
+                    this.mark_read(window, cx);
+                }
             }),
             cx.observe_window_activation(window, |this, window, cx| this.mark_read(window, cx)),
         ];
@@ -794,6 +805,9 @@ impl ChatView {
             return;
         }
         let through = if channel_id < 0 {
+            if window.has_active_dialog(cx) {
+                return;
+            }
             let list = self.messages.read(cx);
             let Some(message) = list.messages.last() else {
                 return;
@@ -1642,6 +1656,7 @@ impl ChatView {
                     rows.push(
                         div()
                             .id(("category", c.id as u64))
+                            .flex_none()
                             .role(gpui::Role::Heading)
                             .aria_label(SharedString::from(c.name.clone()))
                             .pt_4()
@@ -1755,6 +1770,7 @@ impl ChatView {
             .role(gpui::Role::List)
             .aria_label("Channels")
             .flex_1()
+            .min_w_0()
             .overflow_y_scroll()
             .gap_0p5()
             .children(rows)

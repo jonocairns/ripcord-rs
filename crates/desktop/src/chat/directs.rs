@@ -329,6 +329,7 @@ impl ChatView {
         }
         let now = ZonedDateTime::now();
         let mut recent = 0;
+        let mut has_more = false;
         let directs = if open {
             self.state.visible_directs()
         } else {
@@ -336,15 +337,18 @@ impl ChatView {
         };
         for direct in directs {
             let id = direct.id;
+            let selected = self.selected == Some(id);
             let unread = unread(&id);
             if unread == 0 {
                 recent += 1;
-                if recent > RECENT && !self.show_all_directs {
-                    continue;
+                if recent > RECENT && !selected {
+                    has_more = true;
+                    if !self.show_all_directs {
+                        continue;
+                    }
                 }
             }
             let name = self.direct_name(direct);
-            let selected = self.selected == Some(id);
             let target = self.destination_for(id);
             let (face, detail) = self.direct_identity(
                 target,
@@ -431,7 +435,7 @@ impl ChatView {
                     .into_any_element(),
             );
         }
-        if recent > RECENT {
+        if has_more {
             rows.push(
                 Button::new("show-all-directs")
                     .ghost()
@@ -477,6 +481,7 @@ impl ChatView {
         let (face, detail) = self.direct_identity(target, cx.theme().background, cx);
         Button::new("direct-details")
             .ghost()
+            .flex_shrink_1()
             .min_w_0()
             .h(px(42.))
             .px_1()
@@ -531,7 +536,14 @@ impl ChatView {
             return div().child("This conversation is unavailable.");
         };
         let theme = cx.theme();
-        let name = self.direct_title(target);
+        let name = match target {
+            Destination::Room(id)
+                if self.state.directs[&id].name.is_none() && participants.len() > 1 =>
+            {
+                format!("{} members", participants.len())
+            }
+            _ => self.direct_title(target),
+        };
         let members = v_flex()
             .id("direct-participants")
             .role(gpui::Role::List)

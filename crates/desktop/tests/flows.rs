@@ -2891,6 +2891,40 @@ fn direct_drafts_late_results_unread_and_reconnect() {
     );
     let member: &'static str = format!("member-{peer}").leak();
     h.click("direct-details");
+    let covered = reply("behind details");
+    h.wait_until("message loaded behind details", |cx| {
+        cx.update(|_, cx| {
+            list.read(cx)
+                .messages
+                .last()
+                .is_some_and(|m| m.id == covered.id)
+        })
+    });
+    // Swapping dialogs must not briefly mark the conversation read.
+    h.click("details-block");
+    let next = reply("behind the confirmation");
+    h.wait_until("second covered message", |cx| {
+        cx.update(|_, cx| {
+            list.read(cx)
+                .messages
+                .last()
+                .is_some_and(|m| m.id == next.id)
+        })
+    });
+    h.cx.update(|window, cx| {
+        assert!(window.is_window_active() && window.has_active_dialog(cx));
+        let read = &chat.read(cx).state.read_states[&pair];
+        assert_eq!(read.unread_count, 2);
+        assert_eq!(read.last_read_message_id, Some(background.id));
+    });
+    h.cx.simulate_keystrokes("escape");
+    h.wait_until("dismissal marks both visible messages read", |cx| {
+        cx.update(|_, cx| {
+            let read = &chat.read(cx).state.read_states[&pair];
+            read.unread_count == 0 && read.last_read_message_id == Some(next.id)
+        })
+    });
+    h.click("direct-details");
     h.click("details-block");
     h.click("confirm-block");
     h.wait_until("blocked banner and disabled composer", |cx| {
@@ -3272,7 +3306,14 @@ fn direct_inbox_keeps_older_unread_and_explains_read_only_history() {
     );
     assert_eq!(h.cx.update(|_, cx| composer.read(cx).wire(cx)), "stay here");
     assert!(!h.cx.update(|_, cx| input.read(cx).is_editable()));
+    h.cx.update(|window, _| window.activate_window());
     h.click(pair_row);
+    h.wait_until("older conversation marked read", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.read_states[&pair].unread_count == 0)
+    });
+    h.accessible("Button", "Direct Messages, 0 unread");
+    assert!(h.cx.debug_bounds(pair_row).is_some());
+    assert!(h.cx.debug_bounds(oldest).is_none());
     rt.block_on(owner.request::<BanUser>(ModerateUserParams {
         user_id: other,
         reason: None,
