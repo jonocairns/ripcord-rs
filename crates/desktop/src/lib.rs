@@ -84,6 +84,31 @@ impl gpui::AssetSource for Assets {
 /// Sets up gpui-component, the theme, and the network runtime.
 pub fn init(cx: &mut App) {
     gpui_component::init(cx);
+    // Figtree, under the OFL in assets/fonts/figtree. Static faces, because
+    // Linux picks the face whose stored weight is closest and draws at that
+    // weight, so a variable file would render every weight the same.
+    macro_rules! figtree {
+        ($($face:literal),*) => {
+            vec![$(std::borrow::Cow::Borrowed(
+                include_bytes!(concat!("../../../assets/fonts/figtree/Figtree-", $face, ".ttf"))
+                    .as_slice(),
+            )),*]
+        };
+    }
+    cx.text_system()
+        .add_fonts(figtree!(
+            "Regular",
+            "Italic",
+            "Medium",
+            "MediumItalic",
+            "SemiBold",
+            "SemiBoldItalic",
+            "Bold",
+            "BoldItalic",
+            "Black",
+            "BlackItalic"
+        ))
+        .expect("the bundled fonts load");
     cx.bind_keys([gpui::KeyBinding::new(
         "escape",
         gpui_component::input::Escape,
@@ -92,6 +117,7 @@ pub fn init(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
     // Match the sidebar, conversation and raised surfaces in iOS's RipcordTheme.
     Theme::update(cx, |theme| {
+        theme.font_family = "Figtree".into();
         let colors = &mut theme.colors;
         colors.sidebar = gpui::rgb(0x0e0d14).into();
         colors.background = gpui::rgb(0x16151d).into();
