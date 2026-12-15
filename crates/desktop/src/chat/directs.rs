@@ -3,7 +3,7 @@
 
 mod people;
 
-use std::collections::{HashMap, HashSet};
+use std::{collections::HashMap, sync::Arc};
 
 use gpui::{
     AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
@@ -22,7 +22,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 use jiff::{Timestamp, ZonedDateTime};
 use ripcord_client::protocol::{
-    ChannelKind, DirectSummary, Permission, PresenceStatus,
+    ChannelKind, DirectSummary, Member, Permission, PresenceStatus,
     methods::{
         CreateGroup, CreateGroupParams, LeaveGroup, LeaveGroupParams, RenameGroup,
         RenameGroupParams,
@@ -36,32 +36,44 @@ use people::Purpose;
 
 const RECENT: usize = 6;
 
-// Resolve against the whole directory so search, blocking and group membership
-// never change which suffix identifies a person.
-pub(super) fn ambiguous_names(state: &ripcord_client::State) -> HashSet<i64> {
-    let mut seen = HashMap::new();
-    let mut ambiguous = HashSet::new();
-    for member in state.members.values() {
-        if let Some(other) = seen.insert(member.name.to_lowercase(), member.id) {
-            ambiguous.extend([other, member.id]);
+/// Only collisions need an override. Channels use the empty default.
+#[derive(Clone, Default)]
+pub(crate) struct DirectNames(Arc<HashMap<i64, String>>);
+
+impl DirectNames {
+    // Resolve before filtering so search, blocking and group membership never
+    // change which suffix identifies a person.
+    pub(crate) fn new(state: &ripcord_client::State) -> Self {
+        let mut seen = HashMap::new();
+        let mut labels = HashMap::new();
+        for member in state.members.values() {
+            if let Some(other) = seen.insert(member.name.to_lowercase(), member) {
+                for m in [other, member] {
+                    labels
+                        .entry(m.id)
+                        .or_insert_with(|| format!("{} #{}", m.name, m.id));
+                }
+            }
         }
+        Self(Arc::new(labels))
     }
-    ambiguous
+
+    pub(crate) fn label<'a>(&'a self, member: &'a Member) -> &'a str {
+        self.0.get(&member.id).map_or(&member.name, String::as_str)
+    }
 }
 
 impl ChatView {
     pub(super) fn direct_member_name(&self, id: i64) -> String {
-        let name = self.member_name(id);
-        if self.ambiguous_names.contains(&id) {
-            format!("{name} #{id}")
-        } else {
-            name
-        }
+        self.state.members.get(&id).map_or_else(
+            || format!("User {id}"),
+            |m| self.direct_names.label(m).to_owned(),
+        )
     }
 
     pub(super) fn direct_label(&self, target: Destination, name: String) -> gpui::Div {
         let keep_suffix =
-            matches!(target, Destination::Peer(id) if self.ambiguous_names.contains(&id));
+            matches!(target, Destination::Peer(id) if self.direct_names.0.contains_key(&id));
         div()
             .min_w_0()
             .truncate()

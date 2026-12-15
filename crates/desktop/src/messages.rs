@@ -45,7 +45,7 @@ use ripcord_client::{
 };
 
 use crate::{
-    chat::{call, member_avatar, user_color},
+    chat::{DirectNames, call, member_avatar, user_color},
     composer::{Composer, Submit},
     net,
 };
@@ -109,6 +109,7 @@ pub struct MessageList {
     editor: Option<(i64, WeakEntity<Composer>)>,
     markdown: MarkdownExtensions,
     names: Names,
+    direct_names: DirectNames,
     /// The window's image cache; dialogs render outside it, so they set it.
     thumbnails: Entity<Thumbnails>,
     /// Members typing in the open channel, and when they last signalled.
@@ -150,24 +151,31 @@ impl MessageList {
             editor: None,
             markdown,
             names,
+            direct_names: DirectNames::default(),
             thumbnails,
             typing: HashMap::new(),
         }
     }
 
-    pub fn set_state(&mut self, state: Arc<State>, cx: &mut Context<Self>) {
+    pub(crate) fn set_state(
+        &mut self,
+        state: Arc<State>,
+        direct_names: DirectNames,
+        cx: &mut Context<Self>,
+    ) {
+        self.direct_names = direct_names;
         if let Ok(mut names) = self.names.write() {
             *names = state
                 .members
                 .values()
-                .map(|m| (m.id, m.name.clone()))
+                .map(|m| (m.id, self.direct_names.label(m).to_owned()))
                 .collect();
         }
         if let Some((id, editor)) = &self.editor {
             let participants = state.directs.get(id).map(|d| d.member_ids.clone());
             editor
                 .update(cx, |editor, cx| {
-                    editor.set_state(state.clone(), participants, cx)
+                    editor.set_state(state.clone(), participants, self.direct_names.clone(), cx)
                 })
                 .ok();
         }
@@ -367,7 +375,12 @@ impl MessageList {
             .typing
             .iter()
             .filter(|(_, at)| at.elapsed() < TYPING_SHOWN)
-            .filter_map(|(id, _)| self.state.members.get(id).map(|m| m.name.as_str()))
+            .filter_map(|(id, _)| {
+                self.state
+                    .members
+                    .get(id)
+                    .map(|m| self.direct_names.label(m))
+            })
             .collect();
         names.sort_unstable();
         match names.as_slice() {
@@ -475,7 +488,7 @@ impl MessageList {
     fn open_editor(&mut self, message: &Message, window: &mut Window, cx: &mut Context<Self>) {
         let message_id = message.id;
         let state = self.state.clone();
-        let content = crate::composer::from_wire(&message.content, &state);
+        let content = crate::composer::from_wire(&message.content, &state, &self.direct_names);
         let origin = self.origin.clone();
         let editor = cx.new(|cx| Composer::new(state.clone(), origin, window, cx));
         self.editor = Some((message.channel_id, editor.downgrade()));
@@ -484,7 +497,7 @@ impl MessageList {
                 .directs
                 .get(&message.channel_id)
                 .map(|d| d.member_ids.clone());
-            editor.set_state(state, participants, cx);
+            editor.set_state(state, participants, self.direct_names.clone(), cx);
             editor.input.update(cx, |input, cx| {
                 input.set_value(content, window, cx);
                 input.focus(window, cx);
@@ -691,7 +704,9 @@ impl MessageList {
         let state = &self.state;
         let id = message.id;
         let author = state.members.get(&message.user_id);
-        let name = author.map_or("Deleted user".to_string(), |m| m.name.clone());
+        let name = author
+            .map_or("Deleted user", |m| self.direct_names.label(m))
+            .to_owned();
         let zone = TimeZone::system();
         let today = Timestamp::now().to_zoned_datetime(zone.clone()).date();
         let time = stamp(message.created_at, &zone, today);
@@ -748,7 +763,7 @@ impl MessageList {
                 .when(edited, |el| el.child(edited_mark()))
         });
         let body = (!message.content.is_empty()).then(|| {
-            let markdown = to_markdown(&message.content, state, &self.origin);
+            let markdown = to_markdown(&message.content, state, &self.direct_names, &self.origin);
             TextView::markdown(("body", id as u64), markdown)
                 .markdown_extensions(self.markdown.clone())
         });
@@ -900,7 +915,12 @@ impl MessageList {
                     cx.listener(move |this, _, window, cx| this.confirm_delete(id, window, cx)),
                 ))
             });
-        let preview: String = message.content.chars().take(200).collect();
+        let mut preview: String = message.content.chars().take(200).collect();
+        if direct && preview.contains("<@") {
+            preview = crate::composer::from_wire(&preview, state, &self.direct_names)
+                .text()
+                .to_string();
+        }
         let edited_label = if edited { ", edited" } else { "" };
         let row = h_flex()
             .id(("message", id as u64))
@@ -1212,7 +1232,7 @@ fn custom_emoji(token: &str) -> Option<(&str, i64)> {
 /// The wire content with each `<@id>` as `[@name](mention:id)` and each
 /// `<:name:id>` as `![:name:](emoji:url)`, leaving code spans and blocks
 /// alone. Unknown members read `@unknown`; deleted emoji read `:name:`.
-pub fn to_markdown(content: &str, state: &State, origin: &str) -> String {
+fn to_markdown(content: &str, state: &State, names: &DirectNames, origin: &str) -> String {
     let mut out = String::with_capacity(content.len());
     let mut rest = content;
     while let Some(at) = rest.find(['`', '<']) {
@@ -1234,10 +1254,7 @@ pub fn to_markdown(content: &str, state: &State, origin: &str) -> String {
         let mention =
             token.and_then(|t| t.strip_prefix("<@")?.strip_suffix('>')?.parse::<i64>().ok());
         if let (Some(token), Some(id)) = (token, mention) {
-            let name = state
-                .members
-                .get(&id)
-                .map_or("unknown", |m| m.name.as_str());
+            let name = state.members.get(&id).map_or("unknown", |m| names.label(m));
             out.push_str(&format!("[@{}](mention:{id})", escape(name)));
             rest = &rest[token.len()..];
         } else if let Some((token, (name, id))) = token.and_then(|t| Some((t, custom_emoji(t)?))) {
@@ -1662,7 +1679,7 @@ mod tests {
     #[test]
     fn tokens_become_markdown_outside_code() {
         let state = state();
-        let md = |s| to_markdown(s, &state, "http://h");
+        let md = |s| to_markdown(s, &state, &DirectNames::default(), "http://h");
         assert_eq!(md("hi <@12>!"), "hi [@al\\_\\[ice\\]](mention:12)!");
         assert_eq!(md("<@99>"), "[@unknown](mention:99)");
         assert_eq!(md("<:party:3>"), "![:party:](emoji:http://h/public/e.png)");
