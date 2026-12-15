@@ -316,6 +316,15 @@ impl SettingsView {
             &inputs.channel_topic,
             &inputs.role_name,
             &inputs.role_color,
+            // These only feed the sidebar's unsaved-changes marks.
+            &inputs.current_password,
+            &inputs.new_password,
+            &inputs.totp_password,
+            &inputs.totp_code,
+            &inputs.claim_token,
+            &inputs.invite_uses,
+            &inputs.emoji_name,
+            &inputs.push_to_talk,
         ] {
             cx.subscribe(input, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -719,12 +728,15 @@ impl SettingsView {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let drafts: Vec<_> = self
+        let pages: Vec<_> = self
             .pages()
             .into_iter()
             .filter(|page| self.has_draft(*page, cx))
-            .map(Page::label)
             .collect();
+        let drafts: Vec<_> = pages.iter().map(|page| page.label()).collect();
+        // Offer a way to the first edited page the user isn't already on.
+        let review = pages.into_iter().find(|page| *page != self.page);
+        let view = cx.entity().downgrade();
         let chat = self.chat.clone();
         let leave = move |window: &mut Window, cx: &mut gpui::App| {
             chat.update(cx, |chat, cx| chat.close_settings(window, cx))
@@ -741,11 +753,26 @@ impl SettingsView {
             let discard = discard.clone();
             let leave = leave.clone();
             let confirm = leave.clone();
+            let view = view.clone();
             // The stock alert maps Enter to OK even when Keep editing has focus.
             dialog
                 .centered()
                 .title("Discard unsaved changes?")
                 .description(message.clone())
+                .when_some(review, |dialog, page| {
+                    dialog.child(
+                        Button::new("review-draft")
+                            .outline()
+                            .w_full()
+                            .icon(page.icon())
+                            .label(format!("Review {}", page.label()))
+                            .debug_selector(|| "review-draft".into())
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                view.update(cx, |this, cx| this.open(page, window, cx)).ok();
+                            }),
+                    )
+                })
                 .footer(
                     DialogFooter::new()
                         .child(
@@ -2303,6 +2330,7 @@ impl SettingsView {
             .p_2()
             .gap_0p5();
         for page in self.pages() {
+            let draft = self.has_draft(page, cx);
             if matches!(page, Page::Account | Page::Server) {
                 nav = nav.child(
                     div()
@@ -2326,7 +2354,11 @@ impl SettingsView {
                     .ghost()
                     .h(px(35.))
                     .debug_selector(move || format!("page-{}", page.label()))
-                    .accessibility_label(page.label())
+                    .accessibility_label(if draft {
+                        format!("{}, unsaved changes", page.label())
+                    } else {
+                        page.label().to_string()
+                    })
                     .toggled(selected)
                     .when(selected, |b| b.bg(theme.accent))
                     .child(
@@ -2344,10 +2376,21 @@ impl SettingsView {
                             )
                             .child(
                                 div()
+                                    .flex_1()
                                     .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
                                     .child(page.label()),
-                            ),
+                            )
+                            .when(draft, |row| {
+                                row.child(
+                                    div()
+                                        .size(px(7.))
+                                        .rounded_full()
+                                        .bg(theme.primary)
+                                        .debug_selector(move || format!("draft-{}", page.label())),
+                                )
+                            }),
                     )
+                    .when(draft, |b| b.tooltip("Unsaved changes"))
                     .on_click(cx.listener(move |this, _, window, cx| this.open(page, window, cx))),
             );
         }
