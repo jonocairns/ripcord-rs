@@ -471,7 +471,8 @@ final class DirectFlowTests: RipcordUITestCase {
         tap("recipient-Ava")
         XCTAssertFalse(app.buttons["confirmRecipients"].isEnabled)
         capture("picker-blocked")
-        tap("unblock-Sam")
+        // The underlying conversation also has an inline Unblock button.
+        app.collectionViews.buttons["unblock-Sam"].tap()
         await waitUntil(app.buttons["confirmRecipients"], NSPredicate(format: "isEnabled == true"))
         app.navigationBars["Start new group"].buttons.firstMatch.tap()
         tap("closeMembers")
