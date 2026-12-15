@@ -8,6 +8,43 @@ final class VoiceFlowTests: RipcordUITestCase {
         app.descendants(matching: .any).matching(identifier: identifier).firstMatch
     }
 
+    // CI keeps only the first 300 characters. Never include the view tree or
+    // raw errors: the server can supply the text of a voice error.
+    @MainActor
+    private func joinState() -> String {
+        let join = app.buttons["joinVoice"]
+        let button = join.exists ? "enabled=\(join.isEnabled) hittable=\(join.isHittable)" : "absent"
+        let error = element("voiceError")
+        let failure: String
+        if !error.exists {
+            failure = "none"
+        } else if error.label.contains("Couldn't connect to voice") {
+            failure = "media"
+        } else if error.label.contains("Couldn't reach the server") {
+            failure = "network"
+        } else {
+            failure = "other"
+        }
+        return "join=\(button) error=\(failure) seat=\(element("voiceMember-RipcordUser").exists) "
+            + "peer=\(element("voiceMember-Tone").exists) bar=\(app.buttons["openVoice"].exists) "
+            + "listenOnly=\(element("listenOnly").exists)"
+    }
+
+    @MainActor
+    private func tapJoin(capturePreview: Bool = false) {
+        let join = app.buttons["joinVoice"]
+        // Join is disabled until the app connection is ready.
+        let ready = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == true AND isEnabled == true AND isHittable == true"),
+            object: join)
+        guard XCTWaiter().wait(for: [ready], timeout: 10) == .completed else {
+            XCTFail("Join not ready after 10s: \(joinState())")
+            return
+        }
+        if capturePreview { capture("voice-preview") }
+        join.tap()
+    }
+
     @MainActor
     private func waitForValue(_ element: XCUIElement, _ value: String, timeout: TimeInterval = 15)
         async
@@ -78,18 +115,16 @@ final class VoiceFlowTests: RipcordUITestCase {
         XCTAssertTrue(element("voiceSeat-Tone").waitForExistence(timeout: 10), app.debugDescription)
 
         app.buttons["channel-General Voice"].tap()
-        let join = app.buttons["joinVoice"]
-        XCTAssertTrue(join.waitForExistence(timeout: 10), app.debugDescription)
-        capture("voice-preview")
-        join.tap()
+        tapJoin(capturePreview: true)
 
         // In the call with the peer, and hearing it: the speaking value
         // comes from the tone's decoded audio level.
         let tone = element("voiceMember-Tone")
-        XCTAssertTrue(tone.waitForExistence(timeout: 20), app.debugDescription)
-        XCTAssertTrue(element("voiceMember-RipcordUser").waitForExistence(timeout: 10))
+        XCTAssertTrue(tone.waitForExistence(timeout: 20), "No peer after 20s: \(joinState())")
+        XCTAssertTrue(
+            element("voiceMember-RipcordUser").waitForExistence(timeout: 10), "No seat after 10s: \(joinState())")
         let microphone = app.buttons["toggleMicrophone"]
-        XCTAssertTrue(microphone.waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertTrue(microphone.waitForExistence(timeout: 20), "No mic after 20s: \(joinState())")
         await waitForValue(tone, "Speaking", timeout: 20)
         capture("voice-channel")
 
@@ -135,7 +170,9 @@ final class VoiceFlowTests: RipcordUITestCase {
         XCTAssertTrue(app.buttons["toggleMicrophone"].waitForNonExistence(timeout: 10))
         app.navigationBars.buttons.firstMatch.tap()
         XCTAssertTrue(element("voiceSeat-Tone").waitForExistence(timeout: 10))
-        XCTAssertFalse(element("voiceSeat-RipcordUser").exists, app.debugDescription)
+        XCTAssertTrue(
+            element("voiceSeat-RipcordUser").waitForNonExistence(timeout: 10),
+            "My seat remained after leaving voice")
     }
 
     /// Members may join the stage but not speak, so the token has no
@@ -145,11 +182,9 @@ final class VoiceFlowTests: RipcordUITestCase {
         try launchFresh()
         signIn()
         app.buttons["channel-stage"].tap()
-        let join = app.buttons["joinVoice"]
-        XCTAssertTrue(join.waitForExistence(timeout: 10), app.debugDescription)
-        join.tap()
+        tapJoin()
         let listenOnly = element("listenOnly")
-        XCTAssertTrue(listenOnly.waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertTrue(listenOnly.waitForExistence(timeout: 20), "No listen-only control: \(joinState())")
         XCTAssertFalse(app.buttons["toggleMicrophone"].exists)
         XCTAssertTrue(app.buttons["toggleDeafen"].exists)
         // Nothing of ours reaches the room, and the server shows the seat
@@ -171,11 +206,10 @@ final class VoiceFlowTests: RipcordUITestCase {
         try launchFresh(serverURL: fixture("RIPCORD_PROXY_URL"))
         signIn()
         app.buttons["channel-General Voice"].tap()
-        let join = app.buttons["joinVoice"]
-        XCTAssertTrue(join.waitForExistence(timeout: 10), app.debugDescription)
-        join.tap()
+        tapJoin()
         let tone = element("voiceMember-Tone")
-        XCTAssertTrue(app.buttons["toggleMicrophone"].waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertTrue(
+            app.buttons["toggleMicrophone"].waitForExistence(timeout: 20), "No mic after 20s: \(joinState())")
         await waitForValue(tone, "Speaking", timeout: 20)
         let watch = app.buttons["watch-Tone"]
         XCTAssertTrue(watch.waitForExistence(timeout: 10), "Before outage: \(watchState())")
