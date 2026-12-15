@@ -72,26 +72,37 @@ struct MembersView: View {
     var body: some View {
         NavigationStack {
             if let state = session.state {
-                let ids = destination?.room(in: state)?.memberIds
+                let room = destination?.room(in: state)
+                let ids = room?.memberIds
                 let members = state.members.distinguishingNames().filter {
                     (ids?.contains($0.id) ?? true) && (search.isEmpty || $0.name.localizedStandardContains(search))
                 }
                 List {
-                    if let ids {
+                    if let room, let ids {
                         Section {
                             NavigationLink {
                                 DirectPicker(session: session, including: ids, open: open)
                             } label: {
                                 Label("Start new group", systemImage: "person.2.badge.plus")
                             }
-                            .disabled(ids.count >= 10 || session.client?.hasPermission(permission: .sendMessages) != true)
+                            .disabled(ids.count >= 10 || members.contains(where: \.banned)
+                                || session.client?.hasPermission(permission: .sendMessages) != true)
+                            .accessibilityHint("Starts a separate group without sharing previous messages")
                             .accessibilityIdentifier("startNewGroup")
                             if case .group(let id) = destination {
                                 groupControls(id, state: state)
                             }
+                        } header: {
+                            Text(room.name).font(.title3.weight(.semibold)).textCase(nil)
+                                .foregroundStyle(RipcordTheme.text).lineLimit(3)
+                        }
+                        .listRowBackground(RipcordTheme.surface)
+                        Section("Members") {
+                            ForEach(members, id: \.id) { member in
+                                row(member, state: state)
+                            }
                         }.listRowBackground(RipcordTheme.surface)
-                    }
-                    if blockedOnly {
+                    } else if blockedOnly {
                         let blocked = members.filter { state.blockedUserIds.contains($0.id) }
                         if blocked.isEmpty {
                             ContentUnavailableView("No blocked members", systemImage: "person.2")
@@ -116,7 +127,7 @@ struct MembersView: View {
                 }
                 .scrollContentBackground(.hidden)
                 .background(RipcordTheme.background)
-                .navigationTitle(blockedOnly ? "Blocked members" : "Members")
+                .navigationTitle(ids != nil ? "Conversation details" : (blockedOnly ? "Blocked members" : "Members"))
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
@@ -204,14 +215,14 @@ struct MemberLabel: View {
     let blocked: Bool
 
     var body: some View {
-        let status = blocked ? "Blocked" : member.status.label
+        let status = blocked ? "Blocked" : (member.banned ? "Banned" : member.status.label)
         HStack(spacing: 12) {
             MemberAvatar(
                 name: member.name, userId: member.id,
                 imageURL: member.avatar.flatMap(session.url(of:))
             )
             .overlay(alignment: .bottomTrailing) {
-                if !blocked {
+                if !blocked && !member.banned {
                     Circle().fill(member.status.color)
                         .frame(width: 12, height: 12)
                         .overlay(Circle().stroke(RipcordTheme.surface, lineWidth: 2))
@@ -219,6 +230,7 @@ struct MemberLabel: View {
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(member.name).font(.body.weight(.medium)).foregroundStyle(RipcordTheme.text)
+                    .lineLimit(2).truncationMode(.middle)
                 Text(status).font(.caption).foregroundStyle(RipcordTheme.muted)
             }
         }

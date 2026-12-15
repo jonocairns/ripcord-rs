@@ -32,12 +32,33 @@ final class ChatDraft {
     var uploading = 0
     var sending = false
     var errorMessage: String?
-    var sendFailed = false
+    var showRetry = false
 
     var input: String {
         get { editing?.content ?? text }
         set {
             if editing != nil { editing?.content = newValue } else { text = newValue }
+        }
+    }
+}
+
+enum MessageFailure: Equatable {
+    case unavailable
+    case retryable(String)
+
+    init(_ error: any Error, in destination: ChatDestination) {
+        // A DM refusal can involve another member's private settings.
+        if destination.isDirect, let api = error as? RipcordError, case .Api(.forbidden, _, _, _) = api {
+            self = .unavailable
+        } else {
+            self = .retryable(SessionModel.message(for: error))
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .unavailable: "This conversation is unavailable."
+        case .retryable(let message): message
         }
     }
 }
@@ -53,10 +74,8 @@ final class ChatModel {
     let draft: ChatDraft
     private(set) var list = MessageList()
     private(set) var loadingOlder = false
-    /// Whether the last older page failed to load.
-    private(set) var olderFailed = false
-    /// Why the newest page could not load, while nothing is shown.
-    private(set) var loadError: String?
+    private(set) var olderError: MessageFailure?
+    private(set) var loadError: MessageFailure?
     private(set) var typing = TypingIndicator()
     /// The client's connection generation the last reload asked at. The
     /// server does not replay missed events, so a newer generation needs a
@@ -110,13 +129,15 @@ final class ChatModel {
             guard reload == reloads else { return }
             list.mergeNewest(page)
             loadError = nil
+            olderError = nil
         } catch {
             guard reload == reloads else { return }
             list.reloadFailed()
-            if list.loaded {
+            let failure = MessageFailure(error, in: destination)
+            if list.loaded && failure != .unavailable {
                 log.error("reloading messages failed: \(String(describing: error))")
             } else {
-                loadError = SessionModel.message(for: error)
+                loadError = failure
             }
             return
         }
@@ -129,7 +150,7 @@ final class ChatModel {
     func loadOlder() async {
         guard let channelId, let cursor = list.olderCursor, !loadingOlder else { return }
         loadingOlder = true
-        olderFailed = false
+        olderError = nil
         defer { loadingOlder = false }
         do {
             let page = try await client.listMessages(
@@ -138,8 +159,8 @@ final class ChatModel {
             guard list.olderCursor == cursor else { return }
             list.prependOlder(page)
         } catch {
-            log.error("loading older messages failed: \(String(describing: error))")
-            olderFailed = true
+            guard list.olderCursor == cursor else { return }
+            olderError = MessageFailure(error, in: destination)
         }
     }
 
@@ -288,7 +309,7 @@ final class ChatModel {
         let content = sent.trimmingCharacters(in: .whitespacesAndNewlines)
         let files = draft.editing == nil && !destination.isDirect ? draft.pending.map(\.id) : []
         guard !content.isEmpty || !files.isEmpty else { return false }
-        draft.sendFailed = false
+        draft.showRetry = false
         let now = Date.now
         if !files.isEmpty, draft.pending.contains(where: { $0.expired(now: now) }) {
             draft.pending.removeAll { $0.expired(now: now) }
@@ -322,8 +343,9 @@ final class ChatModel {
             draft.errorMessage = Self.expiredPhoto
             return false
         } catch {
-            draft.sendFailed = true
-            draft.errorMessage = SessionModel.message(for: error)
+            let failure = MessageFailure(error, in: destination)
+            draft.showRetry = failure != .unavailable
+            draft.errorMessage = failure.message
             return false
         }
     }
@@ -336,7 +358,7 @@ final class ChatModel {
             let message = try await client.toggleReaction(messageId: messageId, emoji: emoji)
             list.apply(.updated(message: message))
         } catch {
-            draft.errorMessage = SessionModel.message(for: error)
+            draft.errorMessage = MessageFailure(error, in: destination).message
         }
     }
 
@@ -354,7 +376,7 @@ final class ChatModel {
             try await client.deleteMessage(messageId: messageId)
             list.apply(.deleted(id: messageId, channelId: channelId))
         } catch {
-            draft.errorMessage = SessionModel.message(for: error)
+            draft.errorMessage = MessageFailure(error, in: destination).message
         }
     }
 

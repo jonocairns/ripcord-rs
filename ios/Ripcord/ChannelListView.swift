@@ -12,6 +12,9 @@ struct ChannelListView: View {
     let session: SessionModel
     @State private var path: [ChatDestination] = []
     @State private var sheet: Sheet?
+    @State private var inboxOpen = true
+    @State private var showAll = false
+    @State private var inboxVisit = 0
     @ScaledMetric(relativeTo: .body) private var channelIconSize = 17
 
     /// Channels without a category first, then each category in order, each
@@ -63,6 +66,8 @@ struct ChannelListView: View {
                 }
                 .padding(16)
             }
+            // The unread shortcut returns to the top. Back keeps the current scroll position.
+            .id(inboxVisit)
             .background(RipcordTheme.sidebar)
             .safeAreaInset(edge: .bottom) { footer }
             .navigationTitle(session.state?.server.name ?? "")
@@ -99,8 +104,12 @@ struct ChannelListView: View {
                 {
                     VoiceChannelView(session: session, channelId: channelId)
                 } else {
-                    ChatView(session: session, destination: destination) { path = [$0] }
-                        .id(destination)
+                    ChatView(session: session, destination: destination, open: { path = [$0] }) {
+                        inboxOpen = true
+                        inboxVisit += 1
+                        path = []
+                    }
+                    .id(destination)
                 }
             }
         }
@@ -128,66 +137,101 @@ struct ChannelListView: View {
 
     private func inbox(_ state: ClientState) -> some View {
         let canSend = session.client?.hasPermission(permission: .sendMessages) == true
+        let unread = state.directUnread
+        // The core orders the inbox by activity. Unread rows never use a recent slot.
+        let read = state.directs.filter { unread[$0.id] == nil }
+        let recent = Set(read.prefix(6).map(\.id))
+        let rows = showAll ? state.directs : state.directs.filter { unread[$0.id] != nil || recent.contains($0.id) }
         return VStack(spacing: 0) {
             HStack {
-                Text("Direct Messages").font(.headline).accessibilityAddTraits(.isHeader)
-                Spacer()
-                Button("New message", systemImage: "square.and.pencil") { sheet = .picker }
-                    .labelStyle(.iconOnly).frame(width: 44, height: 44)
-                    .disabled(!canSend)
-                    .accessibilityIdentifier("newMessage")
+                Button {
+                    inboxOpen.toggle()
+                } label: {
+                    HStack {
+                        Image(systemName: inboxOpen ? "chevron.down" : "chevron.right")
+                            .font(.caption.bold()).foregroundStyle(RipcordTheme.muted)
+                            .frame(width: 12).accessibilityHidden(true)
+                        Text("Direct Messages").font(.headline)
+                        if !inboxOpen { badge(unread.values.reduce(0, +)) }
+                        Spacer(minLength: 0)
+                    }
+                    .frame(minHeight: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityValue(inboxOpen ? "Expanded" : "Collapsed")
+                .accessibilityIdentifier("toggleDirects")
+                Button { sheet = .picker } label: {
+                    Image(systemName: "square.and.pencil").frame(width: 44, height: 44)
+                }
+                .disabled(!canSend)
+                .accessibilityLabel("New message")
+                .accessibilityIdentifier("newMessage")
             }
             .padding(.leading, 8)
-            if !canSend {
-                Text("You don’t have permission to send messages on this server.")
+            if inboxOpen {
+                if state.directs.isEmpty || !canSend {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if canSend {
+                            Text("No conversations yet. Tap \(Image(systemName: "square.and.pencil")) to start one.")
+                                .accessibilityLabel("No conversations yet. Choose New message to start one.")
+                        } else {
+                            if state.directs.isEmpty { Text("No conversations yet.") }
+                            Text("You don’t have permission to send messages on this server.")
+                        }
+                    }
                     .font(.callout).foregroundStyle(RipcordTheme.muted)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8)
-            }
-            ForEach(state.directs, id: \.id) { direct in
-                let others = direct.others(in: state)
-                let group = direct.kind == .groupDirect
-                let name = direct.title(in: state)
-                let count = state.readStates.first { $0.channelId == direct.id }?.unreadCount ?? 0
-                if group || !others.isEmpty {
-                    NavigationLink(value: group ? ChatDestination.group(direct.id) : .peer(others[0].id)) {
-                        HStack(spacing: 12) {
-                            ZStack {
-                                if others.isEmpty { Image(systemName: "person.2") }
-                                ForEach(others.prefix(2), id: \.id) { member in
-                                    let offset: CGFloat = member.id == others.first?.id ? -6 : 6
-                                    MemberAvatar(
-                                        name: member.name, userId: member.id,
-                                        imageURL: member.avatar.flatMap(session.url(of:))
-                                    )
-                                    .scaleEffect(group ? 0.72 : 1)
-                                    .offset(x: group ? offset : 0, y: group ? offset : 0)
-                                }
-                            }
-                            .frame(width: 44, height: 44)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(name).lineLimit(1).font(.body.weight(count > 0 ? .bold : .medium))
-                                if group {
-                                    Text("\(direct.memberIds.count) members")
-                                        .font(.caption).foregroundStyle(RipcordTheme.muted)
-                                } else if let peer = others.first {
-                                    Text(
-                                        state.blockedUserIds.contains(peer.id) ? "Blocked" : peer.status.label
-                                    )
-                                    .font(.caption).foregroundStyle(peer.status.color)
-                                }
-                            }
-                            Spacer()
-                            badge(count)
-                        }
-                        .padding(.horizontal, 8).padding(.vertical, 4)
-                        .contentShape(Rectangle())
-                        .accessibilityElement(children: .combine)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("direct-\(direct.id)")
+                }
+                ForEach(rows, id: \.id) { direct in
+                    directRow(direct, state: state, unread: unread[direct.id] ?? 0)
+                }
+                if read.count > recent.count {
+                    Button(showAll ? "Show less" : "Show all (\(state.directs.count))") { showAll.toggle() }
+                        .font(.callout.weight(.medium)).frame(minHeight: 44)
+                        .accessibilityIdentifier("showAllDirects")
                 }
             }
         }
+    }
+
+    @ViewBuilder private func directRow(_ direct: DirectSummary, state: ClientState, unread: Int64) -> some View {
+        let group = direct.kind == .groupDirect
+        let peer = group ? nil : direct.others(in: state).first
+        let destination: ChatDestination? = group ? .group(direct.id) : peer.map { .peer($0.id) }
+        if let destination {
+            let date = direct.lastActivity
+            NavigationLink(value: destination) {
+                HStack(spacing: 12) {
+                    DirectAvatar(session: session, memberIds: direct.memberIds, group: group)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(direct.title(in: state)).font(.body.weight(unread > 0 ? .bold : .medium))
+                            .lineLimit(1).truncationMode(.middle)
+                        HStack {
+                            Text(peer?.directStatus(in: state) ?? direct.memberCount)
+                            Spacer(minLength: 0)
+                            Text(activityTime(date))
+                                .accessibilityLabel("Last activity \(date.formatted(date: .abbreviated, time: .shortened))")
+                        }
+                        .font(.caption).foregroundStyle(RipcordTheme.muted)
+                    }
+                    badge(unread).fixedSize()
+                }
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .contentShape(Rectangle())
+                .accessibilityElement(children: .combine)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("direct-\(direct.id)")
+        }
+    }
+
+    private func activityTime(_ date: Date) -> String {
+        if Calendar.current.isDateInToday(date) { return date.formatted(date: .omitted, time: .shortened) }
+        if Calendar.current.isDate(date, equalTo: .now, toGranularity: .year) {
+            return date.formatted(.dateTime.month(.abbreviated).day())
+        }
+        return date.formatted(date: .numeric, time: .omitted)
     }
 
     @ViewBuilder private func badge(_ unread: Int64) -> some View {

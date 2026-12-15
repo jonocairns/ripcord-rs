@@ -130,8 +130,27 @@ final class ChatExtrasTests: XCTestCase {
                 lastMessageAt: 2, createdAt: 2))
         XCTAssertEqual(peer.room(in: state)?.id, -8)
         XCTAssertEqual(ChatDestination.group(-9).room(in: state)?.name, "Group")
+        XCTAssertEqual(state.directs[0].lastActivity, Date(timeIntervalSince1970: 0.001))
+        state.directs[0].lastMessageAt = 5000
+        XCTAssertEqual(state.directs[0].lastActivity, Date(timeIntervalSince1970: 5))
+        state.members[1].banned = true
+        XCTAssertEqual(peer.room(in: state)?.topic, "Banned")
+        XCTAssertEqual(peer.sendRestriction(in: state).reason, "Sam is banned from this server.")
+        XCTAssertNil(peer.sendRestriction(in: state).unblock)
+        state.blockedUserIds = [2]
+        XCTAssertEqual(peer.room(in: state)?.topic, "Blocked")
+        XCTAssertEqual(peer.sendRestriction(in: state).unblock?.id, 2)
         state.directs.removeFirst()
         XCTAssertNil(ChatDestination.group(-9).room(in: state))
+    }
+
+    func testOnlyDirectForbiddenHidesServerReasonAndRetry() {
+        let denied = RipcordError.Api(code: .forbidden, message: "Private reason", field: nil, retryAfterMs: nil)
+        XCTAssertEqual(MessageFailure(denied, in: .peer(2)), .unavailable)
+        XCTAssertEqual(MessageFailure(denied, in: .group(-9)), .unavailable)
+        XCTAssertEqual(MessageFailure(denied, in: .channel(5)), .retryable("Private reason"))
+        let busy = RipcordError.Api(code: .rateLimited, message: "Slow down", field: nil, retryAfterMs: nil)
+        XCTAssertEqual(MessageFailure(busy, in: .peer(2)), .retryable("Slow down"))
     }
 
     func testRecipientNamesDistinguishAccountsAcrossPresenceGroups() {

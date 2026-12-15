@@ -44,12 +44,14 @@ final class DirectFlowTests: RipcordUITestCase {
     }
 
     @MainActor
-    func testFirstSendFromMemberRetryAndReply() async throws {
+    func testFirstSendFromMemberKeepsRefusedDraftUntilDeliberateSend() async throws {
         let otherDevice = try await Peer.connect(identity: identity).client
         let me = otherDevice.state().me.id
         let sam = try await Peer.connect().client
         try launchFresh()
         signIn(identity)
+        XCTAssertTrue(app.staticTexts["No conversations yet. Choose New message to start one."].exists)
+        capture("direct-empty")
         openChannel("General Text")
         composer.tap()
         composer.typeText("For everyone")
@@ -77,8 +79,12 @@ final class DirectFlowTests: RipcordUITestCase {
         XCTAssertTrue(composer.waitForExistence(timeout: 10))
         XCTAssertEqual(composer.value as? String, "Just for you")
         tap("sendMessage")
+        XCTAssertTrue(app.alerts.staticTexts["This conversation is unavailable."].waitForExistence(timeout: 5))
+        capture("direct-unavailable")
         tap("OK")
         XCTAssertEqual(composer.value as? String, "Just for you")
+        XCTAssertEqual(app.buttons["sendMessage"].label, "Send message")
+        XCTAssertFalse(app.buttons["Retry"].exists)
         XCTAssertTrue(otherDevice.state().directs.isEmpty)
         try await sam.setDirectBlock(userId: me, blocked: false)
         tap("sendMessage")
@@ -88,17 +94,89 @@ final class DirectFlowTests: RipcordUITestCase {
         let history = try await sam.listMessages(channelId: pair.id, before: nil, limit: nil)
         XCTAssertEqual(history.messages.map(\.content), ["Just for you"])
         back()
+        tap("toggleDirects")
+        openChannel("General Text")
+        XCTAssertFalse(app.buttons["unreadDirects"].exists)
         let reply = try await sam.sendMessage(channelId: pair.id, content: "Got it!", files: [])
+        await waitUntil(app.buttons["unreadDirects"], NSPredicate(format: "label CONTAINS '1 unread'"))
+        capture("direct-unread-in-channel")
+        tap("unreadDirects")
         let row = "direct-\(pair.id)"
         await waitUntil(app.buttons[row], NSPredicate(format: "label CONTAINS '1 unread'"))
+        XCTAssertTrue(app.buttons[row].label.contains("Last activity"))
+        XCTAssertFalse(app.buttons[row].label.contains("Got it!"))
         capture("direct-inbox")
         tap(row)
         XCTAssertTrue(message(containing: "Got it!").waitForExistence(timeout: 10))
         try await waitForRead(through: reply.id, in: pair.id, on: otherDevice)
+        XCTAssertFalse(app.buttons["unreadDirects"].exists)
         send("Thanks, Sam")
         XCTAssertTrue(message(containing: "Thanks, Sam").waitForExistence(timeout: 10))
         tap("dismissKeyboard")
         capture("direct-chat")
+    }
+
+    @MainActor
+    func testCompactInboxKeepsOldUnreadAndSixRecentConversations() async throws {
+        let device = try await Peer.connect(identity: identity)
+        // Split 100 messages across two posters to stay below the per-user rate limit.
+        let first = try await Peer.connect(identity: "x-\(identity)").client
+        let second = try await Peer.connect(identity: "y-\(identity)").client
+        defer {
+            first.close()
+            second.close()
+            device.client.close()
+        }
+        let posters = [first, second]
+        let old = try await device.client.createGroup(
+            userIds: posters.map { $0.state().me.id }, name: "Weekend photos")
+        for n in 0..<100 {
+            _ = try await posters[n % 2].sendMessage(channelId: old.id, content: "Private note \(n)", files: [])
+        }
+        let names = [
+            "Book club", "Coffee run", "Road trip", "Gig tickets", "Flat dinner", "Camping",
+            "Friday planning and arrangements for the end of year picnic",
+        ]
+        let ids = try [device.userId(named: "Ava"), device.userId(named: "Ben")]
+        var recent: [DirectSummary] = []
+        for name in names {
+            recent.append(try await device.client.createGroup(userIds: ids, name: name))
+        }
+        let latest = try await first.sendDirect(peerId: device.client.state().me.id, content: "Private reply")
+        try launchFresh()
+        signIn(identity)
+        let pair = app.buttons["direct-\(latest.channelId)"]
+        XCTAssertTrue(pair.label.contains("1 unread"))
+        XCTAssertFalse(pair.label.contains("Private reply"))
+        let unread = app.buttons["direct-\(old.id)"]
+        XCTAssertTrue(unread.label.contains("100 unread"))
+        XCTAssertFalse(unread.label.contains("Private note"))
+        let hidden = app.buttons["direct-\(recent[0].id)"]
+        XCTAssertFalse(hidden.exists)
+        for group in recent.dropFirst() {
+            XCTAssertTrue(app.buttons["direct-\(group.id)"].label.contains("Last activity"))
+        }
+        XCTAssertEqual(app.buttons["showAllDirects"].label, "Show all (9)")
+        capture("direct-compact")
+        tap("showAllDirects")
+        XCTAssertTrue(hidden.exists)
+        XCTAssertEqual(app.buttons["showAllDirects"].label, "Show less")
+        capture("direct-all")
+        tap("showAllDirects")
+        XCTAssertFalse(hidden.exists)
+        tap("toggleDirects")
+        XCTAssertFalse(unread.exists)
+        XCTAssertTrue(app.buttons["toggleDirects"].label.contains("101 unread"))
+        capture("direct-collapsed")
+        tap("toggleDirects")
+        tap("direct-\(recent[6].id)")
+        XCTAssertTrue(app.descendants(matching: .any)["chatStart"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["chatTitle"].label.contains(names[6]))
+        XCTAssertTrue(app.buttons["unreadDirects"].exists)
+        capture("direct-long-name")
+        tap("chatTitle")
+        XCTAssertTrue(app.navigationBars["Conversation details"].waitForExistence(timeout: 5))
+        capture("direct-long-details")
     }
 
     @MainActor
@@ -173,7 +251,7 @@ final class DirectFlowTests: RipcordUITestCase {
         try launchFresh()
         signIn(identity)
         tap("direct-\(group.id)")
-        tap("showMembers")
+        tap("chatTitle")
         tap("startNewGroup")
         let search = app.textFields["memberSearch"]
         search.tap()
@@ -189,12 +267,14 @@ final class DirectFlowTests: RipcordUITestCase {
     }
 
     @MainActor
-    func testServerBlockingWithoutConversationsOrSendPermission() throws {
+    func testServerBlockingWithoutConversationsOrSendPermission() async throws {
         try launchFresh()
         try signIn(fixture("RIPCORD_VISITOR_IDENTITY"), password: fixture("RIPCORD_VISITOR_PASSWORD"))
         let conversations = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'direct-'"))
         XCTAssertFalse(conversations.firstMatch.exists)
         XCTAssertFalse(app.buttons["newMessage"].isEnabled)
+        XCTAssertTrue(app.staticTexts["No conversations yet."].exists)
+        capture("direct-empty-read-only")
         tap("serverMenu")
         capture("server-menu")
         tap("Members")
@@ -223,6 +303,19 @@ final class DirectFlowTests: RipcordUITestCase {
         tap("unblock-Sam")
         XCTAssertTrue(app.staticTexts["No blocked members"].waitForExistence(timeout: 10))
         capture("blocked-empty")
+        tap("closeMembers")
+
+        let host = try await Peer.connect(identity: identity)
+        let visitor = try host.userId(named: "Alexandria Montgomery")
+        let note = try await host.client.sendDirect(peerId: visitor, content: "Welcome!")
+        tap("direct-\(note.channelId)")
+        XCTAssertTrue(message(containing: "Welcome!").waitForExistence(timeout: 10))
+        XCTAssertFalse(composer.exists)
+        XCTAssertTrue(app.descendants(matching: .any)["readOnly"].label.contains("permission"))
+        capture("direct-no-permission")
+        tap("chatTitle")
+        XCTAssertTrue(app.buttons["startNewGroup"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["startNewGroup"].isEnabled)
     }
 
     @MainActor
@@ -237,8 +330,11 @@ final class DirectFlowTests: RipcordUITestCase {
         XCTAssertTrue(message(containing: "Pair history").waitForExistence(timeout: 10))
         composer.tap()
         composer.typeText("Pair draft")
-        tap("showMembers")
+        XCTAssertTrue(app.buttons["chatTitle"].label.contains("Conversation details"))
+        tap("chatTitle")
+        XCTAssertTrue(app.navigationBars["Conversation details"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.descendants(matching: .any)["member-Ava"].exists)
+        capture("direct-pair-details")
         tap("startNewGroup")
         let explanation = app.staticTexts["This starts a separate group. Previous messages stay here."]
         XCTAssertTrue(explanation.waitForExistence(timeout: 5))
@@ -259,10 +355,14 @@ final class DirectFlowTests: RipcordUITestCase {
         let group = try XCTUnwrap(device.state().directs.first { $0.kind == .groupDirect })
         let title = app.descendants(matching: .any)["chatTitle"]
         await waitUntil(title, NSPredicate(format: "label CONTAINS '3 members'"))
+        await waitUntil(app.descendants(matching: .any)["chatStart"], NSPredicate(format: "label CONTAINS 'starts fresh'"))
         XCTAssertFalse(message(containing: "Pair history").exists)
         XCTAssertNotEqual(composer.value as? String, "Pair draft")
         XCTAssertFalse(app.buttons["attachPhoto"].exists)
-        tap("showMembers")
+        capture("direct-fresh-group")
+        tap("chatTitle")
+        XCTAssertTrue(app.buttons["Rename group"].waitForExistence(timeout: 5))
+        capture("direct-group-details")
         tap("Rename group")
         app.alerts.textFields.firstMatch.tap()
         app.alerts.textFields.firstMatch.typeText("Friday plans")
@@ -279,8 +379,16 @@ final class DirectFlowTests: RipcordUITestCase {
         capture("direct-group")
         back()
         tap("direct-\(pair.channelId)")
-        XCTAssertTrue(app.descendants(matching: .any)["readOnly"].waitForExistence(timeout: 10))
-        tap("showMembers")
+        let lock = app.descendants(matching: .any)["readOnly"]
+        await waitUntil(lock, NSPredicate(format: "label CONTAINS 'You blocked Sam.'"))
+        XCTAssertFalse(composer.exists)
+        capture("direct-blocked")
+        tap("unblock-Sam")
+        XCTAssertTrue(composer.waitForExistence(timeout: 10))
+        XCTAssertEqual(composer.value as? String, "Pair draft")
+        try await device.setDirectBlock(userId: sam.state().me.id, blocked: true)
+        XCTAssertTrue(lock.waitForExistence(timeout: 10))
+        tap("chatTitle")
         tap("startNewGroup")
         tap("recipient-Ava")
         XCTAssertFalse(app.buttons["confirmRecipients"].isEnabled)
@@ -293,12 +401,45 @@ final class DirectFlowTests: RipcordUITestCase {
         XCTAssertEqual(composer.value as? String, "Pair draft")
         back()
         tap("direct-\(group.id)")
-        tap("showMembers")
+        tap("chatTitle")
         tap("Leave group")
         tap("Leave")
         XCTAssertTrue(app.buttons["newMessage"].waitForExistence(timeout: 10))
         XCTAssertFalse(app.buttons["direct-\(group.id)"].exists)
         try await waitForState(device) { $0.directs.map(\.id) == [pair.channelId] }
+    }
+
+    @MainActor
+    func testLastGroupMemberKeepsHistoryWithoutComposer() async throws {
+        let device = try await Peer.connect(identity: identity).client
+        let first = try await Peer.connect(identity: "x-\(identity)").client
+        let second = try await Peer.connect(identity: "y-\(identity)").client
+        defer {
+            device.close()
+            first.close()
+            second.close()
+        }
+        let group = try await device.createGroup(userIds: [first.state().me.id, second.state().me.id], name: nil)
+        _ = try await first.sendMessage(channelId: group.id, content: "See you next time", files: [])
+        try await first.leaveGroup(channelId: group.id)
+        try launchFresh()
+        signIn(identity)
+        tap("direct-\(group.id)")
+        XCTAssertTrue(message(containing: "See you next time").waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["chatTitle"].label.contains("2 members"))
+        XCTAssertTrue(composer.exists)
+        try await second.leaveGroup(channelId: group.id)
+        let lock = app.descendants(matching: .any)["readOnly"]
+        await waitUntil(lock, NSPredicate(format: "label CONTAINS 'Everyone else has left this group.'"))
+        XCTAssertFalse(composer.exists)
+        XCTAssertTrue(message(containing: "See you next time").exists)
+        XCTAssertTrue(app.buttons["chatTitle"].label.contains("Only you, 1 member,"))
+        capture("direct-sole-member")
+        back()
+        let label = app.buttons["direct-\(group.id)"].label
+        XCTAssertTrue(label.contains("Only you"))
+        XCTAssertTrue(label.contains("1 member"))
+        XCTAssertFalse(label.contains("1 members"))
     }
 
     @MainActor

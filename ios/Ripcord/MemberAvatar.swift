@@ -35,3 +35,34 @@ struct MemberAvatar: View {
             .accessibilityHidden(true)
     }
 }
+
+/// A pair shows the peer. A group keeps two faces until only you remain.
+struct DirectAvatar: View {
+    let session: SessionModel
+    let memberIds: [Int64]
+    let group: Bool
+
+    var body: some View {
+        ZStack {
+            if let state = session.state {
+                let others = memberIds.filter { $0 != state.me.id }
+                let faces = group ? Array((others + [state.me.id]).prefix(2)) : others
+                ForEach(faces, id: \.self) { id in
+                    if let member = state.members.first(where: { $0.id == id }) {
+                        let offset: CGFloat = id == faces.first ? -7 : 7
+                        MemberAvatar(
+                            name: member.name, userId: id,
+                            imageURL: member.avatar.flatMap(session.url(of:))
+                        )
+                        .overlay(Circle().strokeBorder(RipcordTheme.sidebar, lineWidth: 2))
+                        .scaleEffect(faces.count == 2 ? 0.78 : 1)
+                        .offset(x: faces.count == 2 ? offset : 0, y: faces.count == 2 ? offset : 0)
+                    }
+                }
+            }
+        }
+        .dynamicTypeSize(...DynamicTypeSize.large)
+        .frame(width: 44, height: 44)
+        .accessibilityHidden(true)
+    }
+}
