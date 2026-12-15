@@ -226,8 +226,11 @@ struct ChatView: View {
                 scroll
             }
         }
-        .onChange(of: messages.last?.id) { _, _ in
-            if followingLatest {
+        .onChange(of: messages.last?.id) { previous, _ in
+            guard followingLatest else { return }
+            if destination.isDirect && previous == nil {
+                proxy.scrollTo(Self.bottomId, anchor: .bottom)
+            } else {
                 withAnimation { proxy.scrollTo(Self.bottomId, anchor: .bottom) }
             }
         }
@@ -322,7 +325,14 @@ struct ChatView: View {
         let anchor = chat.list.messages.first?.id
         Task {
             await chat.loadOlder()
-            if let anchor { proxy.scrollTo(anchor, anchor: .top) }
+            // The paging spinner can appear during initial layout, before
+            // the first scroll to the bottom. Don't undo that scroll when
+            // its page arrives. On iOS 17 paging is always a manual tap.
+            if #available(iOS 18, *), destination.isDirect, followingLatest {
+                proxy.scrollTo(Self.bottomId, anchor: .bottom)
+            } else if let anchor {
+                proxy.scrollTo(anchor, anchor: .top)
+            }
         }
     }
 
@@ -406,22 +416,15 @@ struct ChatView: View {
 
     /// Track the end of each DM, not row creation: the stack lays out even
     /// offscreen rows. A tall message is read when its last line is visible.
-    @ViewBuilder private func readMarker(_ id: Int64) -> some View {
-        let marker = Color.clear.frame(height: 1).accessibilityHidden(true)
+    private func readMarker(_ id: Int64) -> some View {
+        Color.clear.frame(height: 1).accessibilityHidden(true)
             .onDisappear { visible.remove(id) }
-        let update: (Bool) -> Void = { shown in
-            if shown { visible.insert(id) } else { visible.remove(id) }
-        }
-        if #available(iOS 18, *) {
-            marker.onScrollVisibilityChange(update)
-        } else {
-            marker.onGeometryChange(for: Bool.self) { proxy in
+            .onGeometryChange(for: Bool.self) { proxy in
                 guard let viewport = proxy.bounds(of: .scrollView) else { return false }
                 return viewport.minY <= 0 && viewport.maxY >= proxy.size.height
-            } action: {
-                update($0)
+            } action: { shown in
+                if shown { visible.insert(id) } else { visible.remove(id) }
             }
-        }
     }
 
     /// A message's link preview, attachments, then reactions.
