@@ -19,10 +19,11 @@ struct DirectPicker: View {
         if let state = session.state, state.supportsDirects {
             let original = Set(including ?? []).subtracting([state.me.id])
             let selected = original.union(picked)
+            let members = state.members.distinguishingNames()
             VStack(spacing: 0) {
                 MemberSearch(text: $search).focused($searching)
-                results(state, original: original, full: selected.count >= 9)
-                actions(state, selected: selected)
+                results(state, members: members, original: original, full: selected.count >= 9)
+                actions(state, members: members, selected: selected)
             }
             .background(RipcordTheme.background)
             .navigationTitle(including == nil ? "New message" : "Start new group")
@@ -43,9 +44,9 @@ struct DirectPicker: View {
         }
     }
 
-    private func results(_ state: ClientState, original: Set<Int64>, full: Bool) -> some View {
+    private func results(_ state: ClientState, members: [Member], original: Set<Int64>, full: Bool) -> some View {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matches = state.members.filter {
+        let matches = members.filter {
             $0.id != state.me.id && (query.isEmpty || $0.name.localizedStandardContains(query))
         }
         let locked = matches.filter { original.contains($0.id) }
@@ -125,7 +126,7 @@ struct DirectPicker: View {
         .accessibilityIdentifier("recipient-\(member.name)")
     }
 
-    private func actions(_ state: ClientState, selected: Set<Int64>) -> some View {
+    private func actions(_ state: ClientState, members: [Member], selected: Set<Int64>) -> some View {
         let group = including != nil || selected.count > 1
         let canSend = session.client?.hasPermission(permission: .sendMessages) == true
         let eligible = selected.allSatisfy { session.client?.canSendDirect(peerId: $0) == true }
@@ -138,12 +139,12 @@ struct DirectPicker: View {
         }
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                if picked.isEmpty {
-                    Text(group ? "Choose at least \(max(1, 2 - selected.count)) more." : "Choose up to 9 people.")
+                if selected.isEmpty {
+                    Text(group ? "Choose at least 2 people." : "Choose up to 9 people.")
                         .foregroundStyle(RipcordTheme.muted)
                     Spacer()
                 } else {
-                    chips(state)
+                    chips(members, fixed: selected.subtracting(picked).sorted())
                 }
                 Text("\(selected.count) of 9").font(.subheadline.weight(.medium)).monospacedDigit()
                     .foregroundStyle(RipcordTheme.muted).fixedSize()
@@ -189,26 +190,34 @@ struct DirectPicker: View {
         .font(.callout).padding(.horizontal).padding(.vertical, 10).background(RipcordTheme.sidebar)
     }
 
-    private func chips(_ state: ClientState) -> some View {
+    private func chips(_ members: [Member], fixed: [Int64]) -> some View {
         ScrollViewReader { scroll in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack {
-                    ForEach(picked, id: \.self) { id in
-                        let label = state.members.first { $0.id == id }?.name ?? "Unavailable member"
-                        Button {
-                            picked.removeAll { $0 == id }
-                            failure = nil
-                        } label: {
-                            HStack(spacing: 6) {
-                                Text(label).lineLimit(1).truncationMode(.middle).frame(maxWidth: 160)
-                                Image(systemName: "xmark").font(.caption.bold())
-                            }
-                            .padding(.horizontal, 12).padding(.vertical, 7)
-                            .background(RipcordTheme.surface, in: Capsule())
-                            .frame(minHeight: 44).contentShape(Rectangle())
+                    ForEach(fixed + picked, id: \.self) { id in
+                        let label = members.first { $0.id == id }?.name ?? "Unavailable member"
+                        let locked = fixed.contains(id)
+                        let chip = HStack(spacing: 6) {
+                            Text(label).lineLimit(1).truncationMode(.middle).frame(maxWidth: 160)
+                            Image(systemName: locked ? "lock.fill" : "xmark").font(.caption.bold())
                         }
-                        .accessibilityLabel("Remove \(label)")
-                        .accessibilityIdentifier("remove-\(label)")
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(RipcordTheme.surface, in: Capsule())
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                        if locked {
+                            chip.accessibilityElement(children: .ignore)
+                                .accessibilityLabel("\(label), included, can’t remove")
+                                .accessibilityIdentifier("included-\(label)")
+                        } else {
+                            Button {
+                                picked.removeAll { $0 == id }
+                                failure = nil
+                            } label: {
+                                chip
+                            }
+                            .accessibilityLabel("Remove \(label)")
+                            .accessibilityIdentifier("remove-\(label)")
+                        }
                     }
                 }
             }

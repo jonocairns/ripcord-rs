@@ -232,6 +232,11 @@ final class DirectFlowTests: RipcordUITestCase {
         XCTAssertFalse(app.buttons["confirmRecipients"].isEnabled)
         capture("picker-locked")
         tap("recipient-Ava")
+        let search = app.textFields["memberSearch"]
+        search.tap()
+        search.typeText("Ben")
+        XCTAssertTrue(app.buttons["recipient-Ben"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.descendants(matching: .any)["included-Sam"].isHittable)
         XCTAssertTrue(app.buttons["remove-Ava"].exists)
         XCTAssertFalse(app.buttons["remove-Sam"].exists)
         capture("direct-group-picker")

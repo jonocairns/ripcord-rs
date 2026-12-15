@@ -134,6 +134,11 @@ final class ChatExtrasTests: XCTestCase {
         XCTAssertNil(ChatDestination.group(-9).room(in: state))
     }
 
+    func testRecipientNamesDistinguishAccountsAcrossPresenceGroups() {
+        let members = [member(7, "Sam", .online), member(8, "Ava", .offline), member(19, "sam", .away)]
+        XCTAssertEqual(members.distinguishingNames().map(\.name), ["Sam #7", "Ava", "sam #19"])
+    }
+
     func testMembersGroupByPresenceSortedByNameWithoutBanned() {
         let groups = MemberGroups([
             member(1, "sam", .online), member(2, "Ava", .online), member(3, "Ben", .away),
