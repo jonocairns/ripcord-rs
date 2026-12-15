@@ -47,7 +47,7 @@ use crate::{
     composer::{Composer, Submit, Typed},
     connect::{Connected, describe},
     media::capture,
-    messages::{MessageList, Thumbnails},
+    messages::{MessageError, MessageList, Thumbnails},
     net, parse_color,
     settings::SettingsView,
     store,
@@ -89,7 +89,7 @@ pub struct Draft {
     pub uploading: usize,
     pub failed: Vec<(PathBuf, String)>,
     sending: bool,
-    pub send_error: Option<String>,
+    pub send_error: Option<MessageError>,
     serial: u64,
 }
 
@@ -117,6 +117,8 @@ pub struct ChatView {
     /// When `messages.typing` last went out for the open channel.
     typed_at: Option<std::time::Instant>,
     pub settings: Option<Entity<SettingsView>>,
+    inbox_open: bool,
+    show_all_directs: bool,
     /// Whether wide windows show the member rail.
     pub members_open: bool,
     /// Whether the member list shows its offline rows.
@@ -460,6 +462,25 @@ pub fn avatar(name: &str, id: i64, size: f32) -> impl IntoElement {
         )
 }
 
+fn unread_badge(unread: i64, cx: &gpui::App) -> gpui::Div {
+    h_flex()
+        .flex_none()
+        .min_w(px(20.))
+        .h(px(20.))
+        .px_1p5()
+        .justify_center()
+        .rounded_full()
+        .bg(cx.theme().primary)
+        .text_color(cx.theme().primary_foreground)
+        .text_xs()
+        .font_weight(FontWeight::BOLD)
+        .child(if unread > 99 {
+            "99+".into()
+        } else {
+            unread.to_string()
+        })
+}
+
 /// `epoch_ms` as a local date.
 pub fn local_date(epoch_ms: i64) -> String {
     jiff::Timestamp::from_millisecond(epoch_ms)
@@ -569,6 +590,8 @@ impl ChatView {
             last_direct_mark: None,
             typed_at: None,
             settings: None,
+            inbox_open: true,
+            show_all_directs: false,
             members_open: true,
             offline_open: true,
             voice,
@@ -689,14 +712,7 @@ impl ChatView {
     }
 
     pub fn select(&mut self, channel_id: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
-        let destination = channel_id.map(|id| {
-            self.state
-                .directs
-                .get(&id)
-                .filter(|d| d.kind == ChannelKind::Direct)
-                .and_then(|d| d.member_ids.iter().find(|&&user| user != self.state.me.id))
-                .map_or(Destination::Room(id), |&peer| Destination::Peer(peer))
-        });
+        let destination = channel_id.map(|id| self.destination_for(id));
         self.settings = None;
         self.switch(destination, channel_id, window, cx);
     }
@@ -835,15 +851,19 @@ impl ChatView {
 
     fn update_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let can_send = self.can_send();
-        let participants = self.participants();
-        let placeholder = if can_send {
-            if let Some(room) = self.selected.and_then(|id| self.state.channels.get(&id)) {
-                format!("Message #{}", room.name)
+        let participants = self.destination.and_then(|d| self.participants(d));
+        let placeholder = if let Some(target) = self.destination.filter(|_| participants.is_some())
+        {
+            let name = self.direct_title(target);
+            if name.chars().count() > 32 {
+                "Message this group".into()
             } else {
-                format!("Message {}", self.chat_title())
+                format!("Message {name}")
             }
-        } else if participants.is_some() {
-            "You cannot send messages in this conversation".into()
+        } else if can_send
+            && let Some(room) = self.selected.and_then(|id| self.state.channels.get(&id))
+        {
+            format!("Message #{}", room.name)
         } else {
             "You cannot send messages in this channel".into()
         };
@@ -929,7 +949,10 @@ impl ChatView {
                         }
                     }
                     Err(error) => {
-                        draft.send_error = Some(describe(&error));
+                        draft.send_error = Some(MessageError::from_request(
+                            &error,
+                            channel.is_none_or(|id| id < 0),
+                        ));
                     }
                 }
                 cx.notify();
@@ -1707,28 +1730,7 @@ impl ChatView {
                                 .child(IconName::Lock),
                         )
                     })
-                    .when(unread > 0, |el| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .min_w(px(20.))
-                                .h(px(20.))
-                                .px_1p5()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .bg(theme.primary)
-                                .text_color(theme.primary_foreground)
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .child(if unread > 99 {
-                                    "99+".to_string()
-                                } else {
-                                    unread.to_string()
-                                }),
-                        )
-                    })
+                    .when(unread > 0, |el| el.child(unread_badge(unread, cx)))
                     .when(in_room, |el| {
                         el.text_color(theme.success)
                             .font_weight(FontWeight::SEMIBOLD)
@@ -2287,7 +2289,7 @@ impl ChatView {
 
     fn render_members(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let participants = self.participants();
+        let participants = self.destination.and_then(|d| self.participants(d));
         let mut members: Vec<&Member> = self
             .state
             .members
@@ -2442,14 +2444,19 @@ impl ChatView {
                     .gap_3()
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.chat_title()),
-                    )
-                    .children(self.direct_controls(cx))
+                    .when_some(self.destination, |el, target| {
+                        if let Some(channel) = channel {
+                            el.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("# {}", channel.name)),
+                            )
+                        } else {
+                            el.child(self.direct_header(target, cx))
+                        }
+                    })
                     .when_some(channel.and_then(|c| c.topic.clone()), |el, topic| {
                         el.child(
                             div()
@@ -2559,11 +2566,13 @@ impl ChatView {
     fn render_feedback(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
         let theme = cx.theme();
         let reconnecting = self.status == Status::Reconnecting;
-        let blocked = matches!(self.destination, Some(Destination::Peer(id)) if self.state.blocked_user_ids.contains(&id));
-        if self.draft.failed.is_empty()
-            && self.draft.send_error.is_none()
-            && !reconnecting
-            && !blocked
+        let restriction = self.direct_restriction(cx);
+        let error = self
+            .draft
+            .send_error
+            .as_ref()
+            .filter(|_| restriction.is_none());
+        if self.draft.failed.is_empty() && error.is_none() && !reconnecting && restriction.is_none()
         {
             return None;
         }
@@ -2638,14 +2647,13 @@ impl ChatView {
                 .mb_2()
                 .gap_1()
                 .children(failures)
-                .when(blocked, |el| {
-                    el.child(div().text_sm().text_color(theme.muted_foreground)
-                        .debug_selector(|| "direct-blocked".into())
-                        .child("You blocked this member. Unblock them on their profile to send messages."))
-                })
-                .when_some(self.draft.send_error.clone(), |el, error| {
+                .children(restriction)
+                .when_some(error, |el, error| {
+                    let MessageError::Retryable(error) = error else {
+                        return el.child(crate::messages::unavailable_notice(cx));
+                    };
                     let reason = div().flex_1().text_sm().text_color(theme.danger)
-                        .child(format!("Send failed · {error}"));
+                        .child(gpui::text!(format!("Send failed · {error}")));
                     let retry = Button::new("retry-send").small().outline().label("Retry")
                         .debug_selector(|| "retry-send".into())
                         .disabled(reconnecting || !self.can_send())

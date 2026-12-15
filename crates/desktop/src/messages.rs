@@ -36,7 +36,7 @@ use jiff::{Timestamp, civil, tz::TimeZone};
 use ripcord_client::{
     Client, State,
     protocol::{
-        Event, FileRef, LinkPreview, Message, Permission,
+        ChannelKind, ErrorCode, Event, FileRef, LinkPreview, Message, Permission,
         methods::{
             DeleteMessage, EditMessage, EditMessageParams, ListMessages, ListMessagesParams,
             MessageIdParams, RemovePreview, ToggleReaction, ToggleReactionParams,
@@ -58,6 +58,35 @@ const TYPING_SHOWN: Duration = Duration::from_secs(8);
 /// composer's quick emoji.
 pub(crate) const QUICK_REACTIONS: &[&str] = &["👍", "❤️", "😂", "🎉", "😮", "😢", "🔥", "👀"];
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MessageError {
+    Unavailable,
+    Retryable(String),
+}
+
+impl MessageError {
+    pub(crate) fn from_request(error: &ripcord_client::Error, direct: bool) -> Self {
+        if direct
+            && matches!(error, ripcord_client::Error::Api(body) if body.code == ErrorCode::Forbidden)
+        {
+            // A refusal may involve another member's private settings. Never echo its reason.
+            Self::Unavailable
+        } else {
+            Self::Retryable(crate::connect::describe(error))
+        }
+    }
+}
+
+pub(crate) fn unavailable_notice(cx: &gpui::App) -> impl IntoElement {
+    div()
+        .id("direct-unavailable")
+        .debug_selector(|| "direct-unavailable".into())
+        .role(gpui::Role::Alert)
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .child(gpui::text!("This conversation is unavailable."))
+}
+
 pub struct MessageList {
     client: Arc<Client>,
     /// The server's HTTP origin, such as `http://127.0.0.1:4991`.
@@ -72,7 +101,7 @@ pub struct MessageList {
     pub loaded: bool,
     /// Why the last page failed to load, and whether it was an older page
     /// rather than the newest, until a page loads.
-    pub error: Option<(String, bool)>,
+    pub error: Option<(MessageError, bool)>,
     /// Bumped on every reload, so a page that arrives after a channel switch
     /// or a newer reload is dropped.
     generation: u64,
@@ -236,7 +265,8 @@ impl MessageList {
                     Ok(page) => page,
                     Err(error) => {
                         tracing::warn!(%error, "loading messages");
-                        this.error = Some((crate::connect::describe(&error), older));
+                        this.error =
+                            Some((MessageError::from_request(&error, channel_id < 0), older));
                         cx.notify();
                         return;
                     }
@@ -678,7 +708,7 @@ impl MessageList {
         let pair = state
             .directs
             .get(&message.channel_id)
-            .is_some_and(|d| d.kind == ripcord_client::protocol::ChannelKind::Direct);
+            .is_some_and(|d| d.kind == ChannelKind::Direct);
         let can_react = (!pair || can_send)
             && state.has_channel_permission(message.channel_id, Permission::ReactToMessages);
         let can_edit = mine && message.editable && can_send;
@@ -1043,6 +1073,9 @@ impl MessageList {
                 .child(text)
         };
         if let Some((error, _)) = &self.error {
+            let MessageError::Retryable(error) = error else {
+                return unavailable_notice(cx).into_any_element();
+            };
             return v_flex()
                 .id("history-failed")
                 .role(gpui::Role::Alert)
@@ -1077,13 +1110,40 @@ impl MessageList {
                 .child(muted("Loading messages\u{2026}".into()))
                 .into_any_element();
         }
+        if self
+            .channel_id
+            .and_then(|id| self.state.directs.get(&id))
+            .is_some_and(|d| d.kind == ChannelKind::GroupDirect)
+        {
+            return v_flex()
+                .px_4()
+                .gap_1()
+                .text_center()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(gpui::text!("This group starts fresh.")),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(gpui::text!(
+                            "Messages from other conversations aren’t shared here."
+                        )),
+                )
+                .into_any_element();
+        }
         muted(format!("This is the start of {channel}.")).into_any_element()
     }
 
     /// A failed refresh or older page, above the rows already shown.
-    fn render_error(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn render_error(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let theme = cx.theme();
-        let (error, _) = self.error.clone()?;
+        let (error, _) = self.error.as_ref()?;
+        let MessageError::Retryable(error) = error else {
+            return Some(unavailable_notice(cx).into_any_element());
+        };
         Some(
             h_flex()
                 .id("history-failed")
@@ -1118,7 +1178,8 @@ impl MessageList {
                         .label("Retry")
                         .loading(self.loading)
                         .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
-                ),
+                )
+                .into_any_element(),
         )
     }
 }
@@ -1317,7 +1378,7 @@ fn local_day(epoch_ms: i64, zone: &TimeZone) -> Option<civil::Date> {
 
 /// A message's time in its header: the time alone today, with the day
 /// otherwise, and with the year in another year.
-fn stamp(epoch_ms: i64, zone: &TimeZone, today: civil::Date) -> String {
+pub(crate) fn stamp(epoch_ms: i64, zone: &TimeZone, today: civil::Date) -> String {
     let Ok(at) = Timestamp::from_millisecond(epoch_ms) else {
         return String::new();
     };

@@ -18,10 +18,11 @@ use ripcord_client::{
         ChannelKind, ErrorCode, Event, LinkPreview, Message, Permission, PresenceStatus, Tokens,
         http::{LoginMode, LoginRequest, LoginResponse},
         methods::{
-            ChannelIdParams, ClaimOwnership, ClaimOwnershipParams, DeleteChannel, PasswordParams,
-            SendMessage, SendMessageParams, SetDirectBlock, SetDirectBlockParams, TotpConfirm,
-            TotpConfirmParams, TotpSetup, UpdateProfile, UpdateProfileParams, UpdateRole,
-            UpdateRoleParams,
+            BanUser, ChannelIdParams, ClaimOwnership, ClaimOwnershipParams, CreateGroup,
+            CreateGroupParams, DeleteChannel, LeaveGroup, LeaveGroupParams, ModerateUserParams,
+            PasswordParams, SendDirect, SendDirectParams, SendMessage, SendMessageParams,
+            SetDirectBlock, SetDirectBlockParams, TotpConfirm, TotpConfirmParams, TotpSetup,
+            UpdateProfile, UpdateProfileParams, UpdateRole, UpdateRoleParams,
         },
         voice::{VoiceJoin, VoiceJoinParams, VoiceSource, VoiceWatch, VoiceWatchParams},
     },
@@ -31,6 +32,7 @@ use ripcord_desktop::{
     chat::{Action, ChatView},
     connect::ConnectView,
     media::{ShareSource, capture::Source},
+    messages::MessageError,
     settings::Page,
     voice::open_picker,
 };
@@ -1078,6 +1080,17 @@ impl OwnServer {
 
     fn url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn claim(&self, client: &Client, rt: &tokio::runtime::Runtime) {
+        let token = std::fs::read_to_string(self.data.0.join("startup"))
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("Secret token: "))
+            .unwrap()
+            .to_owned();
+        rt.block_on(client.request::<ClaimOwnership>(ClaimOwnershipParams { token }))
+            .unwrap();
     }
 
     fn run(&mut self) {
@@ -2616,7 +2629,7 @@ fn chat_feedback_history_failure_and_upload_retry() {
     assert!(!h.cx.update(|_, cx| list.read(cx).loaded));
     assert_eq!(
         h.cx.update(|_, cx| list.read(cx).error.clone()).unwrap().0,
-        "You don\u{2019}t have access to this channel."
+        MessageError::Retryable("You don\u{2019}t have access to this channel.".into())
     );
     click(h.cx, "retry-history");
     h.wait_until("the retried history error", |cx| {
@@ -2723,6 +2736,7 @@ fn direct_drafts_late_results_unread_and_reconnect() {
     h.cx.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(760.)));
     h.sign_in_at(&proxy, &unique("alice"));
     let chat = h.chat_view();
+    h.cx.simulate_accessibility_activation();
     let (channel, me, composer, list) = h.cx.update(|window, cx| {
         window.activate_window();
         let c = chat.read(cx);
@@ -2818,8 +2832,8 @@ fn direct_drafts_late_results_unread_and_reconnect() {
         assert!(rows[0].files.is_empty() && rows[0].id < incoming.id && incoming.id < 0);
         assert!(chat.read(cx).draft.pending.is_empty());
     });
-    // Only the server knows about a block from the other end. A failed
-    // request stays a draft until the user explicitly retries it.
+    // Only the server knows about a block from the other end. Keep the
+    // draft editable: lifting that block won't emit an event to this user.
     let block = |blocked| {
         rt.block_on(bob.request::<SetDirectBlock>(SetDirectBlockParams {
             user_id: me,
@@ -2833,29 +2847,61 @@ fn direct_drafts_late_results_unread_and_reconnect() {
         composer.update(cx, |c, cx| c.submit(window, cx));
     });
     h.wait_until("send refused", |cx| {
-        cx.update(|_, cx| chat.read(cx).draft.send_error.is_some())
+        cx.debug_bounds("direct-unavailable").is_some()
+    });
+    h.accessible("Label", "This conversation is unavailable.");
+    assert!(h.cx.debug_bounds("retry-send").is_none());
+    assert!(h.cx.debug_bounds("direct-unblock").is_none());
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.select(Some(channel), window, cx)));
+    h.click(format!("direct-{pair}").leak());
+    h.wait_until("refused draft restored", |cx| {
+        cx.update(|_, cx| list.read(cx).loaded && composer.read(cx).wire(cx) == "try again")
     });
     block(false);
-    assert_eq!(h.cx.update(|_, cx| composer.read(cx).wire(cx)), "try again");
-    h.click("retry-send");
-    h.wait_until("retry delivered once", |cx| {
+    h.cx.update(|window, cx| composer.update(cx, |c, cx| c.submit(window, cx)));
+    h.wait_until("manual send delivered once", |cx| {
         cx.update(|_, cx| {
             composer.read(cx).wire(cx).is_empty() && list.read(cx).messages.len() == 3
         })
     });
+    h.cx.deactivate_window();
+    let background = reply("while unfocused");
+    h.wait_until("unread even at the end of the inactive DM", |cx| {
+        cx.update(|window, cx| {
+            !window.is_window_active()
+                && list
+                    .read(cx)
+                    .messages
+                    .last()
+                    .is_some_and(|m| m.id == background.id)
+                && chat.read(cx).state.read_states[&pair].unread_count == 1
+        })
+    });
+    h.cx.update(|window, _| window.activate_window());
+    h.wait_until(
+        "focus clears unread through the latest visible message",
+        |cx| {
+            cx.update(|window, cx| {
+                let read = &chat.read(cx).state.read_states[&pair];
+                window.is_window_active()
+                    && read.unread_count == 0
+                    && read.last_read_message_id == Some(background.id)
+            })
+        },
+    );
     let member: &'static str = format!("member-{peer}").leak();
-    h.click(member);
-    h.click("profile-block");
+    h.click("direct-details");
+    h.click("details-block");
     h.click("confirm-block");
     h.wait_until("blocked banner and disabled composer", |cx| {
-        cx.debug_bounds("direct-blocked").is_some()
+        cx.debug_bounds("direct-unblock").is_some()
             && cx.update(|_, cx| {
                 chat.read(cx).state.blocked_user_ids.contains(&peer)
                     && !input.read(cx).is_editable()
             })
     });
-    h.click(member);
-    h.click("profile-block");
+    h.accessible("Status", "You blocked ");
+    h.click("direct-unblock");
     h.wait_until("unblocked", |cx| {
         cx.update(|_, cx| input.read(cx).is_editable())
     });
@@ -2940,6 +2986,19 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     let input = h.cx.update(|_, cx| composer.read(cx).input.clone());
     h.cx.update(|window, cx| input.update(cx, |i, cx| i.set_value("pair draft", window, cx)));
     h.cx.simulate_accessibility_activation();
+    assert!(h.cx.debug_bounds("start-new-group").is_none());
+    h.accessible("Button", "Conversation details for ");
+    h.click("direct-details");
+    h.accessible("Dialog", "Conversation details");
+    assert!(
+        h.cx.debug_bounds(format!("participant-{peer}").leak())
+            .is_some()
+    );
+    assert!(
+        h.cx.debug_bounds(format!("participant-{carol}").leak())
+            .is_none()
+    );
+    assert!(h.cx.debug_bounds("leave-group").is_none());
     h.click("start-new-group");
     h.accessible(
         "Label",
@@ -2978,6 +3037,15 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
             |_, cx| list.read(cx).messages.is_empty() && composer.read(cx).wire(cx).is_empty()
         )
     );
+    h.accessible(
+        "Label",
+        "Messages from other conversations aren’t shared here.",
+    );
+    h.click("direct-details");
+    assert!(
+        h.cx.debug_bounds(format!("participant-{carol}").leak())
+            .is_some()
+    );
     h.click("rename-group");
     h.click("rename-input");
     h.cx.simulate_input("Weekend");
@@ -2985,6 +3053,8 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     h.wait_until("renamed group", |cx| {
         cx.update(|_, cx| chat.read(cx).state.directs[&group].name.as_deref() == Some("Weekend"))
     });
+    h.accessible("Button", "Conversation details for Weekend, 3 members");
+    h.click("direct-details");
     h.click("rename-group");
     h.click("rename-input");
     h.cx.dispatch_action(gpui_component::input::SelectAll);
@@ -3066,6 +3136,7 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
         cx.update(|_, cx| input.read(cx).is_editable())
     });
     h.click(format!("direct-{group}").leak());
+    h.click("direct-details");
     h.click("leave-group");
     assert!(h.cx.update(|_, cx| chat.read(cx).state.directs.contains_key(&group)));
     h.click("confirm-leave");
@@ -3096,6 +3167,127 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
 
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
+fn direct_inbox_keeps_older_unread_and_explains_read_only_history() {
+    let server = OwnServer::start();
+    let rt = tokio();
+    let auth = Auth::new(&server.url());
+    let connect = |name| {
+        let mut tokens = register(&auth, &rt, name);
+        rt.block_on(Client::connect(auth.clone(), &mut tokens))
+            .unwrap()
+    };
+    let owner = connect("owner");
+    server.claim(&owner, &rt);
+    let peer = connect("olive");
+    let other = peer.state().me.id;
+    let mut h = open_app();
+    h.cx.simulate_accessibility_activation();
+    h.cx.simulate_resize(gpui::size(gpui::px(820.), gpui::px(860.)));
+    h.sign_in_at(&server.url(), "sam");
+    let chat = h.chat_view();
+    let (me, composer) = h.cx.update(|_, cx| {
+        let c = chat.read(cx);
+        (c.state.me.id, c.composer.clone())
+    });
+    let pair = rt
+        .block_on(peer.request::<SendDirect>(SendDirectParams {
+            peer_id: me,
+            content: "keep this private".into(),
+            files: vec![],
+        }))
+        .unwrap()
+        .channel_id;
+    let name = "Weekend plans 🥾 ".repeat(4).trim().to_owned();
+    let mut groups = Vec::new();
+    for _ in 0..7 {
+        let group = rt
+            .block_on(owner.request::<CreateGroup>(CreateGroupParams {
+                user_ids: vec![me, other],
+                name: Some(name.clone()),
+            }))
+            .unwrap();
+        groups.push(group.id);
+    }
+    let row = |id: i64| -> &'static str { format!("direct-{id}").leak() };
+    let pair_row = row(pair);
+    let oldest = row(groups[0]);
+    let newest = groups[6];
+    h.wait_until("inbox limit", |cx| {
+        cx.debug_bounds("show-all-directs").is_some()
+    });
+    h.accessible("ListItem", "1 unread, last activity");
+    h.accessible("Button", "Show all (8)");
+    assert!(h.cx.debug_bounds(pair_row).is_some());
+    assert!(h.cx.debug_bounds(oldest).is_none());
+    for &id in &groups[1..] {
+        assert!(h.cx.debug_bounds(row(id)).is_some());
+    }
+    h.click("show-all-directs");
+    assert!(h.cx.debug_bounds(oldest).is_some());
+    h.click("show-all-directs");
+    assert!(h.cx.debug_bounds(oldest).is_none());
+    h.click("inbox-toggle");
+    assert!(h.cx.debug_bounds(pair_row).is_none());
+    h.accessible("Button", "Direct Messages, 1 unread");
+    h.click("inbox-toggle");
+    h.click(row(newest));
+    h.accessible(
+        "Button",
+        &format!("Conversation details for {name}, 3 members"),
+    );
+    let input = h.cx.update(|_, cx| composer.read(cx).input.clone());
+    h.cx.update(|window, cx| input.update(cx, |i, cx| i.set_value("stay here", window, cx)));
+    let state = owner.state();
+    let role = state.roles.values().find(|r| r.is_default).unwrap();
+    let permissions = |permissions| {
+        rt.block_on(owner.request::<UpdateRole>(UpdateRoleParams {
+            role_id: role.id,
+            name: role.name.clone(),
+            color: role.color.clone(),
+            permissions,
+        }))
+        .unwrap();
+    };
+    permissions(vec![]);
+    h.wait_until("send permission revoked", |cx| {
+        cx.debug_bounds("direct-restriction").is_some()
+    });
+    h.accessible("Status", "You don’t have permission to send messages");
+    assert!(!h.cx.update(|_, cx| input.read(cx).is_editable()));
+    permissions(role.permissions.clone());
+    h.wait_until("send permission restored", |cx| {
+        cx.update(|_, cx| input.read(cx).is_editable())
+    });
+    for user in [&owner, &peer] {
+        rt.block_on(user.request::<LeaveGroup>(LeaveGroupParams { channel_id: newest }))
+            .unwrap();
+    }
+    h.wait_until("alone in the group", |cx| {
+        cx.debug_bounds("direct-restriction").is_some()
+    });
+    h.accessible("Status", "Everyone else has left this group.");
+    h.accessible(
+        "Button",
+        &format!("Conversation details for {name}, 1 member"),
+    );
+    assert_eq!(h.cx.update(|_, cx| composer.read(cx).wire(cx)), "stay here");
+    assert!(!h.cx.update(|_, cx| input.read(cx).is_editable()));
+    h.click(pair_row);
+    rt.block_on(owner.request::<BanUser>(ModerateUserParams {
+        user_id: other,
+        reason: None,
+    }))
+    .unwrap();
+    h.wait_until("peer banned", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.members[&other].banned)
+    });
+    h.accessible("Status", "is banned from this server.");
+    assert!(h.cx.debug_bounds("direct-unblock").is_none());
+    assert!(!h.cx.update(|_, cx| input.read(cx).is_editable()));
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
 fn direct_search_keyboard_limit_and_members_without_channels() {
     let server = OwnServer::start();
     let rt = tokio();
@@ -3105,14 +3297,7 @@ fn direct_search_keyboard_limit_and_members_without_channels() {
         .block_on(Client::connect(auth.clone(), &mut tokens))
         .unwrap();
     let peer = olive.state().me.id;
-    let token = std::fs::read_to_string(server.data.0.join("startup"))
-        .unwrap()
-        .lines()
-        .find_map(|line| line.strip_prefix("Secret token: "))
-        .unwrap()
-        .to_owned();
-    rt.block_on(olive.request::<ClaimOwnership>(ClaimOwnershipParams { token }))
-        .unwrap();
+    server.claim(&olive, &rt);
     rt.block_on(olive.request::<UpdateProfile>(UpdateProfileParams {
         name: Some("Olive".into()),
         bio: None,
@@ -3132,6 +3317,7 @@ fn direct_search_keyboard_limit_and_members_without_channels() {
     h.cx.simulate_resize(gpui::size(gpui::px(820.), gpui::px(560.)));
     h.sign_in_at(&server.url(), "sam");
     let chat = h.chat_view();
+    h.accessible("Label", "No conversations yet.");
     h.click("empty-new-message");
     // All nine share the default display name. The last jumps to the top on connecting.
     h.cx.simulate_input("RipcordUser");
@@ -3186,6 +3372,8 @@ fn direct_search_keyboard_limit_and_members_without_channels() {
                 .any(|d| d.member_ids.len() == 10 && d.member_ids.contains(&peer))
         })
     });
+    h.click("direct-details");
+    h.accessible("List", "Conversation members");
     h.click("leave-group");
     h.click("confirm-leave");
     let state = olive.state();
