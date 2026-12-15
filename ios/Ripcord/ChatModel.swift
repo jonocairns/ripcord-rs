@@ -344,7 +344,7 @@ final class ChatModel {
         do {
             try await client.removePreview(messageId: messageId)
         } catch {
-            errorMessage = SessionModel.message(for: error)
+            draft.errorMessage = SessionModel.message(for: error)
         }
     }
 

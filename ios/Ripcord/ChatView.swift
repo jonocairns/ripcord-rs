@@ -561,7 +561,9 @@ struct ChatView: View {
                 UIPasteboard.general.string = String(text.characters)
             }
         }
-        if !destination.isDirect && message.preview != nil && (mine || session.can(.manageMessages, in: channelId)) {
+        if !destination.isDirect, message.preview != nil,
+            mine || session.can(.manageMessages, in: message.channelId)
+        {
             Button("Remove Preview", systemImage: "xmark.rectangle") {
                 Task { await chat?.removePreview(message.id) }
             }
