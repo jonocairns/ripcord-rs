@@ -905,6 +905,96 @@ impl Drop for OwnServer {
 
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
+fn an_owner_renames_an_emoji_in_its_row_and_deletes_it() {
+    use ripcord_client::protocol::methods::{CreateEmoji, CreateEmojiParams};
+    let mut h = open_app();
+    h.sign_in(&unique("emma"));
+    let chat = h.chat_view();
+    let token = std::env::var("RIPCORD_E2E_SECRET_TOKEN").expect("RIPCORD_E2E_SECRET_TOKEN");
+    let client: Arc<Client> = h.cx.update(|_, cx| chat.read(cx).client.clone());
+    let rt = tokio();
+    rt.block_on(client.request::<ClaimOwnership>(ClaimOwnershipParams { token }))
+        .unwrap();
+    let png = include_bytes!("../../../spikes/desktop-chat/assets/emoji/cat.png");
+    let file = rt
+        .block_on(Auth::new(&url()).upload(&client.tokens().token, "cat.png", png.to_vec()))
+        .unwrap();
+    let name = unique("cat");
+    let emoji = rt
+        .block_on(client.request::<CreateEmoji>(CreateEmojiParams {
+            file_id: file.id,
+            name: name.clone(),
+        }))
+        .unwrap();
+    let c = chat.clone();
+    h.wait_until("the owner role and the emoji", |cx| {
+        cx.update(|_, cx| {
+            let state = &c.read(cx).state;
+            state.is_owner() && state.emojis.contains_key(&emoji.id)
+        })
+    });
+    h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
+    h.cx.run_until_parked();
+    let settings = h.cx.update(|_, cx| chat.read(cx).settings.clone()).unwrap();
+    h.cx.update(|w, cx| settings.update(cx, |s, cx| s.open(Page::Emoji, w, cx)));
+    h.cx.run_until_parked();
+    let click = |cx: &mut VisualTestContext, selector: &'static str| {
+        let target = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_click(target, Default::default());
+        cx.run_until_parked();
+    };
+
+    // A name typed for a new upload never renames an existing emoji.
+    let (upload, rename) = h.cx.update(|_, cx| {
+        let inputs = &settings.read(cx).inputs;
+        (inputs.emoji_name.clone(), inputs.emoji_rename.clone())
+    });
+    h.cx.update(|w, cx| upload.update(cx, |i, cx| i.set_value("not_this", w, cx)));
+    click(h.cx, format!("emoji-rename-{}", emoji.id).leak());
+    assert_eq!(
+        h.cx.update(|_, cx| rename.read(cx).value().to_string()),
+        name
+    );
+    let renamed = unique("kitty");
+    h.cx.update(|w, cx| rename.update(cx, |i, cx| i.set_value(renamed.clone(), w, cx)));
+    click(h.cx, "emoji-rename-save");
+    h.wait_until("the renamed emoji", |cx| {
+        cx.update(|_, cx| c.read(cx).state.emojis[&emoji.id].name == renamed)
+    });
+    h.wait_until("the row to close", |cx| {
+        cx.update(|_, cx| settings.read(cx).renaming_emoji.is_none())
+    });
+    assert_eq!(
+        h.cx.update(|_, cx| upload.read(cx).value().to_string()),
+        "not_this"
+    );
+
+    // Cancel leaves the name alone.
+    click(h.cx, format!("emoji-rename-{}", emoji.id).leak());
+    h.cx.update(|w, cx| rename.update(cx, |i, cx| i.set_value("discarded", w, cx)));
+    click(h.cx, "emoji-rename-cancel");
+    assert!(h.cx.update(|_, cx| settings.read(cx).renaming_emoji.is_none()));
+    assert_eq!(
+        h.cx.update(|_, cx| c.read(cx).state.emojis[&emoji.id].name.clone()),
+        renamed
+    );
+
+    // Delete asks first.
+    let delete: &'static str = format!("emoji-delete-{}", emoji.id).leak();
+    click(h.cx, delete);
+    assert!(h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    assert!(h.cx.update(|_, cx| c.read(cx).state.emojis.contains_key(&emoji.id)));
+    click(h.cx, delete);
+    h.cx.simulate_keystrokes("tab enter");
+    h.wait_until("the deleted emoji", |cx| {
+        cx.update(|_, cx| !c.read(cx).state.emojis.contains_key(&emoji.id))
+    });
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
 fn messages_arrive_send_and_survive_a_restart() {
     let mut server = OwnServer::start();
     let rt = tokio();

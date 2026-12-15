@@ -114,8 +114,10 @@ pub struct Inputs {
     pub role_name: Entity<InputState>,
     pub role_color: Entity<InputState>,
     pub invite_uses: Entity<InputState>,
-    /// The name for a new custom emoji, or a rename.
+    /// The name for a new custom emoji.
     pub emoji_name: Entity<InputState>,
+    /// The new name for the emoji being renamed in its row.
+    pub emoji_rename: Entity<InputState>,
     /// A push-to-talk keybind, such as `Control+Space`.
     pub push_to_talk: Entity<InputState>,
 }
@@ -172,6 +174,8 @@ pub struct SettingsView {
     chat: WeakEntity<ChatView>,
     focus: gpui::FocusHandle,
     editing_image: Option<&'static str>,
+    /// The emoji whose row shows the rename field.
+    pub renaming_emoji: Option<i64>,
     pub page: Page,
     pub inputs: Inputs,
     /// `Me::totp_enabled` holds until the next `ready`, so enrolment here
@@ -305,6 +309,7 @@ impl SettingsView {
             role_color: input("#99aab5", false, window, cx),
             invite_uses: input("Unlimited", false, window, cx),
             emoji_name: input("party_parrot", false, window, cx),
+            emoji_rename: input("Emoji name", false, window, cx),
             push_to_talk: input("Control+Space", false, window, cx),
         };
         inputs.reset_profile(&state, window, cx);
@@ -348,6 +353,7 @@ impl SettingsView {
         Self {
             focus,
             editing_image: None,
+            renaming_emoji: None,
             totp_enabled: state.me.totp_enabled,
             client,
             origin,
@@ -726,7 +732,13 @@ impl SettingsView {
                         .is_some_and(|r| self.role_dirty(r, cx))
             }
             Page::Invites => !value(&inputs.invite_uses, cx).is_empty(),
-            Page::Emoji => !value(&inputs.emoji_name, cx).is_empty(),
+            Page::Emoji => {
+                !value(&inputs.emoji_name, cx).is_empty()
+                    || self
+                        .renaming_emoji
+                        .and_then(|id| self.state.emojis.get(&id))
+                        .is_some_and(|e| value(&inputs.emoji_rename, cx) != e.name)
+            }
         }
     }
 
@@ -1399,34 +1411,81 @@ impl SettingsView {
         });
     }
 
-    fn rename_emoji(&mut self, emoji_id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        let name = value(&self.inputs.emoji_name, cx);
+    /// Opens the rename field in `emoji_id`'s row, filled with its name.
+    pub fn start_rename_emoji(
+        &mut self,
+        emoji_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(emoji) = self.state.emojis.get(&emoji_id) else {
+            return;
+        };
+        let input = self.inputs.emoji_rename.clone();
+        input.update(cx, |i, cx| {
+            i.set_value(emoji.name.clone(), window, cx);
+            i.focus(window, cx);
+        });
+        self.renaming_emoji = Some(emoji_id);
+        cx.notify();
+    }
+
+    pub fn rename_emoji(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(emoji_id) = self.renaming_emoji else {
+            return;
+        };
+        let name = value(&self.inputs.emoji_rename, cx);
         if name.is_empty() {
             window.push_notification(Notification::error("Type the new name first"), cx);
             return;
         }
-        let params = RenameEmojiParams {
-            emoji_id,
-            name: name.clone(),
-        };
+        let params = RenameEmojiParams { emoji_id, name };
         call::<RenameEmoji, _>(
             &self.client,
             params,
             window,
             cx,
-            move |this, _, window, cx| {
-                if value(&this.inputs.emoji_name, cx) == name {
-                    this.inputs
-                        .emoji_name
-                        .update(cx, |i, cx| i.set_value("", window, cx));
+            move |this, emoji, window, cx| {
+                if this.renaming_emoji == Some(emoji_id) {
+                    this.renaming_emoji = None;
                 }
+                window.push_notification(
+                    Notification::success(format!("Renamed :{}:", emoji.name)),
+                    cx,
+                );
+                cx.notify();
             },
         );
     }
 
+    fn confirm_delete_emoji(&self, emoji_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(emoji) = self.state.emojis.get(&emoji_id) else {
+            return;
+        };
+        let title = format!("Delete :{}:?", emoji.name);
+        let view = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            dialog
+                .confirm()
+                .centered()
+                .title(title.clone())
+                .description("This can’t be undone.")
+                .ok_text("Delete")
+                .ok_variant(gpui_component::button::ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    view.update(cx, |this, cx| this.delete_emoji(emoji_id, window, cx))
+                        .ok();
+                    true
+                })
+        });
+    }
+
     fn delete_emoji(&mut self, emoji_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let params = EmojiIdParams { emoji_id };
-        call::<DeleteEmoji, _>(&self.client, params, window, cx, |_, _, _, _| {});
+        call::<DeleteEmoji, _>(&self.client, params, window, cx, |_, _, window, cx| {
+            window.push_notification(Notification::success("Emoji deleted"), cx)
+        });
     }
 
     // Invites.
@@ -2298,69 +2357,152 @@ impl SettingsView {
         let theme = cx.theme();
         let mut emojis: Vec<_> = self.state.emojis.values().collect();
         emojis.sort_by(|a, b| a.name.cmp(&b.name));
+        let empty = emojis.is_empty();
         let rows = emojis.into_iter().map(|emoji| {
             let id = emoji.id;
+            let row = h_flex()
+                .id(("emoji", id as u64))
+                .role(gpui::Role::ListItem)
+                .aria_label(SharedString::from(format!(":{}:", emoji.name)))
+                .gap_3()
+                .px_3()
+                .py_2p5()
+                .border_t_1()
+                .border_color(theme.border)
+                .child(img(self.file_url(&emoji.file)).flex_none().size(px(32.)));
+            if self.renaming_emoji == Some(id) {
+                return row
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.inputs.emoji_rename).aria_label("Emoji name")),
+                    )
+                    .child(
+                        Button::new("emoji-rename-save")
+                            .primary()
+                            .small()
+                            .label("Save")
+                            .debug_selector(|| "emoji-rename-save".into())
+                            .on_click(cx.listener(|this, _, w, cx| this.rename_emoji(w, cx))),
+                    )
+                    .child(
+                        Button::new("emoji-rename-cancel")
+                            .ghost()
+                            .small()
+                            .label("Cancel")
+                            .debug_selector(|| "emoji-rename-cancel".into())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.renaming_emoji = None;
+                                cx.notify();
+                            })),
+                    );
+            }
             let creator = self
                 .state
                 .members
                 .get(&emoji.user_id)
                 .map_or_else(String::new, |m| m.name.clone());
-            h_flex()
-                .id(("emoji", id as u64))
-                .role(gpui::Role::ListItem)
-                .aria_label(SharedString::from(format!(":{}:", emoji.name)))
-                .gap_3()
-                .child(img(self.file_url(&emoji.file)).flex_none().size(px(32.)))
+            row.child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_family("Menlo")
+                            .child(format!(":{}:", emoji.name)),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "Added by {creator} · {}",
+                                local_date(emoji.created_at)
+                            )),
+                    ),
+            )
+            .child(
+                Button::new(("emoji-rename", id as u64))
+                    .outline()
+                    .small()
+                    .label("Rename")
+                    .debug_selector(move || format!("emoji-rename-{id}"))
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| this.start_rename_emoji(id, w, cx)),
+                    ),
+            )
+            .child(
+                Button::new(("emoji-delete", id as u64))
+                    .ghost()
+                    .small()
+                    .label("Delete")
+                    .text_color(theme.danger)
+                    .debug_selector(move || format!("emoji-delete-{id}"))
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| this.confirm_delete_emoji(id, w, cx)),
+                    ),
+            )
+        });
+        let empty = empty.then(|| {
+            v_flex()
+                .items_center()
+                .gap_1()
+                .py_10()
+                .border_t_1()
+                .border_color(theme.border)
+                .text_color(theme.muted_foreground)
+                .child(IconName::FaceSlightlySmiling)
                 .child(
                     div()
-                        .w(px(240.))
-                        .font_family("Menlo")
-                        .child(format!(":{}:", emoji.name)),
+                        .mt_1()
+                        .text_color(theme.foreground)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(format!("Give {} its first emoji", self.state.server.name)),
                 )
                 .child(
                     div()
-                        .flex_1()
                         .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(format!("by {creator}, {}", local_date(emoji.created_at))),
+                        .child("Name it, then choose an image to upload."),
                 )
-                .child(small_button(
-                    ("emoji-rename", id),
-                    "Rename",
-                    cx,
-                    move |this, window, cx| this.rename_emoji(id, window, cx),
-                ))
-                .child(small_button(
-                    ("emoji-delete", id),
-                    "Delete",
-                    cx,
-                    move |this, window, cx| this.delete_emoji(id, window, cx),
-                ))
         });
         v_flex()
-            .gap_2()
-            .child(heading("Custom emoji"))
+            .gap_3()
             .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("Type a name, then upload an image to add it. Rename gives an emoji the name typed here."),
+                v_flex().gap_0p5().child(heading("Custom emoji")).child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("Use 2 to 32 lowercase letters, digits or underscores."),
+                ),
             )
-            .child(field("Name: 2 to 32 of a-z, 0-9 and _", &self.inputs.emoji_name))
             .child(
-                Button::new("create-emoji")
-                    .self_end()
-                    .primary()
-                    .label("Upload emoji")
-                    .on_click(cx.listener(|this, _, window, cx| this.create_emoji(window, cx))),
+                h_flex()
+                    .gap_3()
+                    .items_end()
+                    .child(inline_field("New emoji name", &self.inputs.emoji_name))
+                    .child(
+                        Button::new("create-emoji")
+                            .primary()
+                            .label("Upload emoji")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.create_emoji(window, cx)),
+                            ),
+                    ),
             )
             .child(
                 v_flex()
                     .id("emoji-list")
                     .role(gpui::Role::List)
                     .aria_label("Custom emoji")
-                    .gap_2()
-                    .children(rows),
+                    .mt_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .children(rows)
+                    .children(empty),
             )
             .into_any_element()
     }
