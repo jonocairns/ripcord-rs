@@ -62,9 +62,15 @@ final class ChatExtrasFlowTests: RipcordUITestCase {
         await waitForLabel(thumbsUp, "👍, 2")
         XCTAssertFalse(thumbsUp.isSelected)
 
-        message(containing: "The new logo").press(forDuration: 1)
+        let post = message(containing: "The new logo")
+        post.press(forDuration: 1)
         let add = app.buttons["Add Reaction"]
-        XCTAssertTrue(add.waitForExistence(timeout: 5), app.debugDescription)
+        // Copy Text stays in the menu without reaction permission. An open menu covers the row.
+        XCTAssertTrue(
+            add.waitForExistence(timeout: 5),
+            "No Add Reaction after 5s: copyText=\(app.buttons["Copy Text"].exists) "
+                + "thumbEnabled=\(thumbsUp.exists ? String(thumbsUp.isEnabled) : "absent") "
+                + "rowHittable=\(post.exists ? String(post.isHittable) : "absent")")
         add.tap()
         let cat = app.buttons["pick-:cat:"]
         XCTAssertTrue(cat.waitForExistence(timeout: 5), app.debugDescription)
