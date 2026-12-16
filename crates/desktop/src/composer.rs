@@ -451,9 +451,8 @@ impl Render for Composer {
             .children(menu)
             .child(
                 Textarea::new(&self.input)
-                    .when(self.inline, |field| {
-                        field.small().text_sm().appearance(false)
-                    })
+                    .when(self.inline, |field| field.small().appearance(false))
+                    .text_size(px(15.))
                     .disabled(!self.input.read(cx).is_editable())
                     .aria_label("Message composer"),
             )

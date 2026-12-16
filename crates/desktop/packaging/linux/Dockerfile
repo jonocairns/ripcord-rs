@@ -1,8 +1,8 @@
 # Builds the desktop app for Linux and packs it as
 # ripcord-desktop-<version>-linux-<arch>.tar.gz. Run it through
-# scripts/desktop-linux.sh, which passes the icon as the `icons` context:
+# scripts/desktop-linux.sh, which passes the assets excluded by .dockerignore:
 #   docker buildx build -f crates/desktop/packaging/linux/Dockerfile \
-#     --build-context icons=assets/icons --target out \
+#     --build-context assets=assets --target out \
 #     --output type=local,dest=<dir> rust
 # The archive extracts to bin/ and share/, so `tar -xzf … -C ~/.local
 # --strip-components=1` installs it for one user.
@@ -27,6 +27,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 ENV CC=clang-21 CXX=clang++-21
 WORKDIR /src
 COPY . .
+COPY --from=assets . ./assets/
 RUN --mount=type=cache,id=ripcord-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=ripcord-desktop-target-${TARGETARCH},target=/src/target \
     CARGO_PROFILE_RELEASE_STRIP=symbols \
@@ -39,7 +40,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends imagemagick \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /ripcord-desktop /pkg/bin/ripcord-desktop
 COPY crates/desktop/packaging/linux/com.ripcord.desktop.desktop /pkg/share/applications/
-COPY --from=icons icon.png /tmp/icon.png
+COPY --from=assets fonts/inter/LICENSE.txt /pkg/share/licenses/ripcord-desktop/Inter-LICENSE.txt
+COPY --from=assets icons/icon.png /tmp/icon.png
 COPY crates/desktop/Cargo.toml /tmp/Cargo.toml
 RUN set -eu; \
     for size in 128 256 512; do \

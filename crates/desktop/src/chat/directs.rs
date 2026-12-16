@@ -27,7 +27,8 @@ use ripcord_client::protocol::{
 };
 
 use super::{
-    ChatView, Destination, call, member_avatar, presence_color, presence_label, unread_badge,
+    ChatView, Destination, call, member_avatar, presence_color, presence_label, sidebar_heading,
+    sidebar_row, sidebar_selection, unread_badge,
 };
 use people::Purpose;
 
@@ -285,6 +286,7 @@ impl ChatView {
         let unread = |id: &i64| self.state.read_states.get(id).map_or(0, |r| r.unread_count);
         let total: i64 = self.state.directs.keys().map(unread).sum();
         let open = self.inbox_open;
+        let can_send = self.state.has_permission(Permission::SendMessages);
         let back = self.destination.is_some()
             && !self
                 .state
@@ -311,6 +313,7 @@ impl ChatView {
                     Button::new("inbox-toggle")
                         .ghost()
                         .small()
+                        .text_color(theme.sidebar_foreground)
                         .flex_1()
                         .icon(if open {
                             IconName::ChevronDown
@@ -320,12 +323,7 @@ impl ChatView {
                         .aria_expanded(open)
                         .accessibility_label(format!("Direct Messages, {total} unread"))
                         .debug_selector(|| "inbox-toggle".into())
-                        .child(
-                            div()
-                                .flex_1()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Direct Messages"),
-                        )
+                        .child(sidebar_heading(cx).flex_1().child("DIRECT MESSAGES"))
                         .when(!open && total > 0, |el| el.child(unread_badge(total, cx)))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.inbox_open = !this.inbox_open;
@@ -341,12 +339,16 @@ impl ChatView {
                     self.new_message_button("new-message", cx)
                         .ghost()
                         .small()
+                        .when(can_send, |button| {
+                            button.text_color(theme.sidebar_foreground)
+                        })
                         .icon(IconName::Plus),
                 )
                 .child(
                     Button::new("server-members")
                         .ghost()
                         .small()
+                        .text_color(theme.sidebar_foreground)
                         .icon(IconName::Users)
                         .label("Members")
                         .tooltip("Find server members and manage blocked people")
@@ -358,7 +360,7 @@ impl ChatView {
                 .into_any_element(),
         ];
         if open && self.state.directs.is_empty() {
-            let cue = if self.state.has_permission(Permission::SendMessages) {
+            let cue = if can_send {
                 "No conversations yet. Choose New message to start one."
             } else {
                 "No conversations yet. You don’t have permission to send messages."
@@ -369,7 +371,7 @@ impl ChatView {
                     .px_2()
                     .py_1()
                     .text_sm()
-                    .text_color(theme.muted_foreground)
+                    .text_color(theme.sidebar_foreground)
                     .child(gpui::text!(cue))
                     .into_any_element(),
             );
@@ -400,7 +402,7 @@ impl ChatView {
             let (face, detail) = self.direct_identity(
                 target,
                 if selected {
-                    theme.accent
+                    sidebar_selection(cx)
                 } else {
                     theme.sidebar
                 },
@@ -424,41 +426,22 @@ impl ChatView {
             let label = format!("{name}, {detail}, {unread} unread, last activity {full}");
             let chat = cx.entity().downgrade();
             rows.push(
-                h_flex()
-                    .id(("direct", id as u64))
-                    .role(gpui::Role::ListItem)
+                sidebar_row(("direct", id as u64), selected, unread, cx)
                     .aria_label(label.clone())
-                    .aria_selected(selected)
-                    .tab_index(0)
                     .debug_selector(move || format!("direct-{id}"))
-                    .flex_none()
                     .h(px(46.))
-                    .gap_2()
-                    .px_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(gpui::transparent_black())
-                    .focus_visible(|el| el.border_color(theme.primary))
-                    .when(selected, |el| el.bg(theme.accent))
-                    .when(!selected, |el| el.hover(|el| el.bg(theme.secondary)))
                     .child(face)
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                self.direct_label(target, name)
-                                    .text_sm()
-                                    .when(unread > 0 || selected, |el| {
-                                        el.font_weight(FontWeight::BOLD)
-                                    }),
-                            )
+                            .child(self.direct_label(target, name).text_sm())
                             .child(
                                 h_flex()
                                     .justify_between()
                                     .text_xs()
-                                    .text_color(theme.muted_foreground)
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(theme.sidebar_foreground)
                                     .child(detail)
                                     .child(time),
                             ),
@@ -485,6 +468,7 @@ impl ChatView {
                 Button::new("show-all-directs")
                     .ghost()
                     .small()
+                    .text_color(theme.sidebar_foreground)
                     .flex_none()
                     .label(if self.show_all_directs {
                         "Show less".into()
@@ -505,7 +489,7 @@ impl ChatView {
                 .flex_none()
                 .my_1()
                 .h(px(1.))
-                .bg(theme.border)
+                .bg(theme.sidebar_border)
                 .into_any_element(),
         );
         rows

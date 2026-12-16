@@ -18,6 +18,6 @@ platform=()
 [ -n "${RIPCORD_DOCKER_PLATFORM:-}" ] && platform=(--platform "$RIPCORD_DOCKER_PLATFORM")
 docker buildx build --builder "$builder" ${platform[@]+"${platform[@]}"} \
   -f "$rust_dir/crates/desktop/packaging/linux/Dockerfile" \
-  --build-context icons="$rust_dir/assets/icons" \
+  --build-context assets="$rust_dir/assets" \
   --target out --output "type=local,dest=$target_dir/linux" "$rust_dir"
 ls "$target_dir"/linux/*.tar.gz

@@ -435,21 +435,14 @@ fn profile_header(member: &Member, origin: &str, cx: &gpui::App) -> gpui::Div {
         )
 }
 
-/// A stable hue per user. Light names on the dark chat surface, dark
-/// backgrounds behind white initials, even for yellows and blues.
-pub fn user_color(id: i64) -> Hsla {
-    gpui::hsla((id.unsigned_abs() as f32 * 0.618_034) % 1.0, 0.65, 0.75, 1.)
-}
-
 pub fn avatar(name: &str, id: i64, size: f32) -> impl IntoElement {
+    // A stable hue per user, dark enough for white initials.
+    let hue = (id.unsigned_abs() as f32 * 0.618_034) % 1.0;
     div()
         .flex_none()
         .size(px(size))
         .rounded_full()
-        .bg(Hsla {
-            l: 0.27,
-            ..user_color(id)
-        })
+        .bg(gpui::hsla(hue, 0.65, 0.27, 1.))
         .flex()
         .items_center()
         .justify_center()
@@ -462,6 +455,71 @@ pub fn avatar(name: &str, id: i64, size: f32) -> impl IntoElement {
                 .to_uppercase()
                 .to_string(),
         )
+}
+
+pub(crate) const CONVERSATION_RULE: Hsla = gpui::hsla(0.685, 0.04, 0.47, 0.22);
+
+fn sidebar_heading(cx: &gpui::App) -> gpui::Div {
+    div()
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(cx.theme().muted_foreground.opacity(0.82))
+}
+
+fn sidebar_selection(cx: &gpui::App) -> Hsla {
+    let theme = cx.theme();
+    theme.sidebar.blend(theme.sidebar_accent.opacity(0.4))
+}
+
+fn sidebar_row(
+    id: (&'static str, u64),
+    selected: bool,
+    unread: i64,
+    cx: &gpui::App,
+) -> gpui::Stateful<gpui::Div> {
+    let theme = cx.theme();
+    h_flex()
+        .id(id)
+        .role(gpui::Role::ListItem)
+        .aria_selected(selected)
+        .tab_index(0)
+        .relative()
+        .flex_none()
+        .gap_2()
+        .px_2()
+        .rounded_md()
+        .cursor_pointer()
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .focus_visible(|el| el.border_color(theme.primary))
+        .text_color(if selected || unread > 0 {
+            theme.foreground
+        } else {
+            theme.sidebar_foreground
+        })
+        .font_weight(if selected {
+            FontWeight::SEMIBOLD
+        } else if unread > 0 {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .hover(|el| {
+            el.bg(theme.sidebar_accent.opacity(0.6))
+                .text_color(theme.foreground)
+        })
+        .when(selected, |el| {
+            el.bg(sidebar_selection(cx)).child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_1()
+                    .bottom_1()
+                    .w(px(3.))
+                    .rounded_full()
+                    .bg(theme.primary),
+            )
+        })
 }
 
 fn unread_badge(unread: i64, cx: &gpui::App) -> gpui::Div {
@@ -1673,7 +1731,7 @@ impl ChatView {
                 category = channel.category_id;
                 if let Some(c) = category.and_then(|id| self.state.categories.get(&id)) {
                     rows.push(
-                        div()
+                        sidebar_heading(cx)
                             .id(("category", c.id as u64))
                             .flex_none()
                             .role(gpui::Role::Heading)
@@ -1681,11 +1739,8 @@ impl ChatView {
                             .pt_4()
                             .pb_1()
                             .px_2()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground.opacity(0.8))
                             .truncate()
-                            .child(c.name.clone())
+                            .child(c.name.to_uppercase())
                             .into_any_element(),
                     );
                 }
@@ -1716,32 +1771,10 @@ impl ChatView {
                 }
             );
             rows.push(
-                h_flex()
-                    .id(("channel", id as u64))
-                    .role(gpui::Role::ListItem)
+                sidebar_row(("channel", id as u64), selected, unread, cx)
                     .aria_label(SharedString::from(label))
-                    .aria_selected(selected)
-                    .tab_index(0)
-                    .border_1()
-                    .border_color(gpui::transparent_black())
-                    .focus_visible(|el| el.border_color(theme.primary))
                     .text_sm()
                     .h(px(34.))
-                    .flex_none()
-                    .gap_2()
-                    .px_2()
-                    .rounded_md()
-                    .text_color(if selected || unread > 0 {
-                        theme.foreground
-                    } else {
-                        theme.muted_foreground
-                    })
-                    .when(selected, |el| el.bg(theme.accent))
-                    .when(selected || unread > 0, |el| {
-                        el.font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .cursor_pointer()
-                    .when(!selected, |el| el.hover(|el| el.bg(theme.secondary)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_channel(id, text, window, cx)
                     }))
@@ -1749,14 +1782,23 @@ impl ChatView {
                         div()
                             .flex_none()
                             .w(px(18.))
-                            .text_color(theme.muted_foreground)
+                            .text_color(theme.sidebar_foreground)
                             .child(if text {
                                 IconName::Hash
                             } else {
                                 IconName::Volume2
                             }),
                     )
-                    .child(div().flex_1().truncate().child(channel.name.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .when(in_room, |el| {
+                                el.text_color(theme.success)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .child(channel.name.clone()),
+                    )
                     .when(channel.private, |el| {
                         el.child(
                             div()
@@ -1765,12 +1807,13 @@ impl ChatView {
                         )
                     })
                     .when(unread > 0, |el| el.child(unread_badge(unread, cx)))
-                    .when(in_room, |el| {
-                        el.text_color(theme.success)
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
                     .when(!seats.is_empty(), |el| {
-                        el.child(div().text_xs().child(seats.len().to_string()))
+                        el.child(
+                            div()
+                                .text_xs()
+                                .when(in_room, |el| el.text_color(theme.success))
+                                .child(seats.len().to_string()),
+                        )
                     })
                     .into_any_element(),
             );
@@ -1940,7 +1983,7 @@ impl ChatView {
                 .px_2p5()
                 .gap_1p5()
                 .border_t_1()
-                .border_color(theme.border)
+                .border_color(theme.sidebar_border)
         };
         let caption = |name: &str, status: &'static str, color| {
             v_flex()
@@ -2354,8 +2397,8 @@ impl ChatView {
             let trigger = Button::new(("member", id as u64))
                 .custom(
                     ButtonCustomVariant::new(cx)
-                        .hover(theme.accent.opacity(0.5))
-                        .active(theme.accent),
+                        .hover(theme.sidebar_accent.opacity(0.65))
+                        .active(theme.sidebar_accent),
                 )
                 .w_full()
                 .h(px(38.))
@@ -2405,22 +2448,19 @@ impl ChatView {
                         .child(name)
                         .flex_1()
                         .text_sm()
-                        .when(member.status == PresenceStatus::Offline, |el| {
-                            el.text_color(theme.muted_foreground)
-                        }),
+                        .font_weight(FontWeight::MEDIUM)
+                        .when(
+                            matches!(
+                                member.status,
+                                PresenceStatus::Offline | PresenceStatus::Unknown
+                            ),
+                            |el| el.text_color(theme.sidebar_foreground),
+                        ),
                 );
             self.profile_popover(id, trigger, cx)
         };
-        let heading = |text: String| {
-            div()
-                .pt_3()
-                .px_2()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.muted_foreground)
-                .child(text)
-        };
-        let online_heading = heading(format!("Online · {}", online.len()));
+        let heading = |text: String| sidebar_heading(cx).pt_3().px_2().child(text);
+        let online_heading = heading(format!("ONLINE · {}", online.len()));
         let offline_open = self.offline_open;
         let offline_heading = Button::new("offline-toggle")
             .ghost()
@@ -2438,10 +2478,9 @@ impl ChatView {
                 IconName::ChevronRight
             })
             .child(
-                div()
+                sidebar_heading(cx)
                     .flex_1()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("Offline · {}", offline.len())),
+                    .child(format!("OFFLINE · {}", offline.len())),
             )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.offline_open = !this.offline_open;
@@ -2454,7 +2493,7 @@ impl ChatView {
             Vec::new()
         };
         let banned_heading =
-            (!banned.is_empty()).then(|| heading(format!("Banned · {}", banned.len())));
+            (!banned.is_empty()).then(|| heading(format!("BANNED · {}", banned.len())));
         let banned: Vec<_> = banned.into_iter().map(|m| row(m, cx)).collect();
         v_flex()
             .id("members")
@@ -2484,7 +2523,7 @@ impl ChatView {
                     .px_4()
                     .gap_3()
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(CONVERSATION_RULE)
                     .when_some(self.destination, |el, target| {
                         if let Some(channel) = channel {
                             el.child(
@@ -2855,8 +2894,12 @@ impl ChatView {
                     .p_1p5()
                     .rounded(px(14.))
                     .border_1()
-                    .border_color(if focused { theme.primary } else { theme.border })
-                    .bg(theme.secondary)
+                    .border_color(if focused {
+                        theme.primary
+                    } else {
+                        CONVERSATION_RULE
+                    })
+                    .bg(gpui::rgba(0x20202899))
                     .when(can_upload, |el| {
                         el.child(
                             Button::new("attach")
@@ -2981,8 +3024,6 @@ impl Render for ChatView {
             .flex_none()
             .h_full()
             .bg(theme.sidebar)
-            .border_r_1()
-            .border_color(theme.border)
             // Short windows give the banner's height to the channel list.
             .when(window.viewport_size().height >= px(560.), |el| {
                 el.child(
@@ -3000,7 +3041,7 @@ impl Render for ChatView {
                     .pl_4()
                     .pr_2()
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(theme.sidebar_border)
                     .gap_2()
                     .child(
                         match &server.logo {
@@ -3052,8 +3093,6 @@ impl Render for ChatView {
                         .h_full()
                         .p_2()
                         .bg(theme.sidebar)
-                        .border_l_1()
-                        .border_color(theme.border)
                         .child(self.render_members(cx)),
                 )
             })

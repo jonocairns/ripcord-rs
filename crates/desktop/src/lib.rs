@@ -90,19 +90,19 @@ impl gpui::AssetSource for Assets {
 /// Sets up gpui-component, the theme, and the network runtime.
 pub fn init(cx: &mut App) {
     gpui_component::init(cx);
-    // Figtree, under the OFL in assets/fonts/figtree. Static faces, because
+    // Inter 4.1, under the OFL in assets/fonts/inter. Static faces, because
     // Linux picks the face whose stored weight is closest and draws at that
     // weight, so a variable file would render every weight the same.
-    macro_rules! figtree {
+    macro_rules! inter {
         ($($face:literal),*) => {
             vec![$(std::borrow::Cow::Borrowed(
-                include_bytes!(concat!("../../../assets/fonts/figtree/Figtree-", $face, ".ttf"))
+                include_bytes!(concat!("../../../assets/fonts/inter/Inter-", $face, ".ttf"))
                     .as_slice(),
             )),*]
         };
     }
     cx.text_system()
-        .add_fonts(figtree!(
+        .add_fonts(inter!(
             "Regular",
             "Italic",
             "Medium",
@@ -127,9 +127,12 @@ pub fn init(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
     // Match the sidebar, conversation and raised surfaces in iOS's RipcordTheme.
     Theme::update(cx, |theme| {
-        theme.font_family = "Figtree".into();
+        theme.font_family = "Inter".into();
         let colors = &mut theme.colors;
         colors.sidebar = gpui::rgb(0x0e0d14).into();
+        colors.sidebar_foreground = colors.muted_foreground.opacity(0.85);
+        colors.sidebar_accent = gpui::rgb(0x2b2a35).into();
+        colors.sidebar_border = gpui::rgba(0x74737c21).into();
         colors.background = gpui::rgb(0x16151d).into();
         colors.popover = gpui::rgb(0x1e1c25).into();
         colors.secondary = gpui::rgb(0x282531).into();

@@ -45,7 +45,7 @@ use ripcord_client::{
 };
 
 use crate::{
-    chat::{DirectNames, call, member_avatar, user_color},
+    chat::{DirectNames, call, member_avatar},
     composer::{Composer, Submit},
     net,
 };
@@ -765,8 +765,9 @@ impl MessageList {
                 .items_baseline()
                 .child(
                     div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(user_color(message.user_id))
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground.opacity(0.9))
                         .child(name.clone()),
                 )
                 .child(
@@ -780,6 +781,8 @@ impl MessageList {
         let body = (!message.content.is_empty()).then(|| {
             let markdown = to_markdown(&message.content, state, &self.direct_names, &self.origin);
             TextView::markdown(("body", id as u64), markdown)
+                .text_size(px(15.))
+                .line_height(gpui::relative(1.6))
                 .markdown_extensions(self.markdown.clone())
         });
         let attachments = message.files.iter().filter(|_| !direct).map(|file| {
@@ -963,7 +966,7 @@ impl MessageList {
             .px_4()
             .when(continued, |el| el.py_0p5())
             .when(!continued, |el| el.pt_3().pb_0p5())
-            .hover(|el| el.bg(theme.accent.opacity(0.3)))
+            .hover(|el| el.bg(gpui::rgba(0x22222a73)))
             .child(avatar_column)
             .child(
                 v_flex()
@@ -983,7 +986,7 @@ impl MessageList {
             )
             .child(toolbar);
         let divider = new_day.then(|| {
-            let line = || div().flex_1().h(px(1.)).bg(theme.border);
+            let line = || div().flex_1().h(px(1.)).bg(crate::chat::CONVERSATION_RULE);
             h_flex()
                 .px_4()
                 .pt_4()
