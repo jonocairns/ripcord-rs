@@ -525,6 +525,48 @@ fn sign_in_pick_a_channel_and_see_presence() {
 
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
+fn windows_caption_stays_above_chat_and_receives_presses_with_overlays_open() {
+    use gpui::{MouseButton, point, px, size};
+    use gpui_component::{GlobalState, TITLE_BAR_HEIGHT};
+    use ripcord_desktop::app::WindowsFrame;
+
+    let mut h = open_app();
+    assert!(h.cx.debug_bounds("window-caption").is_none());
+    h.cx.update(|window, cx| {
+        let frame = cx.new(|_| WindowsFrame(h.app.clone()));
+        window.replace_root(cx, |window, cx| Root::new(frame, window, cx));
+    });
+    h.cx.simulate_resize(size(px(800.), px(640.)));
+    h.cx.run_until_parked();
+    let bar = h.cx.debug_bounds("window-caption").unwrap();
+    assert_eq!(bar.size, size(px(800.), TITLE_BAR_HEIGHT));
+    h.sign_in(&unique("caption"));
+    h.chat_view();
+    let pane = h.cx.debug_bounds("chat-pane").unwrap();
+    assert_eq!((pane.top(), pane.bottom()), (bar.bottom(), px(640.)));
+
+    // The test platform has no OS hit tests. TitleBar suppresses text selection
+    // on mouse down, which tells us the press reached it through the overlay.
+    let press_caption = |cx: &mut VisualTestContext| {
+        let at = point(bar.right() - px(16.), bar.center().y);
+        cx.update(|_, cx| GlobalState::reset_text_selection_suppression(cx));
+        cx.simulate_mouse_down(at, MouseButton::Left, Default::default());
+        assert!(cx.update(|_, cx| GlobalState::is_text_selection_suppressed(cx)));
+        cx.simulate_mouse_up(at, MouseButton::Left, Default::default());
+    };
+    h.click("members-button");
+    press_caption(h.cx);
+    assert!(h.cx.update(|window, cx| window.has_active_sheet(cx)));
+    h.cx.simulate_keystrokes("escape");
+    h.click("new-message");
+    press_caption(h.cx);
+    assert!(h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    h.cx.simulate_keystrokes("escape");
+    assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
 fn resizing_navigation_preserves_chat_space_and_survives_relaunch() {
     use gpui::{MouseButton, point, px, size};
     let mut h = open_app();

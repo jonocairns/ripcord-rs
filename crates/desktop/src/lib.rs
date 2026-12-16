@@ -129,6 +129,7 @@ pub fn init(cx: &mut App) {
     Theme::update(cx, |theme| {
         theme.font_family = "Inter".into();
         let colors = &mut theme.colors;
+        colors.title_bar = gpui::rgb(0x06060b).into();
         colors.sidebar = gpui::rgb(0x0e0d14).into();
         colors.sidebar_foreground = colors.muted_foreground.opacity(0.85);
         colors.sidebar_accent = gpui::rgb(0x2b2a35).into();

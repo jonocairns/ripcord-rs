@@ -28,11 +28,17 @@ fn main() {
                         }
                         .into(),
                     ),
-                    ..Default::default()
+                    ..if cfg!(windows) {
+                        gpui_component::TitleBar::window_options()
+                    } else {
+                        WindowOptions::default()
+                    }
                 },
                 |window, cx| {
                     window.set_window_title(store::APP_NAME);
                     let view = cx.new(|cx| RipcordApp::new(store::default_dir(), window, cx));
+                    #[cfg(windows)]
+                    let view = cx.new(|_| ripcord_desktop::app::WindowsFrame(view));
                     cx.new(|cx| Root::new(view, window, cx))
                 },
             )

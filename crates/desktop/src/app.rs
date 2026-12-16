@@ -4,11 +4,11 @@
 use std::{path::PathBuf, time::Duration};
 
 use gpui::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
-    Subscription, Task, Window, div,
+    AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Styled as _, Subscription, Task, Window, deferred, div, px,
 };
 use gpui_component::{
-    ActiveTheme as _, WindowExt as _,
+    ActiveTheme as _, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     spinner::Spinner,
     v_flex,
@@ -20,6 +20,39 @@ use crate::{
     connect::{self, ConnectView, Connected},
     store,
 };
+
+/// Only the main Windows window uses `TitleBar::window_options()`. The voice
+/// benchmark keeps its native caption and its per-participant title.
+pub struct WindowsFrame(pub Entity<RipcordApp>);
+
+impl Render for WindowsFrame {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let caption = TitleBar::new()
+            .bg(cx.theme().title_bar)
+            .border_b_0()
+            .pl_0()
+            .child(
+                div()
+                    .pl(px(14.))
+                    .truncate()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::BLACK)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(store::APP_NAME.to_ascii_uppercase()),
+            );
+        // Root's sheet and dialog backdrops block hit tests across the window.
+        // Defer the caption above them, but let dialog surfaces paint over it.
+        let bar = div()
+            .debug_selector(|| "window-caption".into())
+            .flex_none()
+            .occlude()
+            .child(caption);
+        v_flex()
+            .size_full()
+            .child(deferred(bar))
+            .child(div().flex_1().min_h_0().child(self.0.clone()))
+    }
+}
 
 pub enum Screen {
     /// Connecting to `server_url` with the saved tokens, retrying with
