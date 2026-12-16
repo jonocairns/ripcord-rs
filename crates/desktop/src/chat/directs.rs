@@ -27,8 +27,8 @@ use ripcord_client::protocol::{
 };
 
 use super::{
-    ChatView, Destination, call, member_avatar, presence_color, presence_label, sidebar_heading,
-    sidebar_row, sidebar_selection, unread_badge,
+    ChatView, Destination, call, member_avatar, presence_avatar, presence_color, presence_label,
+    sidebar_heading, sidebar_row, sidebar_selection, unread_badge,
 };
 use people::Purpose;
 
@@ -226,7 +226,6 @@ impl ChatView {
                 size,
             )
         };
-        let face = div().relative().flex_none().size(px(32.));
         match target {
             Destination::Peer(id) => {
                 let member = self.state.members.get(&id);
@@ -238,32 +237,24 @@ impl ChatView {
                 } else {
                     None
                 };
-                let face = face
-                    .child(avatar(id, 30.))
-                    .when(restriction.is_none(), |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .right_0()
-                                .bottom_0()
-                                .size(px(11.))
-                                .rounded_full()
-                                .border_2()
-                                .border_color(surface)
-                                .bg(presence_color(status, cx)),
-                        )
-                    });
+                let face = presence_avatar(
+                    avatar(id, 32.),
+                    status,
+                    restriction.is_none().then_some(surface),
+                    cx,
+                );
                 (
                     face,
                     restriction.unwrap_or_else(|| presence_label(status)).into(),
                 )
             }
             Destination::Room(id) => {
+                let face = div().relative().flex_none().size(px(32.));
                 let ids = &self.state.directs[&id].member_ids;
                 let me = self.state.me.id;
                 let mut others = ids.iter().copied().filter(|&id| id != me);
                 let Some(first) = others.next() else {
-                    return (face.child(avatar(me, 30.)), "1 member".into());
+                    return (face.child(avatar(me, 32.)), "1 member".into());
                 };
                 let second = others.next().unwrap_or(me);
                 let face = face.text_xs().child(avatar(first, 21.)).child(
@@ -296,6 +287,7 @@ impl ChatView {
         let mut rows = vec![
             h_flex()
                 .flex_none()
+                .pb_1()
                 .when(back, |el| {
                     el.child(
                         Button::new("back-to-server")
@@ -314,6 +306,7 @@ impl ChatView {
                         .ghost()
                         .small()
                         .text_color(theme.sidebar_foreground)
+                        .min_w_0()
                         .flex_1()
                         .icon(if open {
                             IconName::ChevronDown
@@ -323,22 +316,23 @@ impl ChatView {
                         .aria_expanded(open)
                         .accessibility_label(format!("Direct Messages, {total} unread"))
                         .debug_selector(|| "inbox-toggle".into())
-                        .child(sidebar_heading(cx).flex_1().child("DIRECT MESSAGES"))
+                        .child(
+                            sidebar_heading(cx)
+                                .flex_1()
+                                .truncate()
+                                .child("DIRECT MESSAGES"),
+                        )
                         .when(!open && total > 0, |el| el.child(unread_badge(total, cx)))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.inbox_open = !this.inbox_open;
                             cx.notify();
                         })),
                 )
-                .into_any_element(),
-            h_flex()
-                .flex_none()
-                .pb_1()
-                .justify_between()
                 .child(
                     self.new_message_button("new-message", cx)
                         .ghost()
                         .small()
+                        .tooltip("New message")
                         .when(can_send, |button| {
                             button.text_color(theme.sidebar_foreground)
                         })
@@ -350,7 +344,7 @@ impl ChatView {
                         .small()
                         .text_color(theme.sidebar_foreground)
                         .icon(IconName::Users)
-                        .label("Members")
+                        .accessibility_label("Server members")
                         .tooltip("Find server members and manage blocked people")
                         .debug_selector(|| "server-members".into())
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -497,7 +491,7 @@ impl ChatView {
 
     pub(super) fn new_message_button(&self, id: &'static str, cx: &Context<Self>) -> Button {
         Button::new(id)
-            .label("New message")
+            .accessibility_label("New message")
             .debug_selector(move || id.into())
             .disabled(!self.state.has_permission(Permission::SendMessages))
             .on_click(

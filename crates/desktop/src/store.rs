@@ -1,5 +1,5 @@
-//! The saved session: the last server and the tokens for it. Refresh tokens
-//! work once, so the app saves after every change.
+//! Local preferences and the saved session. Refresh tokens work once, so
+//! the app saves the session after every token change.
 
 use std::path::{Path, PathBuf};
 
@@ -53,6 +53,20 @@ pub fn default_dir() -> PathBuf {
         home.join(".local/share/ripcord-preview")
     } else {
         home.join(".local/share/ripcord")
+    }
+}
+
+pub(crate) fn sidebar_width(dir: &Path) -> Option<u32> {
+    std::fs::read_to_string(dir.join("sidebar-width"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+pub(crate) fn save_sidebar_width(dir: &Path, width: u32) {
+    if let Err(error) = std::fs::write(dir.join("sidebar-width"), width.to_string()) {
+        tracing::warn!(%error, "saving the sidebar width");
     }
 }
 

@@ -525,6 +525,81 @@ fn sign_in_pick_a_channel_and_see_presence() {
 
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
+fn resizing_navigation_preserves_chat_space_and_survives_relaunch() {
+    use gpui::{MouseButton, point, px, size};
+    let mut h = open_app();
+    h.sign_in(&unique("max"));
+    h.chat_view();
+    let layout = |h: &mut Harness, width, left, chat| {
+        h.cx.simulate_resize(size(px(width), px(560.)));
+        h.cx.run_until_parked();
+        let pane = h.cx.debug_bounds("chat-pane").unwrap();
+        assert_eq!((pane.origin.x, pane.size.width), (px(left), px(chat)));
+        assert_eq!(
+            h.cx.debug_bounds("collapse-members").is_some(),
+            width - left - chat == 240.
+        );
+    };
+    let drag = |h: &mut Harness, target| {
+        let edge = h.cx.debug_bounds("chat-pane").unwrap().origin.x;
+        let start = point(edge - px(2.), px(100.));
+        let end = point(px(target), start.y);
+        h.cx.simulate_mouse_move(start, None, Default::default());
+        h.cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        for at in [point(edge + px(8.), start.y), end] {
+            h.cx.simulate_mouse_move(at, Some(MouseButton::Left), Default::default());
+            h.cx.run_until_parked();
+        }
+        h.cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        h.cx.run_until_parked();
+    };
+    layout(&mut h, 967., 288., 679.);
+    layout(&mut h, 968., 288., 440.);
+    h.cx.simulate_accessibility_activation();
+    h.accessible("Button", "New message");
+    h.accessible("Button", "Server members");
+    h.accessible("Button", "Hide members");
+    h.accessible("Splitter", "Resize channel sidebar");
+    h.cx.update(|window, cx| window.blur(cx));
+    for _ in 0..20 {
+        h.cx.simulate_keystrokes("tab");
+        h.cx.run_until_parked();
+        let focused = h.cx.update(|window, _| {
+            let tree: serde_json::Value =
+                serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
+            tree["gpui_focus"]
+                .as_str()
+                .is_some_and(|id| tree["nodes"][id]["aria"]["role"] == "Splitter")
+        });
+        if focused {
+            break;
+        }
+    }
+    h.cx.simulate_keystrokes("right");
+    layout(&mut h, 968., 296., 672.);
+    h.cx.simulate_keystrokes("left");
+    layout(&mut h, 968., 288., 440.);
+    h.click("collapse-members");
+    layout(&mut h, 968., 288., 680.);
+    h.click("members-button");
+    drag(&mut h, 190.);
+    layout(&mut h, 920., 240., 440.);
+    drag(&mut h, 500.);
+    layout(&mut h, 1099., 420., 679.);
+    layout(&mut h, 1100., 420., 440.);
+    drag(&mut h, 352.);
+    layout(&mut h, 740., 300., 440.);
+    layout(&mut h, 580., 240., 340.);
+    h.click("members-button");
+    assert!(h.cx.update(|window, cx| window.has_active_sheet(cx)));
+    assert!(h.cx.debug_bounds("my-member-row").is_some());
+    let mut relaunched = open_app_in(h._dir.0.clone());
+    relaunched.chat_view();
+    layout(&mut relaunched, 1032., 352., 440.);
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
 fn two_factor_sign_in_with_a_code_and_a_recovery_code() {
     // Enrol carol in 2FA directly, keeping her secret and recovery codes.
     let rt = tokio();
@@ -1539,11 +1614,10 @@ fn attach_edit_react_delete_page_back_and_read() {
     assert!(!h.cx.update(|window, cx| window.has_active_sheet(cx)));
     assert_eq!(h.cx.update(|_, cx| composer.read(cx).wire(cx)), "look");
 
-    // Attach a small PNG and send it: the row has the file, and the image
-    // loads once, through the thumbnail cache.
+    // Attach portrait and landscape images through the thumbnail cache.
     let png = h._dir.0.join("dot.png");
     std::fs::create_dir_all(&h._dir.0).unwrap();
-    image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))
+    image::RgbaImage::from_pixel(3, 4, image::Rgba([255, 0, 0, 255]))
         .save(&png)
         .unwrap();
     // With an access token the server refuses, as after an hour idle, the
@@ -1560,8 +1634,16 @@ fn attach_edit_react_delete_page_back_and_read() {
         cx.update(|_, cx| c.read(cx).draft.pending.len() == 1)
     });
     assert_ne!(client.tokens().refresh_token, before.refresh_token);
+    let wide = h._dir.0.join("wide.png");
+    image::RgbaImage::from_pixel(8, 2, image::Rgba([0, 0, 255, 255]))
+        .save(&wide)
+        .unwrap();
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.attach(wide, window, cx)));
+    h.wait_until("the landscape upload", |cx| {
+        cx.update(|_, cx| c.read(cx).draft.pending.len() == 2)
+    });
     // After the text field and the emoji button, Send sends both the draft
-    // and the file.
+    // and the files.
     h.cx.update(|window, cx| input.update(cx, |i, cx| i.focus(window, cx)));
     draw(&mut h);
     for label in ["Emoji", "Send message"] {
@@ -1586,35 +1668,41 @@ fn attach_edit_react_delete_page_back_and_read() {
             l.read(cx)
                 .messages
                 .iter()
-                .any(|m| m.content == "look" && m.files.len() == 1)
+                .any(|m| m.content == "look" && m.files.len() == 2)
         })
     });
     assert!(h.cx.update(|_, cx| chat.read(cx).draft.pending.is_empty()));
-    let file_url = h.cx.update(|_, cx| {
+    let (id, file_url, portrait, landscape) = h.cx.update(|_, cx| {
         let l = list.read(cx);
-        let file = &l
-            .messages
-            .iter()
-            .find(|m| m.content == "look")
-            .unwrap()
-            .files[0];
-        format!("{}{}", url(), file.path())
+        let msg = l.messages.iter().find(|m| m.content == "look").unwrap();
+        (
+            msg.id,
+            format!("{}{}", url(), msg.files[0].path()),
+            format!("thumbnail-{}", msg.files[0].id).leak(),
+            format!("thumbnail-{}", msg.files[1].id).leak(),
+        )
     });
     let t = thumbnails.clone();
-    h.wait_until("the thumbnail", |cx| {
+    h.wait_until("both decoded thumbnails", |cx| {
         cx.update(|window, cx| {
             window.refresh();
             t.read(cx).urls().any(|u| u == file_url)
-        })
+        }) && cx
+            .debug_bounds(portrait)
+            .is_some_and(|b| b.size.width == gpui::px(180.))
+            && cx
+                .debug_bounds(landscape)
+                .is_some_and(|b| b.size.height == gpui::px(90.))
     });
-    let id = h.cx.update(|_, cx| {
-        list.read(cx)
-            .messages
-            .iter()
-            .find(|m| m.content == "look")
-            .unwrap()
-            .id
-    });
+    let bounds = h.cx.debug_bounds(portrait).unwrap();
+    assert_eq!(bounds.size, gpui::size(gpui::px(180.), gpui::px(240.)));
+    assert_eq!(
+        bounds.origin.x,
+        h.cx.debug_bounds("chat-pane").unwrap().origin.x + gpui::px(64.)
+    );
+    let wide = h.cx.debug_bounds(landscape).unwrap();
+    assert_eq!(wide.size, gpui::size(gpui::px(360.), gpui::px(90.)));
+    assert_eq!(wide.origin.x, bounds.origin.x);
     let message = |h: &mut Harness| {
         h.cx.update(|_, cx| list.read(cx).messages.iter().find(|m| m.id == id).cloned())
     };
@@ -1644,6 +1732,19 @@ fn attach_edit_react_delete_page_back_and_read() {
                 .any(|m| m.id == id && m.reactions.len() == 1)
         })
     });
+    // A narrower preview still sits directly above its reaction, with the
+    // end of the conversation anchored as the row changes height.
+    let chip = format!("react-{id}-0").leak();
+    draw(&mut h);
+    let tail = h.cx.debug_bounds(chip).unwrap().origin.y;
+    for (width, height) in [(580., 65.), (760., 90.)] {
+        h.cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(660.)));
+        draw(&mut h);
+        let wide = h.cx.debug_bounds(landscape).unwrap();
+        assert_eq!(wide.size.height, gpui::px(height));
+        assert_eq!(h.cx.debug_bounds(chip).unwrap().origin.y, tail);
+        assert_eq!(wide.bottom() + gpui::px(4.), tail);
+    }
     h.cx.update(|window, cx| list.update(cx, |l, cx| l.delete(id, window, cx)));
     h.wait_until("the delete", |cx| {
         cx.update(|_, cx| l.read(cx).messages.iter().all(|m| m.id != id))
@@ -2637,6 +2738,21 @@ fn chat_feedback_history_failure_and_upload_retry() {
     let l = list.clone();
     h.wait_until("the first page", |cx| cx.update(|_, cx| l.read(cx).loaded));
 
+    // The seeded welcome message is history. Only the second channel is empty.
+    assert!(h.cx.debug_bounds("channel-welcome").is_none());
+    let empty = h.cx.update(|_, cx| {
+        chat.read(cx)
+            .ordered_channels()
+            .into_iter()
+            .find(|c| c.kind == ChannelKind::Text && Some(c.id) != channel)
+            .unwrap()
+            .id
+    });
+    h.cx.update(|_, cx| list.update(cx, |l, cx| l.open(Some(empty), cx)));
+    h.wait_until("the empty channel welcome", |cx| {
+        cx.debug_bounds("channel-welcome").is_some()
+    });
+
     // A history request the server refuses reads as a failure with Try
     // again, not as an empty channel, and retrying asks again.
     h.cx.update(|_, cx| list.update(cx, |l, cx| l.open(Some(i64::MAX), cx)));
@@ -2644,6 +2760,7 @@ fn chat_feedback_history_failure_and_upload_retry() {
         cx.update(|_, cx| l.read(cx).error.is_some())
     });
     assert!(!h.cx.update(|_, cx| list.read(cx).loaded));
+    assert!(h.cx.debug_bounds("channel-welcome").is_none());
     assert_eq!(
         h.cx.update(|_, cx| list.read(cx).error.clone()).unwrap().0,
         MessageError::Retryable("You don\u{2019}t have access to this channel.".into())
@@ -3100,6 +3217,40 @@ fn direct_drafts_late_results_unread_and_reconnect() {
             read.unread_count == 0 && read.last_read_message_id == Some(next.id)
         })
     });
+
+    // At 920px Members covers the DM. Wait for a second delivery so a
+    // premature read receipt for the first has time to come back.
+    h.cx.simulate_resize(gpui::size(gpui::px(920.), gpui::px(760.)));
+    h.click("members-button");
+    assert!(h.cx.update(|window, cx| window.has_active_sheet(cx)));
+    let mut latest = next.id;
+    for text in ["behind members", "still behind members"] {
+        latest = reply(text).id;
+        h.wait_until("message covered by Members", |cx| {
+            cx.update(|_, cx| {
+                list.read(cx)
+                    .messages
+                    .last()
+                    .is_some_and(|m| m.id == latest)
+            })
+        });
+    }
+    h.cx.update(|window, cx| {
+        assert!(window.is_window_active() && window.has_active_sheet(cx));
+        let read = &chat.read(cx).state.read_states[&pair];
+        assert_eq!(read.unread_count, 2);
+        assert_eq!(read.last_read_message_id, Some(next.id));
+    });
+    h.cx.simulate_keystrokes("escape");
+    h.wait_until("Escape reveals and reads the DM", |cx| {
+        cx.update(|window, cx| {
+            let read = &chat.read(cx).state.read_states[&pair];
+            read.unread_count == 0
+                && read.last_read_message_id == Some(latest)
+                && !window.has_active_sheet(cx)
+        })
+    });
+    h.cx.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(760.)));
     h.click("direct-details");
     h.click("details-block");
     h.click("confirm-block");
@@ -3317,6 +3468,7 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     assert!(h.cx.debug_bounds("start-new-group").is_none());
     let bob_name = format!("RipcordUser #{peer}");
     h.accessible("ListItem", &format!("{bob_name}, Online"));
+    h.accessible("List", "Members, 2");
     h.accessible("Button", &format!("Conversation details for {bob_name},"));
     h.click("direct-details");
     h.accessible("Dialog", "Conversation details");

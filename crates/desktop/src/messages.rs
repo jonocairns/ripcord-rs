@@ -348,6 +348,9 @@ impl MessageList {
                     self.scroller.update(cx, |s, cx| {
                         s.splice(ix..ix + 1, 0, cx);
                     });
+                    if self.messages.is_empty() {
+                        self.load_older(cx);
+                    }
                 }
             }
             Event::MessageTyping(t)
@@ -744,13 +747,13 @@ impl MessageList {
         let can_edit = mine && message.editable && can_send;
         let can_delete = mine || (!direct && state.has_permission(Permission::ManageMessages));
 
-        let avatar_column = div().w(px(36.)).flex_none().when(!continued, |el| {
+        let avatar_column = div().w(px(40.)).flex_none().when(!continued, |el| {
             el.child(member_avatar(
                 author,
                 &name,
                 message.user_id,
                 &self.origin,
-                36.,
+                40.,
             ))
         });
         let edited_mark = || {
@@ -788,16 +791,34 @@ impl MessageList {
         let attachments = message.files.iter().filter(|_| !direct).map(|file| {
             let url = self.url(file);
             if file.mime_type.starts_with("image/") {
-                img(url)
-                    .id(SharedString::from(format!("file-{}", file.id)))
-                    .role(gpui::Role::Image)
-                    .aria_label(SharedString::from(file.original_name.clone()))
+                // Cap the width before applying the aspect ratio. On one box
+                // GPUI measures the row at the uncapped height, shifting the
+                // tail on resize. Reserve 360×240 until the cache decodes it.
+                let file_id = file.id;
+                let ratio = self
+                    .thumbnails
+                    .read(cx)
+                    .aspect_ratio(&url)
+                    .unwrap_or(360. / 240.);
+                div()
+                    .self_start()
                     .mt_1()
-                    .w(px(360.))
-                    .max_w_full()
-                    .h(px(240.))
-                    .rounded_md()
-                    .object_fit(ObjectFit::Contain)
+                    .w_full()
+                    .max_w(px((240. * ratio).min(360.)))
+                    .child(
+                        div().relative().w_full().aspect_ratio(ratio).child(
+                            img(url)
+                                .id(SharedString::from(format!("file-{file_id}")))
+                                .role(gpui::Role::Image)
+                                .aria_label(SharedString::from(file.original_name.clone()))
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .debug_selector(move || format!("thumbnail-{file_id}"))
+                                .rounded_md()
+                                .object_fit(ObjectFit::Contain),
+                        ),
+                    )
                     .into_any_element()
             } else {
                 h_flex()
@@ -962,7 +983,7 @@ impl MessageList {
             )))
             .relative()
             .items_start()
-            .gap_3()
+            .gap_2()
             .px_4()
             .when(continued, |el| el.py_0p5())
             .when(!continued, |el| el.pt_3().pb_0p5())
@@ -1002,53 +1023,10 @@ impl MessageList {
                 )
                 .child(line())
         });
-        let intro = (ix == 0 && self.next_cursor.is_none() && !self.loading)
-            .then(|| state.channels.get(&message.channel_id))
-            .flatten()
-            .map(|channel| {
-                // The day divider under it draws the rule.
-                v_flex()
-                    .m_4()
-                    .mb_0()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .size(px(52.))
-                            .rounded_full()
-                            .bg(theme.accent)
-                            .justify_center()
-                            .text_2xl()
-                            .text_color(theme.primary)
-                            .child(if channel.private {
-                                gpui_kit_assets::IconName::Lock
-                            } else {
-                                gpui_kit_assets::IconName::Hash
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_weight(FontWeight::BOLD)
-                            .child(channel.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "Conversation started {}",
-                                crate::chat::local_date(message.created_at)
-                            )),
-                    )
-            });
-        if intro.is_none() && divider.is_none() {
+        if divider.is_none() {
             return row.into_any_element();
         }
-        v_flex()
-            .children(intro)
-            .children(divider)
-            .child(row)
-            .into_any_element()
+        v_flex().children(divider).child(row).into_any_element()
     }
 }
 
@@ -1154,11 +1132,44 @@ impl MessageList {
                 )
                 .into_any_element();
         }
-        if !self.loaded && self.channel_id.is_some() {
+        if self.channel_id.is_some() && (!self.loaded || self.loading || self.next_cursor.is_some())
+        {
             return div()
                 .id("history-loading")
                 .role(gpui::Role::Status)
                 .child(muted("Loading messages\u{2026}".into()))
+                .into_any_element();
+        }
+        if let Some(room) = self.channel_id.and_then(|id| self.state.channels.get(&id)) {
+            return v_flex()
+                .debug_selector(|| "channel-welcome".into())
+                .max_w_full()
+                .px_4()
+                .items_center()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .size(px(52.))
+                        .rounded_full()
+                        .bg(theme.accent)
+                        .justify_center()
+                        .text_2xl()
+                        .text_color(theme.primary)
+                        .child(if room.private {
+                            IconName::Lock
+                        } else {
+                            IconName::Hash
+                        }),
+                )
+                .child(
+                    div()
+                        .max_w_full()
+                        .truncate()
+                        .text_2xl()
+                        .font_weight(FontWeight::BOLD)
+                        .child(format!("Welcome to {channel}")),
+                )
+                .child(muted("This is the start of the channel.".into()))
                 .into_any_element();
         }
         if self
@@ -1535,6 +1546,14 @@ impl Thumbnails {
     /// The URLs it has loaded or is loading, for tests.
     pub fn urls(&self) -> impl Iterator<Item = &str> {
         self.entries.keys().map(String::as_str)
+    }
+
+    fn aspect_ratio(&self, url: &str) -> Option<f32> {
+        let Load::Ready(image) = &self.entries.get(url)?.load else {
+            return None;
+        };
+        let size = image.size(0);
+        Some(size.width.0 as f32 / size.height.0 as f32)
     }
 
     /// Drops failed loads, so they are fetched again, as after a reconnect.

@@ -15,13 +15,15 @@ use gpui::{
     Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
     input::{Input, InputContent, InputState},
     notification::Notification,
     popover::Popover,
+    resizable::HandleEdge,
+    resize_handle,
     tag::Tag,
     v_flex,
 };
@@ -58,6 +60,14 @@ use crate::{
 /// The session ended. Carries the reason to show, or `None` after the user
 /// signed out.
 pub struct SignedOut(pub Option<String>);
+
+const MIN_SIDEBAR: u32 = 240;
+const MAX_SIDEBAR: u32 = 420;
+const MEMBERS_WIDTH: gpui::Pixels = px(240.);
+const CHAT_WIDTH: gpui::Pixels = px(440.);
+const HEADER_HEIGHT: gpui::Pixels = px(48.);
+
+struct ResizeSidebar;
 
 /// A pair keeps the same key before and after either person first sends.
 /// A group always has its own key, even with just two members left.
@@ -121,6 +131,7 @@ pub struct ChatView {
     pub settings: Option<Entity<SettingsView>>,
     inbox_open: bool,
     show_all_directs: bool,
+    sidebar_width: u32,
     /// Whether wide windows show the member rail.
     pub members_open: bool,
     /// Whether the member list shows its offline rows.
@@ -211,6 +222,40 @@ fn presence_label(status: PresenceStatus) -> &'static str {
         PresenceStatus::Idle => "Idle",
         _ => "Offline",
     }
+}
+
+fn is_offline(status: PresenceStatus) -> bool {
+    matches!(status, PresenceStatus::Offline | PresenceStatus::Unknown)
+}
+
+fn presence_avatar(
+    avatar: gpui::AnyElement,
+    status: PresenceStatus,
+    surface: Option<Hsla>,
+    cx: &gpui::App,
+) -> gpui::Div {
+    div()
+        .relative()
+        .flex_none()
+        .size(px(32.))
+        .child(
+            div()
+                .when(is_offline(status), |el| el.opacity(0.6))
+                .child(avatar),
+        )
+        .when_some(surface, |el, surface| {
+            el.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .right_0()
+                    .size(px(11.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(surface)
+                    .bg(presence_color(status, cx)),
+            )
+        })
 }
 
 /// Reads `path` and uploads it as a temporary file. An access token the
@@ -623,8 +668,8 @@ impl ChatView {
             cx.observe_in(&scroller, window, |this, _, window, cx| {
                 this.mark_read(window, cx)
             }),
-            // The dialog layer notifies Root on dismissal, including Escape,
-            // clicking outside, and closing the last of several dialogs.
+            // Dismissing a sheet or dialog notifies Root, including Escape
+            // and clicking outside. Recheck whether the DM is visible.
             cx.observe_in(&root, window, |this, _, window, cx| {
                 if this.selected.is_some_and(|id| id < 0) {
                     this.mark_read(window, cx);
@@ -646,6 +691,9 @@ impl ChatView {
             generation: client.generation(),
             client,
             server_url,
+            sidebar_width: store::sidebar_width(&dir)
+                .unwrap_or(288)
+                .clamp(MIN_SIDEBAR, MAX_SIDEBAR),
             dir,
             direct_names: DirectNames::new(&state),
             state,
@@ -874,7 +922,7 @@ impl ChatView {
             return;
         }
         let through = if channel_id < 0 {
-            if window.has_active_dialog(cx) {
+            if window.has_active_dialog(cx) || window.has_active_sheet(cx) {
                 return;
             }
             let list = self.messages.read(cx);
@@ -1783,11 +1831,14 @@ impl ChatView {
                             .flex_none()
                             .w(px(18.))
                             .text_color(theme.sidebar_foreground)
-                            .child(if text {
-                                IconName::Hash
-                            } else {
-                                IconName::Volume2
-                            }),
+                            .child(
+                                Icon::new(if text {
+                                    IconName::Hash
+                                } else {
+                                    IconName::Volume2
+                                })
+                                .size_4(),
+                            ),
                     )
                     .child(
                         div()
@@ -2144,13 +2195,16 @@ impl ChatView {
             })
             .child(
                 row()
+                    .h(px(56.))
+                    .pl_4()
+                    .gap_2()
                     .bg(theme.background)
                     .child(member_avatar(
                         me,
                         name,
                         self.state.me.id,
                         &self.server_url,
-                        30.,
+                        36.,
                     ))
                     .child(caption(name, status, color))
                     .when(voice.channel_id.is_some(), |row| {
@@ -2365,7 +2419,7 @@ impl ChatView {
         parts
     }
 
-    fn render_members(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_members(&self, cx: &Context<Self>) -> (gpui::Div, impl IntoElement) {
         let theme = cx.theme();
         let participants = self.destination.and_then(|d| self.participants(d));
         let mut members: Vec<&Member> = self
@@ -2384,11 +2438,27 @@ impl ChatView {
         } else {
             Vec::new()
         };
-        let (online, offline): (Vec<&Member>, Vec<&Member>) = members
-            .into_iter()
-            .partition(|m| !matches!(m.status, PresenceStatus::Offline | PresenceStatus::Unknown));
+        let (online, offline): (Vec<&Member>, Vec<&Member>) =
+            members.into_iter().partition(|m| !is_offline(m.status));
+        let count = online.len() + offline.len() + banned.len();
+        let title = h_flex()
+            .gap_2()
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child("Members")
+            .child(
+                div()
+                    .rounded_full()
+                    .px_2()
+                    .py_0p5()
+                    .bg(theme.secondary)
+                    .text_color(theme.muted_foreground)
+                    .text_size(px(11.))
+                    .child(count.to_string()),
+            );
         let row = |member: &Member, cx: &Context<Self>| {
             let id = member.id;
+            let avatar = member_avatar(Some(member), &member.name, id, &self.server_url, 32.);
             let name = if participants.is_some() {
                 self.direct_member_name(id)
             } else {
@@ -2401,7 +2471,8 @@ impl ChatView {
                         .active(theme.sidebar_accent),
                 )
                 .w_full()
-                .h(px(38.))
+                .flex_none()
+                .h(px(44.))
                 .debug_selector({
                     let mine = id == self.state.me.id;
                     move || {
@@ -2419,28 +2490,7 @@ impl ChatView {
                 )))
                 .px_2()
                 .cursor_pointer()
-                .child(
-                    div()
-                        .relative()
-                        .child(member_avatar(
-                            Some(member),
-                            &member.name,
-                            member.id,
-                            &self.server_url,
-                            28.,
-                        ))
-                        .child(
-                            div()
-                                .absolute()
-                                .bottom_0()
-                                .right_0()
-                                .size(px(10.))
-                                .rounded_full()
-                                .border_2()
-                                .border_color(cx.theme().sidebar)
-                                .bg(presence_color(member.status, cx)),
-                        ),
-                )
+                .child(presence_avatar(avatar, member.status, Some(theme.sidebar), cx).mr_1())
                 .child(
                     div()
                         .truncate()
@@ -2449,24 +2499,22 @@ impl ChatView {
                         .flex_1()
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
-                        .when(
-                            matches!(
-                                member.status,
-                                PresenceStatus::Offline | PresenceStatus::Unknown
-                            ),
-                            |el| el.text_color(theme.sidebar_foreground),
-                        ),
+                        .when(is_offline(member.status), |el| {
+                            el.text_color(theme.sidebar_foreground)
+                        }),
                 );
             self.profile_popover(id, trigger, cx)
         };
-        let heading = |text: String| sidebar_heading(cx).pt_3().px_2().child(text);
+        let heading = |text: String| sidebar_heading(cx).flex_none().px_2().child(text);
         let online_heading = heading(format!("ONLINE · {}", online.len()));
         let offline_open = self.offline_open;
+        let has_offline = !offline.is_empty();
         let offline_heading = Button::new("offline-toggle")
             .ghost()
             .xsmall()
             .w_full()
-            .mt_1()
+            .flex_none()
+            .mt_3()
             .px_2()
             .text_color(theme.muted_foreground)
             .debug_selector(|| "offline-toggle".into())
@@ -2493,32 +2541,37 @@ impl ChatView {
             Vec::new()
         };
         let banned_heading =
-            (!banned.is_empty()).then(|| heading(format!("BANNED · {}", banned.len())));
+            (!banned.is_empty()).then(|| heading(format!("BANNED · {}", banned.len())).mt_3());
         let banned: Vec<_> = banned.into_iter().map(|m| row(m, cx)).collect();
-        v_flex()
+        let list = v_flex()
             .id("members")
             .role(gpui::Role::List)
-            .aria_label("Members")
-            .h_full()
+            .aria_label(format!("Members, {count}"))
+            .p_2()
+            .gap_1()
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
             .child(online_heading)
             .children(online)
-            .child(offline_heading)
+            .when(has_offline, |el| el.child(offline_heading))
             .children(offline)
             .children(banned_heading)
-            .children(banned)
+            .children(banned);
+        (title, list)
     }
 
     fn render_main(&self, compact: bool, window: &Window, cx: &Context<Self>) -> gpui::AnyElement {
         let theme = cx.theme();
         let channel = self.selected.and_then(|id| self.state.channels.get(&id));
         v_flex()
+            .debug_selector(|| "chat-pane".into())
             .flex_1()
             .h_full()
             .min_w_0()
             .child(
                 h_flex()
-                    .h(px(48.))
+                    .h(HEADER_HEIGHT)
                     .flex_none()
                     .px_4()
                     .gap_3()
@@ -2527,11 +2580,16 @@ impl ChatView {
                     .when_some(self.destination, |el, target| {
                         if let Some(channel) = channel {
                             el.child(
+                                Icon::new(IconName::Hash)
+                                    .size_5()
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(
                                 div()
                                     .min_w_0()
                                     .truncate()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("# {}", channel.name)),
+                                    .child(channel.name.clone()),
                             )
                         } else {
                             el.child(self.direct_header(target, cx))
@@ -2573,19 +2631,23 @@ impl ChatView {
                                 |_, _, window, cx| {
                                     let chat = cx.entity().downgrade();
                                     window.open_sheet(cx, move |sheet, _, cx| {
-                                        let members = chat
-                                            .update(cx, |chat, cx| {
-                                                div()
-                                                    .h_full()
-                                                    .image_cache(chat.thumbnails.clone())
-                                                    .child(chat.render_members(cx))
-                                            })
-                                            .ok();
-                                        sheet
-                                            .title("Members")
-                                            .size(px(256.))
-                                            .bg(cx.theme().sidebar)
-                                            .children(members)
+                                        let Some(view) = chat.upgrade() else {
+                                            return sheet;
+                                        };
+                                        view.update(cx, |chat, cx| {
+                                            let (title, list) = chat.render_members(cx);
+                                            sheet
+                                                .title(title)
+                                                .size(px(256.))
+                                                .p_0()
+                                                .bg(cx.theme().sidebar)
+                                                .child(
+                                                    v_flex()
+                                                        .h_full()
+                                                        .image_cache(chat.thumbnails.clone())
+                                                        .child(list),
+                                                )
+                                        })
                                     });
                                 },
                             ))
@@ -2621,6 +2683,7 @@ impl ChatView {
                             && self.state.has_permission(Permission::SendMessages)
                         {
                             self.new_message_button("empty-new-message", cx)
+                                .label("New message")
                                 .primary()
                                 .icon(IconName::MessageSquare)
                                 .into_any_element()
@@ -2815,9 +2878,8 @@ impl ChatView {
                 .trigger(
                     Button::new("emoji")
                         .ghost()
-                        .size(px(34.))
-                        .rounded_lg()
-                        .bg(theme.border)
+                        .size(px(32.))
+                        .text_color(theme.muted_foreground)
                         .icon(IconName::FaceSlightlySmiling)
                         .accessibility_label("Emoji")
                         .tooltip("Emoji")
@@ -2904,9 +2966,9 @@ impl ChatView {
                         el.child(
                             Button::new("attach")
                                 .ghost()
-                                .size(px(34.))
-                                .rounded_full()
-                                .icon(IconName::CirclePlus)
+                                .size(px(32.))
+                                .text_color(theme.muted_foreground)
+                                .icon(IconName::Plus)
                                 .accessibility_label("Attach files")
                                 .tooltip("Attach files")
                                 .disabled(!input.is_editable())
@@ -2925,12 +2987,12 @@ impl ChatView {
                     .child(emoji)
                     .child(
                         Button::new("send-message")
-                            .size(px(34.))
-                            .rounded_lg()
+                            .size(px(32.))
                             .icon(IconName::SendHorizontal)
                             .accessibility_label("Send message")
                             .tooltip("Send message (Enter)")
-                            .primary()
+                            .ghost()
+                            .when(ready, |el| el.primary())
                             .disabled(!ready)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.composer.update(cx, |composer, cx| {
@@ -2996,6 +3058,75 @@ pub fn can_grant(state: &ripcord_client::State, role: &ripcord_client::protocol:
         && role.permissions.iter().all(|p| state.has_permission(*p))
 }
 
+impl ChatView {
+    fn sidebar_handle(
+        sidebar_width: gpui::Pixels,
+        limit: gpui::Pixels,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let step = px(8.);
+        let clamp = move |x: gpui::Pixels| x.clamp(px(MIN_SIDEBAR as f32), limit).round();
+        let adjust = cx.listener(move |this, delta: &gpui::Pixels, _, cx| {
+            let x = clamp(sidebar_width + *delta);
+            if x != sidebar_width {
+                this.sidebar_width = f32::from(x) as u32;
+                store::save_sidebar_width(&this.dir, this.sidebar_width);
+                cx.notify();
+            }
+        });
+        let adjust = std::rc::Rc::new(adjust);
+        let chat = cx.weak_entity();
+        resize_handle("resize-sidebar", gpui::Axis::Horizontal)
+            .inside(HandleEdge::Trailing)
+            .role(gpui::Role::Splitter)
+            .aria_label("Resize channel sidebar")
+            .aria_description("Use the left and right arrow keys to adjust the width")
+            .aria_orientation(gpui::Orientation::Vertical)
+            .aria_numeric_value(f32::from(sidebar_width) as f64)
+            .aria_min_numeric_value(MIN_SIDEBAR as f64)
+            .aria_max_numeric_value(f32::from(limit) as f64)
+            .aria_numeric_value_step(f32::from(step) as f64)
+            .tab_index(0)
+            .focus_visible(|el| el.bg(cx.theme().primary))
+            .on_a11y_action(gpui::AccessibleAction::Increment, {
+                let adjust = adjust.clone();
+                move |_, window, cx| adjust(&step, window, cx)
+            })
+            .on_a11y_action(gpui::AccessibleAction::Decrement, {
+                let adjust = adjust.clone();
+                move |_, window, cx| adjust(&-step, window, cx)
+            })
+            .on_key_down(move |event, window, cx| {
+                let delta = match event.keystroke.key.as_str() {
+                    "left" => -step,
+                    "right" => step,
+                    _ => return,
+                };
+                adjust(&delta, window, cx);
+                cx.stop_propagation();
+            })
+            .on_drag(ResizeSidebar, move |_, _, _, cx| {
+                let drag = cx.new(|_| gpui::Empty);
+                let chat = chat.clone();
+                // Save once on release, including drops outside the handle.
+                cx.observe_release(&drag, move |_, cx| {
+                    if let Some(view) = chat.upgrade() {
+                        let chat = view.read(cx);
+                        store::save_sidebar_width(&chat.dir, chat.sidebar_width);
+                    }
+                })
+                .detach();
+                drag
+            })
+            .on_drag_move(cx.listener(
+                move |this, event: &gpui::DragMoveEvent<ResizeSidebar>, _, cx| {
+                    this.sidebar_width = f32::from(clamp(event.event.position.x)) as u32;
+                    cx.notify();
+                },
+            ))
+    }
+}
+
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.state.me.must_change_password {
@@ -3010,8 +3141,12 @@ impl Render for ChatView {
         if let Some(settings) = &self.settings {
             return layout.child(settings.clone()).into_any_element();
         }
-        // Keep at least 440 px for a message, its avatar and a 360 px preview.
-        let compact = window.viewport_size().width < px(900.);
+        // Give the chat room for its gutters and a full preview before using
+        // the saved width. Narrowing the window never changes the preference.
+        let width = window.viewport_size().width;
+        let limit = (width - CHAT_WIDTH).clamp(px(MIN_SIDEBAR as f32), px(MAX_SIDEBAR as f32));
+        let sidebar_width = px(self.sidebar_width as f32).min(limit);
+        let compact = width < sidebar_width + MEMBERS_WIDTH + CHAT_WIDTH;
         let server = &self.state.server;
         static MARK: std::sync::LazyLock<Arc<gpui::Image>> = std::sync::LazyLock::new(|| {
             Arc::new(gpui::Image::from_bytes(
@@ -3020,29 +3155,29 @@ impl Render for ChatView {
             ))
         });
         let sidebar = v_flex()
-            .w(px(240.))
+            .relative()
+            .w(sidebar_width)
             .flex_none()
             .h_full()
             .bg(theme.sidebar)
-            // Short windows give the banner's height to the channel list.
-            .when(window.viewport_size().height >= px(560.), |el| {
-                el.child(
-                    img(DUSK.clone())
-                        .flex_none()
-                        .w_full()
-                        .h(px(70.))
-                        .object_fit(gpui::ObjectFit::Cover),
-                )
-            })
             .child(
                 h_flex()
-                    .h(px(48.))
+                    .relative()
+                    .h(HEADER_HEIGHT)
                     .flex_none()
                     .pl_4()
                     .pr_2()
                     .border_b_1()
                     .border_color(theme.sidebar_border)
                     .gap_2()
+                    .child(
+                        img(DUSK.clone())
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::Cover)
+                            .opacity(0.4),
+                    )
                     .child(
                         match &server.logo {
                             Some(logo) => img(format!("{}{}", self.server_url, logo.path()))
@@ -3081,19 +3216,45 @@ impl Render for ChatView {
                     .flex()
                     .child(self.render_channels(cx)),
             )
-            .child(self.render_voice_panel(window, cx));
+            .child(self.render_voice_panel(window, cx))
+            .when(limit > px(MIN_SIDEBAR as f32), |el| {
+                el.child(Self::sidebar_handle(sidebar_width, limit, cx))
+            });
 
         layout
             .child(sidebar)
             .child(self.render_main(compact, window, cx))
             .when(!compact && self.members_open, |el| {
+                let (title, list) = self.render_members(cx);
                 el.child(
-                    div()
-                        .w(px(220.))
+                    v_flex()
+                        .w(MEMBERS_WIDTH)
+                        .flex_none()
                         .h_full()
-                        .p_2()
                         .bg(theme.sidebar)
-                        .child(self.render_members(cx)),
+                        .child(
+                            h_flex()
+                                .h(HEADER_HEIGHT)
+                                .flex_none()
+                                .px_3()
+                                .justify_between()
+                                .border_b_1()
+                                .border_color(theme.sidebar_border)
+                                .child(title)
+                                .child(
+                                    Button::new("collapse-members")
+                                        .ghost()
+                                        .icon(IconName::PanelRightClose)
+                                        .debug_selector(|| "collapse-members".into())
+                                        .accessibility_label("Hide members")
+                                        .tooltip("Hide members")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.members_open = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(list),
                 )
             })
             .into_any_element()

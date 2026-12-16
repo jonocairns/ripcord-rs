@@ -48,7 +48,7 @@ gpui_kit_assets::icon_assets!(
         Pencil,
         Shield,
         Plus,
-        CirclePlus,
+        PanelRightClose,
         SendHorizontal,
         FileText,
         Volume2,
