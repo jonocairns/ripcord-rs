@@ -227,19 +227,29 @@ final class VoiceFlowTests: RipcordUITestCase {
             try? peer.close()
         }
 
-        func resumeCall() async throws {
+        func bannerState() -> String {
+            "voiceMemberCount=\(element("voiceMemberCount").exists) serverMenu=\(app.buttons["serverMenu"].exists) "
+                + "voiceChannelRow=\(app.buttons["channel-General Voice"].exists) "
+                + "proxyDownFlag=\(FileManager.default.fileExists(atPath: down.path))"
+        }
+
+        func resumeCall(_ phase: String) async throws {
             app.navigationBars.buttons.firstMatch.tap()
             let reconnecting = element("reconnecting")
-            XCTAssertTrue(reconnecting.waitForExistence(timeout: 10), app.debugDescription)
+            XCTAssertTrue(
+                reconnecting.waitForExistence(timeout: 10),
+                "\(phase): no reconnecting banner after 10s: \(bannerState())")
             try FileManager.default.removeItem(at: down)
-            XCTAssertTrue(reconnecting.waitForNonExistence(timeout: 40), app.debugDescription)
+            XCTAssertTrue(
+                reconnecting.waitForNonExistence(timeout: 40),
+                "\(phase): reconnecting banner still visible after 40s: \(bannerState())")
             app.buttons["openVoice"].tap()
             await waitForValue(tone, "Speaking", timeout: 30)
         }
 
         try Data().write(to: down)
         try await Task.sleep(for: .seconds(3))
-        try await resumeCall()
+        try await resumeCall("Short outage")
         let mine = app.descendants(matching: .any).matching(identifier: "voiceMember-RipcordUser")
         XCTAssertTrue(mine.firstMatch.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertEqual(mine.count, 1, app.debugDescription)
@@ -251,7 +261,7 @@ final class VoiceFlowTests: RipcordUITestCase {
         try Data().write(to: down)
         try await Task.sleep(for: .seconds(67))
         try peer.write(contentsOf: mute)
-        try await resumeCall()
+        try await resumeCall("Past seat grace")
         let video = element("screenVideo")
         waitForWatchState(
             video, NSPredicate(format: "value == 'Waiting for video'"), timeout: 15, phase: "Muted replacement")
@@ -280,7 +290,7 @@ final class VoiceFlowTests: RipcordUITestCase {
         try Data().write(to: down)
         try await Task.sleep(for: .seconds(3))
         app.buttons["stopWatching"].tap()
-        try await resumeCall()
+        try await resumeCall("Explicit stop")
         XCTAssertTrue(watch.waitForExistence(timeout: 20), "After explicit stop: \(watchState())")
         XCTAssertFalse(video.exists, "Panel returned after explicit stop: \(watchState())")
         app.buttons["leaveVoice"].tap()
