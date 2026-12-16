@@ -1235,15 +1235,22 @@ impl ChatView {
             && (!member.role_ids.contains(&OWNER_ROLE_ID) || self.state.is_owner())
     }
 
-    fn profile_popover(&self, id: i64, trigger: Button, cx: &Context<Self>) -> Popover {
+    fn profile_popover(
+        &self,
+        id: i64,
+        trigger: Button,
+        client: gpui::Bounds<gpui::Pixels>,
+        cx: &Context<Self>,
+    ) -> Popover {
         let chat = cx.entity().downgrade();
         Popover::new(("profile", id as u64))
             .anchor(gpui::Anchor::RightCenter)
+            .boundary(client)
             .offset(px(18.))
             .trigger(trigger)
             .p_0()
             .rounded_xl()
-            .content(move |_, window, cx| {
+            .content(move |_, _, cx| {
                 let Some(view) = chat.upgrade() else {
                     return div();
                 };
@@ -1266,6 +1273,7 @@ impl ChatView {
                             .right_2()
                             .bg(cx.theme().sidebar.opacity(0.8))
                             .icon(gpui_component::IconName::Close)
+                            .debug_selector(|| "close-profile".into())
                             .accessibility_label("Close profile")
                             .on_click(
                                 cx.listener(|state, _, window, cx| state.dismiss(window, cx)),
@@ -1350,7 +1358,7 @@ impl ChatView {
                 div().image_cache(this.thumbnails.clone()).child(
                     div()
                         .id("profile-scroll")
-                        .max_h(window.viewport_size().height - px(32.))
+                        .max_h(client.size.height - px(32.))
                         .overflow_y_scroll()
                         .child(card),
                 )
@@ -2419,8 +2427,12 @@ impl ChatView {
         parts
     }
 
-    fn render_members(&self, cx: &Context<Self>) -> (gpui::Div, impl IntoElement) {
+    fn render_members(&self, window: &Window, cx: &Context<Self>) -> (gpui::Div, impl IntoElement) {
         let theme = cx.theme();
+        let client = gpui::Bounds::from_corners(
+            gpui::point(px(0.), crate::app::caption_height(window, cx)),
+            window.viewport_size().into(),
+        );
         let participants = self.destination.and_then(|d| self.participants(d));
         let mut members: Vec<&Member> = self
             .state
@@ -2503,7 +2515,7 @@ impl ChatView {
                             el.text_color(theme.sidebar_foreground)
                         }),
                 );
-            self.profile_popover(id, trigger, cx)
+            self.profile_popover(id, trigger, client, cx)
         };
         let heading = |text: String| sidebar_heading(cx).flex_none().px_2().child(text);
         let online_heading = heading(format!("ONLINE · {}", online.len()));
@@ -2630,12 +2642,12 @@ impl ChatView {
                             button.tooltip("Show members").on_click(cx.listener(
                                 |_, _, window, cx| {
                                     let chat = cx.entity().downgrade();
-                                    window.open_sheet(cx, move |sheet, _, cx| {
+                                    window.open_sheet(cx, move |sheet, window, cx| {
                                         let Some(view) = chat.upgrade() else {
                                             return sheet;
                                         };
                                         view.update(cx, |chat, cx| {
-                                            let (title, list) = chat.render_members(cx);
+                                            let (title, list) = chat.render_members(window, cx);
                                             sheet
                                                 .title(title)
                                                 .size(px(256.))
@@ -3225,7 +3237,7 @@ impl Render for ChatView {
             .child(sidebar)
             .child(self.render_main(compact, window, cx))
             .when(!compact && self.members_open, |el| {
-                let (title, list) = self.render_members(cx);
+                let (title, list) = self.render_members(window, cx);
                 el.child(
                     v_flex()
                         .w(MEMBERS_WIDTH)

@@ -555,8 +555,22 @@ fn windows_caption_stays_above_chat_and_receives_presses_with_overlays_open() {
             "missing invokable {name}"
         );
     }
-    h.sign_in(&unique("caption"));
-    h.chat_view();
+    let server = OwnServer::start();
+    let rt = tokio();
+    let auth = Auth::new(&server.url());
+    let mut tokens = register(&auth, &rt, "bob");
+    let bob = rt
+        .block_on(Client::connect(auth.clone(), &mut tokens))
+        .unwrap();
+    let peer = bob.state().me.id;
+    rt.block_on(bob.request::<UpdateProfile>(UpdateProfileParams {
+        bio: Some("A tall profile\n".repeat(10)),
+        ..Default::default()
+    }))
+    .unwrap();
+    register(&auth, &rt, "carol");
+    h.sign_in_at(&server.url(), "alice");
+    let chat = h.chat_view();
     let pane = h.cx.debug_bounds("chat-pane").unwrap();
     assert_eq!((pane.top(), pane.bottom()), (bar.bottom(), px(360.)));
 
@@ -573,6 +587,11 @@ fn windows_caption_stays_above_chat_and_receives_presses_with_overlays_open() {
     h.click("members-button");
     press_caption(h.cx);
     assert!(h.cx.update(|window, cx| window.has_active_sheet(cx)));
+    h.click(format!("member-{peer}").leak());
+    let close = h.cx.debug_bounds("close-profile").unwrap();
+    assert!(close.top() >= bar.bottom(), "{close:?}");
+    h.click("close-profile");
+    assert!(h.cx.debug_bounds("close-profile").is_none());
     h.cx.simulate_keystrokes("escape");
     h.click("new-message");
     let dialog = h.cx.debug_bounds("dialog-0").unwrap();
@@ -584,14 +603,48 @@ fn windows_caption_stays_above_chat_and_receives_presses_with_overlays_open() {
     assert!(h.cx.update(|window, cx| window.has_active_dialog(cx)));
     h.cx.simulate_keystrokes("escape");
     assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
+
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.message_peer(peer, window, cx)));
+    h.click("direct-details");
+    h.click("start-new-group");
+    h.cx.simulate_keystrokes("enter tab tab");
+    h.cx.simulate_input("Saturday");
+    let dialog = h.cx.debug_bounds("dialog-0").unwrap();
+    let at = point(dialog.center().x, dialog.top() + px(75.));
+    h.cx.simulate_mouse_move(at, None, Default::default());
+    h.cx.simulate_event(gpui::ScrollEvent {
+        position: at,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-400.))),
+        modifiers: Default::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    h.cx.run_until_parked();
+    let confirm = h.cx.debug_bounds("confirm-recipients").unwrap();
+    assert!(
+        confirm.bottom() <= dialog.bottom(),
+        "{confirm:?} in {dialog:?}"
+    );
+    h.click("confirm-recipients");
+    h.wait_until("named group", |cx| {
+        cx.update(|_, cx| {
+            chat.read(cx)
+                .state
+                .directs
+                .values()
+                .any(|d| d.name.as_deref() == Some("Saturday"))
+        })
+    });
 }
 
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn resizing_navigation_preserves_chat_space_and_survives_relaunch() {
     use gpui::{MouseButton, point, px, size};
+    // The shared server accumulates tab stops as other flows add channels and members.
+    let server = OwnServer::start();
     let mut h = open_app();
-    h.sign_in(&unique("max"));
+    h.sign_in_at(&server.url(), "max");
     h.chat_view();
     let layout = |h: &mut Harness, width, left, chat| {
         h.cx.simulate_resize(size(px(width), px(560.)));
@@ -624,20 +677,18 @@ fn resizing_navigation_preserves_chat_space_and_survives_relaunch() {
     h.accessible("Button", "Hide members");
     h.accessible("Splitter", "Resize channel sidebar");
     h.cx.update(|window, cx| window.blur(cx));
-    for _ in 0..20 {
+    let focused = (0..20).any(|_| {
         h.cx.simulate_keystrokes("tab");
         h.cx.run_until_parked();
-        let focused = h.cx.update(|window, _| {
+        h.cx.update(|window, _| {
             let tree: serde_json::Value =
                 serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
             tree["gpui_focus"]
                 .as_str()
                 .is_some_and(|id| tree["nodes"][id]["aria"]["role"] == "Splitter")
-        });
-        if focused {
-            break;
-        }
-    }
+        })
+    });
+    assert!(focused, "Tab did not reach the sidebar splitter");
     h.cx.simulate_keystrokes("right");
     layout(&mut h, 968., 296., 672.);
     h.cx.simulate_keystrokes("left");

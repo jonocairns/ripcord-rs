@@ -419,7 +419,7 @@ impl People {
 impl Render for People {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(view) = self.chat.upgrade() else {
-            return div();
+            return div().into_any_element();
         };
         let chat = view.read(cx);
         let state = &chat.state;
@@ -589,14 +589,25 @@ impl Render for People {
                 members.len()
             )
         };
-        // Let the results scroll instead of pushing the footer out of a short window.
+        // Let the whole picker scroll if one result and the group controls
+        // together need more than the available height.
         let caption = crate::app::caption_height(window, cx);
-        let min_height = if caption > px(0.) { px(180.) } else { px(360.) };
+        let available = window.viewport_size().height - caption;
         v_flex()
             .key_context("PeopleDialog")
             .image_cache(chat.thumbnails.clone())
             .gap_3()
-            .h((window.viewport_size().height - caption - px(110.)).clamp(min_height, px(490.)))
+            .id("people-body")
+            .map(|el| {
+                if caption == px(0.) {
+                    return el.h((available - px(110.)).clamp(px(360.), px(490.)));
+                }
+                // Leave room inside the clip for the input focus ring.
+                el.h((available - px(90.)).clamp(px(180.), px(490.)))
+                    .p(px(4.))
+                    .m(px(-4.))
+                    .overflow_y_scroll()
+            })
             .child(
                 LiveRegion::new("people-status", announcement)
                     .absolute()
@@ -710,5 +721,6 @@ impl Render for People {
                     }),
             )
             .when(!directory, |el| el.child(self.selection(chat, cx)))
+            .into_any_element()
     }
 }
