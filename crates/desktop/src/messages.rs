@@ -36,16 +36,16 @@ use jiff::{Timestamp, civil, tz::TimeZone};
 use ripcord_client::{
     Client, State,
     protocol::{
-        Event, FileRef, LinkPreview, Message, Permission,
+        ChannelKind, ErrorCode, Event, FileRef, LinkPreview, Message, Permission,
         methods::{
             DeleteMessage, EditMessage, EditMessageParams, ListMessages, ListMessagesParams,
-            MessageIdParams, RemovePreview, ToggleReaction, ToggleReactionParams,
+            MessageIdParams, RemovePreview, RemoveReaction, ToggleReaction, ToggleReactionParams,
         },
     },
 };
 
 use crate::{
-    chat::{call, member_avatar, user_color},
+    chat::{DirectNames, call, member_avatar, user_color},
     composer::{Composer, Submit},
     net,
 };
@@ -57,6 +57,35 @@ const TYPING_SHOWN: Duration = Duration::from_secs(8);
 /// Reactions offered in the picker besides the server's custom emoji, and the
 /// composer's quick emoji.
 pub(crate) const QUICK_REACTIONS: &[&str] = &["👍", "❤️", "😂", "🎉", "😮", "😢", "🔥", "👀"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MessageError {
+    Unavailable,
+    Retryable(String),
+}
+
+impl MessageError {
+    pub(crate) fn from_request(error: &ripcord_client::Error, direct: bool) -> Self {
+        if direct
+            && matches!(error, ripcord_client::Error::Api(body) if body.code == ErrorCode::Forbidden)
+        {
+            // A refusal may involve another member's private settings. Never echo its reason.
+            Self::Unavailable
+        } else {
+            Self::Retryable(crate::connect::describe(error))
+        }
+    }
+}
+
+pub(crate) fn unavailable_notice(cx: &gpui::App) -> impl IntoElement {
+    div()
+        .id("direct-unavailable")
+        .debug_selector(|| "direct-unavailable".into())
+        .role(gpui::Role::Alert)
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .child(gpui::text!("This conversation is unavailable."))
+}
 
 pub struct MessageList {
     client: Arc<Client>,
@@ -72,13 +101,15 @@ pub struct MessageList {
     pub loaded: bool,
     /// Why the last page failed to load, and whether it was an older page
     /// rather than the newest, until a page loads.
-    pub error: Option<(String, bool)>,
+    pub error: Option<(MessageError, bool)>,
     /// Bumped on every reload, so a page that arrives after a channel switch
     /// or a newer reload is dropped.
     generation: u64,
-    scroller: Entity<MessageScrollerState>,
+    pub(crate) scroller: Entity<MessageScrollerState>,
+    editor: Option<(i64, WeakEntity<Composer>)>,
     markdown: MarkdownExtensions,
     names: Names,
+    direct_names: DirectNames,
     /// The window's image cache; dialogs render outside it, so they set it.
     thumbnails: Entity<Thumbnails>,
     /// Members typing in the open channel, and when they last signalled.
@@ -117,20 +148,36 @@ impl MessageList {
             error: None,
             generation: 0,
             scroller,
+            editor: None,
             markdown,
             names,
+            direct_names: DirectNames::default(),
             thumbnails,
             typing: HashMap::new(),
         }
     }
 
-    pub fn set_state(&mut self, state: Arc<State>, cx: &mut Context<Self>) {
+    pub(crate) fn set_state(
+        &mut self,
+        state: Arc<State>,
+        direct_names: DirectNames,
+        cx: &mut Context<Self>,
+    ) {
+        self.direct_names = direct_names;
         if let Ok(mut names) = self.names.write() {
             *names = state
                 .members
                 .values()
-                .map(|m| (m.id, m.name.clone()))
+                .map(|m| (m.id, self.direct_names.label(m).to_owned()))
                 .collect();
+        }
+        if let Some((id, editor)) = &self.editor {
+            let participants = state.directs.get(id).map(|d| d.member_ids.clone());
+            editor
+                .update(cx, |editor, cx| {
+                    editor.set_state(state.clone(), participants, self.direct_names.clone(), cx)
+                })
+                .ok();
         }
         self.state = state;
         cx.notify();
@@ -159,6 +206,17 @@ impl MessageList {
         let Some(channel_id) = self.channel_id else {
             return;
         };
+        // A disconnected DM may have lost its newest rows (or every row).
+        // Only live events since this fetch can extend the snapshot.
+        if channel_id < 0 {
+            self.messages.clear();
+            self.typing.clear();
+            self.loaded = false;
+            self.error = None;
+            self.next_cursor = None;
+            self.scroller.update(cx, |s, cx| s.reset(0, cx));
+            cx.notify();
+        }
         self.fetch(channel_id, None, cx);
     }
 
@@ -215,7 +273,8 @@ impl MessageList {
                     Ok(page) => page,
                     Err(error) => {
                         tracing::warn!(%error, "loading messages");
-                        this.error = Some((crate::connect::describe(&error), older));
+                        this.error =
+                            Some((MessageError::from_request(&error, channel_id < 0), older));
                         cx.notify();
                         return;
                     }
@@ -228,6 +287,8 @@ impl MessageList {
                     // Keep what arrived live while the page was in flight.
                     if let Some(newest) = messages.last().map(|m| m.id) {
                         messages.extend(this.messages.drain(..).filter(|m| m.id > newest));
+                    } else if channel_id < 0 {
+                        messages.append(&mut this.messages);
                     }
                 } else {
                     // Rows the list already holds are not added twice.
@@ -273,7 +334,7 @@ impl MessageList {
                     });
                 }
             }
-            Event::MessageUpdated(m) => {
+            Event::MessageUpdated(m) if Some(m.channel_id) == self.channel_id => {
                 if let Some(ix) = position(self, m.id) {
                     self.messages[ix] = m.clone();
                     self.scroller.update(cx, |s, cx| {
@@ -281,7 +342,7 @@ impl MessageList {
                     });
                 }
             }
-            Event::MessageDeleted(deleted) => {
+            Event::MessageDeleted(deleted) if Some(deleted.channel_id) == self.channel_id => {
                 if let Some(ix) = position(self, deleted.id) {
                     self.messages.remove(ix);
                     self.scroller.update(cx, |s, cx| {
@@ -302,6 +363,9 @@ impl MessageList {
             }
             // Attachment links signed before the rotation stopped working.
             Event::ChannelFileAccess(f) if Some(f.channel_id) == self.channel_id => self.reload(cx),
+            Event::DirectHistoryChanged(d) if Some(d.channel_id) == self.channel_id => {
+                self.reload(cx)
+            }
             _ => return,
         }
         cx.notify();
@@ -314,7 +378,12 @@ impl MessageList {
             .typing
             .iter()
             .filter(|(_, at)| at.elapsed() < TYPING_SHOWN)
-            .filter_map(|(id, _)| self.state.members.get(id).map(|m| m.name.as_str()))
+            .filter_map(|(id, _)| {
+                self.state
+                    .members
+                    .get(id)
+                    .map(|m| self.direct_names.label(m))
+            })
             .collect();
         names.sort_unstable();
         match names.as_slice() {
@@ -329,29 +398,20 @@ impl MessageList {
         format!("{}{}", self.origin, file.path())
     }
 
-    pub fn toggle_reaction(
+    pub fn change_reaction(
         &mut self,
         message_id: i64,
         emoji: String,
+        remove_only: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let params = ToggleReactionParams { message_id, emoji };
-        call::<ToggleReaction, _>(&self.client, params, window, cx, |_, _, _, _| {});
-    }
-
-    pub fn edit(
-        &mut self,
-        message_id: i64,
-        content: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let params = EditMessageParams {
-            message_id,
-            content,
-        };
-        call::<EditMessage, _>(&self.client, params, window, cx, |_, _, _, _| {});
+        if remove_only {
+            call::<RemoveReaction, _>(&self.client, params, window, cx, |_, _, _, _| {});
+        } else {
+            call::<ToggleReaction, _>(&self.client, params, window, cx, |_, _, _, _| {});
+        }
     }
 
     pub fn delete(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
@@ -403,9 +463,10 @@ impl MessageList {
                                     .on_click(move |_, window, cx| {
                                         window.close_dialog(cx);
                                         list.update(cx, |this, cx| {
-                                            this.toggle_reaction(
+                                            this.change_reaction(
                                                 message_id,
                                                 emoji.clone(),
+                                                false,
                                                 window,
                                                 cx,
                                             )
@@ -422,10 +483,25 @@ impl MessageList {
     fn open_editor(&mut self, message: &Message, window: &mut Window, cx: &mut Context<Self>) {
         let message_id = message.id;
         let state = self.state.clone();
-        let content = crate::composer::from_wire(&message.content, &state);
+        let content = crate::composer::from_wire(&message.content, &state, &self.direct_names);
         let origin = self.origin.clone();
-        let editor = cx.new(|cx| Composer::new(state, origin, window, cx));
+        let editor = cx.new(|cx| Composer::new(state.clone(), origin, window, cx));
+        self.editor = Some((message.channel_id, editor.downgrade()));
+        let view = editor.clone();
+        let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title("Edit message")
+                // Enter also confirms the dialog. Only the save reply can close it.
+                .on_ok(|_, _, _| false)
+                .w(px(560.))
+                .child(view.clone())
+        });
         editor.update(cx, |editor, cx| {
+            let participants = state
+                .directs
+                .get(&message.channel_id)
+                .map(|d| d.member_ids.clone());
+            editor.set_state(state, participants, self.direct_names.clone(), cx);
             editor.input.update(cx, |input, cx| {
                 input.set_value(content, window, cx);
                 input.focus(window, cx);
@@ -434,20 +510,31 @@ impl MessageList {
         cx.subscribe_in(
             &editor,
             window,
-            move |this, _, submit: &Submit, window, cx| {
-                if !submit.0.is_empty() {
-                    this.edit(message_id, submit.0.clone(), window, cx);
+            move |this, editor, submit: &Submit, window, cx| {
+                let content = submit.wire();
+                if content.is_empty() {
+                    return;
                 }
-                window.close_dialog(cx);
+                let params = EditMessageParams {
+                    message_id,
+                    content,
+                };
+                let input = editor.read(cx).input.clone();
+                let submitted = submit.content.clone();
+                call::<EditMessage, _>(
+                    &this.client,
+                    params,
+                    window,
+                    cx,
+                    move |_, _, window, cx| {
+                        if input.read(cx).content() == submitted {
+                            window.close_dialog_by_id(dialog_id, cx);
+                        }
+                    },
+                );
             },
         )
         .detach();
-        window.open_dialog(cx, move |dialog, _, _| {
-            dialog
-                .title("Edit message")
-                .w(px(560.))
-                .child(editor.clone())
-        });
     }
 
     fn confirm_delete(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
@@ -632,7 +719,9 @@ impl MessageList {
         let state = &self.state;
         let id = message.id;
         let author = state.members.get(&message.user_id);
-        let name = author.map_or("Deleted user".to_string(), |m| m.name.clone());
+        let name = author
+            .map_or("Deleted user", |m| self.direct_names.label(m))
+            .to_owned();
         let zone = TimeZone::system();
         let today = Timestamp::now().to_zoned_datetime(zone.clone()).date();
         let time = stamp(message.created_at, &zone, today);
@@ -644,10 +733,16 @@ impl MessageList {
         let continued = !new_day && prev.is_some_and(|prev| continues(prev, message));
         let edited = message.updated_at.is_some();
         let mine = message.user_id == state.me.id;
-        let can_react =
-            state.has_channel_permission(message.channel_id, Permission::ReactToMessages);
-        let can_edit = mine && message.editable;
-        let can_delete = mine || state.has_permission(Permission::ManageMessages);
+        let direct = message.channel_id < 0;
+        let can_send = state.has_channel_permission(message.channel_id, Permission::SendMessages);
+        let pair = state
+            .directs
+            .get(&message.channel_id)
+            .is_some_and(|d| d.kind == ChannelKind::Direct);
+        let can_react = (!pair || can_send)
+            && state.has_channel_permission(message.channel_id, Permission::ReactToMessages);
+        let can_edit = mine && message.editable && can_send;
+        let can_delete = mine || (!direct && state.has_permission(Permission::ManageMessages));
 
         let avatar_column = div().w(px(36.)).flex_none().when(!continued, |el| {
             el.child(member_avatar(
@@ -683,11 +778,11 @@ impl MessageList {
                 .when(edited, |el| el.child(edited_mark()))
         });
         let body = (!message.content.is_empty()).then(|| {
-            let markdown = to_markdown(&message.content, state, &self.origin);
+            let markdown = to_markdown(&message.content, state, &self.direct_names, &self.origin);
             TextView::markdown(("body", id as u64), markdown)
                 .markdown_extensions(self.markdown.clone())
         });
-        let attachments = message.files.iter().map(|file| {
+        let attachments = message.files.iter().filter(|_| !direct).map(|file| {
             let url = self.url(file);
             if file.mime_type.starts_with("image/") {
                 img(url)
@@ -752,6 +847,11 @@ impl MessageList {
                             .into_any_element(),
                     };
                     let emoji_for_click = emoji.clone();
+                    // The other person's block is private. Always send a removal
+                    // for a selected pair chip, even if we can still add locally.
+                    let remove_only = pair && reacted;
+                    let enabled = can_react
+                        || (remove_only && state.can_retract_pair_reaction(message.channel_id));
                     h_flex()
                         .id(("reaction", rx))
                         .role(gpui::Role::Button)
@@ -777,11 +877,18 @@ impl MessageList {
                         } else {
                             theme.secondary
                         })
-                        .when(can_react, |el| {
-                            el.cursor_pointer()
+                        .when(enabled, |el| {
+                            el.debug_selector(move || format!("react-{id}-{rx}"))
+                                .cursor_pointer()
                                 .hover(|el| el.border_color(theme.primary))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.toggle_reaction(id, emoji_for_click.clone(), window, cx)
+                                    this.change_reaction(
+                                        id,
+                                        emoji_for_click.clone(),
+                                        remove_only,
+                                        window,
+                                        cx,
+                                    )
                                 }))
                         })
                         .child(label)
@@ -789,6 +896,7 @@ impl MessageList {
                 });
         let action = |key: &'static str, label: &'static str, icon: IconName| {
             Button::new(SharedString::from(format!("{key}-{id}")))
+                .debug_selector(move || format!("{key}-{id}"))
                 .ghost()
                 .small()
                 .icon(icon)
@@ -835,7 +943,12 @@ impl MessageList {
                     cx.listener(move |this, _, window, cx| this.confirm_delete(id, window, cx)),
                 ))
             });
-        let preview: String = message.content.chars().take(200).collect();
+        let mut preview: String = message.content.chars().take(200).collect();
+        if direct && preview.contains("<@") {
+            preview = crate::composer::from_wire(&preview, state, &self.direct_names)
+                .text()
+                .to_string();
+        }
         let edited_label = if edited { ", edited" } else { "" };
         let row = h_flex()
             .id(("message", id as u64))
@@ -943,12 +1056,12 @@ impl gpui::Render for MessageList {
         let channel = self
             .channel_id
             .and_then(|id| self.state.channels.get(&id))
-            .map(|c| c.name.clone())
-            .unwrap_or_default();
+            .map(|c| format!("#{}", c.name))
+            .unwrap_or_else(|| "this conversation".into());
         div()
             .id("messages")
             .role(gpui::Role::List)
-            .aria_label(SharedString::from(format!("Messages in #{channel}")))
+            .aria_label(SharedString::from(format!("Messages in {channel}")))
             .flex_1()
             .min_h_0()
             .flex()
@@ -1008,6 +1121,9 @@ impl MessageList {
                 .child(text)
         };
         if let Some((error, _)) = &self.error {
+            let MessageError::Retryable(error) = error else {
+                return unavailable_notice(cx).into_any_element();
+            };
             return v_flex()
                 .id("history-failed")
                 .role(gpui::Role::Alert)
@@ -1035,20 +1151,47 @@ impl MessageList {
                 )
                 .into_any_element();
         }
-        if !self.loaded {
+        if !self.loaded && self.channel_id.is_some() {
             return div()
                 .id("history-loading")
                 .role(gpui::Role::Status)
                 .child(muted("Loading messages\u{2026}".into()))
                 .into_any_element();
         }
-        muted(format!("This is the start of #{channel}.")).into_any_element()
+        if self
+            .channel_id
+            .and_then(|id| self.state.directs.get(&id))
+            .is_some_and(|d| d.kind == ChannelKind::GroupDirect)
+        {
+            return v_flex()
+                .px_4()
+                .gap_1()
+                .text_center()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(gpui::text!("This group starts fresh.")),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(gpui::text!(
+                            "Messages from other conversations aren’t shared here."
+                        )),
+                )
+                .into_any_element();
+        }
+        muted(format!("This is the start of {channel}.")).into_any_element()
     }
 
     /// A failed refresh or older page, above the rows already shown.
-    fn render_error(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn render_error(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let theme = cx.theme();
-        let (error, _) = self.error.clone()?;
+        let (error, _) = self.error.as_ref()?;
+        let MessageError::Retryable(error) = error else {
+            return Some(unavailable_notice(cx).into_any_element());
+        };
         Some(
             h_flex()
                 .id("history-failed")
@@ -1083,7 +1226,8 @@ impl MessageList {
                         .label("Retry")
                         .loading(self.loading)
                         .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
-                ),
+                )
+                .into_any_element(),
         )
     }
 }
@@ -1116,7 +1260,7 @@ fn custom_emoji(token: &str) -> Option<(&str, i64)> {
 /// The wire content with each `<@id>` as `[@name](mention:id)` and each
 /// `<:name:id>` as `![:name:](emoji:url)`, leaving code spans and blocks
 /// alone. Unknown members read `@unknown`; deleted emoji read `:name:`.
-pub fn to_markdown(content: &str, state: &State, origin: &str) -> String {
+fn to_markdown(content: &str, state: &State, names: &DirectNames, origin: &str) -> String {
     let mut out = String::with_capacity(content.len());
     let mut rest = content;
     while let Some(at) = rest.find(['`', '<']) {
@@ -1138,10 +1282,7 @@ pub fn to_markdown(content: &str, state: &State, origin: &str) -> String {
         let mention =
             token.and_then(|t| t.strip_prefix("<@")?.strip_suffix('>')?.parse::<i64>().ok());
         if let (Some(token), Some(id)) = (token, mention) {
-            let name = state
-                .members
-                .get(&id)
-                .map_or("unknown", |m| m.name.as_str());
+            let name = state.members.get(&id).map_or("unknown", |m| names.label(m));
             out.push_str(&format!("[@{}](mention:{id})", escape(name)));
             rest = &rest[token.len()..];
         } else if let Some((token, (name, id))) = token.and_then(|t| Some((t, custom_emoji(t)?))) {
@@ -1282,7 +1423,7 @@ fn local_day(epoch_ms: i64, zone: &TimeZone) -> Option<civil::Date> {
 
 /// A message's time in its header: the time alone today, with the day
 /// otherwise, and with the year in another year.
-fn stamp(epoch_ms: i64, zone: &TimeZone, today: civil::Date) -> String {
+pub(crate) fn stamp(epoch_ms: i64, zone: &TimeZone, today: civil::Date) -> String {
     let Ok(at) = Timestamp::from_millisecond(epoch_ms) else {
         return String::new();
     };
@@ -1566,7 +1707,7 @@ mod tests {
     #[test]
     fn tokens_become_markdown_outside_code() {
         let state = state();
-        let md = |s| to_markdown(s, &state, "http://h");
+        let md = |s| to_markdown(s, &state, &DirectNames::default(), "http://h");
         assert_eq!(md("hi <@12>!"), "hi [@al\\_\\[ice\\]](mention:12)!");
         assert_eq!(md("<@99>"), "[@unknown](mention:99)");
         assert_eq!(md("<:party:3>"), "![:party:](emoji:http://h/public/e.png)");

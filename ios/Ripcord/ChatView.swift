@@ -1,19 +1,21 @@
 import PhotosUI
 import SwiftUI
 
-/// A text channel's chat, opened by channel id. It reads the channel from the
-/// session's state, so renames and topic changes show at once.
+/// One chat for server channels, pairs (including empty drafts) and groups.
 ///
 /// The latest message stays above the composer while the user follows it,
 /// including as the keyboard moves. Scrolling up loads older pages and stops
 /// following; "Jump to latest" returns.
 struct ChatView: View {
     let session: SessionModel
-    let channelId: Int64
+    let destination: ChatDestination
+    let open: (ChatDestination) -> Void
+    let showInbox: () -> Void
 
     @State private var chat: ChatModel?
-    @State private var draft = ""
-    @State private var editing: Message?
+    @State private var next: ChatDestination?
+    @State private var visible: Set<Int64> = []
+    @Environment(\.scenePhase) private var scenePhase
     @State private var deleting: Message?
     /// The message the reaction picker is open for.
     @State private var reactingTo: Message?
@@ -21,7 +23,6 @@ struct ChatView: View {
     @State private var viewing: FileRef?
     @State private var showingMembers = false
     @State private var photo: PhotosPickerItem?
-    @State private var sending = false
     @State private var followingLatest = true
     @State private var userScrolling = false
     @State private var bottomVisible = true
@@ -30,31 +31,70 @@ struct ChatView: View {
     @ScaledMetric(relativeTo: .body) private var avatarSize = 38
     @ScaledMetric(relativeTo: .body) private var composerIconSize = 17
 
-    private var channel: Channel? {
-        session.state?.channels.first { $0.id == channelId }
+    private var channel: ChatRoom? {
+        session.state.flatMap { destination.room(in: $0, directory: session.directory) }
+    }
+
+    private var names: [Int64: String] {
+        destination.isDirect ? session.directory.directNames : session.directory.profileNames
+    }
+
+    private var canSend: Bool {
+        if case .peer(let id) = destination, channel?.id == nil {
+            return session.client?.canSendDirect(peerId: id) == true
+        }
+        return session.can(.sendMessages, in: channel?.id)
+    }
+
+    private var otherUnread: Int64 {
+        guard let state = session.state, state.supportsDirects else { return 0 }
+        var unread = state.directUnread
+        if let id = channel?.id { unread[id] = nil }
+        return unread.values.reduce(0, +)
+    }
+
+    private var readThrough: Int64? {
+        guard destination.isDirect, scenePhase == .active, session.status == .connected,
+            !showingMembers, reactingTo == nil, deleting == nil, chat?.draft.errorMessage == nil,
+            let id = chat?.channelId, let newest = visible.max(),
+            let read = session.state?.readStates.first(where: { $0.channelId == id }),
+            read.unreadCount > 0, read.lastReadMessageId.map({ $0 < newest }) ?? true
+        else { return nil }
+        return newest
     }
 
     var body: some View {
         Group {
             if let channel {
                 ScrollViewReader { proxy in
-                    history(channel, directory: Directory(session.state), proxy: proxy)
-                        .safeAreaInset(edge: .bottom) { bottomBar(channel, proxy: proxy) }
+                    let scroll = history(channel, directory: Directory(session.state, names: names), proxy: proxy)
+                    if destination.isDirect {
+                        // Keep the viewport used by the read markers entirely
+                        // above the composer, including on iOS 17.
+                        VStack(spacing: 0) {
+                            scroll
+                            bottomBar(channel, proxy: proxy)
+                        }
+                    } else {
+                        scroll.safeAreaInset(edge: .bottom) { bottomBar(channel, proxy: proxy) }
+                    }
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background { RipcordTheme.background.ignoresSafeArea() }
-        .navigationTitle(channel.map { "#\($0.name)" } ?? "")
+        .navigationTitle(channel?.title ?? "")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(RipcordTheme.sidebar, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                if let channel {
+                if let channel, let ids = channel.memberIds {
+                    conversationTitle(channel, memberIds: ids)
+                } else if let channel {
                     VStack(spacing: 2) {
                         Label(channel.name, systemImage: "number")
-                            .font(.headline).labelStyle(.titleAndIcon)
+                            .font(.headline).labelStyle(.titleAndIcon).lineLimit(1)
                         if let topic = channel.topic, !topic.isEmpty {
                             Text(topic).font(.caption2).foregroundStyle(RipcordTheme.muted)
                                 .lineLimit(1)
@@ -64,16 +104,35 @@ struct ChatView: View {
                     .accessibilityIdentifier("chatTitle")
                 }
             }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    showingMembers = true
-                } label: {
-                    Image(systemName: "person.2")
-                        .foregroundStyle(RipcordTheme.muted)
-                        .frame(minWidth: 44, minHeight: 44)
+            if otherUnread > 0 {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(action: showInbox) {
+                        Image(systemName: "bubble.left.and.bubble.right")
+                            .foregroundStyle(RipcordTheme.muted)
+                            .overlay(alignment: .topTrailing) {
+                                Circle().fill(RipcordTheme.accent).frame(width: 10, height: 10)
+                                    .overlay(Circle().stroke(RipcordTheme.sidebar, lineWidth: 2))
+                                    .offset(x: 3, y: -3)
+                            }
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .accessibilityLabel("Direct messages, \(otherUnread) unread")
+                    .accessibilityHint("Opens the inbox")
+                    .accessibilityIdentifier("unreadDirects")
                 }
-                .accessibilityLabel("Members")
-                .accessibilityIdentifier("showMembers")
+            }
+            if !destination.isDirect {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showingMembers = true
+                    } label: {
+                        Image(systemName: "person.2")
+                            .foregroundStyle(RipcordTheme.muted)
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .accessibilityLabel("Members")
+                    .accessibilityIdentifier("showMembers")
+                }
             }
             if composing {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -89,17 +148,24 @@ struct ChatView: View {
                 }
             }
         }
-        .task(id: channelId) {
-            guard let chat = session.openChat(channelId: channelId) else { return }
+        .task(id: channel?.id) {
+            guard let chat = session.openChat(destination) else { return }
             self.chat = chat
             await chat.reload()
+        }
+        .onDisappear { session.closeChat(chat) }
+        .task(id: readThrough) { [readThrough] in
+            guard let readThrough else { return }
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, self.readThrough == readThrough else { return }
+            await chat?.markRead(through: readThrough)
         }
         .alert(
             "Something went wrong",
             isPresented: Binding(
-                get: { chat?.errorMessage != nil },
-                set: { if !$0 { chat?.errorMessage = nil } }),
-            presenting: chat?.errorMessage
+                get: { chat?.draft.errorMessage != nil },
+                set: { if !$0 { chat?.draft.errorMessage = nil } }),
+            presenting: chat?.draft.errorMessage
         ) { _ in
             Button("OK", role: .cancel) {}
         } message: { message in
@@ -115,15 +181,24 @@ struct ChatView: View {
                 Task { await chat?.delete(message.id) }
             }
         }
-        .sheet(isPresented: $showingMembers) {
-            MembersView(session: session)
+        .sheet(
+            isPresented: $showingMembers,
+            onDismiss: {
+                if let next { open(next) }
+                next = nil
+            }
+        ) {
+            MembersView(session: session, destination: destination) { target in
+                next = target
+                showingMembers = false
+            }
         }
         .sheet(
             isPresented: Binding(get: { reactingTo != nil }, set: { if !$0 { reactingTo = nil } })
         ) {
             if let message = reactingTo {
                 ReactionPicker(emojis: session.state?.emojis ?? [], url: session.url(of:)) { emoji in
-                    Task { await chat?.toggleReaction(message.id, emoji: emoji) }
+                    Task { await chat?.changeReaction(message.id, emoji: emoji) }
                 }
             }
         }
@@ -137,29 +212,37 @@ struct ChatView: View {
         .onChange(of: photo) { _, item in
             guard let item, let chat else { return }
             photo = nil
-            Task { await attach(item, to: chat) }
+            Task { await chat.attach(item) }
         }
     }
 
-    /// Uploads a picked photo as a JPEG of at most 2048 px, which also
-    /// leaves out its location and other metadata. The original is read and
-    /// scaled off the main actor and let go before the upload starts.
-    private func attach(_ item: PhotosPickerItem, to chat: ChatModel) async {
-        let photo = await Task.detached(priority: .userInitiated) {
-            () -> (jpeg: Data, preview: UIImage)? in
-            guard let data = try? await item.loadTransferable(type: Data.self) else { return nil }
-            return Images.preparePhoto(data)
-        }.value
-        guard let photo else {
-            chat.errorMessage = "Couldn't read the photo."
-            return
+    private func conversationTitle(_ room: ChatRoom, memberIds: [Int64]) -> some View {
+        Button {
+            showingMembers = true
+        } label: {
+            HStack(spacing: 6) {
+                DirectAvatar(session: session, memberIds: memberIds, group: destination.isGroup)
+                    .scaleEffect(0.8).frame(width: 36, height: 36)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(room.name).font(.headline).foregroundStyle(RipcordTheme.text)
+                        .truncationMode(.middle)
+                    if let topic = room.topic {
+                        Text(topic).font(.caption).foregroundStyle(RipcordTheme.muted)
+                    }
+                }
+                .lineLimit(1)
+                Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(RipcordTheme.muted)
+            }
+            .frame(minHeight: 44).contentShape(Rectangle())
         }
-        await chat.attach(name: "photo.jpg", data: photo.jpeg, preview: photo.preview)
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(room.name), \(room.topic ?? ""), Conversation details")
+        .accessibilityIdentifier("chatTitle")
     }
 
     // MARK: History
 
-    private func history(_ channel: Channel, directory: Directory, proxy: ScrollViewProxy)
+    private func history(_ channel: ChatRoom, directory: Directory, proxy: ScrollViewProxy)
         -> some View
     {
         let messages = chat?.list.messages ?? []
@@ -200,8 +283,11 @@ struct ChatView: View {
                 scroll
             }
         }
-        .onChange(of: messages.last?.id) { _, _ in
-            if followingLatest {
+        .onChange(of: messages.last?.id) { previous, _ in
+            guard followingLatest else { return }
+            if destination.isDirect && previous == nil {
+                proxy.scrollTo(Self.bottomId, anchor: .bottom)
+            } else {
                 withAnimation { proxy.scrollTo(Self.bottomId, anchor: .bottom) }
             }
         }
@@ -235,9 +321,12 @@ struct ChatView: View {
     /// Above the history: a spinner while it loads, the next older page
     /// loading as it scrolls into view, or the channel's welcome once the
     /// first message is loaded.
-    @ViewBuilder private func top(_ channel: Channel, proxy: ScrollViewProxy) -> some View {
-        if let chat, chat.list.loaded {
-            if chat.list.hasOlder && chat.olderFailed && !chat.loadingOlder {
+    @ViewBuilder private func top(_ channel: ChatRoom, proxy: ScrollViewProxy) -> some View {
+        if chat?.loadError == .unavailable || chat?.olderError == .unavailable {
+            Text(MessageFailure.unavailable.message)
+                .foregroundStyle(RipcordTheme.muted).frame(maxWidth: .infinity).padding(.vertical, 12)
+        } else if let chat, chat.list.loaded {
+            if chat.list.hasOlder && chat.olderError != nil && !chat.loadingOlder {
                 Button("Try again") { loadOlder(chat, proxy: proxy) }
                     .frame(maxWidth: .infinity).padding(.vertical, 12)
                     .accessibilityLabel("Load older messages again")
@@ -255,9 +344,26 @@ struct ChatView: View {
                 }
             } else {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Welcome to #\(channel.name)").font(.title2.weight(.bold))
-                    Text(channel.topic.flatMap { $0.isEmpty ? nil : $0 } ?? "This is the start of the channel.")
+                    Text(destination.isDirect ? channel.name : "Welcome to \(channel.title)")
+                        .font(.title2.weight(.bold))
+                        .lineLimit(destination.isDirect ? 2 : nil)
+                    if destination.isGroup {
+                        Text("This group starts fresh. Messages from other conversations aren’t shared here.")
+                            .font(.callout).foregroundStyle(RipcordTheme.muted)
+                    } else if destination.isDirect {
+                        Text(
+                            channel.id == nil && canSend
+                                ? "Send a message to start this conversation."
+                                : "This is the start of your conversation."
+                        )
                         .font(.callout).foregroundStyle(RipcordTheme.muted)
+                    } else {
+                        Text(
+                            channel.topic.flatMap { $0.isEmpty ? nil : $0 }
+                                ?? "This is the start of the channel."
+                        )
+                        .font(.callout).foregroundStyle(RipcordTheme.muted)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 20)
@@ -266,7 +372,7 @@ struct ChatView: View {
             }
         } else if let error = chat?.loadError {
             VStack(spacing: 12) {
-                Label(error, systemImage: "wifi.exclamationmark")
+                Label(error.message, systemImage: "wifi.exclamationmark")
                     .foregroundStyle(RipcordTheme.danger)
                 Button("Try again") { Task { await chat?.reload() } }
             }
@@ -283,7 +389,14 @@ struct ChatView: View {
         let anchor = chat.list.messages.first?.id
         Task {
             await chat.loadOlder()
-            if let anchor { proxy.scrollTo(anchor, anchor: .top) }
+            // The paging spinner can appear during initial layout, before
+            // the first scroll to the bottom. Don't undo that scroll when
+            // its page arrives. On iOS 17 paging is always a manual tap.
+            if #available(iOS 18, *), destination.isDirect, followingLatest {
+                proxy.scrollTo(Self.bottomId, anchor: .bottom)
+            } else if let anchor {
+                proxy.scrollTo(anchor, anchor: .top)
+            }
         }
     }
 
@@ -313,8 +426,8 @@ struct ChatView: View {
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 5))
             : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
         let avatar = MemberAvatar(
-            name: name, userId: message.userId,
-            imageURL: directory.members[message.userId]?.avatar.flatMap(session.url(of:)))
+            name: session.directory.profileNames[message.userId] ?? name, userId: message.userId,
+            imageURL: session.directory.byId[message.userId]?.avatar.flatMap(session.url(of:)))
         VStack(alignment: .leading, spacing: 6) {
             layout {
                 if dynamicTypeSize.isAccessibilitySize {
@@ -355,11 +468,27 @@ struct ChatView: View {
                     .leading, dynamicTypeSize.isAccessibilitySize ? 0 : min(avatarSize, 52) + 12)
         }
         .padding(.top, grouped ? 4 : 12)
+        .overlay(alignment: .bottom) {
+            if destination.isDirect { readMarker(message.id) }
+        }
         .contentShape(Rectangle())
         .id(message.id)
         .contextMenu {
             menu(message, text: text, mine: message.userId == directory.myId, canReact: canReact)
         }
+    }
+
+    /// Track the end of each DM, not row creation: the stack lays out even
+    /// offscreen rows. A tall message is read when its last line is visible.
+    private func readMarker(_ id: Int64) -> some View {
+        Color.clear.frame(height: 1).accessibilityHidden(true)
+            .onDisappear { visible.remove(id) }
+            .onGeometryChange(for: Bool.self) { proxy in
+                guard let viewport = proxy.bounds(of: .scrollView) else { return false }
+                return viewport.minY <= 0 && viewport.maxY >= proxy.size.height
+            } action: { shown in
+                if shown { visible.insert(id) } else { visible.remove(id) }
+            }
     }
 
     /// A message's link preview, attachments, then reactions.
@@ -369,16 +498,18 @@ struct ChatView: View {
         let chips = ReactionChip.chips(message.reactions, me: directory.myId)
         if message.preview != nil || !message.files.isEmpty || !chips.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
-                if let preview = message.preview, let url = URL(string: preview.url) {
-                    let imageURL = preview.image.flatMap(session.url(path:))
-                    Link(destination: url) {
-                        PreviewCard(preview: preview, imageURL: imageURL, chat: chat).id(imageURL)
+                if !destination.isDirect {
+                    if let preview = message.preview, let url = URL(string: preview.url) {
+                        let imageURL = preview.image.flatMap(session.url(path:))
+                        Link(destination: url) {
+                            PreviewCard(preview: preview, imageURL: imageURL, chat: chat).id(imageURL)
+                        }
+                        .accessibilityLabel([preview.title, preview.siteName].compactMap { $0 }.joined(separator: ", "))
+                        .accessibilityIdentifier("preview-\(message.id)")
                     }
-                    .accessibilityLabel([preview.title, preview.siteName].compactMap { $0 }.joined(separator: ", "))
-                    .accessibilityIdentifier("preview-\(message.id)")
-                }
-                ForEach(message.files, id: \.id) { file in
-                    attachment(file)
+                    ForEach(message.files, id: \.id) { file in
+                        attachment(file)
+                    }
                 }
                 if !chips.isEmpty {
                     WrappingHStack(spacing: 6) {
@@ -437,8 +568,11 @@ struct ChatView: View {
     private func reaction(
         _ chip: ReactionChip, message: Message, directory: Directory, canReact: Bool
     ) -> some View {
-        Button {
-            Task { await chat?.toggleReaction(message.id, emoji: chip.emoji) }
+        let removeOnly = chip.reacted && destination.isDirect && !destination.isGroup
+        let enabled = canReact
+            || (removeOnly && session.client?.canRetractPairReaction(channelId: message.channelId) == true)
+        return Button {
+            Task { await chat?.changeReaction(message.id, emoji: chip.emoji, removeOnly: removeOnly) }
         } label: {
             HStack(spacing: 4) {
                 if let custom = chip.custom, let emoji = directory.emojis[custom.id] {
@@ -459,7 +593,7 @@ struct ChatView: View {
         }
         .buttonStyle(.plain)
         // The server refuses reactions with a deleted custom emoji.
-        .disabled(!canReact || chip.deleted(emojis: directory.emojis))
+        .disabled(!enabled || chip.deleted(emojis: directory.emojis))
         .accessibilityLabel("\(chip.text), \(chip.count)")
         .accessibilityAddTraits(chip.reacted ? .isSelected : [])
         .accessibilityIdentifier("reaction-\(chip.text)")
@@ -497,16 +631,17 @@ struct ChatView: View {
                 UIPasteboard.general.string = String(text.characters)
             }
         }
-        if message.preview != nil && (mine || session.can(.manageMessages, in: channelId)) {
+        if !destination.isDirect, message.preview != nil,
+            mine || session.can(.manageMessages, in: message.channelId)
+        {
             Button("Remove Preview", systemImage: "xmark.rectangle") {
                 Task { await chat?.removePreview(message.id) }
             }
         }
         if mine {
-            if message.editable {
+            if message.editable && canSend {
                 Button("Edit", systemImage: "pencil") {
-                    editing = message
-                    draft = message.content
+                    chat?.draft.editing = message
                     composing = true
                 }
             }
@@ -518,7 +653,7 @@ struct ChatView: View {
 
     // MARK: Composer
 
-    @ViewBuilder private func bottomBar(_ channel: Channel, proxy: ScrollViewProxy) -> some View {
+    @ViewBuilder private func bottomBar(_ channel: ChatRoom, proxy: ScrollViewProxy) -> some View {
         VStack(spacing: 0) {
             if session.status == .reconnecting {
                 Label("Reconnecting…", systemImage: "arrow.triangle.2.circlepath")
@@ -547,7 +682,7 @@ struct ChatView: View {
                 .accessibilityIdentifier("jumpToLatest")
                 .padding(.horizontal, 12).padding(.vertical, 6)
             }
-            if let line = chat?.typing.line(names: Directory(session.state).names, now: .now) {
+            if let line = chat?.typing.line(names: names, now: .now) {
                 Text(line)
                     .font(.caption).foregroundStyle(RipcordTheme.muted)
                     .padding(.horizontal, 16).padding(.top, 4)
@@ -555,15 +690,14 @@ struct ChatView: View {
                     .background(RipcordTheme.background)
                     .accessibilityIdentifier("typingIndicator")
             }
-            if session.can(.sendMessages, in: channel.id) {
-                if editing != nil {
+            if canSend, let chat {
+                if chat.draft.editing != nil {
                     HStack {
                         Label("Editing message", systemImage: "pencil")
                             .font(.caption.weight(.semibold)).foregroundStyle(RipcordTheme.muted)
                         Spacer()
                         Button {
-                            self.editing = nil
-                            draft = ""
+                            chat.draft.editing = nil
                         } label: {
                             Image(systemName: "xmark.circle.fill").foregroundStyle(RipcordTheme.muted)
                                 .frame(minWidth: 44, minHeight: 32)
@@ -574,16 +708,22 @@ struct ChatView: View {
                     .padding(.leading, 16).padding(.top, 6)
                     .background(RipcordTheme.background)
                 }
-                composer(channel)
-            } else {
-                Label(
-                    "You don't have permission to send messages in this channel.",
-                    systemImage: "lock")
-                    .font(.callout).foregroundStyle(RipcordTheme.muted)
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RipcordTheme.background)
-                    .accessibilityIdentifier("readOnly")
+                composer(channel, chat: chat)
+            } else if !canSend, let state = session.state {
+                let restriction = destination.sendRestriction(in: state, directory: session.directory)
+                HStack {
+                    Label(restriction.reason, systemImage: "lock")
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("readOnly")
+                    if let peer = restriction.unblock {
+                        Spacer(minLength: 0)
+                        BlockButton(session: session, member: peer, blocked: true).fixedSize()
+                    }
+                }
+                .font(.callout).foregroundStyle(RipcordTheme.muted)
+                .padding(.horizontal, 16).padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RipcordTheme.background)
             }
         }
         .onGeometryChange(for: CGFloat.self) {
@@ -593,18 +733,23 @@ struct ChatView: View {
         }
     }
 
-    private func composer(_ channel: Channel) -> some View {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func composer(_ channel: ChatRoom, chat: ChatModel) -> some View {
+        @Bindable var draft = chat.draft
+        let text = draft.input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let editing = draft.editing
         // Edits change the text alone.
-        let pending = editing == nil ? chat?.pending ?? [] : []
-        let uploading = editing == nil ? chat?.uploading ?? 0 : 0
-        let canAttach = editing == nil && session.can(.uploadFiles, in: channel.id)
+        let pending = editing == nil ? draft.pending : []
+        let uploading = editing == nil ? draft.uploading : 0
+        let canAttach = !destination.isDirect && editing == nil && session.can(.uploadFiles, in: channel.id)
         let iconSize = min(composerIconSize, 18)
         // As on desktop, a message waits for its uploads.
         let canSubmit =
-            !sending && chat != nil && session.status == .connected && uploading == 0
+            !draft.sending && session.status == .connected && uploading == 0
             && (!text.isEmpty || !pending.isEmpty)
         return VStack(spacing: 0) {
+            if composing, let participants = channel.memberIds {
+                mentions(draft, participants: participants)
+            }
             if !pending.isEmpty || uploading > 0 {
                 pendingFiles(pending, uploading: uploading)
             }
@@ -620,9 +765,10 @@ struct ChatView: View {
                     .accessibilityIdentifier("attachPhoto")
                 }
                 TextField(
-                    "Message #\(channel.name)", text: $draft,
+                    "Message \(channel.title)", text: $draft.input,
                     prompt: Text(
-                        dynamicTypeSize.isAccessibilitySize ? "Message" : "Message #\(channel.name)"
+                        dynamicTypeSize.isAccessibilitySize || (destination.isDirect && channel.title.count > 24)
+                            ? "Message" : "Message \(channel.title)"
                     )
                     .foregroundColor(RipcordTheme.muted),
                     axis: .vertical
@@ -634,24 +780,31 @@ struct ChatView: View {
                 .frame(minHeight: 44)
                 .focused($composing)
                 .accessibilityIdentifier("messageInput")
-                .onChange(of: draft) { old, new in
+                .onChange(of: draft.text) { old, new in
                     // Typing in the draft, not loading a message to edit or
                     // clearing after a send.
-                    if editing == nil, !new.isEmpty, new != old { chat?.typed() }
+                    if editing == nil, !new.isEmpty, new != old { chat.typed() }
                 }
                 Button {
-                    submit(text)
+                    Task {
+                        if await chat.submit() { followingLatest = true }
+                    }
                 } label: {
-                    Image(systemName: editing == nil ? "arrow.up" : "checkmark")
-                        .font(.system(size: min(composerIconSize, 18), weight: .semibold))
-                        .foregroundStyle(canSubmit ? RipcordTheme.onAccent : RipcordTheme.muted)
-                        .frame(width: 32, height: 32)
-                        .background(canSubmit ? RipcordTheme.accent : RipcordTheme.raised, in: Circle())
-                        .frame(width: 44, height: 44)
+                    Image(
+                        systemName: draft.showRetry
+                            ? "arrow.clockwise" : (editing == nil ? "arrow.up" : "checkmark")
+                    )
+                    .font(.system(size: min(composerIconSize, 18), weight: .semibold))
+                    .foregroundStyle(canSubmit ? RipcordTheme.onAccent : RipcordTheme.muted)
+                    .frame(width: 32, height: 32)
+                    .background(canSubmit ? RipcordTheme.accent : RipcordTheme.raised, in: Circle())
+                    .frame(width: 44, height: 44)
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSubmit)
-                .accessibilityLabel(editing == nil ? "Send message" : "Save edit")
+                .accessibilityLabel(
+                    draft.showRetry ? "Retry" : (editing == nil ? "Send message" : "Save edit")
+                )
                 .accessibilityIdentifier("sendMessage")
             }
             .padding(.leading, canAttach ? 2 : 14).padding(.trailing, 2)
@@ -706,24 +859,26 @@ struct ChatView: View {
         }
     }
 
-    /// Sends the draft, or saves it over the message being edited. The draft
-    /// clears only if it did not change meanwhile.
-    private func submit(_ text: String) {
-        guard let chat else { return }
-        let sent = draft
-        let target = editing
-        sending = true
-        Task {
-            defer { sending = false }
-            let done: Bool
-            if let target {
-                done = await chat.edit(target.id, content: text)
-                if done, editing?.id == target.id { editing = nil }
-            } else {
-                done = await chat.send(text)
-                if done { followingLatest = true }
+    @ViewBuilder private func mentions(_ draft: ChatDraft, participants: [Int64]) -> some View {
+        if let token = draft.input.split(whereSeparator: \.isWhitespace).last,
+            token.hasPrefix("@"), draft.input.hasSuffix(String(token)), let state = session.state
+        {
+            let query = String(token.dropFirst())
+            let matches = participants.compactMap { session.directory.byId[$0] }.filter {
+                !$0.banned && $0.id != state.me.id
+                    && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query))
             }
-            if done, draft == sent { draft = "" }
+            if !matches.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        ForEach(matches, id: \.id) { member in
+                            Button("@\(member.name)") {
+                                draft.input = String(draft.input.dropLast(token.count)) + "<@\(member.id)> "
+                            }.buttonStyle(.bordered)
+                        }
+                    }.padding(.horizontal)
+                }
+            }
         }
     }
 }
@@ -731,16 +886,14 @@ struct ChatView: View {
 /// What a message row looks up by id: authors and custom emoji.
 private struct Directory {
     var myId: Int64?
-    var members: [Int64: Member] = [:]
-    var names: [Int64: String] = [:]
+    let names: [Int64: String]
     var emojis: [Int64: Emoji] = [:]
     var emojiNames: [Int64: String] = [:]
 
-    init(_ state: ClientState?) {
+    init(_ state: ClientState?, names: [Int64: String]) {
+        self.names = names
         guard let state else { return }
         myId = state.me.id
-        members = Dictionary(state.members.map { ($0.id, $0) }) { first, _ in first }
-        names = members.mapValues(\.name)
         emojis = Dictionary(state.emojis.map { ($0.id, $0) }) { first, _ in first }
         emojiNames = emojis.mapValues(\.name)
     }

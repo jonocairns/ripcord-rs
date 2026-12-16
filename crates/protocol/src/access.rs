@@ -126,6 +126,10 @@ pub fn can_use_channel(
     channel_permissions: &[ChannelAccess],
     permission: ChannelPermission,
 ) -> bool {
+    // DMs require membership, never a role or override.
+    if channel.kind.is_direct() {
+        return false;
+    }
     if role_ids.contains(&OWNER_ROLE_ID) || !channel.private {
         return true;
     }
@@ -273,5 +277,12 @@ mod tests {
         }];
         assert!(can_use_channel(&[2], &channel, &access, SendMessages));
         assert!(!can_use_channel(&[2], &channel, &access, Join));
+        channel.kind = ChannelKind::Direct;
+        assert!(!can_use_channel(
+            &[OWNER_ROLE_ID],
+            &channel,
+            &access,
+            SendMessages
+        ));
     }
 }

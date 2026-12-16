@@ -104,6 +104,89 @@ final class ChatExtrasTests: XCTestCase {
             status: status, createdAt: 0, avatar: nil, banner: nil)
     }
 
+    private func chatState() -> ClientState {
+        ClientState(
+            server: ServerInfo(
+                id: "server", name: "Server", description: nil, version: "1", hasPassword: false,
+                allowNewUsers: true, logo: nil, separateRegistration: false),
+            me: Me(id: 1, identity: "me", mustChangePassword: false, totpEnabled: false),
+            roles: [], members: [member(1, "Me", .online), member(2, "Sam", .offline)],
+            categories: [], channels: [], supportsDirects: false, directs: [], blockedUserIds: [],
+            channelPermissions: [], emojis: [], readStates: [], voice: [])
+    }
+
+    func testDirectDestinationsWithoutVisibleChannels() throws {
+        var state = chatState()
+        var directory = MemberDirectory(state.members)
+        let peer = ChatDestination.peer(2)
+        XCTAssertNil(peer.room(in: state, directory: directory))
+        state.supportsDirects = true
+        state.directs = [
+            DirectSummary(
+                id: -9, kind: .groupDirect, name: "Group", memberIds: [1, 2],
+                lastMessageAt: nil, createdAt: 1)
+        ]
+        let draft = try XCTUnwrap(peer.room(in: state, directory: directory))
+        XCTAssertNil(draft.id)
+        XCTAssertEqual(draft.name, "Sam")
+        state.directs.append(
+            DirectSummary(
+                id: -8, kind: .direct, name: nil, memberIds: [1, 2],
+                lastMessageAt: 2, createdAt: 2))
+        XCTAssertEqual(peer.room(in: state, directory: directory)?.id, -8)
+        XCTAssertEqual(ChatDestination.group(-9).room(in: state, directory: directory)?.name, "Group")
+        XCTAssertEqual(state.directs[0].lastActivity, Date(timeIntervalSince1970: 0.001))
+        state.directs[0].lastMessageAt = 5000
+        XCTAssertEqual(state.directs[0].lastActivity, Date(timeIntervalSince1970: 5))
+        state.members[1].banned = true
+        directory = MemberDirectory(state.members)
+        XCTAssertEqual(peer.room(in: state, directory: directory)?.topic, "Banned")
+        let restriction = peer.sendRestriction(in: state, directory: directory)
+        XCTAssertEqual(restriction.reason, "Sam is banned from this server.")
+        XCTAssertNil(restriction.unblock)
+        state.blockedUserIds = [2]
+        XCTAssertEqual(peer.room(in: state, directory: directory)?.topic, "Blocked")
+        XCTAssertEqual(peer.sendRestriction(in: state, directory: directory).unblock?.id, 2)
+        state.directs.removeFirst()
+        XCTAssertNil(ChatDestination.group(-9).room(in: state, directory: directory))
+    }
+
+    func testOnlyDirectForbiddenHidesServerReasonAndRetry() {
+        let denied = RipcordError.Api(code: .forbidden, message: "Private reason", field: nil, retryAfterMs: nil)
+        XCTAssertEqual(MessageFailure(denied, in: .peer(2)), .unavailable)
+        XCTAssertEqual(MessageFailure(denied, in: .group(-9)), .unavailable)
+        XCTAssertEqual(MessageFailure(denied, in: .channel(5)), .retryable("Private reason"))
+        let busy = RipcordError.Api(code: .rateLimited, message: "Slow down", field: nil, retryAfterMs: nil)
+        XCTAssertEqual(MessageFailure(busy, in: .peer(2)), .retryable("Slow down"))
+    }
+
+    func testDuplicateNamesMatchAcrossRecipientsInboxTitleAndUnblock() {
+        var state = chatState()
+        state.supportsDirects = true
+        state.members += [member(8, "Ava", .online), member(19, "sam", .away)]
+        state.blockedUserIds = [2, 19]
+        let directory = MemberDirectory(state.members)
+        XCTAssertEqual(directory.all.map(\.name), ["Me", "Sam #2", "Ava", "sam #19"])
+        for (id, name) in [(Int64(2), "Sam #2"), (Int64(19), "sam #19")] {
+            let pair = DirectSummary(
+                id: -id, kind: .direct, name: nil, memberIds: [1, id], lastMessageAt: 2, createdAt: 1)
+            state.directs.append(pair)
+            XCTAssertEqual(pair.title(excluding: state.me.id, directory: directory), name)
+            let peer = ChatDestination.peer(id)
+            XCTAssertEqual(peer.room(in: state, directory: directory)?.name, name)
+            let restriction = peer.sendRestriction(in: state, directory: directory)
+            XCTAssertEqual(restriction.reason, "You blocked \(name).")
+            XCTAssertEqual(restriction.unblock?.name, name)
+            XCTAssertEqual(restriction.unblock?.id, id)
+        }
+        let group = DirectSummary(
+            id: -20, kind: .groupDirect, name: nil, memberIds: [19, 1, 2], lastMessageAt: nil, createdAt: 1)
+        state.directs.append(group)
+        XCTAssertEqual(group.title(excluding: state.me.id, directory: directory), "sam #19, Sam #2")
+        let room = ChatDestination.group(group.id).room(in: state, directory: directory)
+        XCTAssertEqual(room?.name, "sam #19, Sam #2")
+    }
+
     func testMembersGroupByPresenceSortedByNameWithoutBanned() {
         let groups = MemberGroups([
             member(1, "sam", .online), member(2, "Ava", .online), member(3, "Ben", .away),

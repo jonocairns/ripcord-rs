@@ -2,8 +2,10 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::Value;
 
 use crate::{
-    Category, Channel, ChannelAccess, Emoji, FileAccessChanged, Member, Message, MessageDeleted,
-    PresenceStatus, ReadState, Ready, Role, ServerInfo, Typing, VoiceLeft, VoiceMember,
+    Category, Channel, ChannelAccess, DirectSummary, Emoji, FileAccessChanged, Member, Message,
+    MessageDeleted, PresenceStatus, ReadState, Ready, Role, ServerInfo, Typing, VoiceLeft,
+    VoiceMember,
+    methods::{ChannelIdParams, SetDirectBlockParams},
 };
 
 /// A server event. On the wire `e` holds the name and `d` the payload.
@@ -66,6 +68,21 @@ pub enum Event {
     /// or `channel.deleted` events of the same change.
     #[serde(rename = "channel.permissions")]
     ChannelPermissions(ChannelPermissionsUpdate),
+    /// Upsert the caller's conversation. Send before the first message or
+    /// read event for a new conversation, and on name or membership changes.
+    /// A deletion that changes the latest timestamp needs a fresh summary;
+    /// a changed unread count needs the affected reader's `channel.readState`.
+    #[serde(rename = "direct.updated")]
+    DirectUpdated(DirectSummary),
+    /// An account deletion removed messages or reactions across loaded pages.
+    #[serde(rename = "direct.historyChanged")]
+    DirectHistoryChanged(ChannelIdParams),
+    /// The caller lost access. Drop the conversation and its read state.
+    #[serde(rename = "direct.removed")]
+    DirectRemoved(Deleted),
+    /// The receiver blocked or unblocked someone on one of their devices.
+    #[serde(rename = "direct.blockChanged")]
+    DirectBlockChanged(SetDirectBlockParams),
     /// The receiver's read state in a channel changed: they read it on some
     /// connection, or the channel just became visible to them.
     #[serde(rename = "channel.readState")]
@@ -130,6 +147,10 @@ impl Event {
             "channel.updated" => Event::ChannelUpdated(serde_json::from_value(data)?),
             "channel.deleted" => Event::ChannelDeleted(serde_json::from_value(data)?),
             "channel.permissions" => Event::ChannelPermissions(serde_json::from_value(data)?),
+            "direct.updated" => Event::DirectUpdated(serde_json::from_value(data)?),
+            "direct.historyChanged" => Event::DirectHistoryChanged(serde_json::from_value(data)?),
+            "direct.removed" => Event::DirectRemoved(serde_json::from_value(data)?),
+            "direct.blockChanged" => Event::DirectBlockChanged(serde_json::from_value(data)?),
             "channel.readState" => Event::ChannelReadState(serde_json::from_value(data)?),
             "channel.fileAccess" => Event::ChannelFileAccess(serde_json::from_value(data)?),
             "message.created" => Event::MessageCreated(serde_json::from_value(data)?),
@@ -184,6 +205,27 @@ pub struct ChannelPermissionsUpdate {
 mod tests {
     use super::*;
     use crate::{ChannelKind, ChannelPermission, FileRef, Me, PROTOCOL_VERSION};
+
+    #[test]
+    fn ready_distinguishes_an_older_server_from_an_empty_inbox() {
+        let mut ready: Ready = serde_json::from_value(serde_json::json!({
+            "protocolVersion": 1,
+            "server": {"id":"s", "name":"n", "version":"1", "hasPassword":false, "allowNewUsers":true},
+            "me": {"id":2, "identity":"m", "mustChangePassword":false, "totpEnabled":false}
+        })).unwrap();
+        assert_eq!(ready.directs, None);
+        assert!(ready.blocked_user_ids.is_empty());
+        assert!(
+            serde_json::to_value(&ready)
+                .unwrap()
+                .get("directs")
+                .is_none()
+        );
+        ready.directs = Some(vec![]);
+        let wire = serde_json::to_value(&ready).unwrap();
+        assert_eq!(wire["directs"], serde_json::json!([]));
+        assert_eq!(serde_json::from_value::<Ready>(wire).unwrap(), ready);
+    }
 
     #[test]
     fn every_variant_round_trips_through_from_parts() {
@@ -282,6 +324,14 @@ mod tests {
                 ..Default::default()
             },
         };
+        let direct = DirectSummary {
+            id: -3,
+            kind: ChannelKind::Direct,
+            name: None,
+            member_ids: vec![2, 3],
+            last_message_at: Some(4),
+            created_at: 3,
+        };
         let events = [
             Event::Ready(Box::new(Ready {
                 protocol_version: PROTOCOL_VERSION,
@@ -296,11 +346,31 @@ mod tests {
                 members: vec![member.clone()],
                 categories: vec![],
                 channels: vec![],
+                directs: Some(vec![direct]),
+                blocked_user_ids: vec![4],
                 channel_permissions: vec![],
                 emojis: vec![],
-                read_states: vec![],
+                read_states: vec![ReadState {
+                    channel_id: -3,
+                    last_read_message_id: Some(-1),
+                    unread_count: 0,
+                }],
                 voice: vec![],
             })),
+            Event::DirectUpdated(DirectSummary {
+                id: -2,
+                kind: ChannelKind::GroupDirect,
+                name: Some("group".into()),
+                member_ids: vec![2, 3, 4],
+                last_message_at: None,
+                created_at: 5,
+            }),
+            Event::DirectHistoryChanged(ChannelIdParams { channel_id: -2 }),
+            Event::DirectRemoved(Deleted { id: -2 }),
+            Event::DirectBlockChanged(SetDirectBlockParams {
+                user_id: 4,
+                blocked: false,
+            }),
             Event::UserCreated(member.clone()),
             Event::UserUpdated(member),
             Event::UserPresence(PresenceUpdate {

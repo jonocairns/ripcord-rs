@@ -211,6 +211,10 @@ async fn run_rust_migrations(conn: &mut SqliteConnection) -> Result<()> {
             .await
             .context("adding messages.preview_removed")?;
     }
+    sqlx::raw_sql(include_str!("direct.sql"))
+        .execute(conn)
+        .await
+        .context("adding direct message tables")?;
     Ok(())
 }
 
@@ -249,6 +253,107 @@ pub async fn activity(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::ConnectOptions;
+
+    #[tokio::test]
+    async fn direct_history_survives_rollback_outside_the_drizzle_tables() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("rc-dm-{}.sqlite", uuid::Uuid::now_v7()));
+        std::fs::copy("../e2e/fixtures/v2.8/db.sqlite", &path)?;
+        let db = Db::open(&path).await?;
+        let pair = "INSERT INTO direct_channels (user_low, user_high, created_at) VALUES (?, ?, 1) RETURNING id";
+        let channel: i64 = sqlx::query_scalar(pair)
+            .bind(2)
+            .bind(3)
+            .fetch_one(&db.write)
+            .await?;
+        assert!(channel < 0);
+        for (a, b) in [(2, 3), (3, 2), (2, 2)] {
+            let error = sqlx::query(pair)
+                .bind(a)
+                .bind(b)
+                .execute(&db.write)
+                .await
+                .unwrap_err();
+            assert!(error.as_database_error().is_some());
+        }
+        sqlx::query("INSERT INTO channel_members (channel_id, user_id) VALUES (?, 2), (?, 3)")
+            .bind(channel)
+            .bind(channel)
+            .execute(&db.write)
+            .await?;
+        let send = "INSERT INTO direct_messages (channel_id, user_id, content, created_at)
+                    VALUES (?, 2, 'pair history', 3) RETURNING id";
+        let first: i64 = sqlx::query_scalar(send)
+            .bind(channel)
+            .fetch_one(&db.write)
+            .await?;
+        db.close().await;
+
+        // Reopen with just the v2.8 migrator and its unrestricted owner queries.
+        let mut legacy = SqliteConnectOptions::new()
+            .filename(&path)
+            .connect()
+            .await?;
+        run_drizzle_migrations(&mut legacy).await?;
+        let hidden: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT 1 FROM channels WHERE id = ?)
+                AND NOT EXISTS(SELECT 1 FROM messages WHERE id = ? OR content = 'pair history')",
+        )
+        .bind(channel)
+        .bind(first)
+        .fetch_one(&mut legacy)
+        .await?;
+        assert!(hidden);
+        sqlx::query(
+            "INSERT INTO messages (user_id, channel_id, content, created_at)
+                     SELECT 2, id, 'legacy', 4 FROM channels LIMIT 1",
+        )
+        .execute(&mut legacy)
+        .await?;
+        drop(legacy);
+
+        let db = Db::open(&path).await?;
+        let removed: bool = sqlx::query_scalar(
+            "SELECT preview_removed FROM messages WHERE content = 'legacy' AND created_at = 4",
+        )
+        .fetch_one(&db.read)
+        .await?;
+        assert!(!removed);
+        let second: i64 = sqlx::query_scalar(send)
+            .bind(channel)
+            .fetch_one(&db.write)
+            .await?;
+        assert!(first < second && second < 0);
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM direct_messages WHERE channel_id = ?")
+                .bind(channel)
+                .fetch_one(&db.read)
+                .await?;
+        assert_eq!(count, 2);
+        // Account deletion can also remove a group's final participant.
+        let group: i64 =
+            sqlx::query_scalar("INSERT INTO direct_channels (created_at) VALUES (5) RETURNING id")
+                .fetch_one(&db.write)
+                .await?;
+        sqlx::query("INSERT INTO channel_members (channel_id, user_id) VALUES (?, 3)")
+            .bind(group)
+            .execute(&db.write)
+            .await?;
+        sqlx::query("DELETE FROM users WHERE id = 3")
+            .execute(&db.write)
+            .await?;
+        let gone: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT 1 FROM direct_channels)
+                AND NOT EXISTS(SELECT 1 FROM channel_members)
+                AND NOT EXISTS(SELECT 1 FROM direct_messages)",
+        )
+        .fetch_one(&db.read)
+        .await?;
+        assert!(gone);
+        db.close().await;
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
 
     #[test]
     fn migrations_match_the_drizzle_journal() {

@@ -23,9 +23,19 @@ use gpui_component::{
 };
 use ripcord_client::State;
 
-/// The composer's text in wire form, ready for `messages.send`. It may be
-/// empty, for a message of attachments alone.
-pub struct Submit(pub String);
+use crate::chat::DirectNames;
+
+/// Keep the exact input, including tokens and whitespace, until the reply.
+pub struct Submit {
+    pub content: InputContent,
+    pub serial: u64,
+}
+
+impl Submit {
+    pub fn wire(&self) -> String {
+        to_wire(&self.content).trim().to_owned()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
@@ -41,6 +51,9 @@ pub struct Composer {
     pub input: Entity<TextareaState>,
     inline: bool,
     state: Arc<State>,
+    participants: Option<Vec<i64>>,
+    names: DirectNames,
+    draft_serial: u64,
     /// The server's HTTP origin, for custom emoji images.
     origin: String,
     /// The typed trigger's byte range and the matches, while the menu shows.
@@ -89,6 +102,9 @@ impl Composer {
             input,
             inline: false,
             state,
+            participants: None,
+            names: DirectNames::default(),
+            draft_serial: 0,
             origin,
             completion: None,
             selected: 0,
@@ -102,8 +118,19 @@ impl Composer {
         self
     }
 
-    pub fn set_state(&mut self, state: Arc<State>) {
+    pub(crate) fn set_state(
+        &mut self,
+        state: Arc<State>,
+        participants: Option<Vec<i64>>,
+        names: DirectNames,
+        cx: &mut Context<Self>,
+    ) {
         self.state = state;
+        self.participants = participants;
+        self.names = names;
+        if self.completion.is_some() {
+            self.update_completion(cx);
+        }
     }
 
     pub fn set_placeholder(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -129,11 +156,21 @@ impl Composer {
         let text = input.value();
         let cursor = input.cursor();
         let next = completion_query(&text, cursor).and_then(|(start, trigger, query)| {
-            let candidates = candidates(&self.state, &self.origin, trigger, query);
+            let candidates = candidates(
+                &self.state,
+                self.participants.as_deref(),
+                &self.names,
+                &self.origin,
+                trigger,
+                query,
+            );
             (!candidates.is_empty()).then_some((start..cursor, candidates))
         });
-        if next.as_ref().map(|(range, _)| range.start)
-            != self.completion.as_ref().map(|c| c.0.start)
+        if next
+            .as_ref()
+            .is_some_and(|(_, items)| self.selected >= items.len())
+            || next.as_ref().map(|(range, _)| range.start)
+                != self.completion.as_ref().map(|c| c.0.start)
         {
             self.selected = 0;
         }
@@ -171,11 +208,13 @@ impl Composer {
         });
     }
 
-    /// Emits the text in wire form. The text stays until the listener
-    /// calls [`Composer::clear`], so a send that fails keeps the draft.
+    /// Leave the text in place so a failed request keeps the draft.
     pub fn submit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.completion = None;
-        cx.emit(Submit(self.wire(cx)));
+        cx.emit(Submit {
+            content: self.input.read(cx).content(),
+            serial: self.draft_serial,
+        });
     }
 
     /// The text in wire form, trimmed.
@@ -184,8 +223,19 @@ impl Composer {
     }
 
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore(self.draft_serial, InputContent::new(""), window, cx);
+    }
+
+    pub fn restore(
+        &mut self,
+        serial: u64,
+        content: InputContent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.draft_serial = serial;
         self.input
-            .update(cx, |input, cx| input.set_value("", window, cx));
+            .update(cx, |input, cx| input.set_value(content, window, cx));
         self.completion = None;
         cx.notify();
     }
@@ -224,17 +274,24 @@ pub fn completion_query(text: &str, cursor: usize) -> Option<(usize, char, &str)
     }
 }
 
-/// Up to eight members or custom emoji whose name starts with `query`,
-/// ignoring case.
-fn candidates(state: &State, origin: &str, trigger: char, query: &str) -> Vec<Candidate> {
+/// DM mentions include every match: all ten participants can share a name.
+fn candidates(
+    state: &State,
+    participants: Option<&[i64]>,
+    names: &DirectNames,
+    origin: &str,
+    trigger: char,
+    query: &str,
+) -> Vec<Candidate> {
     let query = query.to_lowercase();
     let mut found: Vec<Candidate> = match trigger {
         '@' => state
             .members
             .values()
+            .filter(|m| participants.is_none_or(|ids| ids.contains(&m.id)))
             .filter(|m| !m.banned && m.name.to_lowercase().starts_with(&query))
             .map(|m| Candidate {
-                label: format!("@{}", m.name),
+                label: format!("@{}", names.label(m)),
                 token: format!("<@{}>", m.id),
                 image: None,
             })
@@ -251,7 +308,9 @@ fn candidates(state: &State, origin: &str, trigger: char, query: &str) -> Vec<Ca
             .collect(),
     };
     found.sort_by_key(|c| c.label.to_lowercase());
-    found.truncate(8);
+    if trigger != '@' || participants.is_none() {
+        found.truncate(8);
+    }
     found
 }
 
@@ -272,7 +331,7 @@ pub fn to_wire(content: &InputContent) -> String {
 
 /// Wire content as composer text, with each mention and custom emoji token
 /// as an inline token again, for editing a sent message.
-pub fn from_wire(wire: &str, state: &State) -> InputContent {
+pub(crate) fn from_wire(wire: &str, state: &State, names: &DirectNames) -> InputContent {
     let mut text = String::with_capacity(wire.len());
     let mut tokens = Vec::new();
     let mut rest = wire;
@@ -282,7 +341,7 @@ pub fn from_wire(wire: &str, state: &State) -> InputContent {
         let token = rest.find('>').map(|end| &rest[..=end]).and_then(|t| {
             let inner = t.strip_prefix('<')?.strip_suffix('>')?;
             let label = if let Some(id) = inner.strip_prefix('@') {
-                format!("@{}", state.members.get(&id.parse().ok()?)?.name)
+                format!("@{}", names.label(state.members.get(&id.parse().ok()?)?))
             } else {
                 let (name, _) = inner.strip_prefix(':')?.rsplit_once(':')?;
                 format!(":{name}:")
@@ -444,10 +503,23 @@ mod tests {
             "roles": [], "categories": [], "channels": [], "channelPermissions": [], "emojis": [], "readStates": [],
             "members": [{"id": 12, "name": "alice", "bio": null, "bannerColor": null, "roleIds": [], "banned": false, "status": "online", "createdAt": 1}]
         });
-        let state = State::new(serde_json::from_value(ready).unwrap());
+        let mut state = State::new(serde_json::from_value(ready).unwrap());
+        for id in 13..=21 {
+            let mut member = state.members[&12].clone();
+            member.id = id;
+            member.name = "Alice".into();
+            state.members.insert(id, member);
+        }
         let wire = "hi <@12> <:party:3> a<b <@404>";
-        let content = from_wire(wire, &state);
+        let channel = DirectNames::default();
+        let options = candidates(&state, None, &channel, "", '@', "ali");
+        assert_eq!(options.len(), 8);
+        assert_eq!(options[0].label, "@alice");
+        let content = from_wire(wire, &state, &channel);
         assert_eq!(content.text().as_ref(), "hi @alice :party: a<b <@404>");
+        assert_eq!(to_wire(&content), wire);
+        let content = from_wire(wire, &state, &DirectNames::new(&state));
+        assert_eq!(content.text().as_ref(), "hi @alice #12 :party: a<b <@404>");
         assert_eq!(to_wire(&content), wire);
     }
 }

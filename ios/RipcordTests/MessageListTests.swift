@@ -76,6 +76,7 @@ final class MessageListTests: XCTestCase {
         list.mergeNewest(page([4, 5, 6], next: "c1"))
         list.prependOlder(page([2, 3], next: "c2"))
         list.apply(.created(message: message(7)))
+        list.reloadStarted()
         // Arrived live while the reload was in flight, after the server
         // answered it.
         list.apply(.created(message: message(10)))
@@ -160,6 +161,15 @@ final class MessageListTests: XCTestCase {
         XCTAssertEqual(list.messages.map(\.id), [2, 3, 4, 5, 6])
     }
 
+    func testDirectReloadDropsDeletedTailAndReplaysLiveArrivals() {
+        var list = MessageList()
+        list.mergeNewest(page([-4, -3, -2], next: nil))
+        list.reloadStarted()
+        list.apply(.created(message: message(-1)))
+        list.mergeNewest(page([-4, -3], next: nil))
+        XCTAssertEqual(list.messages.map(\.id), [-4, -3, -1])
+    }
+
     func testEmptyChannelIsLoadedWithNothingOlder() {
         var list = MessageList()
         XCTAssertFalse(list.loaded)
@@ -167,6 +177,50 @@ final class MessageListTests: XCTestCase {
         XCTAssertTrue(list.loaded)
         XCTAssertTrue(list.messages.isEmpty)
         XCTAssertFalse(list.hasOlder)
+    }
+
+    @MainActor
+    func testLateFailureCannotOfferRetryForAnotherOperationWithIdenticalText() {
+        let draft = ChatDraft()
+        draft.input = "Same text"
+        let send = draft.revision
+        draft.editing = message(1, "Same text")
+        draft.retryRevision = send
+        XCTAssertFalse(draft.showRetry)
+
+        let firstEdit = draft.revision
+        draft.editing = message(2, "Same text")
+        draft.retryRevision = firstEdit
+        XCTAssertFalse(draft.showRetry)
+
+        let secondEdit = draft.revision
+        draft.editing = nil
+        draft.retryRevision = secondEdit
+        XCTAssertFalse(draft.showRetry)
+    }
+
+    @MainActor
+    func testChangingInputBeforeOrAfterFailureInvalidatesRetry() {
+        let draft = ChatDraft()
+        draft.input = "Original draft"
+        let send = draft.revision
+        draft.input = "New draft"
+        draft.retryRevision = send
+        XCTAssertFalse(draft.showRetry)
+        draft.retryRevision = draft.revision
+        XCTAssertTrue(draft.showRetry)
+        draft.input = "Different draft"
+        XCTAssertFalse(draft.showRetry)
+
+        draft.editing = message(1)
+        let edit = draft.revision
+        draft.input = "New edit"
+        draft.retryRevision = edit
+        XCTAssertFalse(draft.showRetry)
+        draft.retryRevision = draft.revision
+        XCTAssertTrue(draft.showRetry)
+        draft.input = "Different edit"
+        XCTAssertFalse(draft.showRetry)
     }
 
     func testTokensRenderAsReadableText() throws {

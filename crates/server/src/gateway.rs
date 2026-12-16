@@ -225,6 +225,9 @@ async fn run(state: SharedState, mut socket: WebSocket) {
         }
     };
     let user_id = session.user_id;
+    // Register and snapshot on the same side of a DM fan-out. Otherwise
+    // a send could count both in the initial unread total and as an event.
+    let snapshot = state.visibility.read().await;
     let mut registration = state.hub.register(user_id);
     let session = Session {
         conn_id: registration.id,
@@ -234,7 +237,7 @@ async fn run(state: SharedState, mut socket: WebSocket) {
         broadcast_presence(&state, user_id).await;
     }
 
-    let result = serve(&state, &session, &mut socket, &mut registration).await;
+    let result = serve(&state, &session, &mut socket, &mut registration, snapshot).await;
     let mut close_code = None;
     if let Err((code, reason)) = result {
         close_code = Some(code);
@@ -325,14 +328,22 @@ async fn serve(
     session: &Session,
     socket: &mut WebSocket,
     registration: &mut Registration,
+    snapshot: tokio::sync::RwLockReadGuard<'_, ()>,
 ) -> Result<(), (u16, String)> {
     let internal = |e: sqlx::Error| {
         tracing::error!(error = %e, "building ready");
         (close::SERVER_SHUTDOWN, "Internal server error".to_string())
     };
+    check_account(
+        state,
+        session.user_id,
+        session.token_version.load(Ordering::SeqCst),
+    )
+    .await?;
     let ready = build_ready(state, session.user_id)
         .await
         .map_err(internal)?;
+    drop(snapshot);
     let mut seq = 1;
     send(
         socket,
@@ -391,7 +402,7 @@ async fn serve(
     }
 }
 
-pub async fn build_ready(state: &AppState, user_id: i64) -> sqlx::Result<Ready> {
+async fn build_ready(state: &AppState, user_id: i64) -> sqlx::Result<Ready> {
     let pool = &state.db.read;
     let (identity, must_change_password, totp_secret): (String, bool, Option<String>) =
         sqlx::query_as(
@@ -416,18 +427,19 @@ pub async fn build_ready(state: &AppState, user_id: i64) -> sqlx::Result<Ready> 
             members: vec![],
             categories: vec![],
             channels: vec![],
+            directs: None,
+            blocked_user_ids: vec![],
             channel_permissions: vec![],
             emojis: vec![],
             read_states: vec![],
             voice: vec![],
         });
     }
-    // Changes to who sees what wait until the snapshot is taken; their events
-    // reach this connection, which is already registered, after `ready`.
-    let _lock = state.visibility.read().await;
     let access = Access::load(pool).await?;
     let channels = access.visible_channels(user_id);
     let channel_ids: Vec<i64> = channels.iter().map(|c| c.id).collect();
+    let mut read_states = crate::chat::read_states(pool, user_id, &channel_ids).await?;
+    let directs = rpc::directs::inbox(pool, user_id, &mut read_states).await?;
     let voice = state
         .voice
         .members(|id| channels.iter().any(|c| c.id == id));
@@ -439,9 +451,16 @@ pub async fn build_ready(state: &AppState, user_id: i64) -> sqlx::Result<Ready> 
         members: store::members(state).await?,
         categories: store::categories(pool).await?,
         channels,
+        directs: Some(directs),
+        blocked_user_ids: sqlx::query_scalar(
+            "SELECT blocked_id FROM direct_blocks WHERE user_id = ?",
+        )
+        .bind(user_id)
+        .fetch_all(pool)
+        .await?,
         channel_permissions: access.channel_permissions(user_id),
         emojis: crate::chat::emojis(pool, None).await?,
-        read_states: crate::chat::read_states(pool, user_id, &channel_ids).await?,
+        read_states,
         voice,
     })
 }

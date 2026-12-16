@@ -38,17 +38,16 @@ struct MessageList: Equatable {
     /// after missing events. The page replaces what the list held in its
     /// range, so messages deleted or edited meanwhile catch up. Older loaded
     /// history stays when it holds the page's oldest message, so nothing is
-    /// missing between them. Messages newer than the page stay, and the
-    /// events since `reloadStarted` apply again, since the page may predate
-    /// them. Edits and deletions older than the page catch up when the
-    /// channel reopens.
+    /// missing between them. Drop any tail deleted while offline and replay
+    /// live events since `reloadStarted`, since the page may predate them.
+    /// Edits and deletions older than the page catch up when the chat reopens.
     mutating func mergeNewest(_ page: MessagePage) {
         let replay = sinceReload ?? []
         sinceReload = nil
         let keepOlder = !startingOver
         startingOver = false
         let fresh = Array(page.messages.reversed())
-        if let oldest = fresh.first?.id, let newest = fresh.last?.id {
+        if let oldest = fresh.first?.id {
             var older: [Message] = []
             if page.nextCursor == nil {
                 olderCursor = nil
@@ -60,7 +59,7 @@ struct MessageList: Equatable {
                 // this page.
                 olderCursor = page.nextCursor
             }
-            messages = older + fresh + messages.filter { $0.id > newest }
+            messages = older + fresh
         } else {
             messages = []
             olderCursor = nil
@@ -94,7 +93,7 @@ struct MessageList: Equatable {
             }
         case .deleted(let id, _):
             messages.removeAll { $0.id == id }
-        case .typing, .fileAccessChanged, .lagged:
+        case .typing, .historyInvalidated, .lagged:
             break
         }
     }

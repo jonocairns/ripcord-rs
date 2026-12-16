@@ -218,7 +218,7 @@ pub async fn create_channel(
     let kind = match p.kind {
         ChannelKind::Text => "TEXT",
         ChannelKind::Voice => "VOICE",
-        ChannelKind::Unknown => {
+        ChannelKind::Direct | ChannelKind::GroupDirect | ChannelKind::Unknown => {
             return Err(ApiError::field(
                 ErrorCode::BadRequest,
                 "kind",

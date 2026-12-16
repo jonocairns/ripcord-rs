@@ -15,7 +15,15 @@ use sqlx::SqlitePool;
 use crate::{access, files, markdown, preview, state::AppState};
 
 pub const MARKDOWN: &str = "markdown";
-pub const MESSAGE_COLUMNS: &str = "id, channel_id, user_id, content, content_format, editable, created_at, updated_at, metadata, preview_removed";
+pub fn message_select(direct: bool) -> &'static str {
+    if direct {
+        "SELECT id, channel_id, user_id, content, 'markdown' AS content_format, 1 AS editable,
+                created_at, updated_at, NULL AS metadata, 0 AS preview_removed FROM direct_messages"
+    } else {
+        "SELECT id, channel_id, user_id, content, content_format, editable,
+                created_at, updated_at, metadata, preview_removed FROM messages"
+    }
+}
 
 #[derive(Debug, sqlx::FromRow)]
 pub struct MessageRow {
@@ -33,7 +41,8 @@ pub struct MessageRow {
 
 pub async fn message_row(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<MessageRow>> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?"
+        "{} WHERE id = ?",
+        message_select(id < 0)
     )))
     .bind(id)
     .fetch_optional(pool)
@@ -124,6 +133,14 @@ fn ids_json(ids: impl IntoIterator<Item = i64>) -> String {
     serde_json::to_string(&ids.into_iter().collect::<Vec<_>>()).expect("ids serialize")
 }
 
+pub fn reactions_table(id: i64) -> &'static str {
+    if id < 0 {
+        "direct_reactions"
+    } else {
+        "message_reactions"
+    }
+}
+
 /// Messages with their attachments, signed for their channel, and
 /// reactions, in the order given.
 pub async fn messages(state: &AppState, rows: Vec<MessageRow>) -> sqlx::Result<Vec<Message>> {
@@ -149,13 +166,15 @@ pub async fn messages(state: &AppState, rows: Vec<MessageRow>) -> sqlx::Result<V
     .fetch_all(pool)
     .await?;
     let refs = files::file_refs(pool, &attachments.iter().map(|a| a.1).collect::<Vec<_>>()).await?;
-    let reactions: Vec<(i64, i64, String, Option<i64>, i64)> = sqlx::query_as(
-        "SELECT message_id, user_id, emoji, file_id, created_at FROM message_reactions
+    let table = reactions_table(rows[0].id);
+    let reactions: Vec<(i64, i64, String, Option<i64>, i64)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT message_id, user_id, emoji, file_id, created_at FROM {table}
          WHERE message_id IN (SELECT value FROM json_each(?)) ORDER BY created_at, user_id",
-    )
-    .bind(&ids)
-    .fetch_all(pool)
-    .await?;
+        )))
+        .bind(&ids)
+        .fetch_all(pool)
+        .await?;
     let emoji = EmojiIndex::load(pool).await?;
 
     let mut files_of: HashMap<i64, Vec<FileRef>> = HashMap::new();
@@ -254,21 +273,17 @@ pub async fn read_states(
     user_id: i64,
     channel_ids: &[i64],
 ) -> sqlx::Result<Vec<ReadState>> {
-    let only = match channel_ids {
-        [one] => Some(*one),
-        _ => None,
-    };
     let counts: HashMap<i64, i64> = sqlx::query_as(
         "SELECT m.channel_id, COUNT(*) FROM messages m
          LEFT JOIN channel_read_states rs ON rs.channel_id = m.channel_id AND rs.user_id = ?1
-         WHERE m.user_id != ?1 AND (?2 IS NULL OR m.channel_id = ?2)
+         WHERE m.user_id != ?1 AND m.channel_id IN (SELECT value FROM json_each(?2))
            AND (rs.user_id IS NULL
              OR (rs.last_read_message_id IS NOT NULL AND m.id > rs.last_read_message_id)
              OR (rs.last_read_message_id IS NULL AND m.created_at > rs.last_read_at))
          GROUP BY m.channel_id",
     )
     .bind(user_id)
-    .bind(only)
+    .bind(ids_json(channel_ids.iter().copied()))
     .fetch_all(pool)
     .await?
     .into_iter()

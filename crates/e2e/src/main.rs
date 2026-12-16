@@ -200,6 +200,24 @@ async fn main() -> Result<()> {
         messaging::link_previews(&env),
     )
     .await;
+    run(
+        "direct messages: first send, privacy, reads and blocking",
+        f,
+        messaging::direct_messages(&env),
+    )
+    .await;
+    run(
+        "direct messages: chat interactions and author controls",
+        f,
+        messaging::direct_chat(&env),
+    )
+    .await;
+    run(
+        "direct messages: fresh groups, membership and leave",
+        f,
+        messaging::direct_groups(&env),
+    )
+    .await;
     run("message history paging", f, messaging::history_paging(&env)).await;
     run(
         "reactions with a custom emoji",

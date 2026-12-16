@@ -62,9 +62,15 @@ final class ChatExtrasFlowTests: RipcordUITestCase {
         await waitForLabel(thumbsUp, "👍, 2")
         XCTAssertFalse(thumbsUp.isSelected)
 
-        message(containing: "The new logo").press(forDuration: 1)
+        let post = message(containing: "The new logo")
+        post.press(forDuration: 1)
         let add = app.buttons["Add Reaction"]
-        XCTAssertTrue(add.waitForExistence(timeout: 5), app.debugDescription)
+        // Copy Text stays in the menu without reaction permission. An open menu covers the row.
+        XCTAssertTrue(
+            add.waitForExistence(timeout: 5),
+            "No Add Reaction after 5s: copyText=\(app.buttons["Copy Text"].exists) "
+                + "thumbEnabled=\(thumbsUp.exists ? String(thumbsUp.isEnabled) : "absent") "
+                + "rowHittable=\(post.exists ? String(post.isHittable) : "absent")")
         add.tap()
         let cat = app.buttons["pick-:cat:"]
         XCTAssertTrue(cat.waitForExistence(timeout: 5), app.debugDescription)
@@ -95,6 +101,18 @@ final class ChatExtrasFlowTests: RipcordUITestCase {
         XCTAssertTrue(pending.waitForNonExistence(timeout: 5))
 
         pickPhoto()
+        // Leave as soon as the picker returns. The upload (or its result)
+        // belongs to General Text, never the direct draft opened next.
+        app.navigationBars.buttons.firstMatch.tap()
+        app.buttons["newMessage"].tap()
+        XCTAssertTrue(app.buttons["recipient-Ava"].waitForExistence(timeout: 10))
+        app.buttons["recipient-Ava"].tap()
+        app.buttons["confirmRecipients"].tap()
+        XCTAssertTrue(composer.waitForExistence(timeout: 10))
+        XCTAssertFalse(pending.exists)
+        XCTAssertFalse(app.buttons["attachPhoto"].exists)
+        app.navigationBars.buttons.firstMatch.tap()
+        openChannel("General Text")
         XCTAssertTrue(pending.waitForExistence(timeout: 20), app.debugDescription)
         let send = app.buttons["sendMessage"]
         await waitUntil(send, NSPredicate(format: "isEnabled == true"), timeout: 20)

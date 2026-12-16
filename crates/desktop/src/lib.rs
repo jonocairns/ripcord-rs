@@ -25,6 +25,7 @@ gpui_kit_assets::icon_assets!(
     [
         Hash,
         Lock,
+        Ban,
         Check,
         Settings,
         ArrowLeft,
@@ -114,11 +115,15 @@ pub fn init(cx: &mut App) {
             "BlackItalic"
         ))
         .expect("the bundled fonts load");
-    cx.bind_keys([gpui::KeyBinding::new(
-        "escape",
-        gpui_component::input::Escape,
-        Some("Settings"),
-    )]);
+    cx.bind_keys([
+        gpui::KeyBinding::new("escape", gpui_component::input::Escape, Some("Settings")),
+        // Let Enter activate the focused control instead of dismissing the entire dialog.
+        gpui::KeyBinding::new(
+            "enter",
+            gpui::Unbind(<gpui_component::dialog::Confirm as gpui::Action>::name_for_type().into()),
+            Some("PeopleDialog"),
+        ),
+    ]);
     Theme::change(ThemeMode::Dark, None, cx);
     // Match the sidebar, conversation and raised surfaces in iOS's RipcordTheme.
     Theme::update(cx, |theme| {

@@ -28,10 +28,10 @@ use ripcord_client::{
         methods::{
             ChannelOverrideSubject, ClaimOwnership, ClaimOwnershipParams, CreateCategory,
             CreateCategoryParams, CreateChannel, CreateChannelParams, CreateEmoji,
-            CreateEmojiParams, MarkChannelRead, MarkReadParams, SendMessage, SendMessageParams,
-            SetChannelOverride, SetChannelOverrideParams, SetStatus, SetStatusParams,
-            ToggleReaction, ToggleReactionParams, UpdateChannel, UpdateChannelParams,
-            UpdateProfile, UpdateProfileParams,
+            CreateEmojiParams, MarkChannelRead, MarkReadParams, RemoveUserRole, SendMessage,
+            SendMessageParams, SetChannelOverride, SetChannelOverrideParams, SetStatus,
+            SetStatusParams, ToggleReaction, ToggleReactionParams, UpdateChannel,
+            UpdateChannelParams, UpdateProfile, UpdateProfileParams, UserRoleParams,
         },
     },
 };
@@ -43,6 +43,12 @@ use tokio::{
 
 const OWNER: (&str, &str, &str) = ("olive", "olive-fixture-password", "Olive");
 const PEER: (&str, &str, &str) = ("sam", "sam-fixture-password", "Sam");
+/// No roles or send permission. Blocking must still be reachable.
+const VISITOR: (&str, &str, &str) = (
+    "visitor",
+    "visitor-fixture-password",
+    "Alexandria Montgomery",
+);
 /// `ripcord-voice-peer` signs in as this member to sit in voice.
 const VOICE_PEER: (&str, &str, &str) = ("tone", "tone-fixture-password", "Tone");
 /// Post the history between them, since a member may send 60 messages a
@@ -245,6 +251,13 @@ async fn main() -> Result<()> {
             channel_id: gallery,
         })
         .await?;
+    let (_, visitor, _) = connect(&auth, VISITOR).await?;
+    owner
+        .request::<RemoveUserRole>(UserRoleParams {
+            user_id: visitor.me.id,
+            role_id: member_role.id,
+        })
+        .await?;
     drop((owner, posters, peer));
     // Chosen away is stored, so Tone shows away while ripcord-voice-peer
     // keeps them connected.
@@ -266,6 +279,8 @@ async fn main() -> Result<()> {
     println!("RIPCORD_OWNER_PASSWORD={}", OWNER.1);
     println!("RIPCORD_PEER_IDENTITY={}", PEER.0);
     println!("RIPCORD_PEER_PASSWORD={}", PEER.1);
+    println!("RIPCORD_VISITOR_IDENTITY={}", VISITOR.0);
+    println!("RIPCORD_VISITOR_PASSWORD={}", VISITOR.1);
     println!("RIPCORD_VOICE_PEER_IDENTITY={}", VOICE_PEER.0);
     println!("RIPCORD_VOICE_PEER_PASSWORD={}", VOICE_PEER.1);
     println!("RIPCORD_PROXY_URL=http://{}", listener.local_addr()?);
