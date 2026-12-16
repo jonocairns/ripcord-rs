@@ -527,7 +527,7 @@ fn sign_in_pick_a_channel_and_see_presence() {
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn windows_caption_stays_above_chat_and_receives_presses_with_overlays_open() {
     use gpui::{MouseButton, point, px, size};
-    use gpui_component::{GlobalState, TITLE_BAR_HEIGHT};
+    use gpui_component::GlobalState;
     use ripcord_desktop::app::WindowsFrame;
 
     let mut h = open_app();
@@ -536,19 +536,35 @@ fn windows_caption_stays_above_chat_and_receives_presses_with_overlays_open() {
         let frame = cx.new(|_| WindowsFrame(h.app.clone()));
         window.replace_root(cx, |window, cx| Root::new(frame, window, cx));
     });
-    h.cx.simulate_resize(size(px(800.), px(640.)));
+    h.cx.simulate_resize(size(px(580.), px(360.)));
+    h.cx.simulate_accessibility_activation();
     h.cx.run_until_parked();
     let bar = h.cx.debug_bounds("window-caption").unwrap();
-    assert_eq!(bar.size, size(px(800.), TITLE_BAR_HEIGHT));
+    assert_eq!(bar.size, size(px(580.), px(32.)));
+    let tree: serde_json::Value = h
+        .cx
+        .update(|window, _| serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap());
+    for name in ["Minimize", "Maximize", "Close"] {
+        assert!(
+            tree["nodes"].as_object().unwrap().values().any(|node| {
+                let aria = &node["aria"];
+                aria["role"] == "Button"
+                    && aria["label"] == name
+                    && aria["on_action"] == serde_json::json!(["Click"])
+            }),
+            "missing invokable {name}"
+        );
+    }
     h.sign_in(&unique("caption"));
     h.chat_view();
     let pane = h.cx.debug_bounds("chat-pane").unwrap();
-    assert_eq!((pane.top(), pane.bottom()), (bar.bottom(), px(640.)));
+    assert_eq!((pane.top(), pane.bottom()), (bar.bottom(), px(360.)));
 
-    // The test platform has no OS hit tests. TitleBar suppresses text selection
+    // The test platform has no OS hit tests. The caption suppresses text selection
     // on mouse down, which tells us the press reached it through the overlay.
     let press_caption = |cx: &mut VisualTestContext| {
-        let at = point(bar.right() - px(16.), bar.center().y);
+        let at = point(px(495.), px(17.));
+        assert!(cx.debug_bounds("caption-Minimize").unwrap().contains(&at));
         cx.update(|_, cx| GlobalState::reset_text_selection_suppression(cx));
         cx.simulate_mouse_down(at, MouseButton::Left, Default::default());
         assert!(cx.update(|_, cx| GlobalState::is_text_selection_suppressed(cx)));
@@ -559,6 +575,11 @@ fn windows_caption_stays_above_chat_and_receives_presses_with_overlays_open() {
     assert!(h.cx.update(|window, cx| window.has_active_sheet(cx)));
     h.cx.simulate_keystrokes("escape");
     h.click("new-message");
+    let dialog = h.cx.debug_bounds("dialog-0").unwrap();
+    assert!(
+        dialog.top() >= bar.bottom() && dialog.bottom() <= px(360.),
+        "{dialog:?}"
+    );
     press_caption(h.cx);
     assert!(h.cx.update(|window, cx| window.has_active_dialog(cx)));
     h.cx.simulate_keystrokes("escape");

@@ -531,7 +531,7 @@ impl ChatView {
     fn open_details(&self, target: Destination, window: &mut Window, cx: &mut Context<Self>) {
         // Opening details from the context menu must not select or read the conversation.
         let chat = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, cx| {
+        crate::app::open_dialog(window, cx, move |dialog, window, cx| {
             let content = chat
                 .update(cx, |this, cx| this.render_details(target, window, cx))
                 .ok();
@@ -712,7 +712,7 @@ impl ChatView {
         }
         let chat = cx.entity().downgrade();
         let name = self.direct_member_name(id);
-        window.open_dialog(cx, move |dialog, _, _| {
+        crate::app::open_dialog(window, cx, move |dialog, _, _| {
             let chat = chat.clone();
             let consequences = format!(
                 "You and {name} won’t be able to message each other directly or start new groups together. Existing groups won’t change."
@@ -735,7 +735,13 @@ impl ChatView {
                         .key_context("PeopleDialog")
                         .gap_4()
                         .child(div().text_sm().child(gpui::text!(consequences)))
-                        .child(h_flex().gap_2().justify_end().child(cancel()).child(confirm)),
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .justify_end()
+                                .child(cancel())
+                                .child(confirm),
+                        ),
                 )
         });
     }
@@ -757,7 +763,7 @@ impl ChatView {
         };
         let name = name_field(group.name.clone(), window, cx);
         let chat = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, _| {
+        crate::app::open_dialog(window, cx, move |dialog, _, _| {
             let chat = chat.clone();
             let name = name.clone();
             let label = "Up to 64 characters. Leave blank to use members’ names.";
@@ -804,7 +810,7 @@ impl ChatView {
 
     fn confirm_leave(&self, channel_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let chat = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, _| {
+        crate::app::open_dialog(window, cx, move |dialog, _, _| {
             let chat = chat.clone();
             let warning =
                 "You’ll lose access to this conversation and its history on every device.";

@@ -1383,7 +1383,7 @@ impl ChatView {
                 .placeholder("New password for them")
                 .masked(true)
         });
-        window.open_dialog(cx, move |dialog, _, cx| {
+        crate::app::open_dialog(window, cx, move |dialog, _, cx| {
             let content = chat.upgrade().map(|view| {
                 view.read(cx).render_management(
                     user_id,
@@ -1640,7 +1640,7 @@ impl ChatView {
             detail = format!("{detail} Reason: {reason}");
         }
         let chat = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        crate::app::open_dialog(window, cx, move |dialog, _, cx| {
             let chat = chat.clone();
             dialog.centered().title(title.clone()).w(px(400.)).child(
                 v_flex()

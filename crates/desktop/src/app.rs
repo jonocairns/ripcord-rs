@@ -4,12 +4,15 @@
 use std::{path::PathBuf, time::Duration};
 
 use gpui::{
-    AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, Task, Window, deferred, div, px,
+    App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Task, Window, WindowControlArea, deferred, div, px,
 };
 use gpui_component::{
-    ActiveTheme as _, TitleBar, WindowExt as _,
+    ActiveTheme as _, Icon, IconName, Root, Sizable as _, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
+    dialog::{Dialog, DialogId},
+    h_flex,
     spinner::Spinner,
     v_flex,
 };
@@ -25,10 +28,75 @@ use crate::{
 /// benchmark keeps its native caption and its per-participant title.
 pub struct WindowsFrame(pub Entity<RipcordApp>);
 
+// The reference's 32px also fits the two 16px margins reserved by Dialog.
+pub const CAPTION_HEIGHT: Pixels = px(32.);
+
+pub(crate) fn caption_height(window: &Window, cx: &App) -> Pixels {
+    if Root::read(window, cx).view().entity_type() == std::any::TypeId::of::<WindowsFrame>() {
+        CAPTION_HEIGHT
+    } else {
+        px(0.)
+    }
+}
+
+/// Dialog positions its surface against the whole viewport. Move it down half
+/// a caption to center it in the client area, even when it fills both margins.
+pub(crate) fn open_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    build: impl Fn(Dialog, &mut Window, &mut App) -> Dialog + 'static,
+) -> DialogId {
+    let offset = caption_height(window, cx) / 2.;
+    window.open_dialog(cx, move |dialog, window, cx| {
+        build(dialog.mt(offset), window, cx)
+    })
+}
+
+// GPUI's Windows zoom() only maximizes. Post the matching system command for
+// accessibility requests so Restore works and Close follows the OS close path.
+#[cfg(windows)]
+fn invoke_caption(window: &Window, area: WindowControlArea) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{
+            PostMessageW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, WM_SYSCOMMAND,
+        },
+    };
+    let command = match area {
+        WindowControlArea::Min => SC_MINIMIZE,
+        WindowControlArea::Max if window.is_maximized() => SC_RESTORE,
+        WindowControlArea::Max => SC_MAXIMIZE,
+        WindowControlArea::Close => SC_CLOSE,
+        WindowControlArea::Drag => return,
+    };
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: the HWND belongs to this live window and the command holds no pointers.
+    let hwnd = HWND(handle.hwnd.get() as *mut _);
+    if let Err(error) = unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_SYSCOMMAND,
+            WPARAM(command as usize),
+            LPARAM(0),
+        )
+    } {
+        tracing::warn!(%error, "could not invoke window control");
+    }
+}
+
 impl Render for WindowsFrame {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
         let caption = TitleBar::new()
-            .bg(cx.theme().title_bar)
+            .window_controls(false)
+            .h(CAPTION_HEIGHT)
+            .bg(theme.title_bar)
             .border_b_0()
             .pl_0()
             .child(
@@ -37,19 +105,67 @@ impl Render for WindowsFrame {
                     .truncate()
                     .text_size(px(11.))
                     .font_weight(FontWeight::BLACK)
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(theme.muted_foreground)
                     .child(store::APP_NAME.to_ascii_uppercase()),
             );
-        // Root's sheet and dialog backdrops block hit tests across the window.
-        // Defer the caption above them, but let dialog surfaces paint over it.
-        let bar = div()
+        // The stock buttons don't expose UI Automation actions. Keep them
+        // outside the drag area: Windows owns pointer clicks, AccessKit only
+        // handles explicit Invoke requests. Neither adds stops to the tab order.
+        let controls = [
+            (WindowControlArea::Min, "Minimize", IconName::WindowMinimize),
+            if window.is_maximized() {
+                (WindowControlArea::Max, "Restore", IconName::WindowRestore)
+            } else {
+                (WindowControlArea::Max, "Maximize", IconName::WindowMaximize)
+            },
+            (WindowControlArea::Close, "Close", IconName::WindowClose),
+        ];
+        let bar = h_flex()
             .debug_selector(|| "window-caption".into())
             .flex_none()
+            .bg(theme.title_bar)
             .occlude()
-            .child(caption);
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                gpui_component::GlobalState::suppress_text_selection(cx)
+            })
+            .child(div().flex_1().min_w_0().child(caption))
+            .children(controls.into_iter().map(|(area, name, icon)| {
+                let close = area == WindowControlArea::Close;
+                h_flex()
+                    .id(name)
+                    .debug_selector(move || format!("caption-{name}"))
+                    .role(gpui::Role::Button)
+                    .aria_label(name)
+                    .window_control_area(area)
+                    .on_a11y_action(gpui::AccessibleAction::Click, move |_, _window, _| {
+                        #[cfg(windows)]
+                        invoke_caption(_window, area);
+                    })
+                    .flex_none()
+                    .w(gpui_component::TITLE_BAR_HEIGHT)
+                    .h(CAPTION_HEIGHT)
+                    .justify_center()
+                    .text_color(theme.muted_foreground)
+                    .hover(|s| {
+                        s.bg(if close {
+                            theme.danger
+                        } else {
+                            theme.secondary_hover
+                        })
+                        .text_color(theme.foreground)
+                    })
+                    .active(|s| {
+                        s.bg(if close {
+                            theme.danger_active
+                        } else {
+                            theme.secondary_active
+                        })
+                    })
+                    .child(Icon::new(icon).small())
+            }));
         v_flex()
             .size_full()
-            .child(deferred(bar))
+            .child(deferred(bar).with_priority(usize::MAX))
             .child(div().flex_1().min_h_0().child(self.0.clone()))
     }
 }

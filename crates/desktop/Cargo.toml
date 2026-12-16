@@ -42,6 +42,7 @@ objc2-core-foundation = "0.3.2"
 objc2-core-video = { version = "0.3.2", features = ["CVBuffer", "CVImageBuffer", "CVPixelBuffer"] }
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 windows-core = "0.62.2"
 windows = { version = "0.62.2", features = [
     "Foundation", "Graphics_Capture", "Graphics_DirectX_Direct3D11",

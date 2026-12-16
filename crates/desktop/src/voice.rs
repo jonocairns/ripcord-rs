@@ -856,7 +856,7 @@ pub fn open_picker(
     cx: &mut gpui::App,
 ) {
     let picked = std::rc::Rc::new(std::cell::Cell::new(0));
-    window.open_dialog(cx, move |dialog, _, cx| {
+    crate::app::open_dialog(window, cx, move |dialog, _, cx| {
         let theme = cx.theme();
         let preset = voice
             .upgrade()

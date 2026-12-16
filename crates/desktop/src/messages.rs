@@ -429,7 +429,7 @@ impl MessageList {
         cx: &mut Context<Self>,
     ) {
         let list = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        crate::app::open_dialog(window, cx, move |dialog, _, cx| {
             let Some(view) = list.upgrade() else {
                 return dialog;
             };
@@ -491,7 +491,7 @@ impl MessageList {
         let editor = cx.new(|cx| Composer::new(state.clone(), origin, window, cx));
         self.editor = Some((message.channel_id, editor.downgrade()));
         let view = editor.clone();
-        let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
+        let dialog_id = crate::app::open_dialog(window, cx, move |dialog, _, _| {
             dialog
                 .title("Edit message")
                 // Enter also confirms the dialog. Only the save reply can close it.
@@ -542,7 +542,7 @@ impl MessageList {
 
     fn confirm_delete(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let list = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, _| {
+        crate::app::open_dialog(window, cx, move |dialog, _, _| {
             let list = list.clone();
             dialog.title("Delete this message?").w(px(360.)).child(
                 h_flex()

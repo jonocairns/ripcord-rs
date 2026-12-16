@@ -70,7 +70,7 @@ impl ChatView {
             chat: chat.downgrade(),
             dialog: {
                 let people = cx.entity();
-                window.open_dialog(cx, move |dialog, _, _| {
+                crate::app::open_dialog(window, cx, move |dialog, _, _| {
                     dialog
                         .centered()
                         .title(title)
@@ -589,11 +589,14 @@ impl Render for People {
                 members.len()
             )
         };
+        // Let the results scroll instead of pushing the footer out of a short window.
+        let caption = crate::app::caption_height(window, cx);
+        let min_height = if caption > px(0.) { px(180.) } else { px(360.) };
         v_flex()
             .key_context("PeopleDialog")
             .image_cache(chat.thumbnails.clone())
             .gap_3()
-            .h((window.viewport_size().height - px(110.)).clamp(px(360.), px(490.)))
+            .h((window.viewport_size().height - caption - px(110.)).clamp(min_height, px(490.)))
             .child(
                 LiveRegion::new("people-status", announcement)
                     .absolute()
