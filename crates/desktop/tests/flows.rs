@@ -669,8 +669,8 @@ fn resizing_navigation_preserves_chat_space_and_survives_relaunch() {
         h.cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
         h.cx.run_until_parked();
     };
-    layout(&mut h, 967., 288., 679.);
-    layout(&mut h, 968., 288., 440.);
+    layout(&mut h, 935., 256., 679.);
+    layout(&mut h, 936., 256., 440.);
     h.cx.simulate_accessibility_activation();
     h.accessible("Button", "New message");
     h.accessible("Button", "Server members");
@@ -690,11 +690,11 @@ fn resizing_navigation_preserves_chat_space_and_survives_relaunch() {
     });
     assert!(focused, "Tab did not reach the sidebar splitter");
     h.cx.simulate_keystrokes("right");
-    layout(&mut h, 968., 296., 672.);
+    layout(&mut h, 936., 264., 672.);
     h.cx.simulate_keystrokes("left");
-    layout(&mut h, 968., 288., 440.);
+    layout(&mut h, 936., 256., 440.);
     h.click("collapse-members");
-    layout(&mut h, 968., 288., 680.);
+    layout(&mut h, 936., 256., 680.);
     h.click("members-button");
     drag(&mut h, 190.);
     layout(&mut h, 920., 240., 440.);
@@ -3914,9 +3914,27 @@ fn direct_inbox_keeps_older_unread_and_explains_read_only_history() {
     h.wait_until("inbox limit", |cx| {
         cx.debug_bounds("show-all-directs").is_some()
     });
-    h.accessible("ListItem", "1 unread, last activity");
+    // A 440px chat leaves the minimum rail. An unread badge replaces the
+    // time without losing the peer's distinguishing suffix or activity label.
+    h.cx.simulate_resize(gpui::size(gpui::px(680.), gpui::px(860.)));
+    h.accessible(
+        "ListItem",
+        &format!("RipcordUser #{other}, Online, 1 unread, last activity"),
+    );
+    h.accessible(
+        "ListItem",
+        &format!("{name}, 3 members, 0 unread, last activity"),
+    );
     h.accessible("Button", "Show all (8)");
-    assert!(h.cx.debug_bounds(pair_row).is_some());
+    let badge = format!("direct-unread-{pair}").leak();
+    let time = format!("direct-time-{pair}").leak();
+    let unread = h.cx.debug_bounds(badge).unwrap();
+    assert!(h.cx.debug_bounds(time).is_none());
+    let group_time =
+        h.cx.debug_bounds(format!("direct-time-{newest}").leak())
+            .unwrap();
+    assert_eq!(unread.right(), group_time.right());
+    assert!(unread.right() <= h.cx.debug_bounds(pair_row).unwrap().right());
     assert!(h.cx.debug_bounds(oldest).is_none());
     for &id in &groups[1..] {
         assert!(h.cx.debug_bounds(row(id)).is_some());
@@ -3977,7 +3995,8 @@ fn direct_inbox_keeps_older_unread_and_explains_read_only_history() {
         cx.update(|_, cx| chat.read(cx).state.read_states[&pair].unread_count == 0)
     });
     h.accessible("Button", "Direct Messages, 0 unread");
-    assert!(h.cx.debug_bounds(pair_row).is_some());
+    assert!(h.cx.debug_bounds(badge).is_none());
+    assert_eq!(h.cx.debug_bounds(time).unwrap().right(), unread.right());
     assert!(h.cx.debug_bounds(oldest).is_none());
     rt.block_on(owner.request::<BanUser>(ModerateUserParams {
         user_id: other,
@@ -3988,6 +4007,11 @@ fn direct_inbox_keeps_older_unread_and_explains_read_only_history() {
         cx.update(|_, cx| chat.read(cx).state.members[&other].banned)
     });
     h.accessible("Status", "is banned from this server.");
+    h.accessible(
+        "ListItem",
+        &format!("RipcordUser #{other}, Banned, 0 unread"),
+    );
+    assert!(h.cx.debug_bounds(time).is_none());
     assert!(h.cx.debug_bounds("direct-unblock").is_none());
     assert!(!h.cx.update(|_, cx| input.read(cx).is_editable()));
 }
