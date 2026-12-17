@@ -110,6 +110,8 @@ pub struct MessageList {
     markdown: MarkdownExtensions,
     names: Names,
     direct_names: DirectNames,
+    /// The other person, even before the first send creates a history id.
+    pair_peer: Option<i64>,
     /// The window's image cache; dialogs render outside it, so they set it.
     thumbnails: Entity<Thumbnails>,
     /// Members typing in the open channel, and when they last signalled.
@@ -152,6 +154,7 @@ impl MessageList {
             markdown,
             names,
             direct_names: DirectNames::default(),
+            pair_peer: None,
             thumbnails,
             typing: HashMap::new(),
         }
@@ -161,9 +164,11 @@ impl MessageList {
         &mut self,
         state: Arc<State>,
         direct_names: DirectNames,
+        pair_peer: Option<i64>,
         cx: &mut Context<Self>,
     ) {
         self.direct_names = direct_names;
+        self.pair_peer = pair_peer;
         if let Ok(mut names) = self.names.write() {
             *names = state
                 .members
@@ -1026,7 +1031,13 @@ impl MessageList {
         if divider.is_none() {
             return row.into_any_element();
         }
-        v_flex().children(divider).child(row).into_any_element()
+        v_flex()
+            .when(ix == 0 && self.loaded && self.next_cursor.is_none(), |el| {
+                el.children(self.pair_start(cx))
+            })
+            .children(divider)
+            .child(row)
+            .into_any_element()
     }
 }
 
@@ -1092,6 +1103,35 @@ impl gpui::Render for MessageList {
 }
 
 impl MessageList {
+    fn pair_start(&self, cx: &Context<Self>) -> Option<gpui::Div> {
+        let peer = self.state.members.get(&self.pair_peer?)?;
+        let name = self.direct_names.label(peer);
+        Some(
+            v_flex()
+                .debug_selector(|| "pair-start".into())
+                .px_4()
+                .pt_4()
+                .pb_2()
+                .gap_1()
+                .text_2xl()
+                .child(member_avatar(Some(peer), name, peer.id, &self.origin, 56.))
+                .child(
+                    div()
+                        .mt_1()
+                        .truncate()
+                        .when(name != peer.name, |el| el.text_ellipsis_start())
+                        .font_weight(FontWeight::BOLD)
+                        .child(name.to_owned()),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(gpui::text!("Your conversation starts here.")),
+                ),
+        )
+    }
+
     /// An open channel with no rows: loading, failed or truly empty.
     fn render_empty(&self, channel: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = cx.theme();
@@ -1138,6 +1178,14 @@ impl MessageList {
                 .id("history-loading")
                 .role(gpui::Role::Status)
                 .child(muted("Loading messages\u{2026}".into()))
+                .into_any_element();
+        }
+        if let Some(start) = self.pair_start(cx) {
+            return v_flex()
+                .flex_1()
+                .w_full()
+                .justify_end()
+                .child(start)
                 .into_any_element();
         }
         if let Some(room) = self.channel_id.and_then(|id| self.state.channels.get(&id)) {
