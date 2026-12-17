@@ -3144,6 +3144,7 @@ fn direct_drafts_late_results_unread_and_reconnect() {
     h.sign_in_at(&proxy, &unique("alice"));
     let chat = h.chat_view();
     h.cx.simulate_accessibility_activation();
+    h.click("collapse-members");
     let (channel, me, composer, list) = h.cx.update(|window, cx| {
         window.activate_window();
         let c = chat.read(cx);
@@ -3332,9 +3333,8 @@ fn direct_drafts_late_results_unread_and_reconnect() {
         })
     });
 
-    // At 920px Members covers the DM. Wait for a second delivery so a
+    // Even at 1120px Members covers the DM. Wait for a second delivery so a
     // premature read receipt for the first has time to come back.
-    h.cx.simulate_resize(gpui::size(gpui::px(920.), gpui::px(760.)));
     h.click("members-button");
     assert!(h.cx.update(|window, cx| window.has_active_sheet(cx)));
     let mut latest = next.id;
@@ -3364,7 +3364,6 @@ fn direct_drafts_late_results_unread_and_reconnect() {
                 && !window.has_active_sheet(cx)
         })
     });
-    h.cx.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(760.)));
     h.click("direct-details");
     h.click("details-block");
     h.click("confirm-block");
@@ -3381,6 +3380,11 @@ fn direct_drafts_late_results_unread_and_reconnect() {
         cx.update(|_, cx| input.read(cx).is_editable())
     });
     h.cx.update(|window, cx| chat.update(cx, |c, cx| c.select(Some(channel), window, cx)));
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("collapse-members").is_none());
+    assert!(h.cx.debug_bounds("pair-start").is_none());
+    h.click("members-button");
+    assert!(h.cx.debug_bounds("collapse-members").is_some());
     h.click(member);
     h.click("profile-message");
     assert_eq!(h.cx.update(|_, cx| chat.read(cx).selected), Some(pair));
@@ -3567,13 +3571,15 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     let other: &'static str = format!("member-{carol}").leak();
     h.click(member);
     h.click("profile-message");
-    assert!(h.cx.debug_bounds(other).is_none());
+    assert!(h.cx.debug_bounds(member).is_none());
+    assert!(h.cx.debug_bounds("pair-start").is_some());
     assert!(h.cx.update(|_, cx| chat.read(cx).state.directs.is_empty()));
     h.cx.update(|window, cx| chat.update(cx, |c, cx| c.send("private".into(), window, cx)));
     h.wait_until("first send opens pair", |cx| {
-        cx.update(|_, cx| {
-            chat.read(cx).selected.is_some_and(|id| id < 0) && list.read(cx).messages.len() == 1
-        })
+        cx.debug_bounds("pair-start").is_some()
+            && cx.update(|_, cx| {
+                chat.read(cx).selected.is_some_and(|id| id < 0) && list.read(cx).messages.len() == 1
+            })
     });
     let pair = h.cx.update(|_, cx| chat.read(cx).selected.unwrap());
     let input = h.cx.update(|_, cx| composer.read(cx).input.clone());
@@ -3581,8 +3587,14 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     h.cx.simulate_accessibility_activation();
     assert!(h.cx.debug_bounds("start-new-group").is_none());
     let bob_name = format!("RipcordUser #{peer}");
+    h.accessible("Label", "Your conversation starts here.");
+    assert!(h.cx.debug_bounds("collapse-members").is_none());
+    h.click("members-button");
+    assert!(h.cx.update(|window, cx| window.has_active_sheet(cx)));
+    assert!(h.cx.debug_bounds(other).is_none());
     h.accessible("ListItem", &format!("{bob_name}, Online"));
     h.accessible("List", "Members, 2");
+    h.cx.simulate_keystrokes("escape");
     h.accessible("Button", &format!("Conversation details for {bob_name},"));
     h.click("direct-details");
     h.accessible("Dialog", "Conversation details");
@@ -3628,6 +3640,8 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     });
     let group = h.cx.update(|_, cx| chat.read(cx).selected.unwrap());
     assert_ne!(pair, group);
+    assert!(h.cx.debug_bounds("collapse-members").is_some());
+    assert!(h.cx.debug_bounds("pair-start").is_none());
     assert!(
         h.cx.update(
             |_, cx| list.read(cx).messages.is_empty() && composer.read(cx).wire(cx).is_empty()
@@ -3751,11 +3765,13 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
         h.cx.update(|_, cx| composer.read(cx).wire(cx)),
         "pair draft"
     );
+    h.click("members-button");
     h.click(member);
     h.click("profile-block");
     h.wait_until("unblocked", |cx| {
         cx.update(|_, cx| input.read(cx).is_editable())
     });
+    h.cx.simulate_keystrokes("escape");
     h.click(format!("direct-{group}").leak());
     h.click("direct-details");
     h.click("leave-group");

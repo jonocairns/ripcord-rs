@@ -133,7 +133,7 @@ pub struct ChatView {
     inbox_open: bool,
     show_all_directs: bool,
     sidebar_width: u32,
-    /// Whether wide windows show the member rail.
+    /// Whether wide channels and groups show the member rail.
     pub members_open: bool,
     /// Whether the member list shows its offline rows.
     pub offline_open: bool,
@@ -1002,6 +1002,13 @@ impl ChatView {
         .detach();
     }
 
+    fn pair_peer(&self) -> Option<i64> {
+        match self.destination {
+            Some(Destination::Peer(id)) => Some(id),
+            _ => None,
+        }
+    }
+
     fn update_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let can_send = self.can_send();
         let participants = self.destination.and_then(|d| self.participants(d));
@@ -1011,7 +1018,7 @@ impl ChatView {
             DirectNames::default()
         };
         self.messages.update(cx, |messages, cx| {
-            messages.set_state(self.state.clone(), names.clone(), cx);
+            messages.set_state(self.state.clone(), names.clone(), self.pair_peer(), cx);
         });
         let placeholder = if let Some(target) = self.destination.filter(|_| participants.is_some())
         {
@@ -2611,7 +2618,7 @@ impl ChatView {
         (title, list)
     }
 
-    fn render_main(&self, compact: bool, window: &Window, cx: &Context<Self>) -> gpui::AnyElement {
+    fn render_main(&self, use_rail: bool, window: &Window, cx: &Context<Self>) -> gpui::AnyElement {
         let theme = cx.theme();
         let channel = self.selected.and_then(|id| self.state.channels.get(&id));
         v_flex()
@@ -2665,8 +2672,7 @@ impl ChatView {
                             .icon(IconName::Users)
                             .debug_selector(|| "members-button".into())
                             .accessibility_label("Members");
-                        if !compact {
-                            // Wide windows toggle the rail beside the chat.
+                        if use_rail {
                             let open = self.members_open;
                             button
                                 .selected(open)
@@ -3196,7 +3202,8 @@ impl Render for ChatView {
         let width = window.viewport_size().width;
         let limit = (width - CHAT_WIDTH).clamp(px(MIN_SIDEBAR as f32), px(MAX_SIDEBAR as f32));
         let sidebar_width = px(self.sidebar_width as f32).min(limit);
-        let compact = width < sidebar_width + MEMBERS_WIDTH + CHAT_WIDTH;
+        let use_rail =
+            self.pair_peer().is_none() && width >= sidebar_width + MEMBERS_WIDTH + CHAT_WIDTH;
         let server = &self.state.server;
         static MARK: std::sync::LazyLock<Arc<gpui::Image>> = std::sync::LazyLock::new(|| {
             Arc::new(gpui::Image::from_bytes(
@@ -3273,8 +3280,8 @@ impl Render for ChatView {
 
         layout
             .child(sidebar)
-            .child(self.render_main(compact, window, cx))
-            .when(!compact && self.members_open, |el| {
+            .child(self.render_main(use_rail, window, cx))
+            .when(use_rail && self.members_open, |el| {
                 let (title, list) = self.render_members(window, cx);
                 el.child(
                     v_flex()
