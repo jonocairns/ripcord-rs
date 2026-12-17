@@ -25,6 +25,7 @@ use gpui_component::{
     resizable::HandleEdge,
     resize_handle,
     tag::Tag,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -520,9 +521,17 @@ fn sidebar_heading(cx: &gpui::App) -> gpui::Div {
         .text_color(cx.theme().muted_foreground.opacity(0.82))
 }
 
+fn navigation_heading(cx: &gpui::App) -> gpui::Div {
+    div()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(cx.theme().muted_foreground)
+        .truncate()
+}
+
 fn sidebar_selection(cx: &gpui::App) -> Hsla {
     let theme = cx.theme();
-    theme.sidebar.blend(theme.sidebar_accent.opacity(0.4))
+    theme.sidebar.blend(theme.primary.opacity(0.16))
 }
 
 fn sidebar_row(
@@ -539,6 +548,8 @@ fn sidebar_row(
         .tab_index(0)
         .relative()
         .flex_none()
+        .h(px(36.))
+        .text_sm()
         .gap_2()
         .px_2()
         .rounded_md()
@@ -549,7 +560,7 @@ fn sidebar_row(
         .text_color(if selected || unread > 0 {
             theme.foreground
         } else {
-            theme.sidebar_foreground
+            theme.muted_foreground
         })
         .font_weight(if selected {
             FontWeight::SEMIBOLD
@@ -558,9 +569,11 @@ fn sidebar_row(
         } else {
             FontWeight::NORMAL
         })
-        .hover(|el| {
-            el.bg(theme.sidebar_accent.opacity(0.6))
-                .text_color(theme.foreground)
+        .when(!selected, |el| {
+            el.hover(|el| {
+                el.bg(theme.sidebar_accent.opacity(0.6))
+                    .text_color(theme.foreground)
+            })
         })
         .when(selected, |el| {
             el.bg(sidebar_selection(cx)).child(
@@ -701,7 +714,7 @@ impl ChatView {
             client,
             server_url,
             sidebar_width: store::sidebar_width(&dir)
-                .unwrap_or(288)
+                .unwrap_or(256)
                 .clamp(MIN_SIDEBAR, MAX_SIDEBAR),
             dir,
             direct_names: DirectNames::new(&state),
@@ -1787,25 +1800,36 @@ impl ChatView {
     fn render_channels(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let mut rows: Vec<gpui::AnyElement> = Vec::new();
+        let channels = self.ordered_channels();
         if self.state.supports_directs {
             rows.extend(self.render_inbox(cx));
+            // Uncategorised channels have no heading to separate them from the inbox.
+            if channels.first().is_some_and(|c| c.category_id.is_none()) {
+                rows.push(
+                    div()
+                        .flex_none()
+                        .my_1()
+                        .h(px(1.))
+                        .bg(theme.sidebar_border)
+                        .into_any_element(),
+                );
+            }
         }
         let mut category = None;
-        for channel in self.ordered_channels() {
+        for channel in channels {
             if channel.category_id != category {
                 category = channel.category_id;
                 if let Some(c) = category.and_then(|id| self.state.categories.get(&id)) {
                     rows.push(
-                        sidebar_heading(cx)
+                        navigation_heading(cx)
                             .id(("category", c.id as u64))
                             .flex_none()
                             .role(gpui::Role::Heading)
                             .aria_label(SharedString::from(c.name.clone()))
-                            .pt_4()
+                            .pt_3()
                             .pb_1()
                             .px_2()
-                            .truncate()
-                            .child(c.name.to_uppercase())
+                            .child(c.name.clone())
                             .into_any_element(),
                     );
                 }
@@ -1837,29 +1861,34 @@ impl ChatView {
             );
             rows.push(
                 sidebar_row(("channel", id as u64), selected, unread, cx)
-                    .aria_label(SharedString::from(label))
-                    .text_sm()
-                    .h(px(34.))
+                    .aria_label(label.clone())
+                    .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_channel(id, text, window, cx)
                     }))
                     .child(
-                        div()
+                        h_flex()
                             .flex_none()
-                            .w(px(18.))
-                            .text_color(theme.sidebar_foreground)
+                            .w(px(24.))
+                            .justify_center()
+                            .text_color(if selected {
+                                theme.primary
+                            } else {
+                                theme.sidebar_foreground
+                            })
                             .child(
                                 Icon::new(if text {
                                     IconName::Hash
                                 } else {
                                     IconName::Volume2
                                 })
-                                .size_4(),
+                                .size_5(),
                             ),
                     )
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .truncate()
                             .when(in_room, |el| {
                                 el.text_color(theme.success)

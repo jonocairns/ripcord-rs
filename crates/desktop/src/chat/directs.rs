@@ -11,7 +11,7 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::InputState,
@@ -27,8 +27,8 @@ use ripcord_client::protocol::{
 };
 
 use super::{
-    ChatView, Destination, call, member_avatar, presence_avatar, presence_color, presence_label,
-    sidebar_heading, sidebar_row, sidebar_selection, unread_badge,
+    ChatView, Destination, call, member_avatar, navigation_heading, presence_avatar,
+    presence_color, presence_label, sidebar_row, sidebar_selection, unread_badge,
 };
 use people::Purpose;
 
@@ -214,9 +214,15 @@ impl ChatView {
     fn direct_identity(
         &self,
         target: Destination,
+        compact: bool,
         surface: gpui::Hsla,
         cx: &Context<Self>,
-    ) -> (gpui::Div, String) {
+    ) -> (gpui::Div, String, bool) {
+        let (size, small, initial) = if compact {
+            (24., 16., 10.)
+        } else {
+            (32., 21., 12.)
+        };
         let avatar = |id, size| {
             member_avatar(
                 self.state.members.get(&id),
@@ -238,36 +244,41 @@ impl ChatView {
                     None
                 };
                 let face = presence_avatar(
-                    avatar(id, 32.),
+                    avatar(id, size),
                     status,
                     restriction.is_none().then_some(surface),
                     cx,
-                );
+                )
+                .size(px(size));
                 (
                     face,
                     restriction.unwrap_or_else(|| presence_label(status)).into(),
+                    restriction.is_some(),
                 )
             }
             Destination::Room(id) => {
-                let face = div().relative().flex_none().size(px(32.));
+                let face = div().relative().flex_none().size(px(size));
                 let ids = &self.state.directs[&id].member_ids;
                 let me = self.state.me.id;
                 let mut others = ids.iter().copied().filter(|&id| id != me);
                 let Some(first) = others.next() else {
-                    return (face.child(avatar(me, 32.)), "1 member".into());
+                    return (face.child(avatar(me, size)), "1 member".into(), true);
                 };
                 let second = others.next().unwrap_or(me);
-                let face = face.text_xs().child(avatar(first, 21.)).child(
-                    div()
-                        .absolute()
-                        .right_0()
-                        .bottom_0()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(surface)
-                        .child(avatar(second, 21.)),
-                );
-                (face, format!("{} members", ids.len()))
+                let face = face
+                    .text_size(px(initial))
+                    .child(avatar(first, small))
+                    .child(
+                        div()
+                            .absolute()
+                            .right_0()
+                            .bottom_0()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(surface)
+                            .child(avatar(second, small)),
+                    );
+                (face, format!("{} members", ids.len()), false)
             }
         }
     }
@@ -308,19 +319,23 @@ impl ChatView {
                         .text_color(theme.sidebar_foreground)
                         .min_w_0()
                         .flex_1()
-                        .icon(if open {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
                         .aria_expanded(open)
                         .accessibility_label(format!("Direct Messages, {total} unread"))
                         .debug_selector(|| "inbox-toggle".into())
                         .child(
-                            sidebar_heading(cx)
+                            h_flex()
                                 .flex_1()
-                                .truncate()
-                                .child("DIRECT MESSAGES"),
+                                .min_w_0()
+                                .gap_1()
+                                .child(navigation_heading(cx).child("Direct Messages"))
+                                .child(
+                                    Icon::new(if open {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .size_3p5(),
+                                ),
                         )
                         .when(!open && total > 0, |el| el.child(unread_badge(total, cx)))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -393,8 +408,9 @@ impl ChatView {
             }
             let name = self.direct_name(direct);
             let target = self.destination_for(id);
-            let (face, detail) = self.direct_identity(
+            let (face, detail, restricted) = self.direct_identity(
                 target,
+                true,
                 if selected {
                     sidebar_selection(cx)
                 } else {
@@ -423,24 +439,27 @@ impl ChatView {
                 sidebar_row(("direct", id as u64), selected, unread, cx)
                     .aria_label(label.clone())
                     .debug_selector(move || format!("direct-{id}"))
-                    .h(px(46.))
                     .child(face)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.direct_label(target, name).text_sm())
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .text_xs()
-                                    .font_weight(FontWeight::NORMAL)
-                                    .text_color(theme.sidebar_foreground)
-                                    .child(detail)
-                                    .child(time),
-                            ),
-                    )
-                    .when(unread > 0, |el| el.child(unread_badge(unread, cx)))
+                    .child(self.direct_label(target, name).flex_1())
+                    .when(restricted || unread == 0, |el| {
+                        el.child(
+                            div()
+                                .when(!restricted, |el| {
+                                    el.debug_selector(|| format!("direct-time-{id}"))
+                                })
+                                .flex_none()
+                                .text_xs()
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(theme.sidebar_foreground)
+                                .child(if restricted { detail } else { time }),
+                        )
+                    })
+                    .when(unread > 0, |el| {
+                        el.child(
+                            unread_badge(unread, cx)
+                                .debug_selector(|| format!("direct-unread-{id}")),
+                        )
+                    })
                     .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.select(Some(id), window, cx)),
@@ -478,14 +497,6 @@ impl ChatView {
                     .into_any_element(),
             );
         }
-        rows.push(
-            div()
-                .flex_none()
-                .my_1()
-                .h(px(1.))
-                .bg(theme.sidebar_border)
-                .into_any_element(),
-        );
         rows
     }
 
@@ -501,7 +512,7 @@ impl ChatView {
 
     pub(super) fn direct_header(&self, target: Destination, cx: &Context<Self>) -> Button {
         let name = self.direct_title(target);
-        let (face, detail) = self.direct_identity(target, cx.theme().background, cx);
+        let (face, detail, _) = self.direct_identity(target, false, cx.theme().background, cx);
         Button::new("direct-details")
             .ghost()
             .flex_shrink_1()
