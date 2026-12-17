@@ -768,9 +768,10 @@ impl MessageList {
                 .items_baseline()
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.foreground.opacity(0.9))
+                        .text_size(px(15.))
+                        .line_height(px(20.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
                         .child(name.clone()),
                 )
                 .child(
@@ -785,7 +786,8 @@ impl MessageList {
             let markdown = to_markdown(&message.content, state, &self.direct_names, &self.origin);
             TextView::markdown(("body", id as u64), markdown)
                 .text_size(px(15.))
-                .line_height(gpui::relative(1.6))
+                .line_height(gpui::relative(1.45))
+                .text_color(theme.foreground.opacity(0.85))
                 .markdown_extensions(self.markdown.clone())
         });
         let attachments = message.files.iter().filter(|_| !direct).map(|file| {
@@ -985,8 +987,8 @@ impl MessageList {
             .items_start()
             .gap_2()
             .px_4()
-            .when(continued, |el| el.py_0p5())
-            .when(!continued, |el| el.pt_3().pb_0p5())
+            .pb_0p5()
+            .when(!continued, |el| el.pt_4())
             .hover(|el| el.bg(gpui::rgba(0x22222a73)))
             .child(avatar_column)
             .child(
