@@ -481,18 +481,27 @@ fn profile_header(member: &Member, origin: &str, cx: &gpui::App) -> gpui::Div {
 }
 
 pub fn avatar(name: &str, id: i64, size: f32) -> impl IntoElement {
-    // A stable hue per user, dark enough for white initials.
-    let hue = (id.unsigned_abs() as f32 * 0.618_034) % 1.0;
+    // Keep the same user ID slots as iOS's RipcordTheme.avatarColors.
+    const DUSK_COLORS: [u32; 8] = [
+        0xa53e53, 0x994c2e, 0x246b51, 0x2f639c, 0x7649a9, 0x9b3e75, 0x5155b9, 0x206970,
+    ];
+    let tint = gpui::rgb(DUSK_COLORS[id.unsigned_abs() as usize % DUSK_COLORS.len()]);
     div()
         .flex_none()
         .size(px(size))
         .rounded_full()
-        .bg(gpui::hsla(hue, 0.65, 0.27, 1.))
+        .bg(gpui::linear_gradient(
+            145.,
+            gpui::linear_color_stop(tint, 0.),
+            gpui::linear_color_stop(tint.blend(gpui::rgba(0x21154866)), 1.),
+        ))
         .flex()
         .items_center()
         .justify_center()
+        .text_size(px((size * 0.48).round().max(11.)))
+        .line_height(px(size))
         .text_color(gpui::white())
-        .font_weight(FontWeight::BOLD)
+        .font_weight(FontWeight::SEMIBOLD)
         .child(
             name.chars()
                 .next()
