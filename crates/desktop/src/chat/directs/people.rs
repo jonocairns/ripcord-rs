@@ -70,12 +70,12 @@ impl ChatView {
             chat: chat.downgrade(),
             dialog: {
                 let people = cx.entity();
-                crate::app::open_dialog(window, cx, move |dialog, _, _| {
+                crate::app::open_dialog(window, cx, move |dialog, _, cx| {
                     dialog
                         .centered()
                         .title(title)
                         .on_ok(|_, _, _| false)
-                        .w(px(480.))
+                        .w(crate::ui_px(480., cx))
                         .child(people.clone())
                 })
             },
@@ -254,7 +254,7 @@ impl People {
         let name = chat.direct_member_name(id);
         h_flex()
             .flex_none()
-            .h(px(46.))
+            .h(crate::ui(46.))
             .gap_2()
             .px_2()
             .child(identity)
@@ -335,7 +335,7 @@ impl People {
                 .tooltip(format!("Remove {name}"))
                 .child(
                     chat.direct_label(Destination::Peer(id), name)
-                        .max_w(px(101.)),
+                        .max_w(crate::ui(101.)),
                 )
                 .child(Icon::new(gpui_component::IconName::Close).size_3())
                 .on_click(cx.listener(move |this, _, window, cx| this.toggle(id, window, cx)))
@@ -494,7 +494,7 @@ impl Render for People {
                                 .absolute()
                                 .right_0()
                                 .bottom_0()
-                                .size(px(11.))
+                                .size(crate::ui(11.))
                                 .rounded_full()
                                 .border_2()
                                 .border_color(theme.background)
@@ -528,7 +528,7 @@ impl Render for People {
                 )
                 .tab_stop(false)
                 .w_full()
-                .h(px(42.))
+                .h(crate::ui(42.))
                 .px_2()
                 .gap_3()
                 .toggled(checked)
@@ -593,6 +593,7 @@ impl Render for People {
         // together need more than the available height.
         let caption = crate::app::caption_height(window, cx);
         let available = window.viewport_size().height - caption;
+        let scaled = |value| crate::ui_px(value, cx);
         v_flex()
             .key_context("PeopleDialog")
             .image_cache(chat.thumbnails.clone())
@@ -600,12 +601,12 @@ impl Render for People {
             .id("people-body")
             .map(|el| {
                 if caption == px(0.) {
-                    return el.h((available - px(110.)).clamp(px(360.), px(490.)));
+                    return el.h((available - scaled(110.)).clamp(scaled(360.), scaled(490.)));
                 }
                 // Leave room inside the clip for the input focus ring.
-                el.h((available - px(90.)).clamp(px(180.), px(490.)))
-                    .p(px(4.))
-                    .m(px(-4.))
+                el.h((available - scaled(90.)).clamp(scaled(180.), scaled(490.)))
+                    .p(crate::ui(4.))
+                    .m(crate::ui(-4.))
                     .overflow_y_scroll()
             })
             .child(
@@ -689,7 +690,7 @@ impl Render for People {
                                         .bg(theme.secondary)
                                         .rounded_md()
                                         .text_sm()
-                                        .max_w(px(142.))
+                                        .max_w(crate::ui(142.))
                                         .tooltip(move |window, cx| {
                                             Tooltip::new(name.clone()).build(window, cx)
                                         })
@@ -703,7 +704,7 @@ impl Render for People {
                     .id("people-results")
                     .flex_1()
                     .gap_0p5()
-                    .min_h(px(48.))
+                    .min_h(crate::ui(48.))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .children(rows)

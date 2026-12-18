@@ -20,6 +20,22 @@ pub mod voice;
 use gpui::App;
 use gpui_component::{Theme, ThemeMode};
 
+/// A design pixel at 100% zoom. Root resolves rems before GPUI applies the display DPI.
+pub(crate) const fn ui(value: f32) -> gpui::Rems {
+    gpui::rems(value / 16.)
+}
+
+/// For component APIs and viewport geometry that require resolved logical pixels.
+pub(crate) fn ui_px(value: f32, cx: &App) -> gpui::Pixels {
+    ui(value).to_pixels(Theme::global(cx).font_size)
+}
+
+fn apply_zoom(percent: u16, cx: &mut App) {
+    Theme::update(cx, |theme| {
+        theme.font_size = gpui::px(16. * f32::from(percent) / 100.)
+    });
+}
+
 gpui_kit_assets::icon_assets!(
     ChatIcons,
     [

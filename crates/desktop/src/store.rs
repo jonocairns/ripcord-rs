@@ -56,6 +56,22 @@ pub fn default_dir() -> PathBuf {
     }
 }
 
+pub(crate) const ZOOM_LEVELS: [u16; 6] = [80, 90, 100, 110, 125, 150];
+
+pub(crate) fn zoom(dir: &Path) -> u16 {
+    std::fs::read_to_string(dir.join("zoom-percent"))
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .filter(|percent| ZOOM_LEVELS.contains(percent))
+        .unwrap_or(100)
+}
+
+pub(crate) fn save_zoom(dir: &Path, percent: u16) {
+    if let Err(error) = std::fs::write(dir.join("zoom-percent"), percent.to_string()) {
+        tracing::warn!(%error, "saving the zoom level");
+    }
+}
+
 pub(crate) fn sidebar_width(dir: &Path) -> Option<u32> {
     std::fs::read_to_string(dir.join("sidebar-width"))
         .ok()?

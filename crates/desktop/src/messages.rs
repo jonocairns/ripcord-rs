@@ -446,45 +446,50 @@ impl MessageList {
             choices.extend(this.state.emojis.values().map(|e| {
                 (
                     format!("<:{}:{}>", e.name, e.id),
-                    img(this.url(&e.file)).size(px(28.)).into_any_element(),
+                    img(this.url(&e.file))
+                        .size(crate::ui(28.))
+                        .into_any_element(),
                 )
             }));
-            dialog.title("Add a reaction").w(px(360.)).child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .image_cache(this.thumbnails.clone())
-                    .children(
-                        choices
-                            .into_iter()
-                            .enumerate()
-                            .map(|(ix, (emoji, element))| {
-                                let list = list.clone();
-                                div()
-                                    .id(("reaction-choice", ix))
-                                    .role(gpui::Role::Button)
-                                    .aria_label(SharedString::from(emoji.clone()))
-                                    .p_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .hover(|el| el.bg(cx.theme().accent))
-                                    .on_click(move |_, window, cx| {
-                                        window.close_dialog(cx);
-                                        list.update(cx, |this, cx| {
-                                            this.change_reaction(
-                                                message_id,
-                                                emoji.clone(),
-                                                false,
-                                                window,
-                                                cx,
-                                            )
+            dialog
+                .title("Add a reaction")
+                .w(crate::ui_px(360., cx))
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .image_cache(this.thumbnails.clone())
+                        .children(
+                            choices
+                                .into_iter()
+                                .enumerate()
+                                .map(|(ix, (emoji, element))| {
+                                    let list = list.clone();
+                                    div()
+                                        .id(("reaction-choice", ix))
+                                        .role(gpui::Role::Button)
+                                        .aria_label(SharedString::from(emoji.clone()))
+                                        .p_1()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .hover(|el| el.bg(cx.theme().accent))
+                                        .on_click(move |_, window, cx| {
+                                            window.close_dialog(cx);
+                                            list.update(cx, |this, cx| {
+                                                this.change_reaction(
+                                                    message_id,
+                                                    emoji.clone(),
+                                                    false,
+                                                    window,
+                                                    cx,
+                                                )
+                                            })
+                                            .ok();
                                         })
-                                        .ok();
-                                    })
-                                    .child(element)
-                            }),
-                    ),
-            )
+                                        .child(element)
+                                }),
+                        ),
+                )
         });
     }
 
@@ -496,12 +501,12 @@ impl MessageList {
         let editor = cx.new(|cx| Composer::new(state.clone(), origin, window, cx));
         self.editor = Some((message.channel_id, editor.downgrade()));
         let view = editor.clone();
-        let dialog_id = crate::app::open_dialog(window, cx, move |dialog, _, _| {
+        let dialog_id = crate::app::open_dialog(window, cx, move |dialog, _, cx| {
             dialog
                 .title("Edit message")
                 // Enter also confirms the dialog. Only the save reply can close it.
                 .on_ok(|_, _, _| false)
-                .w(px(560.))
+                .w(crate::ui_px(560., cx))
                 .child(view.clone())
         });
         editor.update(cx, |editor, cx| {
@@ -547,29 +552,32 @@ impl MessageList {
 
     fn confirm_delete(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let list = cx.entity().downgrade();
-        crate::app::open_dialog(window, cx, move |dialog, _, _| {
+        crate::app::open_dialog(window, cx, move |dialog, _, cx| {
             let list = list.clone();
-            dialog.title("Delete this message?").w(px(360.)).child(
-                h_flex()
-                    .gap_2()
-                    .justify_end()
-                    .child(
-                        Button::new("cancel-delete")
-                            .ghost()
-                            .label("Cancel")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("confirm-delete")
-                            .danger()
-                            .label("Delete")
-                            .on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
-                                list.update(cx, |this, cx| this.delete(message_id, window, cx))
-                                    .ok();
-                            }),
-                    ),
-            )
+            dialog
+                .title("Delete this message?")
+                .w(crate::ui_px(360., cx))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("cancel-delete")
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("confirm-delete")
+                                .danger()
+                                .label("Delete")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    list.update(cx, |this, cx| this.delete(message_id, window, cx))
+                                        .ok();
+                                }),
+                        ),
+                )
         });
     }
 
@@ -602,13 +610,13 @@ impl MessageList {
             .flex_1()
             .min_w_0()
             .text_sm()
-            .line_height(px(20.))
+            .line_height(crate::ui(20.))
             .when_some(preview.site_name.clone(), |el, site| {
                 el.child(
                     div()
                         .mb_1()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(crate::ui(16.))
                         .text_color(theme.muted_foreground)
                         .truncate()
                         .child(site),
@@ -653,7 +661,7 @@ impl MessageList {
             .when_some(image_url, |el, url| {
                 let image = img(url).rounded_sm().object_fit(ObjectFit::Cover);
                 if preview.video {
-                    el.flex_col().items_stretch().gap(px(10.)).child(
+                    el.flex_col().items_stretch().gap(crate::ui(10.)).child(
                         h_flex()
                             .relative()
                             .w_full()
@@ -663,23 +671,23 @@ impl MessageList {
                             .child(
                                 h_flex()
                                     .justify_center()
-                                    .w(px(52.))
-                                    .h(px(37.))
-                                    .rounded(px(10.))
+                                    .w(crate::ui(52.))
+                                    .h(crate::ui(37.))
+                                    .rounded(crate::ui(10.))
                                     .bg(gpui::rgb(0xff0033))
                                     .text_color(gpui::white())
                                     .child("▶"),
                             ),
                     )
                 } else {
-                    el.child(image.flex_none().size(px(64.)))
+                    el.child(image.flex_none().size(crate::ui(64.)))
                 }
             });
         // Sibling controls so removing a preview never opens the link.
         div()
             .relative()
             .mt_1p5()
-            .w(px(360.))
+            .w(crate::ui(360.))
             .max_w_full()
             .child(card)
             .when(removable, |el| {
@@ -691,9 +699,9 @@ impl MessageList {
                         .aria_label("Remove preview")
                         .tab_index(0)
                         .absolute()
-                        .top(px(-9.))
-                        .right(px(-9.))
-                        .size(px(22.))
+                        .top(crate::ui(-9.))
+                        .right(crate::ui(-9.))
+                        .size(crate::ui(22.))
                         .justify_center()
                         .rounded_full()
                         .bg(theme.secondary)
@@ -752,7 +760,7 @@ impl MessageList {
         let can_edit = mine && message.editable && can_send;
         let can_delete = mine || (!direct && state.has_permission(Permission::ManageMessages));
 
-        let avatar_column = div().w(px(40.)).flex_none().when(!continued, |el| {
+        let avatar_column = div().w(crate::ui(40.)).flex_none().when(!continued, |el| {
             el.child(member_avatar(
                 author,
                 &name,
@@ -773,8 +781,8 @@ impl MessageList {
                 .items_baseline()
                 .child(
                     div()
-                        .text_size(px(15.))
-                        .line_height(px(20.))
+                        .text_base()
+                        .line_height(crate::ui(20.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
                         .child(name.clone()),
@@ -790,8 +798,8 @@ impl MessageList {
         let body = (!message.content.is_empty()).then(|| {
             let markdown = to_markdown(&message.content, state, &self.direct_names, &self.origin);
             TextView::markdown(("body", id as u64), markdown)
-                .text_size(px(15.))
-                .line_height(gpui::relative(1.45))
+                .text_base()
+                .line_height(crate::ui(21.75))
                 .text_color(theme.foreground.opacity(0.85))
                 .markdown_extensions(self.markdown.clone())
         });
@@ -811,7 +819,7 @@ impl MessageList {
                     .self_start()
                     .mt_1()
                     .w_full()
-                    .max_w(px((240. * ratio).min(360.)))
+                    .max_w(crate::ui((240. * ratio).min(360.)))
                     .child(
                         div().relative().w_full().aspect_ratio(ratio).child(
                             img(url)
@@ -836,7 +844,7 @@ impl MessageList {
                     .px_3()
                     .py_2()
                     .gap_2()
-                    .w(px(360.))
+                    .w(crate::ui(360.))
                     .max_w_full()
                     .rounded_md()
                     .border_1()
@@ -872,7 +880,9 @@ impl MessageList {
                 .map(|(rx, (emoji, count, reacted))| {
                     let label = match custom_emoji(&emoji).and_then(|(_, id)| state.emojis.get(&id))
                     {
-                        Some(e) => img(self.url(&e.file)).size(px(16.)).into_any_element(),
+                        Some(e) => img(self.url(&e.file))
+                            .size(crate::ui(16.))
+                            .into_any_element(),
                         None => div()
                             .child(emoji.trim_matches(['<', '>']).to_string())
                             .into_any_element(),
@@ -892,7 +902,7 @@ impl MessageList {
                         } else {
                             gpui::Toggled::False
                         })
-                        .h(px(24.))
+                        .h(crate::ui(24.))
                         .gap_1p5()
                         .px_2()
                         .rounded_md()
@@ -990,7 +1000,7 @@ impl MessageList {
             )))
             .relative()
             .items_start()
-            .gap_2()
+            .gap_4()
             .px_4()
             .pb_0p5()
             .when(!continued, |el| el.pt_4())
@@ -1094,7 +1104,7 @@ impl gpui::Render for MessageList {
                 div()
                     .id("typing")
                     .role(gpui::Role::Status)
-                    .h(px(20.))
+                    .h(crate::ui(20.))
                     .flex_none()
                     .px_4()
                     .text_xs()
@@ -1199,7 +1209,7 @@ impl MessageList {
                 .gap_2()
                 .child(
                     h_flex()
-                        .size(px(52.))
+                        .size(crate::ui(52.))
                         .rounded_full()
                         .bg(theme.accent)
                         .justify_center()
@@ -1467,7 +1477,7 @@ impl MarkdownPlugin for ImagePlugin {
 
     fn render(&self, node: &MarkdownNode, _: &mut Window, _: &mut gpui::App) -> impl IntoElement {
         match node.data::<Option<String>>().cloned().flatten() {
-            Some(url) => img(url).size(px(22.)).into_any_element(),
+            Some(url) => img(url).size(crate::ui(22.)).into_any_element(),
             None => div().child(node.as_text().to_string()).into_any_element(),
         }
     }

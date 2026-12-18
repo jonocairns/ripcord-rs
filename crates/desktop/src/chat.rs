@@ -66,7 +66,7 @@ const MIN_SIDEBAR: u32 = 240;
 const MAX_SIDEBAR: u32 = 420;
 const MEMBERS_WIDTH: gpui::Pixels = px(240.);
 const CHAT_WIDTH: gpui::Pixels = px(440.);
-const HEADER_HEIGHT: gpui::Pixels = px(48.);
+const HEADER_HEIGHT: gpui::Rems = crate::ui(48.);
 
 struct ResizeSidebar;
 
@@ -108,7 +108,7 @@ pub struct Draft {
 pub struct ChatView {
     pub client: Arc<Client>,
     server_url: String,
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
     pub state: Arc<ripcord_client::State>,
     direct_names: DirectNames,
     status: Status,
@@ -238,7 +238,7 @@ fn presence_avatar(
     div()
         .relative()
         .flex_none()
-        .size(px(32.))
+        .size(crate::ui(32.))
         .child(
             div()
                 .when(is_offline(status), |el| el.opacity(0.6))
@@ -250,7 +250,7 @@ fn presence_avatar(
                     .absolute()
                     .bottom_0()
                     .right_0()
-                    .size(px(11.))
+                    .size(crate::ui(11.))
                     .rounded_full()
                     .border_2()
                     .border_color(surface)
@@ -293,7 +293,7 @@ pub fn member_avatar(
     match member.and_then(|m| m.avatar.as_ref()) {
         Some(file) => gpui::img(format!("{origin}{}", file.path()))
             .flex_none()
-            .size(px(size))
+            .size(crate::ui(size))
             .rounded_full()
             .object_fit(gpui::ObjectFit::Cover)
             .into_any_element(),
@@ -319,7 +319,7 @@ pub(crate) fn profile_cover(member: &Member, origin: &str, cx: &gpui::App) -> gp
     };
     let banner = div()
         .flex_none()
-        .h(px(84.))
+        .h(crate::ui(84.))
         .overflow_hidden()
         .rounded_t_xl()
         .bg(color.unwrap_or(theme.accent))
@@ -327,15 +327,15 @@ pub(crate) fn profile_cover(member: &Member, origin: &str, cx: &gpui::App) -> gp
             el.child(
                 image
                     .w_full()
-                    .h(px(84.))
+                    .h(crate::ui(84.))
                     .rounded_t_xl()
                     .object_fit(gpui::ObjectFit::Cover),
             )
         });
     let avatar = div()
         .relative()
-        .mt(px(-34.))
-        .ml(px(12.))
+        .mt(crate::ui(-34.))
+        .ml(crate::ui(12.))
         .p_1()
         .self_start()
         .bg(theme.popover)
@@ -353,10 +353,10 @@ pub(crate) fn profile_cover(member: &Member, origin: &str, cx: &gpui::App) -> gp
                 .absolute()
                 .right_1()
                 .bottom_1()
-                .size(px(21.))
+                .size(crate::ui(21.))
                 .rounded_full()
                 .border_color(theme.popover)
-                .border(px(3.))
+                .border(crate::ui(3.))
                 .bg(presence_color(member.status, cx)),
         );
     v_flex()
@@ -378,7 +378,7 @@ pub(crate) fn profile_card(
 ) -> gpui::Div {
     let theme = cx.theme();
     let roles = member.role_ids.iter().filter_map(|id| state.roles.get(id));
-    profile_cover(member, origin, cx).w(px(324.)).child(
+    profile_cover(member, origin, cx).w(crate::ui(324.)).child(
         v_flex()
             .gap_3()
             .px_4()
@@ -418,7 +418,7 @@ pub(crate) fn profile_card(
                         .py_0p5()
                         .child(
                             div()
-                                .size(px(7.))
+                                .size(crate::ui(7.))
                                 .flex_none()
                                 .rounded_full()
                                 .bg(parse_color(&role.color).unwrap_or(theme.muted_foreground)),
@@ -467,7 +467,7 @@ fn profile_header(member: &Member, origin: &str, cx: &gpui::App) -> gpui::Div {
                         .text_color(theme.muted_foreground)
                         .child(
                             div()
-                                .size(px(8.))
+                                .size(crate::ui(8.))
                                 .rounded_full()
                                 .bg(presence_color(member.status, cx)),
                         )
@@ -489,7 +489,7 @@ pub fn avatar(name: &str, id: i64, size: f32) -> impl IntoElement {
     let tint = gpui::rgb(DUSK_COLORS[id.unsigned_abs() as usize % DUSK_COLORS.len()]);
     div()
         .flex_none()
-        .size(px(size))
+        .size(crate::ui(size))
         .rounded_full()
         .bg(gpui::linear_gradient(
             145.,
@@ -499,8 +499,8 @@ pub fn avatar(name: &str, id: i64, size: f32) -> impl IntoElement {
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px((size * 0.48).round().max(11.)))
-        .line_height(px(size))
+        .text_size(crate::ui((size * 0.48).round().max(11.)))
+        .line_height(crate::ui(size))
         .text_color(gpui::white())
         .font_weight(FontWeight::SEMIBOLD)
         .child(
@@ -516,7 +516,7 @@ pub(crate) const CONVERSATION_RULE: Hsla = gpui::hsla(0.685, 0.04, 0.47, 0.22);
 
 fn sidebar_heading(cx: &gpui::App) -> gpui::Div {
     div()
-        .text_size(px(11.))
+        .text_size(crate::ui(11.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(cx.theme().muted_foreground.opacity(0.82))
 }
@@ -548,7 +548,7 @@ fn sidebar_row(
         .tab_index(0)
         .relative()
         .flex_none()
-        .h(px(36.))
+        .h(crate::ui(36.))
         .text_sm()
         .gap_2()
         .px_2()
@@ -582,7 +582,7 @@ fn sidebar_row(
                     .left_0()
                     .top_1()
                     .bottom_1()
-                    .w(px(3.))
+                    .w(crate::ui(3.))
                     .rounded_full()
                     .bg(theme.primary),
             )
@@ -592,8 +592,8 @@ fn sidebar_row(
 fn unread_badge(unread: i64, cx: &gpui::App) -> gpui::Div {
     h_flex()
         .flex_none()
-        .min_w(px(20.))
-        .h(px(20.))
+        .min_w(crate::ui(20.))
+        .h(crate::ui(20.))
         .px_1p5()
         .justify_center()
         .rounded_full()
@@ -1275,7 +1275,7 @@ impl ChatView {
         Popover::new(("profile", id as u64))
             .anchor(gpui::Anchor::RightCenter)
             .boundary(client)
-            .offset(px(18.))
+            .offset(crate::ui_px(18., cx))
             .trigger(trigger)
             .p_0()
             .rounded_xl()
@@ -1295,8 +1295,8 @@ impl ChatView {
                         Button::new("close-profile")
                             .ghost()
                             .small()
-                            .rounded(px(14.))
-                            .size(px(28.))
+                            .rounded(crate::ui_px(14., cx))
+                            .size(crate::ui(28.))
                             .absolute()
                             .top_2()
                             .right_2()
@@ -1353,9 +1353,9 @@ impl ChatView {
                             Button::new("profile-action")
                                 .small()
                                 .outline()
-                                .h(px(30.))
+                                .h(crate::ui(30.))
                                 .absolute()
-                                .top(px(94.))
+                                .top(crate::ui(94.))
                                 .right_4()
                                 .debug_selector(|| "profile-action".into())
                                 .icon(if is_me {
@@ -1387,7 +1387,7 @@ impl ChatView {
                 div().image_cache(this.thumbnails.clone()).child(
                     div()
                         .id("profile-scroll")
-                        .max_h(client.size.height - px(32.))
+                        .max_h(client.size.height - crate::ui_px(32., cx))
                         .overflow_y_scroll()
                         .child(card),
                 )
@@ -1433,7 +1433,7 @@ impl ChatView {
             });
             dialog
                 .centered()
-                .w(px(440.))
+                .w(crate::ui_px(440., cx))
                 .children(content.map(|content| {
                     // Dialogs render outside the window's image cache.
                     div().image_cache(thumbnails.clone()).child(content)
@@ -1679,51 +1679,55 @@ impl ChatView {
         let chat = cx.entity().downgrade();
         crate::app::open_dialog(window, cx, move |dialog, _, cx| {
             let chat = chat.clone();
-            dialog.centered().title(title.clone()).w(px(400.)).child(
-                v_flex()
-                    .gap_4()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(detail.clone()),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .justify_end()
-                            .child(
-                                Button::new("cancel-moderation")
-                                    .ghost()
-                                    .label("Cancel")
-                                    .on_click(|_, window, cx| window.close_dialog(cx)),
-                            )
-                            .child(
-                                Button::new("confirm-moderation")
-                                    .danger()
-                                    .label(confirm)
-                                    .debug_selector(|| "confirm-moderation".into())
-                                    .on_click({
-                                        let reason = reason.clone();
-                                        let new_password = new_password.clone();
-                                        move |_, window, cx| {
-                                            window.close_dialog(cx);
-                                            chat.update(cx, |this, cx| {
-                                                this.moderate(
-                                                    user_id,
-                                                    action,
-                                                    reason.clone(),
-                                                    new_password.clone(),
-                                                    window,
-                                                    cx,
-                                                )
-                                            })
-                                            .ok();
-                                        }
-                                    }),
-                            ),
-                    ),
-            )
+            dialog
+                .centered()
+                .title(title.clone())
+                .w(crate::ui_px(400., cx))
+                .child(
+                    v_flex()
+                        .gap_4()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(detail.clone()),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .justify_end()
+                                .child(
+                                    Button::new("cancel-moderation")
+                                        .ghost()
+                                        .label("Cancel")
+                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                                .child(
+                                    Button::new("confirm-moderation")
+                                        .danger()
+                                        .label(confirm)
+                                        .debug_selector(|| "confirm-moderation".into())
+                                        .on_click({
+                                            let reason = reason.clone();
+                                            let new_password = new_password.clone();
+                                            move |_, window, cx| {
+                                                window.close_dialog(cx);
+                                                chat.update(cx, |this, cx| {
+                                                    this.moderate(
+                                                        user_id,
+                                                        action,
+                                                        reason.clone(),
+                                                        new_password.clone(),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                })
+                                                .ok();
+                                            }
+                                        }),
+                                ),
+                        ),
+                )
         });
     }
 
@@ -1868,6 +1872,7 @@ impl ChatView {
             );
             rows.push(
                 sidebar_row(("channel", id as u64), selected, unread, cx)
+                    .text_base()
                     .aria_label(label.clone())
                     .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1876,7 +1881,7 @@ impl ChatView {
                     .child(
                         h_flex()
                             .flex_none()
-                            .w(px(24.))
+                            .w(crate::ui(24.))
                             .justify_center()
                             .text_color(if selected {
                                 theme.primary
@@ -2014,7 +2019,7 @@ impl ChatView {
             .id(("voice-member", user_id as u64))
             .role(gpui::Role::ListItem)
             .aria_label(SharedString::from(label))
-            .pl(px(28.))
+            .pl(crate::ui(28.))
             .pr_1()
             .py_0p5()
             .gap_2()
@@ -2082,7 +2087,7 @@ impl ChatView {
         };
         let row = || {
             h_flex()
-                .h(px(53.))
+                .h(crate::ui(53.))
                 .flex_none()
                 .px_2p5()
                 .gap_1p5()
@@ -2105,9 +2110,9 @@ impl ChatView {
         let control = |id: &'static str, label: &'static str, icon: IconName| {
             Button::new(id)
                 .icon(icon)
-                .with_size(px(24.))
-                .size(px(34.))
-                .rounded(px(17.))
+                .with_size(crate::ui_px(24., cx))
+                .size(crate::ui(34.))
+                .rounded(crate::ui_px(17., cx))
                 .accessibility_label(label)
                 .tooltip(label)
                 .ghost()
@@ -2248,7 +2253,7 @@ impl ChatView {
             })
             .child(
                 row()
-                    .h(px(56.))
+                    .h(crate::ui(56.))
                     .pl_4()
                     .gap_2()
                     .bg(theme.background)
@@ -2401,7 +2406,7 @@ impl ChatView {
                 .aria_label(SharedString::from(format!("Watching {title}")))
                 .flex_1()
                 .flex_grow(1.6)
-                .min_h(px(200.))
+                .min_h(crate::ui(200.))
                 .border_b_1()
                 .border_color(theme.border)
                 .child(
@@ -2510,7 +2515,7 @@ impl ChatView {
                     .py_0p5()
                     .bg(theme.secondary)
                     .text_color(theme.muted_foreground)
-                    .text_size(px(11.))
+                    .text_size(crate::ui(11.))
                     .child(count.to_string()),
             );
         let row = |member: &Member, cx: &Context<Self>| {
@@ -2529,7 +2534,7 @@ impl ChatView {
                 )
                 .w_full()
                 .flex_none()
-                .h(px(44.))
+                .h(crate::ui(44.))
                 .debug_selector({
                     let mine = id == self.state.me.id;
                     move || {
@@ -2694,7 +2699,7 @@ impl ChatView {
                                             let (title, list) = chat.render_members(window, cx);
                                             sheet
                                                 .title(title)
-                                                .size(px(256.))
+                                                .size(crate::ui(256.))
                                                 .p_0()
                                                 .bg(cx.theme().sidebar)
                                                 .child(
@@ -2890,7 +2895,7 @@ impl ChatView {
             h_flex()
                 .id(("pending", ix))
                 .w_full()
-                .h(px(40.))
+                .h(crate::ui(40.))
                 .gap_3()
                 .pl_3()
                 .pr_1()
@@ -2915,7 +2920,7 @@ impl ChatView {
                 .child(
                     Button::new(("remove-pending", ix))
                         .ghost()
-                        .size(px(32.))
+                        .size(crate::ui(32.))
                         .icon(gpui_component::IconName::Close)
                         .accessibility_label(format!("Remove {}", file.original_name))
                         .tooltip("Remove attachment")
@@ -2934,7 +2939,7 @@ impl ChatView {
                 .trigger(
                     Button::new("emoji")
                         .ghost()
-                        .size(px(32.))
+                        .size(crate::ui(32.))
                         .text_color(theme.muted_foreground)
                         .icon(IconName::FaceSlightlySmiling)
                         .accessibility_label("Emoji")
@@ -2961,7 +2966,7 @@ impl ChatView {
                                         .role(gpui::Role::Button)
                                         .aria_label(SharedString::from(emoji))
                                         .tab_index(0)
-                                        .size(px(36.))
+                                        .size(crate::ui(36.))
                                         .justify_center()
                                         .rounded_md()
                                         .cursor_pointer()
@@ -2989,7 +2994,7 @@ impl ChatView {
                     el.child(
                         v_flex()
                             .id("uploads")
-                            .max_h(px(136.))
+                            .max_h(crate::ui(136.))
                             .overflow_y_scroll()
                             .gap_1()
                             .children(files)
@@ -3010,7 +3015,7 @@ impl ChatView {
                     .items_end()
                     .gap_1()
                     .p_1p5()
-                    .rounded(px(14.))
+                    .rounded(crate::ui(14.))
                     .border_1()
                     .border_color(if focused {
                         theme.primary
@@ -3022,7 +3027,7 @@ impl ChatView {
                         el.child(
                             Button::new("attach")
                                 .ghost()
-                                .size(px(32.))
+                                .size(crate::ui(32.))
                                 .text_color(theme.muted_foreground)
                                 .icon(IconName::Plus)
                                 .accessibility_label("Attach files")
@@ -3037,13 +3042,13 @@ impl ChatView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .py(px(5.))
+                            .py(crate::ui(5.))
                             .child(self.composer.clone()),
                     )
                     .child(emoji)
                     .child(
                         Button::new("send-message")
-                            .size(px(32.))
+                            .size(crate::ui(32.))
                             .icon(IconName::SendHorizontal)
                             .accessibility_label("Send message")
                             .tooltip("Send message (Enter)")
@@ -3120,6 +3125,7 @@ impl ChatView {
         limit: gpui::Pixels,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let zoom = cx.theme().font_size / px(16.);
         let step = px(8.);
         let clamp = move |x: gpui::Pixels| x.clamp(px(MIN_SIDEBAR as f32), limit).round();
         let adjust = cx.listener(move |this, delta: &gpui::Pixels, _, cx| {
@@ -3176,7 +3182,7 @@ impl ChatView {
             })
             .on_drag_move(cx.listener(
                 move |this, event: &gpui::DragMoveEvent<ResizeSidebar>, _, cx| {
-                    this.sidebar_width = f32::from(clamp(event.event.position.x)) as u32;
+                    this.sidebar_width = f32::from(clamp(event.event.position.x / zoom)) as u32;
                     cx.notify();
                 },
             ))
@@ -3199,9 +3205,11 @@ impl Render for ChatView {
         }
         // Give the chat room for its gutters and a full preview before using
         // the saved width. Narrowing the window never changes the preference.
-        let width = window.viewport_size().width;
+        // Compare and save widths in 100% units, including while dragging.
+        let zoom = theme.font_size / px(16.);
+        let width = window.viewport_size().width / zoom;
         let limit = (width - CHAT_WIDTH).clamp(px(MIN_SIDEBAR as f32), px(MAX_SIDEBAR as f32));
-        let sidebar_width = px(self.sidebar_width as f32).min(limit);
+        let sidebar_width = px(self.sidebar_width as f32).min(limit).min(width * 0.48);
         let use_rail =
             self.pair_peer().is_none() && width >= sidebar_width + MEMBERS_WIDTH + CHAT_WIDTH;
         let server = &self.state.server;
@@ -3213,7 +3221,7 @@ impl Render for ChatView {
         });
         let sidebar = v_flex()
             .relative()
-            .w(sidebar_width)
+            .w(sidebar_width * zoom)
             .flex_none()
             .h_full()
             .bg(theme.sidebar)
@@ -3238,10 +3246,10 @@ impl Render for ChatView {
                     .child(
                         match &server.logo {
                             Some(logo) => img(format!("{}{}", self.server_url, logo.path()))
-                                .size(px(28.))
+                                .size(crate::ui(28.))
                                 .rounded_md()
                                 .object_fit(gpui::ObjectFit::Cover),
-                            None => img(MARK.clone()).w(px(28.)).h(px(21.)),
+                            None => img(MARK.clone()).w(crate::ui(28.)).h(crate::ui(21.)),
                         }
                         .flex_none(),
                     )
@@ -3285,7 +3293,7 @@ impl Render for ChatView {
                 let (title, list) = self.render_members(window, cx);
                 el.child(
                     v_flex()
-                        .w(MEMBERS_WIDTH)
+                        .w(MEMBERS_WIDTH * zoom)
                         .flex_none()
                         .h_full()
                         .bg(theme.sidebar)
