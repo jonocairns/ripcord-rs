@@ -141,6 +141,9 @@ jobs:
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@v2
         with:
+          # Build outputs record the Xcode toolchain's path, so a cache from
+          # another Xcode fails to link.
+          prefix-key: v0-rust-xcode-27.2
           cache-on-failure: true
       - run: scripts/check.sh
       - run: scripts/e2e.sh
@@ -169,6 +172,9 @@ jobs:
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@v2
         with:
+          # Build outputs record the Xcode toolchain's path, so a cache from
+          # another Xcode fails to link.
+          prefix-key: v0-rust-xcode-27.2
           shared-key: ios-simulator
           cache-on-failure: true
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
