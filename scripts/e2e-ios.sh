@@ -9,8 +9,8 @@
 # generated screen share, and
 # runs the app's unit tests (RipcordTests) and UI tests (RipcordUITests) on
 # an iPhone simulator against the server, then cleans up. Xcode's build
-# output stays in ios/build. The default simulator is the iPhone 17 Pro
-# on iOS 26.5, which the script shuts down when it finishes, so it holds no
+# output stays in ios/build. The default simulator is the iPhone 18 Pro
+# on iOS 27.2, which the script shuts down when it finishes, so it holds no
 # memory afterwards. RIPCORD_IOS_SIMULATOR_ID picks another by UDID and
 # leaves it running. RIPCORD_IOS_SCREENSHOT_DIR, when set, is where the
 # UI tests save simulator screenshots (sign-in.png, channel-list.png,
@@ -56,9 +56,9 @@ xcode() {
     DEVELOPER_DIR="$(env -u DEVELOPER_DIR /usr/bin/xcode-select -p)" "$@"
 }
 devices=$(xcode xcrun simctl list devices available)
-simulator="${RIPCORD_IOS_SIMULATOR_ID:-$(awk '/^-- /{ios265 = $0 == "-- iOS 26.5 --"; next}
-  ios265 && /^    iPhone 17 Pro \(/{match($0, /\([0-9A-F-]+\)/); print substr($0, RSTART + 1, RLENGTH - 2); exit}' <<<"$devices")}"
-[ -n "$simulator" ] || { echo "no iPhone 17 Pro simulator on iOS 26.5" >&2; exit 1; }
+simulator="${RIPCORD_IOS_SIMULATOR_ID:-$(awk '/^-- /{ios272 = $0 == "-- iOS 27.2 --"; next}
+  ios272 && /^    iPhone 18 Pro \(/{match($0, /\([0-9A-F-]+\)/); print substr($0, RSTART + 1, RLENGTH - 2); exit}' <<<"$devices")}"
+[ -n "$simulator" ] || { echo "no iPhone 18 Pro simulator on iOS 27.2" >&2; exit 1; }
 # The script owns the default simulator, so it always shuts it down.
 shut_down_simulator=true
 [ -n "${RIPCORD_IOS_SIMULATOR_ID:-}" ] && shut_down_simulator=false

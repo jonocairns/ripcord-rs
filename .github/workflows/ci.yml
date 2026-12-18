@@ -126,10 +126,12 @@ jobs:
   macos:
     needs: select
     if: needs.select.outputs.macos == 'true'
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
+      # The Xcode the iOS jobs use; the image defaults to 27.1.
+      - run: sudo xcode-select -s /Applications/Xcode_27.2.app
       - run: rustup toolchain install
       # The scripts need bash 5, which the Nix shell provides locally; macOS
       # ships bash 3.2.
@@ -149,7 +151,7 @@ jobs:
   ios:
     needs: select
     if: needs.select.outputs.ios == 'true'
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -157,6 +159,9 @@ jobs:
         shard: [voice, rest]
     steps:
       - uses: actions/checkout@v4
+      # The image defaults to Xcode 27.1; the iOS 27.2 simulator SDK that
+      # e2e-ios.sh tests on comes with 27.2.
+      - run: sudo xcode-select -s /Applications/Xcode_27.2.app
       - run: rustup toolchain install
       - name: Install bash 5 and xcodegen
         run: |

@@ -78,12 +78,14 @@ jobs:
 
   build-macos:
     if: *owner
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 90
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The Xcode that CI tests the app with; the image defaults to 27.1.
+      - run: sudo xcode-select -s /Applications/Xcode_27.2.app
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo build --release --locked -p ripcord-desktop --bin ripcord-desktop --features preview
@@ -102,12 +104,14 @@ jobs:
     needs: [ci, build-macos]
     if: *release
     environment: preview
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 30
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The Xcode that CI tests the app with; the image defaults to 27.1.
+      - run: sudo xcode-select -s /Applications/Xcode_27.2.app
       - run: |
           brew install bash openssl@3
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
@@ -138,7 +142,7 @@ jobs:
 
   build-ios:
     if: *owner
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 90
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
@@ -147,6 +151,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The Xcode that CI tests the app with; the image defaults to 27.1.
+      - run: sudo xcode-select -s /Applications/Xcode_27.2.app
       - run: |
           rustup toolchain install
           brew install bash
@@ -166,12 +172,14 @@ jobs:
     needs: [ci, build-ios]
     if: *release
     environment: preview
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 90
     outputs:
       uploaded_version: ${{ steps.archive.outputs.uploaded_version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The Xcode that CI tests the app with; the image defaults to 27.1.
+      - run: sudo xcode-select -s /Applications/Xcode_27.2.app
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.build-ios.outputs.artifact }}
