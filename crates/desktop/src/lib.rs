@@ -31,8 +31,10 @@ pub(crate) fn ui_px(value: f32, cx: &App) -> gpui::Pixels {
 }
 
 fn apply_zoom(percent: u16, cx: &mut App) {
+    let scale = f32::from(percent) / 100.;
     Theme::update(cx, |theme| {
-        theme.font_size = gpui::px(16. * f32::from(percent) / 100.)
+        theme.font_size = gpui::px(16. * scale);
+        theme.mono_font_size = gpui::px(13. * scale);
     });
 }
 

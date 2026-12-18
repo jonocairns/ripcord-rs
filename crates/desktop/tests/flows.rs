@@ -726,6 +726,13 @@ fn zoom_scales_settings_and_chat_and_survives_relaunch() {
     h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
     h.click("page-Appearance");
     h.click("zoom-125");
+    let code_size = h.cx.update(|_, cx| {
+        gpui_component::Theme::global(cx)
+            .typography_tokens()
+            .mono_md
+            .size
+    });
+    assert_eq!(code_size, px(16.25));
     let height = h.cx.debug_bounds("page-Appearance").unwrap().size.height;
     assert!((f32::from(height) - 35. * 1.25).abs() < 1.);
     h.click("back-to-chat");
