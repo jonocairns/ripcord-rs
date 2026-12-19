@@ -64,9 +64,9 @@ extension PresenceStatus {
 
     var color: Color {
         switch self {
-        case .online: RipcordTheme.online
-        case .away, .idle: RipcordTheme.away
-        case .offline, .unknown: RipcordTheme.muted
+        case .online: RipcordTheme.palette.online
+        case .away, .idle: RipcordTheme.palette.away
+        case .offline, .unknown: RipcordTheme.palette.secondary
         }
     }
 }
@@ -78,6 +78,7 @@ struct MembersView: View {
     var blockedOnly = false
     let open: (ChatDestination) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var search = ""
     @State private var renaming = false
     @State private var name = ""
@@ -108,41 +109,40 @@ struct MembersView: View {
                             if case .group(let id) = destination {
                                 groupControls(id, state: state)
                             }
-                        } header: {
-                            Text(room.name).font(.title3.weight(.semibold)).textCase(nil)
-                                .foregroundStyle(RipcordTheme.text).lineLimit(3)
-                        }
-                        .listRowBackground(RipcordTheme.surface)
-                        Section("Members") {
-                            ForEach(members, id: \.id) { member in
-                                row(member, state: state)
+                            if let failure {
+                                Label(failure, systemImage: "exclamationmark.triangle")
+                                    .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.danger)
+                                    .listRowBackground(RipcordTheme.palette.dangerSurface)
                             }
-                        }.listRowBackground(RipcordTheme.surface)
+                        } header: {
+                            Text(room.name).font(RipcordTheme.Typography.heading).textCase(nil)
+                                .foregroundStyle(RipcordTheme.palette.heading)
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 3)
+                        }
+                        .listRowBackground(RipcordTheme.palette.raised)
+                        section("Members", members, state: state)
                     } else if blockedOnly {
                         let blocked = members.filter { state.blockedUserIds.contains($0.id) }
                         if blocked.isEmpty {
-                            ContentUnavailableView("No blocked members", systemImage: "person.2")
-                                .listRowBackground(Color.clear)
+                            MemberEmptyState(title: "No blocked members")
                         }
                         ForEach(blocked, id: \.id) { member in
                             row(member, state: state)
-                        }.listRowBackground(RipcordTheme.surface)
+                        }.listRowBackground(RipcordTheme.palette.raised)
                     } else {
                         let groups = MemberGroups(members)
                         section("Online", groups.online, state: state)
                         section("Away", groups.away, state: state)
                         section("Offline", groups.offline, state: state)
-                        if !search.isEmpty && members.allSatisfy(\.banned) {
-                            ContentUnavailableView.search(text: search).listRowBackground(Color.clear)
+                        if members.allSatisfy(\.banned) {
+                            MemberEmptyState(title: "No members", search: search)
                         }
                     }
-                    if let failure { Text(failure).foregroundStyle(RipcordTheme.danger) }
                 }
-                .safeAreaInset(edge: .top) {
+                .memberListStyle()
+                .safeAreaInset(edge: .top, spacing: 0) {
                     if destination == nil && !blockedOnly { MemberSearch(text: $search) }
                 }
-                .scrollContentBackground(.hidden)
-                .background(RipcordTheme.background)
                 .navigationTitle(ids != nil ? "Conversation details" : (blockedOnly ? "Blocked members" : "Members"))
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -178,6 +178,7 @@ struct MembersView: View {
         Button("Leave group", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
             leaving = true
         }
+        .tint(RipcordTheme.palette.danger)
         .confirmationDialog("Leave group?", isPresented: $leaving, titleVisibility: .visible) {
             Button("Leave", role: .destructive) {
                 Task {
@@ -199,27 +200,35 @@ struct MembersView: View {
                     row(member, state: state)
                 }
             } header: {
-                Text("\(title) — \(members.count)")
-                    .font(.caption.weight(.semibold)).foregroundStyle(RipcordTheme.muted)
+                Text("\(title) · \(members.count)")
+                    .memberSectionStyle()
+                    .accessibilityLabel("\(title) — \(members.count)")
             }
-            .listRowBackground(RipcordTheme.surface)
+            .listRowBackground(RipcordTheme.palette.raised)
         }
     }
 
     private func row(_ member: Member, state: ClientState) -> some View {
         let blocked = state.blockedUserIds.contains(member.id)
-        return HStack(spacing: 4) {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: RipcordTheme.Space.xs))
+            : AnyLayout(HStackLayout(spacing: RipcordTheme.Space.xs))
+        return layout {
             MemberLabel(session: session, member: member, blocked: blocked)
-            Spacer(minLength: 0)
             if state.supportsDirects, member.id != state.me.id {
-                if destination != .peer(member.id), session.client?.canSendDirect(peerId: member.id) == true {
-                    Button { open(.peer(member.id)) } label: {
-                        Image(systemName: "bubble.left").frame(width: 44, height: 44)
+                HStack(spacing: RipcordTheme.Space.xs) {
+                    Spacer(minLength: 0)
+                    if destination != .peer(member.id), session.client?.canSendDirect(peerId: member.id) == true {
+                        Button { open(.peer(member.id)) } label: {
+                            Image(systemName: "bubble.left")
+                                .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Message \(member.name)")
+                        .accessibilityIdentifier("messageMember-\(member.name)")
                     }
-                    .accessibilityLabel("Message \(member.name)")
-                    .accessibilityIdentifier("messageMember-\(member.name)")
+                    BlockButton(session: session, member: member, blocked: blocked)
                 }
-                BlockButton(session: session, member: member, blocked: blocked)
             }
         }.buttonStyle(.borderless)
     }
@@ -229,25 +238,28 @@ struct MemberLabel: View {
     let session: SessionModel
     let member: Member
     let blocked: Bool
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         let status = blocked ? "Blocked" : (member.banned ? "Banned" : member.status.label)
-        HStack(spacing: 12) {
+        let offline = member.status == .offline || member.status == .unknown
+        let colors = RipcordTheme.palette
+        HStack(spacing: RipcordTheme.Space.md) {
             MemberAvatar(
                 name: session.directory.profileNames[member.id] ?? member.name, userId: member.id,
                 imageURL: member.avatar.flatMap(session.url(of:))
             )
             .overlay(alignment: .bottomTrailing) {
                 if !blocked && !member.banned {
-                    Circle().fill(member.status.color)
-                        .frame(width: 12, height: 12)
-                        .overlay(Circle().stroke(RipcordTheme.surface, lineWidth: 2))
+                    PresenceDot(color: member.status.color, background: colors.raised)
                 }
             }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(member.name).font(.body.weight(.medium)).foregroundStyle(RipcordTheme.text)
-                    .lineLimit(2).truncationMode(.middle)
-                Text(status).font(.caption).foregroundStyle(RipcordTheme.muted)
+            VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
+                Text(member.name).font(RipcordTheme.Typography.navigation)
+                    .foregroundStyle(offline ? colors.secondary : colors.body)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2).truncationMode(.middle)
+                Text(status).font(RipcordTheme.Typography.timestamp)
+                    .foregroundStyle(blocked || member.banned ? colors.silenced : colors.secondary)
             }
         }
         .multilineTextAlignment(.leading)
@@ -257,31 +269,76 @@ struct MemberLabel: View {
     }
 }
 
+extension View {
+    func memberSectionStyle() -> some View {
+        self.font(RipcordTheme.Typography.section)
+            .foregroundStyle(RipcordTheme.palette.secondary)
+            .textCase(nil)
+    }
+
+    func memberListStyle() -> some View {
+        self.font(RipcordTheme.Typography.navigation)
+            .environment(\.defaultMinListRowHeight, RipcordTheme.Size.touch)
+            .listSectionSpacing(RipcordTheme.Space.lg)
+            .contentMargins(.top, RipcordTheme.Space.sm, for: .scrollContent)
+            .scrollDismissesKeyboard(.interactively)
+            .scrollContentBackground(.hidden)
+            .background(RipcordTheme.palette.navigation)
+            .toolbarBackground(RipcordTheme.palette.navigation, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+    }
+
+    func memberFieldStyle() -> some View {
+        let outline = RoundedRectangle(cornerRadius: RipcordTheme.Radius.control)
+        return self.font(RipcordTheme.Typography.input)
+            .foregroundStyle(RipcordTheme.palette.body)
+            .padding(.horizontal, RipcordTheme.Space.md)
+            .frame(minHeight: RipcordTheme.Size.touch)
+            .background(RipcordTheme.palette.raised, in: outline)
+            .overlay(outline.strokeBorder(RipcordTheme.palette.border))
+    }
+}
+
+struct MemberEmptyState: View {
+    let title: String
+    var search = ""
+
+    var body: some View {
+        ContentUnavailableView {
+            Label(search.isEmpty ? title : "No results for “\(search)”",
+                  systemImage: search.isEmpty ? "person.2" : "magnifyingglass")
+                .font(RipcordTheme.Typography.title).foregroundStyle(RipcordTheme.palette.secondary)
+        }
+        .listRowBackground(Color.clear)
+    }
+}
+
 struct MemberSearch: View {
     @Binding var text: String
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass").accessibilityHidden(true)
+        HStack(spacing: RipcordTheme.Space.sm) {
+            Image(systemName: "magnifyingglass").foregroundStyle(RipcordTheme.palette.secondary)
+                .accessibilityHidden(true)
             TextField(
                 "Find a member", text: $text,
-                prompt: Text("Find a member").foregroundColor(RipcordTheme.muted)
+                prompt: Text("Find a member").foregroundColor(RipcordTheme.palette.secondary)
             )
-            .foregroundStyle(RipcordTheme.text)
+            .frame(minHeight: RipcordTheme.Size.touch)
             .autocorrectionDisabled().textInputAutocapitalization(.never)
             .submitLabel(.search)
             .accessibilityIdentifier("memberSearch")
             if !text.isEmpty {
                 Button { text = "" } label: {
-                    Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(RipcordTheme.palette.secondary)
+                        .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
+                        .contentShape(Rectangle())
                 }.accessibilityLabel("Clear search")
             }
         }
-        .foregroundStyle(RipcordTheme.muted)
-        .padding(.leading, 12).frame(minHeight: 44)
-        .background(RipcordTheme.raised, in: RoundedRectangle(cornerRadius: 14))
-        .padding(.horizontal, 16).padding(.vertical, 8)
-        .background(RipcordTheme.background)
+        .memberFieldStyle()
+        .padding(.horizontal, RipcordTheme.Space.lg).padding(.vertical, RipcordTheme.Space.sm)
+        .background(RipcordTheme.palette.navigation)
     }
 }
 
@@ -295,17 +352,20 @@ struct BlockButton: View {
     var body: some View {
         Group {
             if blocked {
-                Button("Unblock") { change(false) }
-                    .font(.callout.weight(.medium)).foregroundStyle(RipcordTheme.accent)
-                    .frame(minHeight: 44)
-                    .accessibilityLabel("Unblock \(member.name)")
-                    .accessibilityIdentifier("unblock-\(member.name)")
+                Button { change(false) } label: {
+                    Text("Unblock").font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.accent)
+                        .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Unblock \(member.name)")
+                .accessibilityIdentifier("unblock-\(member.name)")
             } else {
                 Menu {
                     Button("Block", systemImage: "hand.raised", role: .destructive) { confirming = true }
                 } label: {
-                    Image(systemName: "ellipsis").frame(width: 44, height: 44)
-                        .foregroundStyle(RipcordTheme.muted)
+                    Image(systemName: "ellipsis").foregroundStyle(RipcordTheme.palette.secondary)
+                        .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel("More actions for \(member.name)")
                 .accessibilityIdentifier("memberActions-\(member.name)")
