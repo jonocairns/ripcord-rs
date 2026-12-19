@@ -153,7 +153,7 @@ static QUIET: LazyLock<Palette> = LazyLock::new(|| {
         control_highlight: rgb(0x484954).into(),
         switch_off: rgb(0x686976).into(),
         badge: rgb(0xc4324e).into(),
-        danger: rgb(0xff98a6).into(),
+        danger: rgb(0xffa0ae).into(),
         danger_fill: rgb(0xcc364c).into(),
         silenced: rgb(0xff8b91).into(),
         mention: accent.opacity(0.05),
@@ -242,6 +242,9 @@ fn apply_palette(colors: &'static Palette, cx: &mut App) {
         c.list_active_border = colors.focus;
         c.success = colors.online;
         c.danger = colors.danger;
+        c.danger_foreground = colors.navigation;
+        c.danger_hover = c.danger.darken(0.08);
+        c.danger_active = c.danger.darken(0.16);
         c.button_danger = colors.danger_fill;
         c.button_danger_hover = c.button_danger.darken(0.08);
         c.button_danger_active = c.button_danger.darken(0.16);

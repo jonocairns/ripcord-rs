@@ -167,7 +167,11 @@ impl Render for WindowsFrame {
                         } else {
                             colors.hover
                         })
-                        .text_color(colors.heading)
+                        .text_color(if close {
+                            theme.button_danger_foreground
+                        } else {
+                            colors.heading
+                        })
                     })
                     .active(|s| {
                         s.bg(if close {
