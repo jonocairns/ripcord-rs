@@ -2340,8 +2340,10 @@ fn voice_stage_keeps_chat_and_watched_media() {
     h.accessible("Button", "Share entire screen");
     h.cx.simulate_keystrokes("tab enter");
     h.accessible("Button", "Share window");
-    h.click("share-quality-1440p30");
-    h.click("share-cancel");
+    h.cx.simulate_keystrokes("tab tab enter");
+    h.accessible("Button", "Share window");
+    h.cx.simulate_keystrokes("tab enter");
+    h.cx.run_until_parked();
     h.cx.update(|window, cx| {
         assert!(!window.has_active_dialog(cx));
         let v = voice.read(cx);
@@ -2634,7 +2636,10 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
             click(h.cx, "share-source-0");
             assert!(labelled(h.cx, "Share test pattern"));
             assert!(!sharing(h.cx), "selecting a source does not share it");
-            click(h.cx, "share-start");
+            // The other source, two quality choices, Cancel, then Share.
+            h.cx.simulate_keystrokes("tab tab tab tab tab enter");
+            h.cx.run_until_parked();
+            assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
         } else {
             h.cx.update(|_, cx| voice.update(cx, |v, cx| v.share(ShareSource::Synthetic, cx)));
         }

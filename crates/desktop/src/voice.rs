@@ -16,7 +16,6 @@ use gpui::{
 use gpui_component::{
     Disableable as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
-    dialog::DialogFooter,
     h_flex,
     notification::Notification,
     tooltip::Tooltip,
@@ -900,10 +899,6 @@ pub fn open_picker(
         let rows = sources.iter().enumerate().map(|(ix, source)| {
             let chosen = ix == selected;
             let picked = picked.clone();
-            let select = move |window: &mut Window| {
-                picked.set(ix);
-                window.refresh();
-            };
             let kind = source_kind(source.source);
             let label = format!("{}, {kind}", source.name);
             h_flex()
@@ -964,12 +959,10 @@ pub fn open_picker(
                             .text_color(colors.accent),
                     )
                 })
-                // The dialog binds Enter to Confirm before GPUI synthesises a click.
-                .on_action({
-                    let select = select.clone();
-                    move |_: &gpui_component::dialog::Confirm, window, _| select(window)
+                .on_click(move |_, window, _| {
+                    picked.set(ix);
+                    window.refresh();
                 })
-                .on_click(move |_, window, _| select(window))
         });
         let start = {
             let voice = voice.clone();
@@ -1001,6 +994,7 @@ pub fn open_picker(
             .w(crate::ui_px(520., cx))
             .child(
                 v_flex()
+                    .key_context("SharePicker")
                     .gap(space::MD)
                     .child(
                         div()
@@ -1026,18 +1020,20 @@ pub fn open_picker(
                             .overflow_y_scroll()
                             .children(rows),
                     )
-                    .child(presets),
-            )
-            .footer(
-                DialogFooter::new()
+                    .child(presets)
                     .child(
-                        Button::new("share-cancel")
-                            .debug_selector(|| "share-cancel".into())
-                            .ghost()
-                            .label("Cancel")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(start),
+                        h_flex()
+                            .justify_end()
+                            .gap(space::SM)
+                            .child(
+                                Button::new("share-cancel")
+                                    .debug_selector(|| "share-cancel".into())
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(start),
+                    ),
             )
     });
 }
