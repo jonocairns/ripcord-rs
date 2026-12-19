@@ -728,6 +728,45 @@ fn resizing_navigation_preserves_chat_space_and_survives_relaunch() {
     layout(&mut relaunched, 1016., 352., 440.);
 }
 
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn component_library_keeps_examples_local_before_and_after_sign_in() {
+    let mut h = open_app();
+    h.cx.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(800.)));
+    h.click("component-library");
+    h.click("library-composer");
+    h.cx.simulate_input("Local only");
+    h.click("send-message");
+    assert!(h.cx.debug_bounds("library-sent").is_some());
+    assert!(h.cx.debug_bounds("send-message").is_none());
+    h.click("library-Navigation");
+    h.click("library-Voice");
+    h.click("sample-mic");
+    h.accessible("Button", "Unmute");
+    h.click("library-Controls");
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+
+    h.sign_in(&unique("library"));
+    let chat = h.chat_view();
+    h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
+    h.click("component-library");
+    assert!(h.cx.debug_bounds("library-composer").is_some());
+    assert!(h.cx.debug_bounds("library-sent").is_none());
+    h.click("library-composer");
+    h.cx.simulate_input("Another local example");
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("library-sent").is_some());
+    h.cx.simulate_keystrokes("escape");
+    h.click("back-to-chat");
+    h.cx.update(|_, cx| {
+        let chat = chat.read(cx);
+        assert!(chat.composer.read(cx).wire(cx).is_empty());
+    });
+}
+
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn zoom_scales_settings_and_chat_and_survives_relaunch() {

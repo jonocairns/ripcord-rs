@@ -706,6 +706,10 @@ impl Render for ConnectView {
                     )
                 }),
         );
+        #[cfg(debug_assertions)]
+        let body = body.when(matches!(self.step, Step::Server), |body| {
+            body.child(crate::library::entry().label("Developer · Component library"))
+        });
         auth_screen(title, subtitle, body, cx)
     }
 }

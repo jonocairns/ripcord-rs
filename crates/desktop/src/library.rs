@@ -1,0 +1,466 @@
+//! Local component examples. The library never borrows a chat session or its drafts.
+
+use std::sync::Arc;
+
+use gpui::{
+    App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    div, prelude::FluentBuilder as _, px,
+};
+use gpui_component::{
+    Disableable as _, Selectable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    switch::Switch,
+    v_flex,
+};
+use gpui_kit_assets::IconName;
+use ripcord_client::{State, protocol::voice::VoiceState};
+
+use crate::{
+    chat::{
+        avatar,
+        call::{CallTone, call_control, voice_tile},
+        channel_row, member_row,
+    },
+    composer::{Composer, ComposerBar, Submit},
+    messages::{MessageRow, mention_tag, reaction_chip},
+    theme::{Role, TypeStyle as _, palette, radius, size, space},
+    ui, ui_px,
+};
+
+pub fn entry() -> Button {
+    Button::new("component-library")
+        .debug_selector(|| "component-library".into())
+        .ghost()
+        .accessibility_label("Developer · Component library")
+        .on_click(|_, window, cx| {
+            let library = cx.new(|cx| Library::new(window, cx));
+            crate::app::open_dialog(window, cx, move |dialog, window, cx| {
+                let viewport = window.viewport_size();
+                let height = viewport.height - crate::app::caption_height(window, cx) - px(64.);
+                dialog
+                    .centered()
+                    .w(ui_px(1120., cx).min(viewport.width - px(32.)))
+                    .p_0()
+                    .child(div().h(height).child(library.clone()))
+            });
+        })
+}
+
+struct Library {
+    page: &'static str,
+    examples: Arc<State>,
+    selected: i64,
+    reacted: [bool; 2],
+    voice: VoiceState,
+    show_avatar: bool,
+    action: Option<&'static str>,
+    composer: Entity<Composer>,
+    sent: Option<String>,
+    _subscriptions: [Subscription; 2],
+}
+
+impl Library {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let examples = Arc::new(State::new(serde_json::from_value(serde_json::json!({
+            "protocolVersion": ripcord_client::protocol::PROTOCOL_VERSION,
+            "server": {"id":"local", "name":"Local", "version":"1", "hasPassword":false, "allowNewUsers":true},
+            "me": {"id":1, "identity":"jonosma", "totpEnabled":false, "mustChangePassword":false},
+            "members": [
+                {"id":1, "name":"jonosma", "roleIds":[], "banned":false, "status":"online", "createdAt":1},
+                {"id":2, "name":"Ben", "roleIds":[], "banned":false, "status":"away", "createdAt":1},
+                {"id":3, "name":"Maya", "roleIds":[], "banned":false, "status":"offline", "createdAt":1}
+            ],
+            "channels": [
+                {"id":1, "kind":"text", "name":"General Text", "position":0, "private":false},
+                {"id":2, "kind":"text", "name":"screenshots", "position":1, "private":false},
+                {"id":3, "kind":"text", "name":"weekend-photography-and-field-recordings", "position":2, "private":true}
+            ]
+        })).expect("local component examples")));
+        let composer =
+            cx.new(|cx| Composer::new(examples.clone(), String::new(), window, cx).inline());
+        composer.update(cx, |composer, cx| {
+            composer.set_placeholder("Message #General Text".into(), window, cx)
+        });
+        let subscriptions = [
+            cx.observe(&composer, |_, _, cx| cx.notify()),
+            cx.subscribe_in(
+                &composer,
+                window,
+                |this, composer, event: &Submit, window, cx| {
+                    let text = event.wire();
+                    if !text.is_empty() {
+                        this.sent = Some(text);
+                        composer.update(cx, |composer, cx| composer.clear(window, cx));
+                        cx.notify();
+                    }
+                },
+            ),
+        ];
+        Self {
+            page: "Messages",
+            examples,
+            selected: 1,
+            reacted: [true, false],
+            voice: VoiceState::default(),
+            show_avatar: true,
+            action: None,
+            composer,
+            sent: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn messages(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        let colors = palette(cx);
+        let row = |id, person, time: &str| {
+            let author = self.examples.members[&person].name.clone();
+            MessageRow {
+                id,
+                avatar: (id != 2).then(|| avatar(&author, person, 40.).into_any_element()),
+                author,
+                time: time.into(),
+                edited: false,
+                mentioned: id == 3,
+            }
+        };
+        let reactions = ["👀", "🔥"].into_iter().enumerate().map(|(i, emoji)| {
+            let on = self.reacted[i];
+            reaction_chip(i, emoji, None, 1 + usize::from(on), on, colors)
+                .cursor_pointer()
+                .tab_index(0)
+                .focus_visible(|el| el.border_color(colors.focus))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.reacted[i] = !this.reacted[i];
+                    cx.notify();
+                }))
+        });
+        let quote = h_flex()
+            .ml(size::AVATAR)
+            .gap(space::SM)
+            .type_role(Role::Caption)
+            .child(
+                div()
+                    .w(ui(32.))
+                    .h(space::SM)
+                    .border_l_1()
+                    .border_t_1()
+                    .border_color(colors.secondary),
+            )
+            .child(avatar("jonosma", 1, 16.))
+            .child(div().type_role(Role::Section).child("jonosma"))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(colors.secondary)
+                    .child("Just in time. Here’s the view from spawn."),
+            );
+        let focused = self
+            .composer
+            .read(cx)
+            .input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let bar = ComposerBar {
+            focused,
+            has_attachments: false,
+            ready: true,
+        }
+        .render(
+            &self.composer,
+            None::<fn(&gpui::ClickEvent, &mut Window, &mut App)>,
+            cx,
+        );
+        v_flex()
+            .child(section("Message row · grouped lines", cx))
+            .child(row(1, 2, "19:38").render("Anyone up for a game tonight?", colors))
+            .child(row(2, 2, "19:39").render("Thinking around 8.", colors))
+            .child(section("Mention · selected and available reactions", cx))
+            .child(
+                row(3, 3, "19:41").render(
+                    v_flex()
+                        .gap(space::XS)
+                        .child(
+                            h_flex()
+                                .gap(space::XS)
+                                .child(mention_tag("jonosma", colors))
+                                .child("ready?"),
+                        )
+                        .child(h_flex().gap(space::XS).children(reactions)),
+                    colors,
+                ),
+            )
+            .child(section("Reply · one-line quote", cx))
+            .child(quote)
+            .child(row(4, 3, "19:45").render("Love the sky! I’ll jump into voice now.", colors))
+            .child(section("Composer · sends stay here", cx))
+            .child(
+                div()
+                    .debug_selector(|| "library-composer".into())
+                    .child(bar),
+            )
+            .when_some(self.sent.clone(), |el, text| {
+                el.child(
+                    row(5, 1, "Now")
+                        .render(text, colors)
+                        .debug_selector(|| "library-sent".into())
+                        .mt(space::GROUP_GAP),
+                )
+            })
+    }
+
+    fn navigation(&self, cx: &Context<Self>) -> impl IntoElement {
+        let panel = || {
+            v_flex()
+                .max_w_full()
+                .bg(palette(cx).navigation)
+                .p(space::SM)
+                .rounded(radius::CONTROL)
+        };
+        v_flex()
+            .child(section("Channels · selected, unread and private", cx))
+            .child(
+                panel()
+                    .w(size::CHANNELS)
+                    .children(self.examples.channels.values().map(|ch| {
+                        let id = ch.id;
+                        channel_row(
+                            ch,
+                            self.selected == id,
+                            if id == 2 && self.selected != id { 3 } else { 0 },
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected = id;
+                            cx.notify();
+                        }))
+                    })),
+            )
+            .child(section("Members · online, away and offline", cx))
+            .child(
+                panel().w(size::MEMBERS).children(
+                    self.examples
+                        .members
+                        .values()
+                        .map(|member| member_row(member, member.name.clone(), "", cx)),
+                ),
+            )
+    }
+
+    fn voice(&self, cx: &Context<Self>) -> impl IntoElement {
+        let mic = if self.voice.mic_muted {
+            call_control(
+                "sample-mic",
+                "Unmute",
+                IconName::MicOff,
+                CallTone::Silenced,
+                cx,
+            )
+        } else {
+            call_control("sample-mic", "Mute", IconName::Mic, CallTone::Normal, cx)
+        }
+        .toggled(self.voice.mic_muted);
+        let camera = if self.voice.webcam_enabled {
+            call_control(
+                "sample-camera",
+                "Turn camera off",
+                IconName::Video,
+                CallTone::Active,
+                cx,
+            )
+        } else {
+            call_control(
+                "sample-camera",
+                "Turn camera on",
+                IconName::VideoOff,
+                CallTone::Silenced,
+                cx,
+            )
+        }
+        .toggled(self.voice.webcam_enabled);
+        v_flex()
+            .child(section("Voice · local mic and camera states", cx))
+            .child(
+                v_flex()
+                    .p(space::LG)
+                    .rounded(radius::PANEL)
+                    .gap(space::MD)
+                    .bg(palette(cx).stage)
+                    .child(div().h(ui(230.)).child(voice_tile(
+                        "Maya",
+                        3,
+                        avatar("Maya", 3, 88.).into_any_element(),
+                        self.voice,
+                        !self.voice.mic_muted,
+                        cx,
+                    )))
+                    .child(
+                        h_flex()
+                            .justify_center()
+                            .gap(space::SM)
+                            .child(camera.on_click(cx.listener(|this, _, _, cx| {
+                                this.voice.webcam_enabled = !this.voice.webcam_enabled;
+                                cx.notify();
+                            })))
+                            .child(mic.debug_selector(|| "sample-mic".into()).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.voice.mic_muted = !this.voice.mic_muted;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                call_control(
+                                    "sample-leave",
+                                    "Leave preview",
+                                    IconName::PhoneOff,
+                                    CallTone::Leave,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.voice = VoiceState::default();
+                                        this.page = "Messages";
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+    }
+
+    fn controls(&self, cx: &Context<Self>) -> impl IntoElement {
+        let button = |label: &'static str| {
+            Button::new(label)
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.action = Some(label);
+                    cx.notify();
+                }))
+        };
+        v_flex()
+            .child(section(
+                "Buttons · primary, secondary, destructive and disabled",
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap(space::SM)
+                    .child(button("Save").primary())
+                    .child(button("Cancel").outline())
+                    .child(button("Delete").danger())
+                    .child(
+                        Button::new("disabled")
+                            .primary()
+                            .label("Save")
+                            .disabled(true),
+                    ),
+            )
+            .when_some(self.action, |el, label| {
+                el.child(
+                    div()
+                        .mt(space::SM)
+                        .type_role(Role::Caption)
+                        .child(format!("{label} preview only.")),
+                )
+            })
+            .child(section("Switch", cx))
+            .child(
+                h_flex()
+                    .gap(space::MD)
+                    .child(
+                        Switch::new("preview-avatar")
+                            .checked(self.show_avatar)
+                            .accessibility_label("Show avatar")
+                            .on_change(cx.listener(|this, value: &bool, _, cx| {
+                                this.show_avatar = *value;
+                                cx.notify();
+                            })),
+                    )
+                    .child("Show avatar")
+                    .when(self.show_avatar, |el| el.child(avatar("Ben", 2, 32.))),
+            )
+    }
+}
+
+fn section(label: &'static str, cx: &App) -> gpui::Div {
+    div()
+        .mt(space::LG)
+        .pt(space::MD)
+        .pb(space::SM)
+        .border_t_1()
+        .border_color(palette(cx).rule)
+        .type_role(Role::Label)
+        .text_color(palette(cx).secondary)
+        .child(label)
+}
+
+impl Render for Library {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = palette(cx);
+        let examples = match self.page {
+            "Messages" => self.messages(window, cx).into_any_element(),
+            "Navigation" => self.navigation(cx).into_any_element(),
+            "Voice" => self.voice(cx).into_any_element(),
+            _ => self.controls(cx).into_any_element(),
+        };
+        h_flex()
+            .size_full()
+            .items_stretch()
+            .bg(colors.chat)
+            .text_color(colors.body)
+            .type_role(Role::Navigation)
+            .child(
+                v_flex()
+                    .flex_none()
+                    .w(ui(186.))
+                    .bg(colors.navigation)
+                    .p(space::MD)
+                    .gap(space::XS)
+                    .child(div().p(space::SM).type_role(Role::Title).child("Developer"))
+                    .child(
+                        div()
+                            .p(space::SM)
+                            .type_role(Role::Section)
+                            .text_color(colors.secondary)
+                            .child("Component library"),
+                    )
+                    .children(
+                        ["Messages", "Navigation", "Voice", "Controls"]
+                            .into_iter()
+                            .map(|page| {
+                                let selected = self.page == page;
+                                Button::new(page)
+                                    .ghost()
+                                    .toggled(selected)
+                                    .debug_selector(move || format!("library-{page}"))
+                                    .when(selected, |b| b.bg(colors.selected))
+                                    .child(div().w_full().type_role(Role::Navigation).child(page))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.page = page;
+                                        cx.notify();
+                                    }))
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id(self.page)
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .p(space::LG)
+                    .child(
+                        div()
+                            .type_role(Role::Title)
+                            .text_color(colors.heading)
+                            .child(self.page),
+                    )
+                    .child(examples),
+            )
+    }
+}

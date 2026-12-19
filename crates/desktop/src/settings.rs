@@ -2964,6 +2964,27 @@ impl SettingsView {
                     .on_click(cx.listener(move |this, _, window, cx| this.open(page, window, cx))),
             );
         }
+        #[cfg(debug_assertions)]
+        let nav = nav
+            .when(!icons_only, |nav| {
+                nav.child(
+                    div()
+                        .px(space::SM)
+                        .pt(space::LG)
+                        .pb(space::XS)
+                        .type_role(Type::Section)
+                        .text_color(colors.secondary)
+                        .child("Developer"),
+                )
+            })
+            .child(
+                crate::library::entry()
+                    .h(size::CHANNEL_ROW)
+                    .when(icons_only, |b| {
+                        b.icon(IconName::Monitor).tooltip("Component library")
+                    })
+                    .when(!icons_only, |b| b.label("Component library")),
+            );
         nav
     }
 }
