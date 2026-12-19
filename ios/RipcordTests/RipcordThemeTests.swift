@@ -26,18 +26,22 @@ final class RipcordThemeTests: XCTestCase {
     }
 
     @MainActor
-    func testLaunchPaletteDrivesAppAndWidgetTokens() {
+    func testLaunchPaletteDrivesSurfaceAndControlColors() {
         var expected = RipcordTheme.Palette()
         #if DEBUG
             let alternate = RipcordTheme.Palette.test
-            XCTAssertNotEqual(darkHex(expected.chat), darkHex(alternate.chat))
-            XCTAssertNotEqual(darkHex(expected.accent), darkHex(alternate.accent))
+            let launched = RipcordTheme.launchPalette(["RIPCORD_TEST_PALETTE": "1"])
+            XCTAssertEqual(darkHex(launched.chat), darkHex(alternate.chat))
+            XCTAssertEqual(darkHex(launched.accent), darkHex(alternate.accent))
+            XCTAssertNotEqual(darkHex(launched.chat), darkHex(expected.chat))
+            XCTAssertNotEqual(darkHex(launched.accent), darkHex(expected.accent))
+            XCTAssertEqual(darkHex(RipcordTheme.launchPalette([:]).chat), darkHex(expected.chat))
             if ProcessInfo.processInfo.environment["RIPCORD_TEST_PALETTE"] == "1" { expected = alternate }
         #endif
         XCTAssertEqual(darkHex(RipcordTheme.background), darkHex(expected.chat))
         XCTAssertEqual(darkHex(RipcordTheme.sidebar), darkHex(expected.navigation))
         XCTAssertEqual(darkHex(RipcordTheme.surface), darkHex(expected.raised))
-        XCTAssertEqual(darkHex(RipcordTheme.raised), darkHex(expected.raised))
+        XCTAssertEqual(darkHex(RipcordTheme.raised), darkHex(expected.controlHighlight))
         XCTAssertEqual(darkHex(RipcordTheme.accent), darkHex(expected.accent))
     }
 

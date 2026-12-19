@@ -2,12 +2,15 @@ import SwiftUI
 import UIKit
 
 enum RipcordTheme {
-    static let palette: Palette = {
-        #if DEBUG
-            if ProcessInfo.processInfo.environment["RIPCORD_TEST_PALETTE"] == "1" { return .test }
-        #endif
-        return Palette()
-    }()
+    #if DEBUG
+        static let palette = launchPalette(ProcessInfo.processInfo.environment)
+
+        static func launchPalette(_ environment: [String: String]) -> Palette {
+            environment["RIPCORD_TEST_PALETTE"] == "1" ? .test : Palette()
+        }
+    #else
+        static let palette = Palette()
+    #endif
 
     /// Dusk Quiet matches desktop in dark appearance. UIKit resolves each color again
     /// when the system appearance or Increased Contrast changes, including in VoiceWidget.
@@ -112,11 +115,11 @@ enum RipcordTheme {
         static let avatar: CGFloat = 40
     }
 
-    // Existing app and widget callers use the same launch palette.
+    // The widget runs in its own process, with Quiet as its default too.
     static let background = palette.chat
     static let sidebar = palette.navigation
     static let surface = palette.raised
-    static let raised = palette.raised
+    static let raised = palette.controlHighlight
     static let text = palette.body
     static let muted = palette.secondary
     static let accent = palette.accent
