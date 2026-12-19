@@ -179,9 +179,16 @@ final class VoiceFlowTests: RipcordUITestCase {
         await waitUntil(mine, NSPredicate(format: "NOT (label CONTAINS 'Deafened' OR label CONTAINS 'Muted')"))
         await waitForValue(peer, "Speaking", timeout: 20)
 
-        // The voice bar stays while browsing chat.
+        // Both bars must remain usable while typing in a call.
         openChannel("General Text")
-        XCTAssertTrue(app.buttons["toggleMicrophone"].exists, app.debugDescription)
+        XCTAssertLessThanOrEqual(composer.frame.maxY, microphone.frame.minY)
+        composer.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        composer.typeText("Still here")
+        XCTAssertTrue(microphone.isHittable)
+        XCTAssertLessThanOrEqual(app.buttons["sendMessage"].frame.maxY, microphone.frame.minY)
+        app.buttons["dismissKeyboard"].tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
         app.navigationBars.buttons.firstMatch.tap()
         app.buttons["newMessage"].tap()
         XCTAssertTrue(app.buttons["recipient-Ava"].waitForExistence(timeout: 10))

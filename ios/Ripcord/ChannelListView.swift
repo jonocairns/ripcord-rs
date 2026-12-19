@@ -37,6 +37,14 @@ struct ChannelListView: View {
     }
 
     var body: some View {
+        // A safe-area inset on the stack can cover the destination's own composer inset.
+        VStack(spacing: 0) {
+            navigation
+            voiceBar
+        }
+    }
+
+    private var navigation: some View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(alignment: .leading, spacing: RipcordTheme.Space.lg) {
@@ -135,7 +143,6 @@ struct ChannelListView: View {
                 }
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) { voiceBar }
         .sheet(item: $sheet) { route in
             switch route {
             case .picker:
