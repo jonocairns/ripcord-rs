@@ -320,7 +320,11 @@ impl ChatView {
             .toggled(watching)
             .when(watching, |b| b.primary())
             .when(!watching, |b| b.danger())
-            .disabled(sid.is_none())
+            // Outside the call, the badge still reports who's streaming.
+            .when(sid.is_none(), |b| {
+                let colors = palette(cx);
+                b.disabled(true).bg(colors.raised).text_color(colors.danger)
+            })
             .tooltip(label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.voice.update(cx, |voice, cx| {
