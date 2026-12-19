@@ -2811,7 +2811,9 @@ impl ChatView {
     /// Above the composer: failed uploads with Retry and Dismiss, and a note
     /// that the draft waits while the app reconnects.
     fn render_feedback(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
-        let theme = cx.theme();
+        use crate::theme::{Role, TypeStyle as _, palette, radius, space};
+
+        let colors = palette(cx);
         let reconnecting = self.status == Status::Reconnecting;
         let restriction = self.direct_restriction(cx);
         let error = self
@@ -2836,25 +2838,25 @@ impl ChatView {
                 h_flex()
                     .id(("upload-failed", ix))
                     .role(gpui::Role::Alert)
-                    .gap_3()
-                    .pl_3()
-                    .pr_1()
-                    .py_1()
-                    .rounded_lg()
+                    .gap(space::MD)
+                    .pl(space::MD)
+                    .pr(space::XS)
+                    .py(space::XS)
+                    .rounded(radius::CONTROL)
                     .border_1()
-                    .border_color(theme.danger.opacity(0.5))
-                    .bg(theme.danger.opacity(0.08))
-                    .child(div().text_color(theme.danger).child(IconName::FileText))
+                    .border_color(colors.danger.opacity(0.5))
+                    .bg(colors.danger.opacity(0.08))
+                    .child(div().text_color(colors.danger).child(IconName::FileText))
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_sm().truncate().child(name.clone()))
+                            .child(div().type_role(Role::Label).truncate().child(name.clone()))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .type_role(Role::Caption)
                                     .truncate()
-                                    .text_color(theme.danger)
+                                    .text_color(colors.danger)
                                     .child(format!("Upload failed · {why}")),
                             ),
                     )
@@ -2890,34 +2892,49 @@ impl ChatView {
             });
         Some(
             v_flex()
-                .mx_4()
-                .mb_2()
-                .gap_1()
+                .mx(space::MD)
+                .mb(space::SM)
+                .gap(space::XS)
+                .text_color(colors.body)
                 .children(failures)
                 .children(restriction)
                 .when_some(error, |el, error| {
                     let MessageError::Retryable(error) = error else {
                         return el.child(crate::messages::unavailable_notice(cx));
                     };
-                    let reason = div().flex_1().text_sm().text_color(theme.danger)
+                    let reason = div()
+                        .flex_1()
+                        .min_w_0()
+                        .type_role(Role::Label)
+                        .text_color(colors.danger)
                         .child(gpui::text!(format!("Send failed · {error}")));
-                    let retry = Button::new("retry-send").small().outline().label("Retry")
+                    let retry = Button::new("retry-send")
+                        .small()
+                        .outline()
+                        .label("Retry")
                         .debug_selector(|| "retry-send".into())
                         .disabled(reconnecting || !self.can_send())
                         .on_click(cx.listener(|this, _, window, cx| {
                             let content = this.composer.read(cx).wire(cx);
                             this.send(content, window, cx);
                         }));
-                    el.child(h_flex().gap_2().child(reason).child(retry))
+                    el.child(
+                        h_flex()
+                            .id("send-failed")
+                            .role(gpui::Role::Alert)
+                            .gap(space::SM)
+                            .child(reason)
+                            .child(retry),
+                    )
                 })
                 .when(reconnecting, |el| {
                     el.child(
                         div()
                             .id("reconnecting-draft")
                             .role(gpui::Role::Status)
-                            .px_3()
-                            .text_xs()
-                            .text_color(theme.warning)
+                            .px(space::XS)
+                            .type_role(Role::Caption)
+                            .text_color(colors.secondary)
                             .child("Reconnecting\u{2026} Keep typing; send when you\u{2019}re back online."),
                     )
                 }),
@@ -2925,26 +2942,33 @@ impl ChatView {
     }
 
     fn render_composer(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        use crate::theme::{Role, TypeStyle as _, palette, radius, space, ui};
+
+        let colors = palette(cx);
         let input = self.composer.read(cx).input.read(cx);
-        let focused = input.focus_handle(cx).is_focused(window);
-        let ready = input.is_editable()
-            && !self.draft.sending
-            && self.draft.uploading == 0
-            && self.status == Status::Connected
-            && (!self.draft.pending.is_empty() || !input.value().trim().is_empty());
-        let can_upload = self.can_upload();
+        let bar = crate::composer::ComposerBar {
+            focused: input.focus_handle(cx).is_focused(window),
+            has_attachments: !self.draft.pending.is_empty(),
+            ready: !self.draft.sending
+                && self.draft.uploading == 0
+                && self.status == Status::Connected,
+        };
+        let attach = self
+            .can_upload()
+            .then(|| cx.listener(|this, _, window, cx| this.pick_files(window, cx)));
         let files = self.draft.pending.iter().enumerate().map(|(ix, file)| {
             h_flex()
                 .id(("pending", ix))
                 .w_full()
-                .h(crate::ui(40.))
-                .gap_3()
-                .pl_3()
-                .pr_1()
-                .rounded_lg()
-                .bg(theme.secondary)
-                .text_sm()
+                .flex_none()
+                .h(ui(40.))
+                .gap(space::MD)
+                .pl(space::MD)
+                .pr(space::XS)
+                .rounded(radius::CONTROL)
+                .bg(colors.raised)
+                .type_role(Role::Label)
+                .text_color(colors.body)
                 .child(IconName::FileText)
                 .child(
                     div()
@@ -2956,14 +2980,15 @@ impl ChatView {
                 .child(
                     div()
                         .flex_none()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
+                        .type_role(Role::Timestamp)
+                        .text_color(colors.secondary)
                         .child(crate::messages::human_size(file.size)),
                 )
                 .child(
                     Button::new(("remove-pending", ix))
+                        .debug_selector(move || format!("remove-pending-{ix}"))
                         .ghost()
-                        .size(crate::ui(32.))
+                        .size(ui(32.))
                         .icon(gpui_component::IconName::Close)
                         .accessibility_label(format!("Remove {}", file.original_name))
                         .tooltip("Remove attachment")
@@ -2975,139 +3000,33 @@ impl ChatView {
                         })),
                 )
         });
-        let composer = self.composer.clone();
-        let emoji =
-            Popover::new("quick-emoji")
-                .anchor(gpui::Anchor::BottomRight)
-                .trigger(
-                    Button::new("emoji")
-                        .ghost()
-                        .size(crate::ui(32.))
-                        .text_color(theme.muted_foreground)
-                        .icon(IconName::FaceSlightlySmiling)
-                        .accessibility_label("Emoji")
-                        .tooltip("Emoji")
-                        .disabled(!input.is_editable())
-                        .debug_selector(|| "emoji".into()),
-                )
-                .content(move |_, _, cx| {
-                    v_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("Quick emoji"),
-                        )
-                        .child(h_flex().gap_0p5().children(
-                            crate::messages::QUICK_REACTIONS.iter().enumerate().map(
-                                |(ix, &emoji)| {
-                                    let composer = composer.clone();
-                                    // A Button truncates a wide glyph to "…".
-                                    h_flex()
-                                        .id(("quick-emoji", ix))
-                                        .role(gpui::Role::Button)
-                                        .aria_label(SharedString::from(emoji))
-                                        .tab_index(0)
-                                        .size(crate::ui(36.))
-                                        .justify_center()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .text_xl()
-                                        .hover(|el| el.bg(cx.theme().accent))
-                                        .focus_visible(|el| el.bg(cx.theme().accent))
-                                        .child(emoji)
-                                        .debug_selector(move || format!("quick-emoji-{ix}"))
-                                        .on_click(cx.listener(move |state, _, window, cx| {
-                                            state.dismiss(window, cx);
-                                            composer
-                                                .update(cx, |c, cx| c.insert(emoji, window, cx));
-                                        }))
-                                },
-                            ),
-                        ))
-                });
         v_flex()
-            .mx_4()
-            .mb_4()
-            .gap_2()
-            .when(
-                !self.draft.pending.is_empty() || self.draft.uploading > 0,
-                |el| {
-                    el.child(
-                        v_flex()
-                            .id("uploads")
-                            .max_h(crate::ui(136.))
-                            .overflow_y_scroll()
-                            .gap_1()
-                            .children(files)
-                            .when(self.draft.uploading > 0, |el| {
-                                el.child(
-                                    div()
-                                        .px_3()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child(format!("Uploading {}…", self.draft.uploading)),
-                                )
-                            }),
-                    )
-                },
-            )
-            .child(
-                h_flex()
-                    .items_end()
-                    .gap_1()
-                    .p_1p5()
-                    .rounded(crate::ui(14.))
-                    .border_1()
-                    .border_color(if focused {
-                        theme.primary
-                    } else {
-                        CONVERSATION_RULE
-                    })
-                    .bg(gpui::rgba(0x20202899))
-                    .when(can_upload, |el| {
-                        el.child(
-                            Button::new("attach")
-                                .ghost()
-                                .size(crate::ui(32.))
-                                .text_color(theme.muted_foreground)
-                                .icon(IconName::Plus)
-                                .accessibility_label("Attach files")
-                                .tooltip("Attach files")
-                                .disabled(!input.is_editable())
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.pick_files(window, cx)),
-                                ),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .py(crate::ui(5.))
-                            .child(self.composer.clone()),
-                    )
-                    .child(emoji)
-                    .child(
-                        Button::new("send-message")
-                            .size(crate::ui(32.))
-                            .icon(IconName::SendHorizontal)
-                            .accessibility_label("Send message")
-                            .tooltip("Send message (Enter)")
-                            .ghost()
-                            .when(ready, |el| el.primary())
-                            .disabled(!ready)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.composer.update(cx, |composer, cx| {
-                                    composer
-                                        .input
-                                        .update(cx, |input, cx| input.focus(window, cx));
-                                    composer.submit(window, cx);
-                                });
-                            })),
-                    ),
-            )
+            .flex_none()
+            .mx(space::MD)
+            .mb(space::MD)
+            .gap(space::SM)
+            .when(bar.has_attachments || self.draft.uploading > 0, |el| {
+                el.child(
+                    v_flex()
+                        .id("uploads")
+                        .max_h(ui(136.))
+                        .overflow_y_scroll()
+                        .gap(space::XS)
+                        .children(files)
+                        .when(self.draft.uploading > 0, |el| {
+                            el.child(
+                                div()
+                                    .id("upload-progress")
+                                    .role(gpui::Role::Status)
+                                    .px(space::MD)
+                                    .type_role(Role::Caption)
+                                    .text_color(colors.secondary)
+                                    .child(format!("Uploading {}…", self.draft.uploading)),
+                            )
+                        }),
+                )
+            })
+            .child(bar.render(&self.composer, attach, cx))
     }
 
     fn render_must_change_password(&self, cx: &Context<Self>) -> impl IntoElement {

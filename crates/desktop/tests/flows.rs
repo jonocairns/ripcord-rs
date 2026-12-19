@@ -3026,16 +3026,57 @@ fn chat_feedback_history_failure_and_upload_retry() {
     };
     h.cx.update(|window, cx| chat.update(cx, |c, cx| c.attach(later.clone(), window, cx)));
     h.wait_until("the failed upload", |cx| counts(cx) == (1, 0));
+    assert!(h.cx.debug_bounds("send-message").is_none());
     image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 255, 255]))
         .save(&later)
         .unwrap();
     click(h.cx, "retry-upload-0");
     h.wait_until("the retried upload", |cx| counts(cx) == (0, 1));
+    assert!(h.cx.debug_bounds("send-message").is_some());
     let missing = h._dir.0.join("missing.png");
     h.cx.update(|window, cx| chat.update(cx, |c, cx| c.attach(missing, window, cx)));
     h.wait_until("another failed upload", |cx| counts(cx) == (1, 1));
     click(h.cx, "dismiss-upload-0");
     assert_eq!(counts(h.cx), (0, 1));
+    click(h.cx, "remove-pending-0");
+    assert!(h.cx.debug_bounds("send-message").is_none());
+
+    // A blank draft leaves the bar quiet. Multiline text grows it upwards,
+    // and clicking Send returns focus to the same field for the next draft.
+    let input =
+        h.cx.update(|_, cx| chat.read(cx).composer.read(cx).input.clone());
+    h.cx.update(|window, cx| input.update(cx, |i, cx| i.focus(window, cx)));
+    h.cx.simulate_input("   ");
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("send-message").is_none());
+    let bar = h.cx.debug_bounds("composer-bar").unwrap();
+    assert_eq!(bar.size.height, gpui::px(52.));
+    assert_eq!(
+        bar.bottom() + gpui::px(12.),
+        h.cx.debug_bounds("chat-pane").unwrap().bottom()
+    );
+    h.cx.simulate_input("first");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("second");
+    h.cx.run_until_parked();
+    let multiline = h.cx.debug_bounds("composer-bar").unwrap();
+    assert!(multiline.size.height > bar.size.height);
+    assert_eq!(multiline.bottom(), bar.bottom());
+    click(h.cx, "send-message");
+    h.wait_until("multiline send", |cx| {
+        cx.debug_bounds("send-message").is_none()
+            && cx.update(|_, cx| {
+                l.read(cx)
+                    .messages
+                    .last()
+                    .is_some_and(|m| m.content == "first\nsecond")
+            })
+    });
+    h.cx.simulate_input("next draft");
+    assert_eq!(
+        h.cx.update(|_, cx| input.read(cx).value().to_string()),
+        "next draft"
+    );
 }
 
 #[test]
