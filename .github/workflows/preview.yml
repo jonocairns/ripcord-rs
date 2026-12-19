@@ -219,10 +219,12 @@ jobs:
       success() && needs.ci.result == 'success' && needs.ci.outputs.full_ci == 'true' &&
       needs.ios.outputs.uploaded_version != '' && github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
     environment: preview
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The Xcode that archived and uploaded the build; the image defaults to 27.1.
+      - run: sudo xcode-select -s /Applications/Xcode_27.2.app
       - name: Deliver the processed build to Ripcord Preview testers
         run: bash scripts/preview/testflight.sh
         env:
