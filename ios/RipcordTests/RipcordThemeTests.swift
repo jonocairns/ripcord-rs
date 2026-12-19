@@ -10,89 +10,175 @@ final class RipcordThemeTests: XCTestCase {
         ("light increased contrast", .light, .high), ("dark increased contrast", .dark, .high),
     ]
 
-    private var surfaces: [(String, Color)] {
+    private var palettes: [(String, RipcordTheme.Palette)] {
+        #if DEBUG
+            [("Quiet", .init()), ("test", .test)]
+        #else
+            [("Quiet", RipcordTheme.palette)]
+        #endif
+    }
+
+    private func surfaces(_ p: RipcordTheme.Palette) -> [(String, Color)] {
         [
-            ("background", RipcordTheme.background), ("sidebar", RipcordTheme.sidebar),
-            ("surface", RipcordTheme.surface), ("raised", RipcordTheme.raised),
+            ("navigation", p.navigation), ("chat", p.chat), ("raised", p.raised),
+            ("selected", p.selected), ("control highlight", p.controlHighlight),
         ]
     }
 
     @MainActor
-    func testSemanticForegroundsMeetContrastOnEveryNeutralSurface() {
-        let foregrounds: [(String, Color)] = [
-            ("text", RipcordTheme.text), ("muted", RipcordTheme.muted),
-            ("accent", RipcordTheme.accent), ("online", RipcordTheme.online),
-            ("away", RipcordTheme.away),
-            ("danger", RipcordTheme.danger), ("liveScreen", RipcordTheme.liveScreen),
+    func testLaunchPaletteDrivesSurfaceAndControlColors() {
+        var expected = RipcordTheme.Palette()
+        #if DEBUG
+            let alternate = RipcordTheme.Palette.test
+            let launched = RipcordTheme.launchPalette(["RIPCORD_TEST_PALETTE": "1"])
+            XCTAssertEqual(darkHex(launched.chat), darkHex(alternate.chat))
+            XCTAssertEqual(darkHex(launched.accent), darkHex(alternate.accent))
+            XCTAssertNotEqual(darkHex(launched.chat), darkHex(expected.chat))
+            XCTAssertNotEqual(darkHex(launched.accent), darkHex(expected.accent))
+            XCTAssertEqual(darkHex(RipcordTheme.launchPalette([:]).chat), darkHex(expected.chat))
+            if ProcessInfo.processInfo.environment["RIPCORD_TEST_PALETTE"] == "1" { expected = alternate }
+        #endif
+        let active = RipcordTheme.palette
+        XCTAssertEqual(darkHex(active.chat), darkHex(expected.chat))
+        XCTAssertEqual(darkHex(active.navigation), darkHex(expected.navigation))
+        XCTAssertEqual(darkHex(active.raised), darkHex(expected.raised))
+        XCTAssertEqual(darkHex(active.controlHighlight), darkHex(expected.controlHighlight))
+        XCTAssertEqual(darkHex(active.accent), darkHex(expected.accent))
+    }
+
+    @MainActor
+    func testQuietMatchesDesktopInDarkAppearance() {
+        let p = RipcordTheme.Palette()
+        let vectors: [(Color, Int)] = [
+            (p.navigation, 0x1D1E25), (p.chat, 0x25262E), (p.raised, 0x30313B),
+            (p.body, 0xE1E1EA), (p.secondary, 0xB0B1C0), (p.heading, 0xF4F4F7),
+            (p.accent, 0xBAABFF), (p.reaction, 0xBAABFF), (p.focus, 0xBAABFF),
+            (p.selected, 0x373841), (p.controlHighlight, 0x43444E),
+            (p.online, 0x50CA92), (p.speaking, 0x50CA92), (p.away, 0xF3C474),
+            (p.badge, 0xC4324E), (p.danger, 0xFFA0AE), (p.dangerFill, 0xCC364C),
+            (p.silenced, 0xFF8B91), (p.mention, 0xD4CAFF), (p.stage, 0x0C0C10),
+            (p.mediaBackdrop, 0), (p.mediaInk, 0xFFFFFF), (p.avatarInk, 0xF4F4F7),
         ]
-        for (appearance, style, contrast) in appearances {
-            let traits = traits(style, contrast)
-            let minimum = contrast == .high ? 7.0 : 4.5
-            for (foregroundName, foreground) in foregrounds {
-                for (surfaceName, surface) in surfaces {
+        for (color, expected) in vectors {
+            XCTAssertEqual(darkHex(color), expected)
+        }
+        for (color, alpha) in [(p.rule, 0x12), (p.controlBorder, 0x20)] {
+            let overBlack = rgb(color, traits(.dark, .normal), over: [0, 0, 0])
+            XCTAssertEqual(overBlack.map { Int(($0 * 255).rounded()) }, [alpha, alpha, alpha])
+        }
+    }
+
+    @MainActor
+    func testSemanticForegroundsAndLiveTintOnEveryNeutralSurface() {
+        for (name, p) in palettes {
+            let foregrounds = [
+                ("body", p.body), ("heading", p.heading), ("secondary", p.secondary),
+                ("accent", p.accent), ("online", p.online), ("away", p.away),
+                ("danger", p.danger), ("liveScreen", p.liveScreen),
+            ]
+            for (appearance, style, contrast) in appearances {
+                let traits = traits(style, contrast)
+                let minimum = contrast == .high ? 7.0 : 4.5
+                for (surfaceName, surface) in surfaces(p) {
+                    let context = "\(name) \(appearance) on \(surfaceName)"
+                    for (role, ink) in foregrounds {
+                        XCTAssertGreaterThanOrEqual(ratio(ink, surface, traits), minimum, "\(context): \(role)")
+                    }
+                    let badge = rgb(p.liveBadge, traits, over: rgb(surface, traits))
                     XCTAssertGreaterThanOrEqual(
-                        ratio(foreground, surface, traits), minimum,
-                        "\(appearance): \(foregroundName) on \(surfaceName)")
+                        ratio(rgb(p.liveScreen, traits), badge), minimum, "\(context): live badge")
+                    for icon in [p.focus, p.speaking, p.silenced] {
+                        XCTAssertGreaterThanOrEqual(ratio(icon, surface, traits), contrast == .high ? 4.5 : 3, context)
+                    }
                 }
             }
         }
     }
 
     @MainActor
-    func testFilledControlsAndDangerCalloutsHaveExplicitReadableForegrounds() {
-        let pairs: [(String, Color, Color)] = [
-            ("accent button", RipcordTheme.onAccent, RipcordTheme.accent),
-            ("danger button", RipcordTheme.onDanger, RipcordTheme.danger),
-            ("selected control", RipcordTheme.onSelectedControl, RipcordTheme.text),
-            ("danger callout", RipcordTheme.danger, RipcordTheme.dangerSurface),
-        ]
-        for (appearance, style, contrast) in appearances {
-            for (name, foreground, background) in pairs {
+    func testFilledControlsCalloutsAndMediaHaveReadableForegrounds() {
+        for (name, p) in palettes {
+            let pairs = [
+                ("accent button", p.onAccent, p.accent),
+                ("danger button", p.onDangerFill, p.dangerFill),
+                ("danger callout", p.danger, p.dangerSurface),
+                ("muted mic", p.silenced, p.dangerSurface),
+                ("blocked member", p.silenced, p.raised),
+                ("unread badge", p.onBadge, p.badge),
+                ("media", p.mediaInk, p.mediaBackdrop), ("stage", p.mediaInk, p.stage),
+            ]
+            for (appearance, style, contrast) in appearances {
+                let traits = traits(style, contrast)
+                for (role, foreground, background) in pairs {
+                    XCTAssertGreaterThanOrEqual(
+                        ratio(foreground, background, traits), contrast == .high ? 7 : 4.5,
+                        "\(name) \(appearance): \(role)")
+                }
+                let brightestFrame = rgb(p.mediaScrim, traits, over: [1, 1, 1])
                 XCTAssertGreaterThanOrEqual(
-                    ratio(foreground, background, traits(style, contrast)), contrast == .high ? 7 : 4.5,
-                    "\(appearance): \(name)")
+                    ratio(rgb(p.mediaInk, traits), brightestFrame), contrast == .high ? 7 : 4.5,
+                    "\(name) \(appearance): controls over white video")
             }
         }
     }
 
     @MainActor
-    func testLiveBadgeContrastIncludesItsTranslucentTint() {
-        for (appearance, style, contrast) in appearances {
-            let traits = traits(style, contrast)
-            let foreground = rgb(RipcordTheme.liveScreen, traits)
-            for (surfaceName, surface) in surfaces {
-                let background = rgb(surface, traits)
-                // The rendered badge uses liveScreen.opacity(0.15) over its containing surface.
-                let tinted = zip(foreground, background).map { $0 * 0.15 + $1 * 0.85 }
-                XCTAssertGreaterThanOrEqual(
-                    ratio(foreground, tinted), contrast == .high ? 7 : 4.5,
-                    "\(appearance): live badge over \(surfaceName)")
+    func testMentionsAndSelectedReactionsIncludeEveryTintLayer() {
+        for (name, p) in palettes {
+            for (appearance, style, contrast) in appearances {
+                let traits = traits(style, contrast)
+                let context = "\(name) \(appearance)"
+                let minimum = contrast == .high ? 7.0 : 4.5
+                let chat = rgb(p.chat, traits)
+                let row = rgb(p.mentionRow, traits, over: chat)
+                for ink in [p.heading, p.body, p.secondary, p.mention, p.accent] {
+                    XCTAssertGreaterThanOrEqual(ratio(rgb(ink, traits), row), minimum, "\(context): mention row")
+                }
+                for base in [chat, row] {
+                    let tag = rgb(p.mentionTag, traits, over: base)
+                    XCTAssertGreaterThanOrEqual(ratio(rgb(p.mention, traits), tag), minimum, "\(context): tag")
+                    let chip = rgb(p.reactionFill, traits, over: base)
+                    let stroke = rgb(p.reactionBorder, traits, over: chip)
+                    XCTAssertGreaterThanOrEqual(ratio(rgb(p.body, traits), chip), minimum, "\(context): count")
+                    XCTAssertGreaterThanOrEqual(ratio(rgb(p.reaction, traits), chip), minimum, "\(context): reaction")
+                    XCTAssertGreaterThanOrEqual(ratio(stroke, chip), contrast == .high ? 4.5 : 3, "\(context): stroke")
+                }
             }
         }
     }
 
     @MainActor
     func testBoundariesRemainVisibleAndIncreaseWithContrast() {
-        for style in [UIUserInterfaceStyle.light, .dark] {
-            for (surfaceName, surface) in surfaces {
-                let normal = ratio(RipcordTheme.border, surface, traits(style, .normal))
-                let increased = ratio(RipcordTheme.border, surface, traits(style, .high))
-                XCTAssertGreaterThanOrEqual(normal, 3, surfaceName)
-                XCTAssertGreaterThanOrEqual(increased, 4.5, surfaceName)
-                XCTAssertGreaterThan(increased, normal, surfaceName)
+        for (name, p) in palettes {
+            for style in [UIUserInterfaceStyle.light, .dark] {
+                for (surfaceName, surface) in surfaces(p) {
+                    let normal = ratio(p.border, surface, traits(style, .normal))
+                    let increased = ratio(p.border, surface, traits(style, .high))
+                    XCTAssertGreaterThanOrEqual(normal, 3, "\(name) \(surfaceName)")
+                    XCTAssertGreaterThanOrEqual(increased, 4.5, "\(name) \(surfaceName)")
+                    XCTAssertGreaterThan(increased, normal, "\(name) \(surfaceName)")
+                }
             }
         }
     }
 
     @MainActor
-    func testAvatarPaletteKeepsWhiteInitialsReadableAndColorsStable() {
-        XCTAssertEqual(RipcordTheme.avatarColors.count, 8)
-        for (index, color) in RipcordTheme.avatarColors.enumerated() {
+    func testAvatarSlotsMatchDesktopAndKeepInitialsReadable() {
+        let slots = [0x804459, 0x8C4939, 0x306A60, 0x295181, 0x67508D, 0x883967, 0x50519A, 0x24616B]
+        for (index, hex) in slots.enumerated() {
+            XCTAssertEqual(darkHex(RipcordTheme.avatarColor(for: Int64(index))), hex)
+        }
+        let wrapped: [(Int64, Int)] = [(8, 0), (17, 1), (-3, 3), (-14, 6), (.min, 0), (.max, 7)]
+        for (id, slot) in wrapped {
+            XCTAssertEqual(darkHex(RipcordTheme.avatarColor(for: id)), slots[slot], "user \(id)")
+        }
+        XCTAssertEqual(RipcordTheme.palette.avatars.count, 8)
+        for (index, color) in RipcordTheme.palette.avatars.enumerated() {
             let baseline = rgb(color, traits(.dark, .normal))
             for (appearance, style, contrast) in appearances {
                 let traits = traits(style, contrast)
                 XCTAssertGreaterThanOrEqual(
-                    ratio(.white, color, traits), 4.5, "avatar \(index): \(appearance)")
+                    ratio(RipcordTheme.palette.avatarInk, color, traits), 4.5, "avatar \(index): \(appearance)")
                 XCTAssertEqual(rgb(color, traits), baseline, "avatar \(index): \(appearance)")
             }
         }
@@ -100,10 +186,11 @@ final class RipcordThemeTests: XCTestCase {
 
     @MainActor
     func testPublicTokensResolveToDifferentSystemAppearances() {
-        for (_, color) in surfaces + [("text", RipcordTheme.text), ("accent", RipcordTheme.accent)] {
+        let p = RipcordTheme.palette
+        for (_, color) in surfaces(p) + [("text", p.body), ("accent", p.accent)] {
             XCTAssertNotEqual(rgb(color, traits(.light, .normal)), rgb(color, traits(.dark, .normal)))
         }
-        for color in [RipcordTheme.text, RipcordTheme.muted, RipcordTheme.accent, RipcordTheme.border] {
+        for color in [p.body, p.secondary, p.accent, p.border] {
             for style in [UIUserInterfaceStyle.light, .dark] {
                 XCTAssertNotEqual(rgb(color, traits(style, .normal)), rgb(color, traits(style, .high)))
             }
@@ -122,15 +209,25 @@ final class RipcordThemeTests: XCTestCase {
     }
 
     @MainActor
-    private func rgb(_ color: Color, _ traits: UITraitCollection) -> [Double] {
+    private func darkHex(_ color: Color) -> Int {
+        rgb(color, traits(.dark, .normal)).reduce(0) { $0 * 256 + Int(($1 * 255).rounded()) }
+    }
+
+    @MainActor
+    private func rgb(_ color: Color, _ traits: UITraitCollection, over background: [Double]? = nil) -> [Double] {
         let resolved = UIColor(color).resolvedColor(with: traits)
         var red: CGFloat = 0
         var green: CGFloat = 0
         var blue: CGFloat = 0
         var alpha: CGFloat = 0
         XCTAssertTrue(resolved.getRed(&red, green: &green, blue: &blue, alpha: &alpha))
+        let channels = [Double(red), Double(green), Double(blue)]
+        if let background {
+            let opacity = Double(alpha)
+            return zip(channels, background).map { $0 * opacity + $1 * (1 - opacity) }
+        }
         XCTAssertEqual(alpha, 1, accuracy: 0.0001, "Contrast contracts require opaque tokens")
-        return [Double(red), Double(green), Double(blue)]
+        return channels
     }
 
     @MainActor

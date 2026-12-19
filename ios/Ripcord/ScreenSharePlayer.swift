@@ -8,15 +8,17 @@ struct ScreenSharePlayer: View {
     let name: String
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var zoom: CGFloat = 1
     @State private var showControls = true
     @State private var lastInteraction = Date()
     @GestureState private var magnification: CGFloat = 1
 
     var body: some View {
+        let colors = RipcordTheme.palette
         ZStack {
-            Color.black
             if let track = voice.watchedTrack {
+                colors.mediaBackdrop
                 SwiftUIVideoView(track, layoutMode: .fit)
                     .scaleEffect(min(4, max(1, zoom * magnification)))
                     .accessibilityElement()
@@ -30,6 +32,11 @@ struct ScreenSharePlayer: View {
                         }
                     }
                     .accessibilityIdentifier("expandedScreenVideo")
+            } else {
+                colors.stage
+                ProgressView("Connecting to screen share…")
+                    .font(RipcordTheme.Typography.label).multilineTextAlignment(.center)
+                    .tint(colors.mediaInk).foregroundStyle(colors.mediaInk)
             }
         }
         .ignoresSafeArea()
@@ -46,58 +53,62 @@ struct ScreenSharePlayer: View {
         }
         .onTapGesture { showControls.toggle() }
         .overlay {
-            if showControls {
-                VStack {
-                    HStack {
+            if showControls || voiceOverEnabled {
+                VStack(spacing: 0) {
+                    HStack(spacing: RipcordTheme.Space.sm) {
                         Label(name, systemImage: "rectangle.on.rectangle")
-                            .font(.subheadline.weight(.semibold)).lineLimit(1)
-                        Spacer()
+                            .lineLimit(1).truncationMode(.middle)
+                        Spacer(minLength: 0)
                         Button {
                             dismiss()
                         } label: {
-                            Image(systemName: "chevron.down").frame(width: 44, height: 44)
+                            Image(systemName: "chevron.down")
+                                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                                .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
+                                .contentShape(Rectangle())
                         }
                         .accessibilityLabel("Minimise screen share")
                         .accessibilityIdentifier("closeScreenPlayer")
                     }
-                    .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 24)
-                    .foregroundStyle(.white)
-                    .background {
-                        LinearGradient(colors: [.black.opacity(0.8), .clear], startPoint: .top, endPoint: .bottom)
-                            .ignoresSafeArea(edges: .top)
-                    }
-                    Spacer()
-                    HStack {
+                    .padding(.horizontal, RipcordTheme.Space.lg).padding(.vertical, RipcordTheme.Space.sm)
+                    .foregroundStyle(colors.mediaInk)
+                    .background { colors.mediaScrim.ignoresSafeArea(edges: .top) }
+                    Spacer(minLength: 0)
+                    let stacked = dynamicTypeSize.isAccessibilitySize
+                    let layout = stacked
+                        ? AnyLayout(VStackLayout(spacing: RipcordTheme.Space.sm))
+                        : AnyLayout(HStackLayout(spacing: RipcordTheme.Space.sm))
+                    layout {
                         if zoom > 1 {
                             Button {
                                 zoom = 1
                                 lastInteraction = Date()
                             } label: {
-                                Text("Reset zoom").frame(minHeight: 44).padding(.horizontal, 14)
-                                    .foregroundStyle(.white).background(.black.opacity(0.65), in: Capsule())
+                                Text("Reset zoom")
+                                    .frame(minHeight: RipcordTheme.Size.touch).padding(.horizontal, RipcordTheme.Space.lg)
+                                    .foregroundStyle(colors.mediaInk)
+                                    .background(colors.mediaScrim, in: Capsule())
+                                    .contentShape(Rectangle())
                             }
                         }
-                        Spacer()
+                        if !stacked { Spacer(minLength: 0) }
                         Button(role: .destructive) {
                             voice.stopWatching()
                             dismiss()
                         } label: {
                             Label("Stop watching", systemImage: "xmark")
-                                .frame(minHeight: 44).padding(.horizontal, 14)
-                                .foregroundStyle(RipcordTheme.danger)
-                                .background(RipcordTheme.dangerSurface, in: Capsule())
+                                .frame(minHeight: RipcordTheme.Size.touch).padding(.horizontal, RipcordTheme.Space.lg)
+                                .foregroundStyle(colors.onDangerFill)
+                                .background(colors.dangerFill, in: Capsule())
+                                .contentShape(Rectangle())
                         }
                     }
-                    .buttonStyle(.plain).font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 16).padding(.bottom, 8).padding(.top, 24)
-                    .background {
-                        LinearGradient(colors: [.clear, .black.opacity(0.8)], startPoint: .top, endPoint: .bottom)
-                            .ignoresSafeArea(edges: .bottom)
-                    }
+                    .padding(.horizontal, RipcordTheme.Space.lg).padding(.vertical, RipcordTheme.Space.sm)
                 }
+                .buttonStyle(.plain).font(RipcordTheme.Typography.title)
             }
         }
-        .background(.black).preferredColorScheme(.dark).statusBarHidden()
+        .background(colors.mediaBackdrop).statusBarHidden()
         .persistentSystemOverlays(.hidden)
         .onChange(of: showControls) { _, _ in lastInteraction = Date() }
         .task(id: lastInteraction) {

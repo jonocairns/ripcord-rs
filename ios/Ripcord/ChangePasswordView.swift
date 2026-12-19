@@ -15,20 +15,21 @@ struct ChangePasswordView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Text("Choose a new password").font(.title2.bold())
+            VStack(alignment: .leading, spacing: RipcordTheme.Space.lg) {
+                Text("Choose a new password").font(RipcordTheme.Typography.heading)
+                    .foregroundStyle(RipcordTheme.palette.heading)
                 Text("A server owner reset your password. Choose your own to continue.")
-                    .font(.callout).foregroundStyle(RipcordTheme.muted)
+                    .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.secondary)
                 secure("Current password", $current, id: "currentPassword")
                 secure("New password", $new, id: "newPassword")
                 secure("Confirm new password", $confirmation, id: "confirmPassword")
                 if mismatch {
                     Text("The new passwords don't match.")
-                        .font(.callout).foregroundStyle(RipcordTheme.danger)
+                        .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.danger)
                 }
                 if let error = session.errorMessage {
                     Label(error, systemImage: "exclamationmark.triangle")
-                        .font(.callout).foregroundStyle(RipcordTheme.danger)
+                        .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.danger)
                         .accessibilityIdentifier("changePasswordError")
                 }
                 Button {
@@ -41,35 +42,31 @@ struct ChangePasswordView: View {
                     }
                 } label: {
                     HStack {
-                        Spacer()
-                        Text("Change password").bold()
-                        Spacer()
+                        Text("Change password")
                         if session.busy { ProgressView() }
                     }
-                    .frame(minHeight: 28)
                 }
-                .buttonStyle(.borderedProminent)
-                .foregroundStyle(canSubmit ? RipcordTheme.onAccent : RipcordTheme.muted)
+                .buttonStyle(PrimaryButtonStyle())
                 .disabled(!canSubmit)
                 .accessibilityIdentifier("changePassword")
-                Button("Sign out", role: .destructive) { Task { await session.signOut() } }
-                    .disabled(session.busy)
+                Button(role: .destructive) { Task { await session.signOut() } } label: {
+                    Text("Sign out").frame(minHeight: RipcordTheme.Size.touch)
+                        .foregroundStyle(session.busy ? RipcordTheme.palette.secondary : RipcordTheme.palette.danger)
+                }
+                .disabled(session.busy)
             }
-            .padding(24)
+            .padding(RipcordTheme.Space.xl)
             .frame(maxWidth: 480)
             .frame(maxWidth: .infinity)
         }
-        .background(RipcordTheme.sidebar)
+        .scrollDismissesKeyboard(.interactively)
+        .background(RipcordTheme.palette.navigation)
     }
 
     private func secure(_ title: String, _ text: Binding<String>, id: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.caption.weight(.semibold)).foregroundStyle(RipcordTheme.muted)
-            SecureField(title, text: text)
+        CredentialField(title: title) {
+            SecureField(title, text: text, prompt: Text(title).foregroundColor(RipcordTheme.palette.secondary))
                 .textContentType(id == "currentPassword" ? .password : .newPassword)
-                .padding(14)
-                .background(RipcordTheme.surface, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(RipcordTheme.border))
                 .accessibilityIdentifier(id)
         }
     }

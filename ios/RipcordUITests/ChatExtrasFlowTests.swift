@@ -32,6 +32,9 @@ final class ChatExtrasFlowTests: RipcordUITestCase {
         XCTAssertEqual(app.buttons["reaction-🎉"].label, "🎉, 1")
         XCTAssertEqual(app.buttons["reaction-:cat:"].label, ":cat:, 1")
         XCTAssertFalse(app.buttons["reaction-👍"].isSelected)
+        let target = app.buttons["reaction-👍"].frame
+        XCTAssertGreaterThanOrEqual(target.width, 44)
+        XCTAssertGreaterThanOrEqual(target.height, 44)
 
         let image = app.buttons["attachment-ripcord-logo.png"]
         XCTAssertTrue(image.exists, app.debugDescription)
@@ -94,11 +97,14 @@ final class ChatExtrasFlowTests: RipcordUITestCase {
         signIn()
         openChannel("General Text")
         let pending = element("pendingFile")
+        let send = app.buttons["sendMessage"]
 
         pickPhoto()
         XCTAssertTrue(pending.waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertTrue(send.waitForExistence(timeout: 5))
         app.buttons["removePending"].tap()
         XCTAssertTrue(pending.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(send.waitForNonExistence(timeout: 5))
 
         pickPhoto()
         // Leave as soon as the picker returns. The upload (or its result)
@@ -114,7 +120,6 @@ final class ChatExtrasFlowTests: RipcordUITestCase {
         app.navigationBars.buttons.firstMatch.tap()
         openChannel("General Text")
         XCTAssertTrue(pending.waitForExistence(timeout: 20), app.debugDescription)
-        let send = app.buttons["sendMessage"]
         await waitUntil(send, NSPredicate(format: "isEnabled == true"), timeout: 20)
         send.tap()
         XCTAssertTrue(pending.waitForNonExistence(timeout: 10), app.debugDescription)

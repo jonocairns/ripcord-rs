@@ -7,6 +7,8 @@ struct DirectPicker: View {
     var including: [Int64]? = nil
     let open: (ChatDestination) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var search = ""
     @FocusState private var searching: Bool
     @State private var picked: [Int64] = []
@@ -22,9 +24,15 @@ struct DirectPicker: View {
             VStack(spacing: 0) {
                 MemberSearch(text: $search).focused($searching)
                 results(state, original: original, full: selected.count >= 9)
-                actions(state, selected: selected)
+                if dynamicTypeSize.isAccessibilitySize || verticalSizeClass == .compact {
+                    ScrollView { actions(state, selected: selected) }
+                        .scrollBounceBehavior(.basedOnSize)
+                        .scrollDismissesKeyboard(.interactively)
+                } else {
+                    actions(state, selected: selected)
+                }
             }
-            .background(RipcordTheme.background)
+            .background(RipcordTheme.palette.navigation)
             .navigationTitle(including == nil ? "New message" : "Start new group")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -54,53 +62,59 @@ struct DirectPicker: View {
         return List {
             if including != nil && query.isEmpty {
                 Text("This starts a separate group. Previous messages stay here.")
-                    .font(.body).foregroundStyle(RipcordTheme.text)
+                    .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.secondary)
                     .listRowBackground(Color.clear)
             }
             if !locked.isEmpty {
-                Section("Already in this conversation") {
+                Section {
                     ForEach(locked, id: \.id) { member in
-                        let blocked = state.blockedUserIds.contains(member.id)
-                        HStack {
-                            MemberLabel(session: session, member: member, blocked: blocked)
-                            Spacer()
-                            if blocked { BlockButton(session: session, member: member, blocked: true) }
-                            Image(systemName: "lock.fill").foregroundStyle(RipcordTheme.muted)
-                                .accessibilityLabel("Included, can’t remove")
-                        }
-                        .buttonStyle(.borderless)
+                        fixedRecipient(member, blocked: state.blockedUserIds.contains(member.id), locked: true)
                     }
-                }.listRowBackground(RipcordTheme.surface)
+                } header: {
+                    Text("Already in this conversation").memberSectionStyle()
+                }
             }
             if !available.isEmpty {
                 Section {
                     ForEach(available, id: \.id) { member in
                         if state.blockedUserIds.contains(member.id) {
-                            HStack {
-                                MemberLabel(session: session, member: member, blocked: true)
-                                Spacer()
-                                BlockButton(session: session, member: member, blocked: true)
-                            }.buttonStyle(.borderless)
+                            fixedRecipient(member, blocked: true, locked: false)
                         } else {
                             recipient(member, full: full)
                         }
                     }
                 } header: {
-                    if including != nil && query.isEmpty { Text("Choose more people") }
+                    if including != nil && query.isEmpty {
+                        Text("Choose more people").memberSectionStyle()
+                    }
                 }
-                .listRowBackground(RipcordTheme.surface)
-            } else if locked.isEmpty && !query.isEmpty {
-                ContentUnavailableView.search(text: query).listRowBackground(Color.clear)
-            } else if query.isEmpty {
-                Text("No other members to choose from.").listRowBackground(Color.clear)
+            } else if locked.isEmpty || query.isEmpty {
+                MemberEmptyState(title: "No other members to choose from.", search: query)
             }
         }
         .id(query)
-        .textCase(nil)
-        .listSectionSpacing(16)
-        .contentMargins(.top, 8, for: .scrollContent)
-        .scrollDismissesKeyboard(.interactively)
-        .scrollContentBackground(.hidden)
+        .memberListStyle()
+    }
+
+    private func fixedRecipient(_ member: Member, blocked: Bool, locked: Bool) -> some View {
+        let stacked = dynamicTypeSize.isAccessibilitySize && blocked
+        let layout = stacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: RipcordTheme.Space.xs))
+            : AnyLayout(HStackLayout(spacing: RipcordTheme.Space.sm))
+        return layout {
+            MemberLabel(session: session, member: member, blocked: blocked)
+            if !stacked { Spacer(minLength: 0) }
+            HStack(spacing: RipcordTheme.Space.sm) {
+                if stacked { Spacer(minLength: 0) }
+                if blocked { BlockButton(session: session, member: member, blocked: true) }
+                if locked {
+                    Image(systemName: "lock.fill").foregroundStyle(RipcordTheme.palette.secondary)
+                        .accessibilityLabel("Included, can’t remove")
+                }
+            }
+        }
+        .buttonStyle(.borderless)
+        .listRowBackground(RipcordTheme.palette.raised)
     }
 
     private func recipient(_ member: Member, full: Bool) -> some View {
@@ -111,14 +125,17 @@ struct DirectPicker: View {
             search = ""
             failure = nil
         } label: {
-            HStack {
+            HStack(spacing: RipcordTheme.Space.sm) {
                 MemberLabel(session: session, member: member, blocked: false)
-                Spacer()
+                Spacer(minLength: 0)
                 Image(systemName: checked ? "checkmark.circle.fill" : "circle")
-                    .font(.title2).foregroundStyle(checked ? RipcordTheme.accent : RipcordTheme.border)
-            }.contentShape(Rectangle())
+                    .font(RipcordTheme.Typography.heading)
+                    .foregroundStyle(checked ? RipcordTheme.palette.accent : RipcordTheme.palette.border)
+            }
+            .frame(minHeight: RipcordTheme.Size.touch).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .listRowBackground(checked ? RipcordTheme.palette.selected : RipcordTheme.palette.raised)
         .disabled(full && !checked)
         .accessibilityLabel("\(member.name), \(member.status.label)")
         .accessibilityAddTraits(checked ? .isSelected : [])
@@ -136,29 +153,32 @@ struct DirectPicker: View {
         let duplicate = group && !picked.isEmpty && state.directs.contains {
             $0.kind == .groupDirect && selected.union([state.me.id]) == Set($0.memberIds)
         }
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: RipcordTheme.Space.xs))
+            : AnyLayout(HStackLayout(spacing: RipcordTheme.Space.sm))
+        return VStack(alignment: .leading, spacing: RipcordTheme.Space.sm) {
+            layout {
                 if selected.isEmpty {
                     Text(group ? "Choose at least 2 people." : "Choose up to 9 people.")
-                        .foregroundStyle(RipcordTheme.muted)
-                    Spacer()
+                        .foregroundStyle(RipcordTheme.palette.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     chips(fixed: selected.subtracting(picked).sorted())
                 }
-                Text("\(selected.count) of 9").font(.subheadline.weight(.medium)).monospacedDigit()
-                    .foregroundStyle(RipcordTheme.muted).fixedSize()
+                Text("\(selected.count) of 9").font(RipcordTheme.Typography.section).monospacedDigit()
+                    .foregroundStyle(RipcordTheme.palette.secondary).fixedSize()
                     .accessibilityLabel("\(selected.count) of 9 recipients")
             }
             if group {
                 TextField(
                     "Group name (optional)", text: $name,
-                    prompt: Text("Group name (optional)").foregroundColor(RipcordTheme.muted)
+                    prompt: Text("Group name (optional)").foregroundColor(RipcordTheme.palette.secondary)
                 )
-                .textFieldStyle(.roundedBorder).submitLabel(.done)
+                .memberFieldStyle().submitLabel(.done)
                 .accessibilityIdentifier("groupName")
                 if duplicate && trimmed.isEmpty && eligible {
                     Text("You already have a group with these people. A name can help tell them apart.")
-                        .font(.subheadline).foregroundStyle(RipcordTheme.muted)
+                        .font(RipcordTheme.Typography.caption).foregroundStyle(RipcordTheme.palette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("duplicateGroupHint")
                 }
@@ -174,35 +194,45 @@ struct DirectPicker: View {
                     Text("Use up to 64 characters for the group name.")
                 } else if let failure {
                     Text(failure)
+                } else if session.status == .reconnecting {
+                    Text("Reconnecting…")
                 }
-            }.foregroundStyle(RipcordTheme.danger).fixedSize(horizontal: false, vertical: true)
+            }
+            .font(RipcordTheme.Typography.caption).foregroundStyle(RipcordTheme.palette.danger)
+            .fixedSize(horizontal: false, vertical: true)
             Button {
                 start(selected.sorted())
             } label: {
-                Text(group ? "Start new group" : "Message").frame(maxWidth: .infinity)
+                HStack {
+                    Text(group ? "Start new group" : "Message")
+                    if submitting || created != nil { ProgressView() }
+                }
             }
-            .controlSize(.large).buttonStyle(.borderedProminent)
-            .foregroundStyle(ready ? RipcordTheme.onAccent : RipcordTheme.muted)
+            .buttonStyle(PrimaryButtonStyle())
             .disabled(!ready)
             .accessibilityIdentifier("confirmRecipients")
         }
-        .font(.callout).padding(.horizontal).padding(.vertical, 10).background(RipcordTheme.sidebar)
+        .font(RipcordTheme.Typography.label)
+        .padding(.horizontal, RipcordTheme.Space.lg).padding(.vertical, RipcordTheme.Space.md)
+        .background(RipcordTheme.palette.navigation)
+        .overlay(alignment: .top) { RipcordTheme.palette.rule.frame(height: 1) }
     }
 
     private func chips(fixed: [Int64]) -> some View {
         ScrollViewReader { scroll in
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack {
+                HStack(spacing: RipcordTheme.Space.sm) {
                     ForEach(fixed + picked, id: \.self) { id in
                         let label = session.directory.byId[id]?.name ?? "Unavailable member"
                         let locked = fixed.contains(id)
-                        let chip = HStack(spacing: 6) {
+                        let chip = HStack(spacing: RipcordTheme.Space.sm) {
                             Text(label).lineLimit(1).truncationMode(.middle).frame(maxWidth: 160)
-                            Image(systemName: locked ? "lock.fill" : "xmark").font(.caption.bold())
+                            Image(systemName: locked ? "lock.fill" : "xmark").font(RipcordTheme.Typography.section)
                         }
-                        .padding(.horizontal, 12).padding(.vertical, 7)
-                        .background(RipcordTheme.surface, in: Capsule())
-                        .frame(minHeight: 44).contentShape(Rectangle())
+                        .foregroundStyle(locked ? RipcordTheme.palette.secondary : RipcordTheme.palette.accent)
+                        .padding(.horizontal, RipcordTheme.Space.md).padding(.vertical, RipcordTheme.Space.sm)
+                        .background(RipcordTheme.palette.raised, in: Capsule())
+                        .frame(minHeight: RipcordTheme.Size.touch).contentShape(Rectangle())
                         if locked {
                             chip.accessibilityElement(children: .ignore)
                                 .accessibilityLabel("\(label), included, can’t remove")

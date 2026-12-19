@@ -22,14 +22,13 @@ struct ChatView: View {
     /// The image attachment open full screen.
     @State private var viewing: FileRef?
     @State private var showingMembers = false
+    @State private var choosingPhoto = false
     @State private var photo: PhotosPickerItem?
     @State private var followingLatest = true
     @State private var userScrolling = false
     @State private var bottomVisible = true
     @FocusState private var composing: Bool
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ScaledMetric(relativeTo: .body) private var avatarSize = 38
-    @ScaledMetric(relativeTo: .body) private var composerIconSize = 17
 
     private var channel: ChatRoom? {
         session.state.flatMap { destination.room(in: $0, directory: session.directory) }
@@ -82,25 +81,25 @@ struct ChatView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background { RipcordTheme.background.ignoresSafeArea() }
+        .background { RipcordTheme.palette.chat.ignoresSafeArea() }
         .navigationTitle(channel?.title ?? "")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(RipcordTheme.sidebar, for: .navigationBar)
+        .toolbarBackground(RipcordTheme.palette.navigation, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .principal) {
                 if let channel, let ids = channel.memberIds {
                     conversationTitle(channel, memberIds: ids)
                 } else if let channel {
-                    VStack(spacing: 2) {
-                        Label(channel.name, systemImage: "number")
-                            .font(.headline).labelStyle(.titleAndIcon).lineLimit(1)
-                        if let topic = channel.topic, !topic.isEmpty {
-                            Text(topic).font(.caption2).foregroundStyle(RipcordTheme.muted)
-                                .lineLimit(1)
-                        }
+                    HStack(spacing: RipcordTheme.Space.sm) {
+                        Image(systemName: "number").foregroundStyle(RipcordTheme.palette.accent)
+                            .accessibilityHidden(true)
+                        Text(channel.name).foregroundStyle(RipcordTheme.palette.heading).lineLimit(1)
                     }
+                    .font(RipcordTheme.Typography.title)
                     .accessibilityElement(children: .combine)
+                    .accessibilityValue(channel.welcomeTopic ?? "")
+                    .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("chatTitle")
                 }
             }
@@ -108,13 +107,14 @@ struct ChatView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(action: showInbox) {
                         Image(systemName: "bubble.left.and.bubble.right")
-                            .foregroundStyle(RipcordTheme.muted)
+                            .foregroundStyle(RipcordTheme.palette.secondary)
                             .overlay(alignment: .topTrailing) {
-                                Circle().fill(RipcordTheme.accent).frame(width: 10, height: 10)
-                                    .overlay(Circle().stroke(RipcordTheme.sidebar, lineWidth: 2))
+                                Circle().fill(RipcordTheme.palette.heading).frame(width: 10, height: 10)
+                                    .overlay(Circle().stroke(RipcordTheme.palette.navigation, lineWidth: 2))
                                     .offset(x: 3, y: -3)
                             }
-                            .frame(minWidth: 44, minHeight: 44)
+                            .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Direct messages, \(otherUnread) unread")
                     .accessibilityHint("Opens the inbox")
@@ -127,8 +127,9 @@ struct ChatView: View {
                         showingMembers = true
                     } label: {
                         Image(systemName: "person.2")
-                            .foregroundStyle(RipcordTheme.muted)
-                            .frame(minWidth: 44, minHeight: 44)
+                            .foregroundStyle(RipcordTheme.palette.secondary)
+                            .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Members")
                     .accessibilityIdentifier("showMembers")
@@ -140,8 +141,9 @@ struct ChatView: View {
                         composing = false
                     } label: {
                         Image(systemName: "keyboard.chevron.compact.down")
-                            .foregroundStyle(RipcordTheme.muted)
-                            .frame(minWidth: 44, minHeight: 44)
+                            .foregroundStyle(RipcordTheme.palette.secondary)
+                            .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Dismiss keyboard")
                     .accessibilityIdentifier("dismissKeyboard")
@@ -209,6 +211,7 @@ struct ChatView: View {
                 ImageViewer(url: url, name: file.originalName)
             }
         }
+        .photosPicker(isPresented: $choosingPhoto, selection: $photo, matching: .images)
         .onChange(of: photo) { _, item in
             guard let item, let chat else { return }
             photo = nil
@@ -220,20 +223,21 @@ struct ChatView: View {
         Button {
             showingMembers = true
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: RipcordTheme.Space.sm) {
                 DirectAvatar(session: session, memberIds: memberIds, group: destination.isGroup)
                     .scaleEffect(0.8).frame(width: 36, height: 36)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(room.name).font(.headline).foregroundStyle(RipcordTheme.text)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(room.name).font(RipcordTheme.Typography.title).foregroundStyle(RipcordTheme.palette.heading)
                         .truncationMode(.middle)
                     if let topic = room.topic {
-                        Text(topic).font(.caption).foregroundStyle(RipcordTheme.muted)
+                        Text(topic).font(RipcordTheme.Typography.timestamp).foregroundStyle(RipcordTheme.palette.secondary)
                     }
                 }
                 .lineLimit(1)
-                Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(RipcordTheme.muted)
+                Image(systemName: "chevron.right").font(RipcordTheme.Typography.section)
+                    .foregroundStyle(RipcordTheme.palette.secondary)
             }
-            .frame(minHeight: 44).contentShape(Rectangle())
+            .frame(minHeight: RipcordTheme.Size.touch).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(room.name), \(room.topic ?? ""), Conversation details")
@@ -251,6 +255,7 @@ struct ChatView: View {
         let scroll = ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 top(channel, proxy: proxy)
+                    .padding(.horizontal, RipcordTheme.Space.messageInset)
                 ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
                     row(
                         message, previous: index > 0 ? messages[index - 1] : nil,
@@ -258,7 +263,7 @@ struct ChatView: View {
                 }
                 bottomMarker
             }
-            .padding()
+            .padding(.vertical, RipcordTheme.Space.lg)
         }
         .scrollDismissesKeyboard(.interactively)
         .defaultScrollAnchor(.bottom)
@@ -324,61 +329,64 @@ struct ChatView: View {
     @ViewBuilder private func top(_ channel: ChatRoom, proxy: ScrollViewProxy) -> some View {
         if chat?.loadError == .unavailable || chat?.olderError == .unavailable {
             Text(MessageFailure.unavailable.message)
-                .foregroundStyle(RipcordTheme.muted).frame(maxWidth: .infinity).padding(.vertical, 12)
+                .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.secondary)
+                .frame(maxWidth: .infinity).padding(.vertical, RipcordTheme.Space.md)
         } else if let chat, chat.list.loaded {
             if chat.list.hasOlder && chat.olderError != nil && !chat.loadingOlder {
-                Button("Try again") { loadOlder(chat, proxy: proxy) }
-                    .frame(maxWidth: .infinity).padding(.vertical, 12)
-                    .accessibilityLabel("Load older messages again")
+                Button { loadOlder(chat, proxy: proxy) } label: {
+                    Text("Try again").frame(minHeight: RipcordTheme.Size.touch).contentShape(Rectangle())
+                }
+                .frame(maxWidth: .infinity)
+                .accessibilityLabel("Load older messages again")
             } else if chat.list.hasOlder {
-                let older = ProgressView().frame(maxWidth: .infinity).padding(.vertical, 12)
+                let older = ProgressView().frame(maxWidth: .infinity).padding(.vertical, RipcordTheme.Space.md)
                     .accessibilityIdentifier("loadingOlder")
                 if #available(iOS 18, *) {
                     older.onScrollVisibilityChange { visible in
                         if visible { loadOlder(chat, proxy: proxy) }
                     }
                 } else {
-                    Button("Load older messages") { loadOlder(chat, proxy: proxy) }
-                        .frame(maxWidth: .infinity).padding(.vertical, 12)
-                        .disabled(chat.loadingOlder)
+                    Button { loadOlder(chat, proxy: proxy) } label: {
+                        Text("Load older messages").frame(minHeight: RipcordTheme.Size.touch).contentShape(Rectangle())
+                    }
+                    .frame(maxWidth: .infinity)
+                    .disabled(chat.loadingOlder)
                 }
             } else {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: RipcordTheme.Space.sm) {
                     Text(destination.isDirect ? channel.name : "Welcome to \(channel.title)")
-                        .font(.title2.weight(.bold))
+                        .font(RipcordTheme.Typography.heading).foregroundStyle(RipcordTheme.palette.heading)
                         .lineLimit(destination.isDirect ? 2 : nil)
                     if destination.isGroup {
                         Text("This group starts fresh. Messages from other conversations aren’t shared here.")
-                            .font(.callout).foregroundStyle(RipcordTheme.muted)
                     } else if destination.isDirect {
                         Text(
                             channel.id == nil && canSend
                                 ? "Send a message to start this conversation."
                                 : "This is the start of your conversation."
                         )
-                        .font(.callout).foregroundStyle(RipcordTheme.muted)
-                    } else {
-                        Text(
-                            channel.topic.flatMap { $0.isEmpty ? nil : $0 }
-                                ?? "This is the start of the channel."
-                        )
-                        .font(.callout).foregroundStyle(RipcordTheme.muted)
+                    } else if let topic = channel.welcomeTopic {
+                        Text(topic)
                     }
                 }
+                .font(RipcordTheme.Typography.message).foregroundStyle(RipcordTheme.palette.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 20)
+                .padding(.vertical, RipcordTheme.Space.lg)
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("chatStart")
             }
         } else if let error = chat?.loadError {
-            VStack(spacing: 12) {
+            VStack(spacing: RipcordTheme.Space.md) {
                 Label(error.message, systemImage: "wifi.exclamationmark")
-                    .foregroundStyle(RipcordTheme.danger)
-                Button("Try again") { Task { await chat?.reload() } }
+                    .foregroundStyle(RipcordTheme.palette.danger)
+                Button { Task { await chat?.reload() } } label: {
+                    Text("Try again").frame(minHeight: RipcordTheme.Size.touch).contentShape(Rectangle())
+                }
             }
-            .frame(maxWidth: .infinity).padding(.vertical, 20)
+            .font(RipcordTheme.Typography.label)
+            .frame(maxWidth: .infinity).padding(.vertical, RipcordTheme.Space.lg)
         } else {
-            ProgressView().frame(maxWidth: .infinity).padding(.vertical, 20)
+            ProgressView().frame(maxWidth: .infinity).padding(.vertical, RipcordTheme.Space.lg)
         }
     }
 
@@ -411,63 +419,26 @@ struct ChatView: View {
                 ?? false
         let text = chat?.text(of: message) ?? AttributedString(message.content)
         if newDay {
-            HStack {
-                Rectangle().fill(RipcordTheme.border).frame(height: 1)
+            HStack(spacing: RipcordTheme.Space.sm) {
+                Rectangle().fill(RipcordTheme.palette.rule).frame(height: 1)
                 Text(message.date, format: .dateTime.month(.abbreviated).day())
-                    .font(.caption.weight(.medium)).foregroundStyle(RipcordTheme.muted)
+                    .font(RipcordTheme.Typography.timestamp).foregroundStyle(RipcordTheme.palette.secondary)
                     .fixedSize()
-                Rectangle().fill(RipcordTheme.border).frame(height: 1)
+                Rectangle().fill(RipcordTheme.palette.rule).frame(height: 1)
             }
-            .padding(.vertical, 14)
+            .padding(.horizontal, RipcordTheme.Space.messageInset)
+            .padding(.top, RipcordTheme.Space.groupGap)
             .accessibilityHidden(true)
         }
-        let layout =
-            dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 5))
-            : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
         let avatar = MemberAvatar(
             name: session.directory.profileNames[message.userId] ?? name, userId: message.userId,
             imageURL: session.directory.byId[message.userId]?.avatar.flatMap(session.url(of:)))
-        VStack(alignment: .leading, spacing: 6) {
-            layout {
-                if dynamicTypeSize.isAccessibilitySize {
-                    if !grouped {
-                        HStack(spacing: 12) {
-                            avatar
-                            author(name, message)
-                        }
-                    }
-                } else if !grouped {
-                    avatar
-                } else {
-                    Color.clear.frame(width: avatarSize, height: 1).accessibilityHidden(true)
-                }
-                VStack(alignment: .leading, spacing: 5) {
-                    if !grouped && !dynamicTypeSize.isAccessibilitySize {
-                        author(name, message)
-                    }
-                    // A message of attachments alone has no text.
-                    if !message.content.isEmpty || message.updatedAt != nil {
-                        Text(withEditedMark(text, message))
-                            .font(.callout).lineSpacing(3)
-                            .foregroundStyle(RipcordTheme.text)
-                    }
-                }
-                if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 0) }
-            }
-            .contentShape(Rectangle())
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(
-                "\(name), \(message.date.formatted(date: .omitted, time: .shortened)): \(String(text.characters))\(message.updatedAt == nil ? "" : ", edited")"
-            )
-            .accessibilityIdentifier("message-\(message.id)")
-            // Attachments and reactions are controls of their own, so they
-            // stay out of the row's combined element.
+        MessageContent(
+            id: message.id, author: name, avatar: avatar, date: message.date, text: text,
+            edited: message.updatedAt != nil, grouped: grouped, myId: directory.myId
+        ) {
             extras(message, directory: directory, canReact: canReact)
-                .padding(
-                    .leading, dynamicTypeSize.isAccessibilitySize ? 0 : min(avatarSize, 52) + 12)
         }
-        .padding(.top, grouped ? 4 : 12)
         .overlay(alignment: .bottom) {
             if destination.isDirect { readMarker(message.id) }
         }
@@ -497,7 +468,7 @@ struct ChatView: View {
     {
         let chips = ReactionChip.chips(message.reactions, me: directory.myId)
         if message.preview != nil || !message.files.isEmpty || !chips.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: RipcordTheme.Space.sm) {
                 if !destination.isDirect {
                     if let preview = message.preview, let url = URL(string: preview.url) {
                         let imageURL = preview.image.flatMap(session.url(path:))
@@ -512,7 +483,7 @@ struct ChatView: View {
                     }
                 }
                 if !chips.isEmpty {
-                    WrappingHStack(spacing: 6) {
+                    WrappingHStack {
                         ForEach(chips, id: \.emoji) { chip in
                             reaction(chip, message: message, directory: directory, canReact: canReact)
                         }
@@ -531,8 +502,10 @@ struct ChatView: View {
                     viewing = file
                 } label: {
                     Thumbnail(file: file, url: url, chat: chat)
-                        .frame(maxWidth: 260, maxHeight: 220, alignment: .leading)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .frame(minWidth: RipcordTheme.Size.touch, maxWidth: 260,
+                               minHeight: RipcordTheme.Size.touch, maxHeight: 220, alignment: .leading)
+                        .clipShape(RoundedRectangle(cornerRadius: RipcordTheme.Radius.control))
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(file.originalName)
@@ -541,16 +514,16 @@ struct ChatView: View {
                 .accessibilityIdentifier("attachment-\(file.originalName)")
             } else {
                 Link(destination: url) {
-                    HStack(spacing: 10) {
-                        Image(systemName: "doc.text").font(.title3)
-                            .foregroundStyle(RipcordTheme.accent)
+                    HStack(spacing: RipcordTheme.Space.md) {
+                        Image(systemName: "doc.text").font(RipcordTheme.Typography.heading)
+                            .foregroundStyle(RipcordTheme.palette.secondary)
                             .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(file.originalName).font(.callout.weight(.medium))
-                                .foregroundStyle(RipcordTheme.accent)
+                        VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
+                            Text(file.originalName).font(RipcordTheme.Typography.label)
+                                .foregroundStyle(RipcordTheme.palette.accent)
                                 .lineLimit(1).truncationMode(.middle)
                             Text(ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file))
-                                .font(.caption).foregroundStyle(RipcordTheme.muted)
+                                .font(RipcordTheme.Typography.timestamp).foregroundStyle(RipcordTheme.palette.secondary)
                         }
                         Spacer(minLength: 0)
                     }
@@ -571,51 +544,12 @@ struct ChatView: View {
         let removeOnly = chip.reacted && destination.isDirect && !destination.isGroup
         let enabled = canReact
             || (removeOnly && session.client?.canRetractPairReaction(channelId: message.channelId) == true)
-        return Button {
+        let imageURL = chip.custom.flatMap { directory.emojis[$0.id] }.flatMap { session.url(of: $0.file) }
+        return ReactionButton(chip: chip, imageURL: imageURL) {
             Task { await chat?.changeReaction(message.id, emoji: chip.emoji, removeOnly: removeOnly) }
-        } label: {
-            HStack(spacing: 4) {
-                if let custom = chip.custom, let emoji = directory.emojis[custom.id] {
-                    EmojiImage(url: session.url(of: emoji.file), size: 18)
-                } else {
-                    Text(chip.text).font(.callout)
-                }
-                Text("\(chip.count)").font(.caption.weight(.semibold)).monospacedDigit()
-                    .foregroundStyle(chip.reacted ? RipcordTheme.accent : RipcordTheme.muted)
-            }
-            .padding(.horizontal, 9)
-            .frame(minHeight: 30)
-            .background(
-                chip.reacted ? RipcordTheme.accent.opacity(0.15) : RipcordTheme.raised, in: Capsule()
-            )
-            .overlay(Capsule().stroke(chip.reacted ? RipcordTheme.accent : .clear, lineWidth: 1))
-            .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
         // The server refuses reactions with a deleted custom emoji.
         .disabled(!enabled || chip.deleted(emojis: directory.emojis))
-        .accessibilityLabel("\(chip.text), \(chip.count)")
-        .accessibilityAddTraits(chip.reacted ? .isSelected : [])
-        .accessibilityIdentifier("reaction-\(chip.text)")
-    }
-
-    private func author(_ name: String, _ message: Message) -> some View {
-        let layout =
-            dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
-            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
-        return layout {
-            Text(name).font(.callout.weight(.semibold))
-            Text(message.date, style: .time).font(.caption2).foregroundStyle(RipcordTheme.muted)
-        }
-    }
-
-    private func withEditedMark(_ text: AttributedString, _ message: Message) -> AttributedString {
-        guard message.updatedAt != nil else { return text }
-        var mark = AttributedString(" (edited)")
-        mark.swiftUI.font = .caption2
-        mark.swiftUI.foregroundColor = RipcordTheme.muted
-        return text + mark
     }
 
     @ViewBuilder private func menu(
@@ -657,11 +591,11 @@ struct ChatView: View {
         VStack(spacing: 0) {
             if session.status == .reconnecting {
                 Label("Reconnecting…", systemImage: "arrow.triangle.2.circlepath")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(RipcordTheme.danger)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .font(RipcordTheme.Typography.label)
+                    .foregroundStyle(RipcordTheme.palette.danger)
+                    .padding(.horizontal, RipcordTheme.Space.md).padding(.vertical, RipcordTheme.Space.sm)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RipcordTheme.dangerSurface)
+                    .background(RipcordTheme.palette.dangerSurface)
                     .accessibilityIdentifier("chatReconnecting")
             }
             if !followingLatest {
@@ -673,45 +607,46 @@ struct ChatView: View {
                         dynamicTypeSize.isAccessibilitySize ? "Latest" : "Jump to latest",
                         systemImage: "arrow.down"
                     )
-                    .font(.callout.weight(.semibold)).foregroundStyle(RipcordTheme.accent)
-                    .padding(.horizontal, 14).frame(minHeight: 44)
-                    .background(RipcordTheme.raised, in: Capsule())
+                    .font(RipcordTheme.Typography.title).foregroundStyle(RipcordTheme.palette.accent)
+                    .padding(.horizontal, RipcordTheme.Space.lg).frame(minHeight: RipcordTheme.Size.touch)
+                    .background(RipcordTheme.palette.raised, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Jump to latest messages")
                 .accessibilityIdentifier("jumpToLatest")
-                .padding(.horizontal, 12).padding(.vertical, 6)
+                .padding(.horizontal, RipcordTheme.Space.md).padding(.vertical, RipcordTheme.Space.sm)
             }
             if let line = chat?.typing.line(names: names, now: .now) {
                 Text(line)
-                    .font(.caption).foregroundStyle(RipcordTheme.muted)
-                    .padding(.horizontal, 16).padding(.top, 4)
+                    .font(RipcordTheme.Typography.caption).foregroundStyle(RipcordTheme.palette.secondary)
+                    .padding(.horizontal, RipcordTheme.Space.messageInset).padding(.top, RipcordTheme.Space.xs)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RipcordTheme.background)
+                    .background(RipcordTheme.palette.chat)
                     .accessibilityIdentifier("typingIndicator")
             }
             if canSend, let chat {
                 if chat.draft.editing != nil {
-                    HStack {
+                    HStack(spacing: RipcordTheme.Space.sm) {
                         Label("Editing message", systemImage: "pencil")
-                            .font(.caption.weight(.semibold)).foregroundStyle(RipcordTheme.muted)
+                            .font(RipcordTheme.Typography.section).foregroundStyle(RipcordTheme.palette.secondary)
                         Spacer()
                         Button {
                             chat.draft.editing = nil
                         } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(RipcordTheme.muted)
-                                .frame(minWidth: 44, minHeight: 32)
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(RipcordTheme.palette.secondary)
+                                .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
+                                .contentShape(Rectangle())
                         }
                         .accessibilityLabel("Cancel editing")
                         .accessibilityIdentifier("cancelEdit")
                     }
-                    .padding(.leading, 16).padding(.top, 6)
-                    .background(RipcordTheme.background)
+                    .padding(.horizontal, RipcordTheme.Space.messageInset)
+                    .background(RipcordTheme.palette.chat)
                 }
                 composer(channel, chat: chat)
             } else if !canSend, let state = session.state {
                 let restriction = destination.sendRestriction(in: state, directory: session.directory)
-                HStack {
+                HStack(spacing: RipcordTheme.Space.sm) {
                     Label(restriction.reason, systemImage: "lock")
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("readOnly")
@@ -720,10 +655,10 @@ struct ChatView: View {
                         BlockButton(session: session, member: peer, blocked: true).fixedSize()
                     }
                 }
-                .font(.callout).foregroundStyle(RipcordTheme.muted)
-                .padding(.horizontal, 16).padding(.vertical, 8)
+                .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.secondary)
+                .padding(.horizontal, RipcordTheme.Space.messageInset).padding(.vertical, RipcordTheme.Space.sm)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RipcordTheme.background)
+                .background(RipcordTheme.palette.chat)
             }
         }
         .onGeometryChange(for: CGFloat.self) {
@@ -735,17 +670,11 @@ struct ChatView: View {
 
     private func composer(_ channel: ChatRoom, chat: ChatModel) -> some View {
         @Bindable var draft = chat.draft
-        let text = draft.input.trimmingCharacters(in: .whitespacesAndNewlines)
         let editing = draft.editing
         // Edits change the text alone.
         let pending = editing == nil ? draft.pending : []
         let uploading = editing == nil ? draft.uploading : 0
         let canAttach = !destination.isDirect && editing == nil && session.can(.uploadFiles, in: channel.id)
-        let iconSize = min(composerIconSize, 18)
-        // As on desktop, a message waits for its uploads.
-        let canSubmit =
-            !draft.sending && session.status == .connected && uploading == 0
-            && (!text.isEmpty || !pending.isEmpty)
         return VStack(spacing: 0) {
             if composing, let participants = channel.memberIds {
                 mentions(draft, participants: participants)
@@ -753,84 +682,45 @@ struct ChatView: View {
             if !pending.isEmpty || uploading > 0 {
                 pendingFiles(pending, uploading: uploading)
             }
-            HStack(alignment: .bottom, spacing: 4) {
-                if canAttach {
-                    PhotosPicker(selection: $photo, matching: .images) {
-                        Image(systemName: "plus")
-                            .font(.system(size: iconSize, weight: .semibold))
-                            .foregroundStyle(RipcordTheme.muted)
-                            .frame(width: 44, height: 44)
-                    }
-                    .accessibilityLabel("Attach a photo")
-                    .accessibilityIdentifier("attachPhoto")
+            ChatComposer(
+                title: channel.title, text: $draft.input, focused: $composing,
+                action: draft.showRetry ? .retry : (editing == nil ? .send : .save),
+                hasAttachments: !pending.isEmpty,
+                canSubmit: !draft.sending && session.status == .connected && uploading == 0,
+                attach: canAttach ? { choosingPhoto = true } : nil
+            ) {
+                Task {
+                    if await chat.submit() { followingLatest = true }
                 }
-                TextField(
-                    "Message \(channel.title)", text: $draft.input,
-                    prompt: Text(
-                        dynamicTypeSize.isAccessibilitySize || (destination.isDirect && channel.title.count > 24)
-                            ? "Message" : "Message \(channel.title)"
-                    )
-                    .foregroundColor(RipcordTheme.muted),
-                    axis: .vertical
-                )
-                .lineLimit(1...5)
-                .font(.body)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.vertical, 8)
-                .frame(minHeight: 44)
-                .focused($composing)
-                .accessibilityIdentifier("messageInput")
-                .onChange(of: draft.text) { old, new in
-                    // Typing in the draft, not loading a message to edit or
-                    // clearing after a send.
-                    if editing == nil, !new.isEmpty, new != old { chat.typed() }
-                }
-                Button {
-                    Task {
-                        if await chat.submit() { followingLatest = true }
-                    }
-                } label: {
-                    Image(
-                        systemName: draft.showRetry
-                            ? "arrow.clockwise" : (editing == nil ? "arrow.up" : "checkmark")
-                    )
-                    .font(.system(size: min(composerIconSize, 18), weight: .semibold))
-                    .foregroundStyle(canSubmit ? RipcordTheme.onAccent : RipcordTheme.muted)
-                    .frame(width: 32, height: 32)
-                    .background(canSubmit ? RipcordTheme.accent : RipcordTheme.raised, in: Circle())
-                    .frame(width: 44, height: 44)
-                }
-                .buttonStyle(.plain)
-                .disabled(!canSubmit)
-                .accessibilityLabel(
-                    draft.showRetry ? "Retry" : (editing == nil ? "Send message" : "Save edit")
-                )
-                .accessibilityIdentifier("sendMessage")
             }
-            .padding(.leading, canAttach ? 2 : 14).padding(.trailing, 2)
-            .background(RipcordTheme.surface, in: RoundedRectangle(cornerRadius: 18))
-            .padding(.horizontal, 12).padding(.vertical, 8)
+            .onChange(of: draft.text) { old, new in
+                // Typing in the draft, not loading an edit or clearing after a send.
+                if editing == nil, !new.isEmpty, new != old { chat.typed() }
+            }
+            .padding(.horizontal, RipcordTheme.Space.md).padding(.vertical, RipcordTheme.Space.sm)
         }
-        .background(RipcordTheme.background)
+        .background(RipcordTheme.palette.chat)
     }
 
     /// The photos uploaded for the next message, each with a remove button,
     /// and a spinner while more upload.
     private func pendingFiles(_ pending: [PendingFile], uploading: Int) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+        let p = RipcordTheme.palette
+        let shape = RoundedRectangle(cornerRadius: RipcordTheme.Radius.control)
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: RipcordTheme.Space.sm) {
                 ForEach(pending) { file in
                     ZStack(alignment: .topTrailing) {
                         Group {
                             if let preview = file.preview {
                                 Image(uiImage: preview).resizable().scaledToFill()
                             } else {
-                                Image(systemName: "doc").foregroundStyle(RipcordTheme.muted)
+                                Image(systemName: "doc").foregroundStyle(p.secondary)
                             }
                         }
                         .frame(width: 64, height: 64)
-                        .background(RipcordTheme.raised)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .background(p.raised)
+                        .clipShape(shape)
                         .accessibilityElement()
                         .accessibilityLabel("Attached \(file.file.originalName)")
                         .accessibilityIdentifier("pendingFile")
@@ -839,9 +729,12 @@ struct ChatView: View {
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .symbolRenderingMode(.palette)
-                                .foregroundStyle(.white, .black.opacity(0.7))
-                                .font(.title3)
-                                .frame(width: 44, height: 44, alignment: .topTrailing)
+                                .foregroundStyle(p.mediaInk, p.mediaScrim)
+                                .font(RipcordTheme.Typography.heading)
+                                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                                .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch,
+                                       alignment: .topTrailing)
+                                .contentShape(Rectangle())
                         }
                         .accessibilityLabel("Remove \(file.file.originalName)")
                         .accessibilityIdentifier("removePending")
@@ -850,12 +743,12 @@ struct ChatView: View {
                 if uploading > 0 {
                     ProgressView()
                         .frame(width: 64, height: 64)
-                        .background(RipcordTheme.raised, in: RoundedRectangle(cornerRadius: 10))
+                        .background(p.raised, in: shape)
                         .accessibilityLabel("Uploading")
                         .accessibilityIdentifier("uploading")
                 }
             }
-            .padding(.horizontal, 12).padding(.top, 8)
+            .padding(.horizontal, RipcordTheme.Space.md).padding(.top, RipcordTheme.Space.sm)
         }
     }
 
@@ -870,16 +763,35 @@ struct ChatView: View {
             }
             if !matches.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack {
+                    HStack(spacing: RipcordTheme.Space.sm) {
                         ForEach(matches, id: \.id) { member in
-                            Button("@\(member.name)") {
+                            Button {
                                 draft.input = String(draft.input.dropLast(token.count)) + "<@\(member.id)> "
-                            }.buttonStyle(.bordered)
+                            } label: {
+                                Text("@\(member.name)")
+                                    .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.mention)
+                                    .padding(.horizontal, RipcordTheme.Space.md)
+                                    .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
+                                    .background(RipcordTheme.palette.mentionTag,
+                                                in: RoundedRectangle(cornerRadius: RipcordTheme.Radius.control))
+                            }
+                            .buttonStyle(.plain)
                         }
-                    }.padding(.horizontal)
+                    }.padding(.horizontal, RipcordTheme.Space.md)
                 }
             }
         }
+    }
+}
+
+extension ChatRoom {
+    /// The default topics just repeat the name with the word “channel”.
+    var welcomeTopic: String? {
+        guard let topic = topic?.trimmingCharacters(in: .whitespacesAndNewlines), !topic.isEmpty else { return nil }
+        let words = topic.lowercased().split(whereSeparator: \.isWhitespace)
+        let nameWords = name.lowercased().split(whereSeparator: \.isWhitespace)
+        if words == nameWords || words.filter({ $0 != "channel" }) == nameWords { return nil }
+        return topic
     }
 }
 
@@ -905,10 +817,11 @@ private struct Directory {
 
 private extension View {
     func attachmentCard() -> some View {
-        padding(10)
-            .frame(maxWidth: 260, alignment: .leading)
-            .background(RipcordTheme.surface, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(RipcordTheme.border.opacity(0.5)))
+        let shape = RoundedRectangle(cornerRadius: RipcordTheme.Radius.control)
+        return padding(RipcordTheme.Space.md)
+            .frame(maxWidth: 260, minHeight: RipcordTheme.Size.touch, alignment: .leading)
+            .background(RipcordTheme.palette.raised, in: shape)
+            .overlay(shape.strokeBorder(RipcordTheme.palette.controlBorder))
             .contentShape(Rectangle())
     }
 }
@@ -921,17 +834,17 @@ private struct PreviewCard: View {
 
     var body: some View {
         let image = loaded ?? imageURL.flatMap { chat?.cachedThumbnail(url: $0) }
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: RipcordTheme.Space.md) {
+            HStack(alignment: .top, spacing: RipcordTheme.Space.md) {
+                VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
                     if let site = preview.siteName {
-                        Text(site).font(.caption).foregroundStyle(RipcordTheme.muted)
-                            .lineLimit(1).padding(.bottom, 2)
+                        Text(site).font(RipcordTheme.Typography.timestamp).foregroundStyle(RipcordTheme.palette.secondary)
+                            .lineLimit(1)
                     }
-                    Text(preview.title).font(.subheadline.weight(.semibold))
-                        .foregroundStyle(RipcordTheme.text).lineLimit(2)
+                    Text(preview.title).font(RipcordTheme.Typography.title)
+                        .foregroundStyle(RipcordTheme.palette.heading).lineLimit(2)
                     if let description = preview.description {
-                        Text(description).font(.footnote).foregroundStyle(RipcordTheme.muted)
+                        Text(description).font(RipcordTheme.Typography.caption).foregroundStyle(RipcordTheme.palette.secondary)
                             .lineLimit(image == nil ? 4 : 2)
                     }
                 }
@@ -939,17 +852,17 @@ private struct PreviewCard: View {
                 if let image, !preview.video {
                     Image(uiImage: image).resizable().scaledToFill()
                         .frame(width: 64, height: 64)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .clipShape(RoundedRectangle(cornerRadius: RipcordTheme.Radius.sm))
                 }
             }
             if let image, preview.video {
                 Color.clear.aspectRatio(16 / 9, contentMode: .fit)
                     .overlay { Image(uiImage: image).resizable().scaledToFill() }
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                    .clipShape(RoundedRectangle(cornerRadius: RipcordTheme.Radius.sm))
                     .overlay {
-                        Image(systemName: "play.fill").foregroundStyle(.white)
-                            .frame(width: 52, height: 37)
-                            .background(Color(red: 1, green: 0, blue: 0.2), in: RoundedRectangle(cornerRadius: 10))
+                        Image(systemName: "play.fill").foregroundStyle(RipcordTheme.palette.mediaInk)
+                            .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
+                            .background(RipcordTheme.palette.mediaScrim, in: Circle())
                     }
             }
         }
@@ -975,11 +888,11 @@ private struct Thumbnail: View {
             if let image = image ?? chat?.cachedThumbnail(of: file, url: url) {
                 Image(uiImage: image).resizable().scaledToFit()
             } else {
-                RoundedRectangle(cornerRadius: 10).fill(RipcordTheme.raised)
+                RoundedRectangle(cornerRadius: RipcordTheme.Radius.control).fill(RipcordTheme.palette.raised)
                     .frame(width: 200, height: 150)
                     .overlay {
                         if failed {
-                            Image(systemName: "photo").foregroundStyle(RipcordTheme.muted)
+                            Image(systemName: "photo").foregroundStyle(RipcordTheme.palette.secondary)
                         } else {
                             ProgressView()
                         }

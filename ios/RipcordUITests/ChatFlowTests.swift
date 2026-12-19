@@ -15,8 +15,18 @@ final class ChatFlowTests: RipcordUITestCase {
         openChannel("General Text")
 
         let mine = unique("hello from the app")
-        send(mine)
+        let sendButton = app.buttons["sendMessage"]
+        XCTAssertFalse(sendButton.exists)
+        composer.tap()
+        composer.typeText(" ")
+        XCTAssertFalse(sendButton.exists)
+        composer.typeText(mine)
+        XCTAssertTrue(sendButton.waitForExistence(timeout: 5))
+        XCTAssertGreaterThanOrEqual(sendButton.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(sendButton.frame.height, 44)
+        sendButton.tap()
         XCTAssertTrue(message(containing: mine).waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(sendButton.waitForNonExistence(timeout: 5))
 
         let theirs = unique("hello from Sam")
         try await peer.send(theirs, in: "General Text")
@@ -107,6 +117,10 @@ final class ChatFlowTests: RipcordUITestCase {
             app.debugDescription)
         XCTAssertTrue(app.descendants(matching: .any)["readOnly"].exists, app.debugDescription)
         XCTAssertFalse(composer.exists)
+        let topic = "News from the team"
+        XCTAssertEqual(app.descendants(matching: .any)["chatTitle"].value as? String, topic)
+        app.buttons["showMembers"].tap()
+        XCTAssertTrue(app.staticTexts[topic].waitForExistence(timeout: 5))
     }
 
     /// The fixture's proxy cuts the app off while the peer, connected
@@ -171,7 +185,7 @@ final class ChatFlowTests: RipcordUITestCase {
         XCTAssertTrue(message(containing: "Friday works").waitForExistence(timeout: 10))
         try await peer.send("Great, I'll write the *release notes* 🎉", in: "General Text 2")
         XCTAssertTrue(message(containing: "release notes").waitForExistence(timeout: 10))
-        XCTAssertTrue(message(containing: "@Olive could you").exists, app.debugDescription)
+        XCTAssertEqual(message(containing: "@Olive could you").value as? String, "Mentions you")
         app.buttons["dismissKeyboard"].tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
         // Lets the history settle at the latest message.

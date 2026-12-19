@@ -12,7 +12,7 @@ struct RipcordApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView(session: session)
-                .tint(RipcordTheme.accent)
+                .tint(RipcordTheme.palette.accent)
                 .task {
                     // The unit tests run inside the app; they bring their own
                     // sessions.

@@ -1,0 +1,60 @@
+#if DEBUG
+    import XCTest
+
+    final class ComponentLibraryTests: RipcordUITestCase {
+        @MainActor
+        func testLocalExamplesInBothPalettes() throws {
+            try launchFresh(environment: ["RIPCORD_TEST_PALETTE": "1"])
+            signIn(try fixture("RIPCORD_OWNER_IDENTITY"), password: try fixture("RIPCORD_OWNER_PASSWORD"))
+            openLibrary()
+            capture("component-library-test-palette")
+
+            let fire = app.buttons["reaction-🔥"]
+            XCTAssertFalse(fire.isSelected)
+            fire.tap()
+            XCTAssertTrue(fire.isSelected)
+            XCTAssertEqual(fire.label, "🔥, 2")
+
+            let reply = "Just in time, @Maya!"
+            send("**Just in time**, <@1>!")
+            XCTAssertTrue(message(containing: reply).waitForExistence(timeout: 5))
+            let mic = app.buttons["toggleMicrophone"]
+            mic.tap()
+            XCTAssertEqual(mic.value as? String, "Unmuted")
+            capture("component-library-interactions")
+            app.buttons["Reset examples"].tap()
+            XCTAssertFalse(message(containing: reply).exists)
+            XCTAssertEqual(mic.value as? String, "Muted")
+            XCTAssertFalse(fire.isSelected)
+            XCTAssertEqual(fire.label, "🔥, 1")
+            closeLibrary()
+
+            app.terminate()
+            app.launchEnvironment["RIPCORD_RESET_SESSION"] = nil
+            app.launchEnvironment["RIPCORD_TEST_PALETTE"] = nil
+            app.launch()
+            openLibrary()
+            capture("component-library-quiet")
+            closeLibrary()
+        }
+
+        @MainActor
+        private func openLibrary() {
+            let menu = app.buttons["serverMenu"]
+            XCTAssertTrue(menu.waitForExistence(timeout: 20))
+            menu.tap()
+            app.buttons["Developer"].tap()
+            app.buttons["Component library"].tap()
+            XCTAssertTrue(message(containing: "@River").waitForExistence(timeout: 5))
+            XCTAssertTrue(composer.exists)
+            XCTAssertFalse(app.buttons["attachPhoto"].exists)
+        }
+
+        @MainActor
+        private func closeLibrary() {
+            app.buttons["Done"].tap()
+            XCTAssertTrue(composer.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["serverMenu"].waitForExistence(timeout: 5))
+        }
+    }
+#endif
