@@ -15,8 +15,18 @@ final class ChatFlowTests: RipcordUITestCase {
         openChannel("General Text")
 
         let mine = unique("hello from the app")
-        send(mine)
+        let sendButton = app.buttons["sendMessage"]
+        XCTAssertFalse(sendButton.exists)
+        composer.tap()
+        composer.typeText(" ")
+        XCTAssertFalse(sendButton.exists)
+        composer.typeText(mine)
+        XCTAssertTrue(sendButton.waitForExistence(timeout: 5))
+        XCTAssertGreaterThanOrEqual(sendButton.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(sendButton.frame.height, 44)
+        sendButton.tap()
         XCTAssertTrue(message(containing: mine).waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(sendButton.waitForNonExistence(timeout: 5))
 
         let theirs = unique("hello from Sam")
         try await peer.send(theirs, in: "General Text")

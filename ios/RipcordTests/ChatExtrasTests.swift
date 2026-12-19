@@ -115,6 +115,18 @@ final class ChatExtrasTests: XCTestCase {
             channelPermissions: [], emojis: [], readStates: [], voice: [])
     }
 
+    func testWelcomeOmitsRepeatedChannelNamesButKeepsDistinctTopics() {
+        func welcome(_ topic: String?) -> String? {
+            ChatRoom(id: 1, name: "General Text 2", topic: topic, memberIds: nil).welcomeTopic
+        }
+        XCTAssertNil(welcome(nil))
+        XCTAssertNil(welcome(" \n"))
+        XCTAssertNil(welcome("general TEXT 2"))
+        XCTAssertNil(welcome("General text channel 2"))
+        XCTAssertEqual(welcome("General text channel 2 rules"), "General text channel 2 rules")
+        XCTAssertEqual(welcome("  Pictures and files  "), "Pictures and files")
+    }
+
     func testDirectDestinationsWithoutVisibleChannels() throws {
         var state = chatState()
         var directory = MemberDirectory(state.members)
