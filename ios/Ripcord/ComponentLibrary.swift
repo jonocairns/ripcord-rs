@@ -1,0 +1,108 @@
+#if DEBUG
+    import SwiftUI
+
+    /// Lives for one presentation. None of the examples need a session or a server.
+    struct ComponentLibrary: View {
+        @Environment(\.dismiss) private var dismiss
+        @FocusState private var composing: Bool
+        @State private var draft = ""
+        @State private var reply = ""
+        @State private var watching = true
+        @State private var fire = false
+
+        var body: some View {
+            let p = RipcordTheme.palette
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        channels
+                        messages
+                        controls
+                    }
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .background(p.chat)
+                .navigationTitle("Component library")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbarBackground(p.navigation, for: .navigationBar)
+                .toolbarBackground(.visible, for: .navigationBar)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }
+                    }
+                }
+            }
+        }
+
+        private var channels: some View {
+            let p = RipcordTheme.palette
+            return VStack(alignment: .leading, spacing: 0) {
+                Text("Text Channels")
+                    .font(RipcordTheme.Typography.section)
+                    .foregroundStyle(p.secondary)
+                    .padding(RipcordTheme.Space.sm)
+                    .accessibilityAddTraits(.isHeader)
+                ChannelRow(name: "General Text", kind: .text)
+                    .background(p.selected, in: RoundedRectangle(cornerRadius: RipcordTheme.Radius.control))
+                    .accessibilityAddTraits(.isSelected)
+                ChannelRow(name: "game-night", kind: .text, isPrivate: true)
+                ChannelRow(name: "screenshots", kind: .text, unread: 2)
+            }
+            .padding(.horizontal, RipcordTheme.Space.lg)
+            .padding(.vertical, RipcordTheme.Space.sm)
+            .background(p.navigation)
+        }
+
+        @ViewBuilder private var messages: some View {
+            let start = Calendar.current.date(bySettingHour: 19, minute: 38, second: 0, of: .now) ?? .now
+            MessageContent(
+                id: 1, author: "Ben", avatar: MemberAvatar(name: "Ben", userId: 3), date: start,
+                text: "Anyone up for a game tonight?\nThinking around 8."
+            ) {
+                WrappingHStack {
+                    ReactionButton(chip: ReactionChip(emoji: "👀", count: watching ? 2 : 1, reacted: watching)) {
+                        watching.toggle()
+                    }
+                    ReactionButton(chip: ReactionChip(emoji: "🔥", count: fire ? 2 : 1, reacted: fire)) {
+                        fire.toggle()
+                    }
+                }
+            }
+            MessageContent(
+                id: 2, author: "Maya", avatar: MemberAvatar(name: "Maya", userId: 1),
+                date: start.addingTimeInterval(180),
+                text: MessageText.attributed("<@2> did you finish the new map?", names: [2: "River"], emojis: [:]),
+                myId: 2
+            ) {}
+            if !reply.isEmpty {
+                MessageContent(
+                    id: 3, author: "River", avatar: MemberAvatar(name: "River", userId: 2),
+                    date: start.addingTimeInterval(360), text: AttributedString(reply)
+                ) {}
+            }
+        }
+
+        private var controls: some View {
+            VStack(alignment: .leading, spacing: RipcordTheme.Space.md) {
+                Text("Try a reply or reaction. Nothing is sent or saved.")
+                    .font(RipcordTheme.Typography.caption)
+                    .foregroundStyle(RipcordTheme.palette.secondary)
+                ChatComposer(title: "#General Text", text: $draft, focused: $composing) {
+                    reply = draft
+                    draft = ""
+                    composing = false
+                }
+                Button("Reset examples") {
+                    composing = false
+                    draft = ""
+                    reply = ""
+                    watching = true
+                    fire = false
+                }
+                .buttonStyle(PrimaryButtonStyle())
+                .disabled(draft.isEmpty && reply.isEmpty && watching && !fire)
+            }
+            .padding(RipcordTheme.Space.lg)
+        }
+    }
+#endif

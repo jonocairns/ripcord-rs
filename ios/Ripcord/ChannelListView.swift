@@ -6,6 +6,9 @@ import SwiftUI
 struct ChannelListView: View {
     private enum Sheet: Identifiable {
         case picker, members, blocked
+        #if DEBUG
+            case componentLibrary
+        #endif
         var id: Self { self }
     }
 
@@ -98,6 +101,13 @@ struct ChannelListView: View {
                                 sheet = .blocked
                             }
                         }
+                        #if DEBUG
+                            Menu("Developer", systemImage: "hammer") {
+                                Button("Component library", systemImage: "square.grid.2x2") {
+                                    sheet = .componentLibrary
+                                }
+                            }
+                        #endif
                         Divider()
                         Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
                             Task { await session.signOut() }
@@ -132,13 +142,17 @@ struct ChannelListView: View {
                 NavigationStack { DirectPicker(session: session, open: open) }
             case .members, .blocked:
                 MembersView(session: session, blockedOnly: route == .blocked, open: open)
+            #if DEBUG
+                case .componentLibrary:
+                    ComponentLibrary()
+            #endif
             }
         }
         // Includes leaving a group on another device, even under a voice screen.
         .onChange(of: session.state) { _, state in
             guard let state else { return }
             path.removeAll { $0.room(in: state, directory: session.directory) == nil }
-            if !state.supportsDirects && sheet != .members { sheet = nil }
+            if !state.supportsDirects && (sheet == .picker || sheet == .blocked) { sheet = nil }
         }
     }
 
