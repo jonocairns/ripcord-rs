@@ -78,18 +78,20 @@
             if !reply.isEmpty {
                 MessageContent(
                     id: 3, author: "River", avatar: MemberAvatar(name: "River", userId: 2),
-                    date: start.addingTimeInterval(360), text: AttributedString(reply)
+                    date: start.addingTimeInterval(360),
+                    text: MessageText.attributed(reply, names: [1: "Maya", 2: "River", 3: "Ben"], emojis: [:]),
+                    myId: 2
                 ) {}
             }
         }
 
         private var controls: some View {
             VStack(alignment: .leading, spacing: RipcordTheme.Space.md) {
-                Text("Try a reply or reaction. Nothing is sent or saved.")
+                Text("Preview a reply, react or try the mic button. Nothing is sent, recorded or saved.")
                     .font(RipcordTheme.Typography.caption)
                     .foregroundStyle(RipcordTheme.palette.secondary)
                 ChatComposer(title: "#General Text", text: $draft, focused: $composing) {
-                    reply = draft
+                    reply = draft.trimmingCharacters(in: .whitespacesAndNewlines)
                     draft = ""
                     composing = false
                 }
