@@ -413,7 +413,7 @@ impl ComposerBar {
             .rounded(radius::CONTROL)
             .border_1()
             .border_color(if self.focused {
-                colors.focus.opacity(0.56)
+                colors.focus.opacity(0.7)
             } else {
                 colors.rule
             })
@@ -615,9 +615,9 @@ impl Render for Composer {
                             .rounded(radius::SM)
                             .type_role(Role::Input)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(colors.accent)
+                            .text_color(colors.mention)
                             .when(!token.is_selected(), |el| {
-                                el.bg(colors.mention_tag)
+                                el.bg(colors.mention.opacity(0.14))
                                     .border_color(gpui::transparent_black())
                             })
                     })

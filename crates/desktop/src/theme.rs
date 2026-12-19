@@ -118,8 +118,10 @@ pub struct Palette {
     pub secondary: Hsla,
     pub heading: Hsla,
     pub accent: Hsla,
+    /// Same user ID slots as RipcordTheme.avatarColors on iOS, in Quiet shades.
     pub avatars: [Hsla; 8],
     pub online: Hsla,
+    pub away: Hsla,
     pub rule: Hsla,
     pub hover: Hsla,
     pub selected: Hsla,
@@ -131,7 +133,8 @@ pub struct Palette {
     danger_fill: Hsla,
     pub silenced: Hsla,
     pub mention: Hsla,
-    pub mention_tag: Hsla,
+    pub reaction: Hsla,
+    pub selection: Hsla,
     pub focus: Hsla,
 }
 
@@ -153,18 +156,20 @@ static QUIET: LazyLock<Palette> = LazyLock::new(|| {
         ]
         .map(|color| rgb(color).into()),
         online: rgb(0x50ca92).into(),
+        away: rgb(0xf3c474).into(),
         rule: rgba(0xffffff12).into(),
         hover: rgba(0xffffff0b).into(),
         selected: rgb(0x373841).into(),
         control_border: rgba(0xffffff20).into(),
-        control_highlight: rgb(0x484954).into(),
-        switch_off: rgb(0x686976).into(),
+        control_highlight: rgb(0x43444e).into(),
+        switch_off: rgb(0x787a8b).into(),
         badge: rgb(0xc4324e).into(),
         danger: rgb(0xffa0ae).into(),
         danger_fill: rgb(0xcc364c).into(),
         silenced: rgb(0xff8b91).into(),
-        mention: accent.opacity(0.05),
-        mention_tag: accent.opacity(0.14),
+        mention: rgb(0xd4caff).into(),
+        reaction: accent,
+        selection: accent.opacity(0.25),
         focus: accent,
     }
 });
@@ -217,7 +222,7 @@ fn apply_palette(colors: &'static Palette, cx: &mut App) {
         c.input = colors.control_border;
         c.ring = colors.focus;
         c.caret = colors.body;
-        c.selection = colors.accent.opacity(0.25);
+        c.selection = colors.selection;
 
         // gpui-component calls the selected fill 'accent' and the action colour 'primary'.
         c.accent = colors.control_highlight;
@@ -251,7 +256,12 @@ fn apply_palette(colors: &'static Palette, cx: &mut App) {
         c.list_hover = colors.control_highlight;
         c.list_active = colors.control_highlight;
         c.list_active_border = colors.focus;
+        c.info = colors.accent;
+        c.info_foreground = colors.navigation;
         c.success = colors.online;
+        c.success_foreground = colors.navigation;
+        c.warning = colors.away;
+        c.warning_foreground = colors.navigation;
         c.danger = colors.danger;
         c.danger_foreground = colors.navigation;
         c.danger_hover = c.danger.darken(0.08);
@@ -267,8 +277,87 @@ fn apply_palette(colors: &'static Palette, cx: &mut App) {
 mod tests {
     use super::*;
 
+    fn contrast(foreground: Hsla, background: Hsla, minimum: f32) {
+        let luminance = |color: Hsla| {
+            let gpui::Rgba { r, g, b, .. } = color.into();
+            let linear = |c: f32| {
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        };
+        let a = luminance(background.blend(foreground));
+        let b = luminance(background);
+        let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+        assert!(
+            ratio >= minimum,
+            "{foreground:?} on {background:?}: {ratio:.2}:1, need {minimum}:1"
+        );
+    }
+
     #[gpui::test]
-    fn switching_palettes_repaints_cached_sign_in_and_submit(cx: &mut gpui::TestAppContext) {
+    fn quiet_text_and_controls_contrast_on_their_rendered_surfaces(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::init(cx);
+            let p = palette(cx);
+            let t = Theme::global(cx);
+            for surface in [
+                p.navigation,
+                p.chat,
+                p.raised,
+                p.selected,
+                p.control_highlight,
+            ] {
+                for ink in [p.body, p.heading, p.secondary, p.danger] {
+                    contrast(ink, surface, 4.5);
+                }
+                contrast(t.ring, surface, 3.);
+            }
+            for fill in [
+                t.button_primary,
+                t.button_primary_hover,
+                t.button_primary_active,
+            ] {
+                contrast(t.button_primary_foreground, fill, 4.5);
+            }
+            for fill in [
+                t.button_danger,
+                t.button_danger_hover,
+                t.button_danger_active,
+                p.badge,
+            ] {
+                contrast(t.button_danger_foreground, fill, 4.5);
+            }
+            for fill in p.avatars {
+                contrast(p.heading, fill, 4.5);
+            }
+            contrast(t.info_foreground, t.info, 4.5);
+            contrast(t.danger_foreground, t.danger, 4.5);
+            contrast(t.warning_foreground, t.warning, 4.5);
+            contrast(t.success_foreground, t.success, 4.5);
+            contrast(t.switch_thumb, t.switch, 3.);
+            contrast(t.switch_thumb, t.primary, 3.);
+            contrast(t.switch, p.raised, 3.);
+            contrast(p.focus.opacity(0.7), p.raised, 3.);
+            let error = p.raised.blend(p.danger.opacity(0.16));
+            contrast(p.body, error, 4.5);
+            contrast(p.danger, error, 3.);
+            contrast(p.danger, p.chat.blend(p.danger.opacity(0.08)), 4.5);
+            let row = p.chat.blend(p.mention.opacity(0.05));
+            contrast(p.mention, row.blend(p.mention.opacity(0.14)), 4.5);
+            contrast(p.mention, p.raised.blend(p.mention.opacity(0.14)), 4.5);
+            contrast(p.mention, p.raised.blend(t.selection), 4.5);
+            let chip = row.blend(p.reaction.opacity(0.14));
+            contrast(p.body, chip, 4.5);
+            contrast(p.reaction.opacity(0.72), chip, 3.);
+        });
+    }
+
+    #[gpui::test]
+    fn switching_palettes_repaints_cached_views_and_controls(cx: &mut gpui::TestAppContext) {
         use crate::connect::ConnectView;
         use gpui::{
             AppContext as _, Context, Entity, IntoElement, Render, StyleRefinement, Window,
@@ -285,11 +374,22 @@ mod tests {
 
         static OTHER: LazyLock<Palette> = LazyLock::new(|| Palette {
             navigation: rgb(0x003324).into(),
+            chat: rgb(0x144335).into(),
+            raised: rgb(0x005641).into(),
             accent: rgb(0xffcd42).into(),
+            selected: rgb(0x11685b).into(),
+            selection: rgba(0x8ceffe66).into(),
+            reaction: rgb(0xff9555).into(),
+            mention: rgb(0xd8ff82).into(),
+            focus: rgb(0x77faff).into(),
+            online: rgb(0x55ff80).into(),
+            away: rgb(0xee8888).into(),
             ..*QUIET
         });
         cx.update(|cx| {
             crate::init(cx);
+            // Sample opaque dialog fills rather than the first frame of its fade-in.
+            cx.set_reduce_motion(true);
             apply_zoom(125, cx);
         });
         let (_, cx) = cx.add_window_view(|window, cx| {
@@ -297,11 +397,17 @@ mod tests {
             let cached = cx.new(|_| CachedSignIn(view));
             gpui_component::Root::new(cached, window, cx)
         });
-        for (active, inactive) in [(&*QUIET, &*OTHER), (&*OTHER, &*QUIET), (&*QUIET, &*OTHER)] {
+        let swaps = [(&*QUIET, &*OTHER), (&*OTHER, &*QUIET), (&*QUIET, &*OTHER)];
+        for (active, inactive) in swaps {
             cx.update(|_, cx| apply_palette(active, cx));
             cx.run_until_parked();
             cx.update(|window, cx| {
-                assert_eq!(Theme::global(cx).font_size, px(20.));
+                let theme = Theme::global(cx);
+                assert_eq!(theme.font_size, px(20.));
+                assert_eq!(theme.ring, active.focus);
+                assert_eq!(theme.selection, active.selection);
+                assert_eq!(theme.success, active.online);
+                assert_eq!(theme.warning, active.away);
                 let quads = window.painted_quads();
                 let painted = |color| quads.iter().any(|q| q.background.as_solid() == Some(color));
                 assert!(painted(active.navigation.opacity(0.4)));
@@ -309,6 +415,39 @@ mod tests {
                 assert!(!painted(inactive.navigation.opacity(0.4)));
                 assert!(!painted(inactive.accent));
             });
+        }
+        #[cfg(debug_assertions)]
+        {
+            cx.simulate_resize(gpui::size(px(1280.), px(920.)));
+            cx.run_until_parked();
+            let at = cx.debug_bounds("component-library").unwrap().center();
+            cx.simulate_click(at, Default::default());
+            cx.run_until_parked();
+            // Keep the same dialog, composer, message and reaction examples mounted.
+            for (active, inactive) in swaps {
+                cx.update(|_, cx| apply_palette(active, cx));
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    assert_eq!(Theme::global(cx).font_size, px(20.));
+                    let quads = window.painted_quads();
+                    let fills = |p: &Palette| {
+                        [
+                            p.navigation,
+                            p.chat,
+                            p.raised,
+                            p.mention.opacity(0.05),
+                            p.mention.opacity(0.14),
+                            p.reaction.opacity(0.14),
+                        ]
+                    };
+                    for (now, old) in fills(active).into_iter().zip(fills(inactive)) {
+                        let painted =
+                            |color| quads.iter().any(|q| q.background.as_solid() == Some(color));
+                        assert!(painted(now), "missing gallery fill {now:?}");
+                        assert!(!painted(old), "stale gallery fill {old:?}");
+                    }
+                });
+            }
         }
     }
 

@@ -146,7 +146,7 @@ impl MessageRow {
                 el.mr(space::MD)
                     .pr(space::XS)
                     .rounded_r(radius::SM)
-                    .bg(colors.mention)
+                    .bg(colors.mention.opacity(0.05))
                     .child(
                         div()
                             .debug_selector(move || format!("mention-{id}"))
@@ -155,7 +155,7 @@ impl MessageRow {
                             .top_0()
                             .bottom_0()
                             .w(ui(2.))
-                            .bg(colors.accent.opacity(0.68)),
+                            .bg(colors.mention.opacity(0.68)),
                     )
             })
             .when(!self.mentioned, |el| el.hover(|el| el.bg(colors.hover)))
@@ -200,12 +200,12 @@ pub(crate) fn reaction_chip(
         .rounded(radius::CONTROL)
         .border_1()
         .border_color(if reacted {
-            colors.accent.opacity(0.6)
+            colors.reaction.opacity(0.72)
         } else {
             gpui::transparent_black()
         })
         .bg(if reacted {
-            colors.mention_tag
+            colors.reaction.opacity(0.14)
         } else {
             colors.raised
         })
@@ -996,7 +996,7 @@ impl MessageList {
                         el.debug_selector(move || format!("react-{id}-{rx}"))
                             .cursor_pointer()
                             .tab_index(0)
-                            .hover(|el| el.border_color(colors.accent))
+                            .hover(|el| el.border_color(colors.reaction))
                             .focus_visible(|el| el.border_color(colors.focus))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.change_reaction(id, emoji.clone(), remove_only, window, cx)
@@ -1491,10 +1491,10 @@ pub(crate) fn mention_tag(name: &str, colors: &Palette) -> gpui::Div {
     div()
         .px(ui(3.))
         .rounded(radius::SM)
-        .bg(colors.mention_tag)
+        .bg(colors.mention.opacity(0.14))
         .type_role(Role::Message)
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(colors.accent)
+        .text_color(colors.mention)
         .child(format!("@{name}"))
 }
 
