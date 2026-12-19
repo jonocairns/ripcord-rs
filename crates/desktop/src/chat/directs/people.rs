@@ -1,12 +1,12 @@
 //! Search the whole server, independently of the current conversation's member rail.
 
 use gpui::{
-    AppContext as _, Context, Entity, Focusable as _, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, ScrollHandle, StatefulInteractiveElement as _,
-    Styled as _, Subscription, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
+    Subscription, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
+    Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     dialog::DialogId,
     h_flex,
@@ -22,9 +22,10 @@ use ripcord_client::protocol::{
 };
 
 use super::{
-    ChatView, Destination, cancel, group_name, member_avatar, name_field, presence_color,
+    ChatView, Destination, cancel, group_name, member_avatar, name_field, presence_avatar,
     presence_label,
 };
+use crate::theme::{Role, TypeStyle as _, palette, radius, size, space};
 use crate::{messages::MessageError, net};
 
 pub(super) enum Purpose {
@@ -233,8 +234,8 @@ impl People {
                         |field| {
                             field.suffix(
                                 div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .type_role(Role::Timestamp)
+                                    .text_color(palette(cx).secondary)
                                     .child("↑↓ Move    ↵ Select"),
                             )
                         },
@@ -254,9 +255,9 @@ impl People {
         let name = chat.direct_member_name(id);
         h_flex()
             .flex_none()
-            .h(crate::ui(46.))
-            .gap_2()
-            .px_2()
+            .h(size::MEMBER_ROW)
+            .gap(space::SM)
+            .px(space::SM)
             .child(identity)
             .when(chat.state.can_send_direct(id), |el| {
                 el.child(
@@ -284,7 +285,7 @@ impl People {
                     })
                     .when(!blocked, |el| {
                         el.icon(IconName::Ban)
-                            .text_color(cx.theme().muted_foreground)
+                            .text_color(palette(cx).secondary)
                             .tooltip(format!("Block {name}"))
                             .accessibility_label(format!("Block {name}"))
                     })
@@ -313,7 +314,7 @@ impl People {
                     && ids.iter().all(|id| d.member_ids.contains(id))
             });
         let eligible = ids.iter().all(|&id| chat.state.can_send_direct(id));
-        let theme = cx.theme();
+        let colors = palette(cx);
         let count = match ids.len() {
             0 | 1 if group && self.locked().is_empty() => "Choose 2 to 9 people".to_owned(),
             0 => "Choose up to 9 people".to_owned(),
@@ -327,14 +328,16 @@ impl People {
                 .disabled(self.creating)
                 .custom(
                     ButtonCustomVariant::new(cx)
-                        .color(theme.primary)
-                        .hover(theme.accent),
+                        .color(colors.accent)
+                        .foreground(colors.heading)
+                        .hover(colors.selected),
                 )
                 .debug_selector(move || format!("remove-{id}"))
                 .accessibility_label(format!("Remove {name}"))
                 .tooltip(format!("Remove {name}"))
                 .child(
                     chat.direct_label(Destination::Peer(id), name)
+                        .type_role(Role::Section)
                         .max_w(crate::ui(101.)),
                 )
                 .child(Icon::new(gpui_component::IconName::Close).size_3())
@@ -358,12 +361,12 @@ impl People {
             }));
         v_flex()
             .flex_none()
-            .gap_2()
+            .gap(space::SM)
             .border_t_1()
-            .border_color(theme.border)
-            .pt_3()
+            .border_color(colors.rule)
+            .pt(space::MD)
             .when(!self.selected.is_empty(), |el| {
-                el.child(h_flex().flex_wrap().gap_1().children(chips))
+                el.child(h_flex().flex_wrap().gap(space::XS).children(chips))
             })
             .when(group, |el| {
                 el.child(
@@ -378,8 +381,8 @@ impl People {
                         .id("create-group-error")
                         .debug_selector(|| "create-group-error".into())
                         .role(gpui::Role::Alert)
-                        .text_sm()
-                        .text_color(theme.danger)
+                        .type_role(Role::Label)
+                        .text_color(colors.danger)
                         .child(gpui::text!(message)),
                 )
             })
@@ -388,26 +391,31 @@ impl People {
                     div()
                         .id("duplicate-group")
                         .debug_selector(|| "duplicate-group".into())
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
+                        .type_role(Role::Caption)
+                        .text_color(colors.secondary)
                         .child(gpui::text!(
                             "Same people as another group. A name helps tell them apart."
                         )),
                 )
             })
             .when(!eligible, |el| {
-                el.child(div().text_sm().text_color(theme.danger).child(gpui::text!(
-                    "Someone is unavailable. Choose different recipients."
-                )))
+                el.child(
+                    div()
+                        .type_role(Role::Label)
+                        .text_color(colors.danger)
+                        .child(gpui::text!(
+                            "Someone is unavailable. Choose different recipients."
+                        )),
+                )
             })
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap(space::SM)
                     .child(
                         div()
                             .flex_1()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
+                            .type_role(Role::Caption)
+                            .text_color(colors.secondary)
                             .child(gpui::text!(count)),
                     )
                     .child(cancel())
@@ -423,7 +431,7 @@ impl Render for People {
         };
         let chat = view.read(cx);
         let state = &chat.state;
-        let theme = cx.theme();
+        let colors = palette(cx);
         let directory = matches!(self.purpose, Purpose::Members | Purpose::Blocked);
         let only_blocked = matches!(self.purpose, Purpose::Blocked);
         let query = self.search.read(cx).value().trim().to_lowercase();
@@ -474,43 +482,41 @@ impl Render for People {
             let id = member.id;
             let name = chat.direct_member_name(id);
             let status = presence_label(member.status);
+            let checked = self.selected.contains(&id);
+            let disabled = self.creating || (full && !checked);
+            let highlight = focused && self.active == Some(id);
+            let surface = if checked {
+                colors.selected
+            } else if highlight {
+                colors.raised
+            } else {
+                colors.chat
+            };
             let identity = h_flex()
                 .flex_1()
                 .min_w_0()
-                .gap_3()
-                .child(
-                    div()
-                        .relative()
-                        .flex_none()
-                        .child(member_avatar(
-                            Some(member),
-                            &member.name,
-                            id,
-                            &chat.server_url,
-                            30.,
-                        ))
-                        .child(
-                            div()
-                                .absolute()
-                                .right_0()
-                                .bottom_0()
-                                .size(crate::ui(11.))
-                                .rounded_full()
-                                .border_2()
-                                .border_color(theme.background)
-                                .bg(presence_color(member.status, cx)),
-                        ),
-                )
+                .gap(space::MD)
+                .when(disabled, |el| el.opacity(0.6))
+                .child(presence_avatar(
+                    member_avatar(Some(member), &member.name, id, &chat.server_url, 32.),
+                    member.status,
+                    Some(surface),
+                    cx,
+                ))
                 .child(
                     chat.direct_label(Destination::Peer(id), name.clone())
                         .flex_1()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD),
+                        .type_role(Role::Navigation)
+                        .text_color(if disabled {
+                            colors.secondary
+                        } else {
+                            colors.body
+                        }),
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
+                        .type_role(Role::Caption)
+                        .text_color(colors.secondary)
                         .child(status),
                 );
             if directory {
@@ -518,40 +524,36 @@ impl Render for People {
                     .directory_row(id, chat, identity, cx)
                     .into_any_element();
             }
-            let checked = self.selected.contains(&id);
-            let highlight = focused && self.active == Some(id);
             let button = Button::new(("recipient", id as u64))
                 .custom(
                     ButtonCustomVariant::new(cx)
-                        .hover(theme.secondary)
-                        .active(theme.accent),
+                        .hover(colors.hover)
+                        .active(colors.selected),
                 )
                 .tab_stop(false)
                 .w_full()
-                .h(crate::ui(42.))
-                .px_2()
-                .gap_3()
+                .h(size::MEMBER_ROW)
+                .px(space::SM)
                 .toggled(checked)
-                .disabled(self.creating || (full && !checked))
+                .disabled(disabled)
                 .accessibility_label(format!("{name}, {status}"))
                 .debug_selector(move || format!("recipient-{id}"))
                 .tooltip(name)
                 .child(identity)
                 .child(
                     div()
-                        .w_4()
-                        .text_color(theme.primary)
+                        .w(space::LG)
+                        .text_color(colors.accent)
                         .when(checked, |el| el.child(IconName::Check)),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| this.toggle(id, window, cx)));
             div()
                 .flex_none()
-                .rounded_md()
+                .rounded(radius::CONTROL)
                 .border_1()
                 .border_color(gpui::transparent_black())
-                .when(checked, |el| el.bg(theme.accent))
-                .when(highlight, |el| el.border_color(theme.primary))
-                .when(highlight && !checked, |el| el.bg(theme.secondary))
+                .bg(surface)
+                .when(highlight, |el| el.border_color(colors.focus))
                 .child(button)
                 .into_any_element()
         });
@@ -597,7 +599,7 @@ impl Render for People {
         v_flex()
             .key_context("PeopleDialog")
             .image_cache(chat.thumbnails.clone())
-            .gap_3()
+            .gap(space::MD)
             .id("people-body")
             .map(|el| {
                 if caption == px(0.) {
@@ -605,8 +607,8 @@ impl Render for People {
                 }
                 // Leave room inside the clip for the input focus ring.
                 el.h((available - scaled(90.)).clamp(scaled(180.), scaled(490.)))
-                    .p(crate::ui(4.))
-                    .m(crate::ui(-4.))
+                    .p(space::XS)
+                    .m(-space::XS)
                     .overflow_y_scroll()
             })
             .child(
@@ -624,78 +626,84 @@ impl Render for People {
                         true,
                     ),
                 ];
-                el.child(h_flex().flex_none().gap_1().children(tabs.into_iter().map(
-                    |(id, label, blocked)| {
-                        Button::new(id)
-                            .small()
-                            .ghost()
-                            .selected(only_blocked == blocked)
-                            .label(label)
-                            .debug_selector(move || id.into())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.purpose = if blocked {
-                                    Purpose::Blocked
-                                } else {
-                                    Purpose::Members
-                                };
-                                this.search.update(cx, |input, cx| {
-                                    input.set_value("", window, cx);
-                                    input.focus(window, cx);
-                                });
-                                this.scroll.scroll_to_item(0);
-                                cx.notify();
-                            }))
-                    },
-                )))
+                el.child(
+                    h_flex()
+                        .flex_none()
+                        .gap(space::XS)
+                        .children(tabs.into_iter().map(|(id, label, blocked)| {
+                            Button::new(id)
+                                .small()
+                                .ghost()
+                                .selected(only_blocked == blocked)
+                                .label(label)
+                                .debug_selector(move || id.into())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.purpose = if blocked {
+                                        Purpose::Blocked
+                                    } else {
+                                        Purpose::Members
+                                    };
+                                    this.search.update(cx, |input, cx| {
+                                        input.set_value("", window, cx);
+                                        input.focus(window, cx);
+                                    });
+                                    this.scroll.scroll_to_item(0);
+                                    cx.notify();
+                                }))
+                        })),
+                )
                 .when(!state.has_permission(Permission::SendMessages), |el| {
                     el.child(
                         div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
+                            .type_role(Role::Caption)
+                            .text_color(colors.secondary)
                             .child(gpui::text!("You don’t have permission to send messages.")),
                     )
                 })
             })
             .when(matches!(self.purpose, Purpose::Fork(_)), |el| {
-                el.child(div().text_base().child(gpui::text!(
-                    "This starts a separate group. Previous messages stay here."
-                )))
+                el.child(
+                    div()
+                        .type_role(Role::Label)
+                        .text_color(colors.body)
+                        .child(gpui::text!(
+                            "This starts a separate group. Previous messages stay here."
+                        )),
+                )
             })
             .when(!self.locked().is_empty(), |el| {
                 el.child(
                     v_flex()
-                        .gap_1()
+                        .gap(space::XS)
                         .flex_none()
                         .child(
                             h_flex()
-                                .gap_1()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
+                                .gap(space::XS)
+                                .type_role(Role::Section)
+                                .text_color(colors.secondary)
                                 .child(Icon::new(IconName::Lock).size_3())
                                 .child(gpui::text!("Already in this conversation")),
                         )
-                        .child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .children(self.locked().iter().map(|&id| {
-                                    let name = chat.direct_member_name(id);
-                                    chat.direct_label(Destination::Peer(id), name.clone())
-                                        .id(("locked", id as u64))
-                                        .debug_selector(move || format!("locked-{id}"))
-                                        .role(gpui::Role::Label)
-                                        .aria_label(format!("{name}, already in this conversation"))
-                                        .px_2()
-                                        .py_1()
-                                        .bg(theme.secondary)
-                                        .rounded_md()
-                                        .text_sm()
-                                        .max_w(crate::ui(142.))
-                                        .tooltip(move |window, cx| {
-                                            Tooltip::new(name.clone()).build(window, cx)
-                                        })
-                                })),
-                        ),
+                        .child(h_flex().flex_wrap().gap(space::XS).children(
+                            self.locked().iter().map(|&id| {
+                                let name = chat.direct_member_name(id);
+                                chat.direct_label(Destination::Peer(id), name.clone())
+                                    .id(("locked", id as u64))
+                                    .debug_selector(move || format!("locked-{id}"))
+                                    .role(gpui::Role::Label)
+                                    .aria_label(format!("{name}, already in this conversation"))
+                                    .px(space::SM)
+                                    .py(space::XS)
+                                    .bg(colors.raised)
+                                    .rounded(radius::CONTROL)
+                                    .type_role(Role::Caption)
+                                    .text_color(colors.secondary)
+                                    .max_w(crate::ui(142.))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(name.clone()).build(window, cx)
+                                    })
+                            }),
+                        )),
                 )
             })
             .child(self.search_field(&members, cx))
@@ -703,7 +711,7 @@ impl Render for People {
                 v_flex()
                     .id("people-results")
                     .flex_1()
-                    .gap_0p5()
+                    .gap(crate::ui(2.))
                     .min_h(crate::ui(48.))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
@@ -713,10 +721,10 @@ impl Render for People {
                             div()
                                 .id("no-members")
                                 .debug_selector(|| "no-members".into())
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
+                                .type_role(Role::Label)
+                                .text_color(colors.secondary)
                                 .text_center()
-                                .py_3()
+                                .py(space::MD)
                                 .child(empty),
                         )
                     }),

@@ -9,34 +9,19 @@ pub mod app;
 pub mod chat;
 pub mod composer;
 pub mod connect;
+#[cfg(debug_assertions)]
+mod library;
 pub mod media;
 pub mod messages;
 pub mod net;
 pub mod settings;
 mod sounds;
 pub mod store;
+pub mod theme;
 pub mod voice;
 
 use gpui::App;
-use gpui_component::{Theme, ThemeMode};
-
-/// A design pixel at 100% zoom. Root resolves rems before GPUI applies the display DPI.
-pub(crate) const fn ui(value: f32) -> gpui::Rems {
-    gpui::rems(value / 16.)
-}
-
-/// For component APIs and viewport geometry that require resolved logical pixels.
-pub(crate) fn ui_px(value: f32, cx: &App) -> gpui::Pixels {
-    ui(value).to_pixels(Theme::global(cx).font_size)
-}
-
-fn apply_zoom(percent: u16, cx: &mut App) {
-    let scale = f32::from(percent) / 100.;
-    Theme::update(cx, |theme| {
-        theme.font_size = gpui::px(16. * scale);
-        theme.mono_font_size = gpui::px(13. * scale);
-    });
-}
+pub(crate) use theme::{apply_zoom, ui, ui_px};
 
 gpui_kit_assets::icon_assets!(
     ChatIcons,
@@ -108,19 +93,22 @@ impl gpui::AssetSource for Assets {
 /// Sets up gpui-component, the theme, and the network runtime.
 pub fn init(cx: &mut App) {
     gpui_component::init(cx);
-    // Inter 4.1, under the OFL in assets/fonts/inter. Static faces, because
+    // ClearType leaves coloured edges on small text against dark surfaces.
+    #[cfg(windows)]
+    cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
+    // Figtree, under the OFL in assets/fonts/figtree. Static faces, because
     // Linux picks the face whose stored weight is closest and draws at that
     // weight, so a variable file would render every weight the same.
-    macro_rules! inter {
+    macro_rules! figtree {
         ($($face:literal),*) => {
             vec![$(std::borrow::Cow::Borrowed(
-                include_bytes!(concat!("../../../assets/fonts/inter/Inter-", $face, ".ttf"))
+                include_bytes!(concat!("../../../assets/fonts/figtree/Figtree-", $face, ".ttf"))
                     .as_slice(),
             )),*]
         };
     }
     cx.text_system()
-        .add_fonts(inter!(
+        .add_fonts(figtree!(
             "Regular",
             "Italic",
             "Medium",
@@ -139,36 +127,10 @@ pub fn init(cx: &mut App) {
         gpui::KeyBinding::new(
             "enter",
             gpui::Unbind(<gpui_component::dialog::Confirm as gpui::Action>::name_for_type().into()),
-            Some("PeopleDialog"),
+            Some("PeopleDialog || ComponentLibrary || SharePicker"),
         ),
     ]);
-    Theme::change(ThemeMode::Dark, None, cx);
-    // Match the sidebar, conversation and raised surfaces in iOS's RipcordTheme.
-    Theme::update(cx, |theme| {
-        theme.font_family = "Inter".into();
-        let colors = &mut theme.colors;
-        colors.title_bar = gpui::rgb(0x06060b).into();
-        colors.sidebar = gpui::rgb(0x0e0d14).into();
-        colors.sidebar_foreground = colors.muted_foreground.opacity(0.85);
-        colors.sidebar_accent = gpui::rgb(0x2b2a35).into();
-        colors.sidebar_border = gpui::rgba(0x74737c21).into();
-        colors.background = gpui::rgb(0x16151d).into();
-        colors.popover = gpui::rgb(0x1e1c25).into();
-        colors.secondary = gpui::rgb(0x282531).into();
-        colors.border = gpui::rgb(0x373342).into();
-        colors.accent = gpui::rgb(0x393052).into();
-        colors.primary = gpui::rgb(0xa684ff).into();
-        colors.primary_hover = gpui::rgb(0xb69aff).into();
-        colors.primary_active = gpui::rgb(0x9672f2).into();
-        colors.primary_foreground = colors.sidebar;
-        colors.button_primary = colors.primary;
-        colors.button_primary_hover = colors.primary_hover;
-        colors.button_primary_active = colors.primary_active;
-        colors.button_primary_foreground = colors.primary_foreground;
-        colors.switch = gpui::rgb(0x666174).into();
-        colors.switch_thumb = colors.foreground;
-        colors.success = gpui::rgb(0x49c290).into();
-    });
+    theme::init(cx);
     net::init(cx);
 }
 

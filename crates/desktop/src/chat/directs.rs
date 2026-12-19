@@ -6,12 +6,11 @@ mod people;
 use std::{collections::HashMap, sync::Arc};
 
 use gpui::{
-    AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _,
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
+    Disableable as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::InputState,
@@ -28,8 +27,9 @@ use ripcord_client::protocol::{
 
 use super::{
     ChatView, Destination, call, member_avatar, navigation_heading, presence_avatar,
-    presence_color, presence_label, sidebar_row, sidebar_selection, unread_badge,
+    presence_label, sidebar_row, unread_badge,
 };
+use crate::theme::{Role, TypeStyle as _, palette, size, space};
 use people::Purpose;
 
 const RECENT: usize = 6;
@@ -98,6 +98,7 @@ impl ChatView {
 
     pub fn message_peer(&mut self, peer: i64, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.can_send_direct(peer) {
+            self.stage_open = false;
             self.switch(
                 Some(Destination::Peer(peer)),
                 self.pair_id(peer),
@@ -162,9 +163,9 @@ impl ChatView {
                 .debug_selector(|| "direct-restriction".into())
                 .role(gpui::Role::Status)
                 .aria_label(reason.clone())
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .gap_2()
+                .type_role(Role::Label)
+                .text_color(palette(cx).secondary)
+                .gap(space::SM)
                 .child(IconName::Lock)
                 .child(div().min_w_0().child(gpui::text!(reason)))
                 .when_some(unblock, |el, id| {
@@ -218,11 +219,7 @@ impl ChatView {
         surface: gpui::Hsla,
         cx: &Context<Self>,
     ) -> (gpui::Div, String, bool) {
-        let (size, small, initial) = if compact {
-            (24., 16., 10.)
-        } else {
-            (32., 21., 12.)
-        };
+        let (size, small) = if compact { (24., 16.) } else { (32., 21.) };
         let avatar = |id, size| {
             member_avatar(
                 self.state.members.get(&id),
@@ -265,26 +262,23 @@ impl ChatView {
                     return (face.child(avatar(me, size)), "1 member".into(), true);
                 };
                 let second = others.next().unwrap_or(me);
-                let face = face
-                    .text_size(crate::ui(initial))
-                    .child(avatar(first, small))
-                    .child(
-                        div()
-                            .absolute()
-                            .right_0()
-                            .bottom_0()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(surface)
-                            .child(avatar(second, small)),
-                    );
+                let face = face.child(avatar(first, small)).child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .bottom_0()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(surface)
+                        .child(avatar(second, small)),
+                );
                 (face, format!("{} members", ids.len()), false)
             }
         }
     }
 
     pub(super) fn render_inbox(&self, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
-        let theme = cx.theme();
+        let colors = palette(cx);
         let unread = |id: &i64| self.state.read_states.get(id).map_or(0, |r| r.unread_count);
         let total: i64 = self.state.directs.keys().map(unread).sum();
         let open = self.inbox_open;
@@ -298,7 +292,7 @@ impl ChatView {
         let mut rows = vec![
             h_flex()
                 .flex_none()
-                .pb_1()
+                .pt(space::XS)
                 .when(back, |el| {
                     el.child(
                         Button::new("back-to-server")
@@ -316,7 +310,7 @@ impl ChatView {
                     Button::new("inbox-toggle")
                         .ghost()
                         .small()
-                        .text_color(theme.sidebar_foreground)
+                        .text_color(colors.secondary)
                         .min_w_0()
                         .flex_1()
                         .aria_expanded(open)
@@ -326,7 +320,7 @@ impl ChatView {
                             h_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .gap_1()
+                                .gap(space::XS)
                                 .child(navigation_heading(cx).child("Direct Messages"))
                                 .child(
                                     Icon::new(if open {
@@ -348,16 +342,14 @@ impl ChatView {
                         .ghost()
                         .small()
                         .tooltip("New message")
-                        .when(can_send, |button| {
-                            button.text_color(theme.sidebar_foreground)
-                        })
+                        .when(can_send, |button| button.text_color(colors.secondary))
                         .icon(IconName::Plus),
                 )
                 .child(
                     Button::new("server-members")
                         .ghost()
                         .small()
-                        .text_color(theme.sidebar_foreground)
+                        .text_color(colors.secondary)
                         .icon(IconName::Users)
                         .accessibility_label("Server members")
                         .tooltip("Find server members and manage blocked people")
@@ -377,10 +369,10 @@ impl ChatView {
             rows.push(
                 div()
                     .flex_none()
-                    .px_2()
-                    .py_1()
-                    .text_sm()
-                    .text_color(theme.sidebar_foreground)
+                    .px(space::SM)
+                    .py(space::XS)
+                    .type_role(Role::Caption)
+                    .text_color(colors.secondary)
                     .child(gpui::text!(cue))
                     .into_any_element(),
             );
@@ -395,7 +387,7 @@ impl ChatView {
         };
         for direct in directs {
             let id = direct.id;
-            let selected = self.selected == Some(id);
+            let selected = !self.stage_open && self.selected == Some(id);
             let unread = unread(&id);
             if unread == 0 {
                 recent += 1;
@@ -412,9 +404,9 @@ impl ChatView {
                 target,
                 true,
                 if selected {
-                    sidebar_selection(cx)
+                    colors.selected
                 } else {
-                    theme.sidebar
+                    colors.navigation
                 },
                 cx,
             );
@@ -448,9 +440,8 @@ impl ChatView {
                                     el.debug_selector(|| format!("direct-time-{id}"))
                                 })
                                 .flex_none()
-                                .text_xs()
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(theme.sidebar_foreground)
+                                .type_role(Role::Timestamp)
+                                .text_color(colors.secondary)
                                 .child(if restricted { detail } else { time }),
                         )
                     })
@@ -481,7 +472,7 @@ impl ChatView {
                 Button::new("show-all-directs")
                     .ghost()
                     .small()
-                    .text_color(theme.sidebar_foreground)
+                    .text_color(colors.secondary)
                     .flex_none()
                     .label(if self.show_all_directs {
                         "Show less".into()
@@ -512,27 +503,28 @@ impl ChatView {
 
     pub(super) fn direct_header(&self, target: Destination, cx: &Context<Self>) -> Button {
         let name = self.direct_title(target);
-        let (face, detail, _) = self.direct_identity(target, false, cx.theme().background, cx);
+        let colors = palette(cx);
+        let (face, detail, _) = self.direct_identity(target, false, colors.chat, cx);
         Button::new("direct-details")
             .ghost()
             .flex_shrink_1()
             .min_w_0()
             .h(crate::ui(42.))
-            .px_1()
+            .px(space::XS)
             .accessibility_label(format!("Conversation details for {name}, {detail}"))
             .tooltip(format!("{name} · Conversation details"))
             .debug_selector(|| "direct-details".into())
             .child(face)
             .child(
                 self.direct_label(target, name)
-                    .text_base()
-                    .font_weight(FontWeight::SEMIBOLD),
+                    .type_role(Role::Title)
+                    .text_color(colors.heading),
             )
             .child(
                 div()
                     .flex_none()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .type_role(Role::Caption)
+                    .text_color(colors.secondary)
                     .child(detail),
             )
             .child(IconName::ChevronDown)
@@ -560,13 +552,16 @@ impl ChatView {
         window: &Window,
         cx: &Context<Self>,
     ) -> gpui::Div {
+        let colors = palette(cx);
         let Some(mut participants) = self
             .participants(target)
             .filter(|_| target.available(&self.state))
         else {
-            return div().child("This conversation is unavailable.");
+            return div()
+                .type_role(Role::Label)
+                .text_color(colors.secondary)
+                .child("This conversation is unavailable.");
         };
-        let theme = cx.theme();
         let name = match target {
             Destination::Room(id)
                 if self.state.directs[&id].name.is_none() && participants.len() > 1 =>
@@ -580,6 +575,7 @@ impl ChatView {
             .id("direct-participants")
             .role(gpui::Role::List)
             .aria_label("Conversation members")
+            .gap(crate::ui(2.))
             .max_h((window.viewport_size().height - scaled(260.)).clamp(scaled(84.), scaled(340.)))
             .overflow_y_scroll()
             .children(participants.iter().map(|&id| {
@@ -600,18 +596,19 @@ impl ChatView {
                     .role(gpui::Role::ListItem)
                     .aria_label(format!("{name}, {detail}"))
                     .flex_none()
-                    .h(crate::ui(42.))
-                    .gap_3()
-                    .text_sm()
-                    .child(member_avatar(member, &name, id, &self.server_url, 30.))
+                    .h(size::MEMBER_ROW)
+                    .gap(space::MD)
+                    .type_role(Role::Navigation)
+                    .text_color(colors.body)
+                    .child(member_avatar(member, &name, id, &self.server_url, 32.))
                     .child(
                         self.direct_label(Destination::Peer(id), name.clone())
                             .flex_1(),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .type_role(Role::Caption)
+                            .text_color(colors.secondary)
                             .child(detail),
                     )
                     .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
@@ -623,10 +620,10 @@ impl ChatView {
         let denied = !self.state.has_permission(Permission::SendMessages);
         let actions = h_flex()
             .flex_none()
-            .gap_2()
+            .gap(space::SM)
             .border_t_1()
-            .border_color(theme.border)
-            .pt_3()
+            .border_color(colors.rule)
+            .pt(space::MD)
             .child(
                 Button::new("start-new-group")
                     .secondary()
@@ -689,7 +686,7 @@ impl ChatView {
                         .ghost()
                         .small()
                         .ml_auto()
-                        .text_color(theme.danger)
+                        .text_color(colors.danger)
                         .label("Leave group")
                         .debug_selector(|| "leave-group".into())
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -701,10 +698,11 @@ impl ChatView {
         v_flex()
             .key_context("PeopleDialog")
             .image_cache(self.thumbnails.clone())
-            .gap_3()
+            .gap(space::MD)
             .child(
                 div()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .type_role(Role::Title)
+                    .text_color(colors.heading)
                     .child(gpui::text!(name)),
             )
             .child(members)
@@ -745,11 +743,16 @@ impl ChatView {
                 .child(
                     v_flex()
                         .key_context("PeopleDialog")
-                        .gap_4()
-                        .child(div().text_sm().child(gpui::text!(consequences)))
+                        .gap(space::LG)
+                        .child(
+                            div()
+                                .type_role(Role::Label)
+                                .text_color(palette(cx).body)
+                                .child(gpui::text!(consequences)),
+                        )
                         .child(
                             h_flex()
-                                .gap_2()
+                                .gap(space::SM)
                                 .justify_end()
                                 .child(cancel())
                                 .child(confirm),
@@ -785,8 +788,13 @@ impl ChatView {
                 .w(crate::ui_px(420., cx))
                 .child(
                     v_flex()
-                        .gap_4()
-                        .child(div().text_sm().child(label))
+                        .gap(space::LG)
+                        .child(
+                            div()
+                                .type_role(Role::Caption)
+                                .text_color(palette(cx).secondary)
+                                .child(label),
+                        )
                         .child(
                             div()
                                 .id("rename-input")
@@ -797,7 +805,7 @@ impl ChatView {
                                 ),
                         )
                         .child(
-                            h_flex().justify_end().gap_2().child(cancel()).child(
+                            h_flex().justify_end().gap(space::SM).child(cancel()).child(
                                 Button::new("save-group-name")
                                     .primary()
                                     .label("Save")
@@ -836,27 +844,35 @@ impl ChatView {
                 .title("Leave this group?")
                 .w(crate::ui_px(400., cx))
                 .child(
-                    v_flex().gap_4().child(warning).child(
-                        h_flex().justify_end().gap_2().child(cancel()).child(
-                            Button::new("confirm-leave")
-                                .danger()
-                                .label("Leave group")
-                                .debug_selector(|| "confirm-leave".into())
-                                .on_click(move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    chat.update(cx, |this, cx| {
-                                        call::<LeaveGroup, _>(
-                                            &this.client,
-                                            LeaveGroupParams { channel_id },
-                                            window,
-                                            cx,
-                                            |_, _, _, _| {},
-                                        )
-                                    })
-                                    .ok();
-                                }),
+                    v_flex()
+                        .gap(space::LG)
+                        .child(
+                            div()
+                                .type_role(Role::Label)
+                                .text_color(palette(cx).body)
+                                .child(warning),
+                        )
+                        .child(
+                            h_flex().justify_end().gap(space::SM).child(cancel()).child(
+                                Button::new("confirm-leave")
+                                    .danger()
+                                    .label("Leave group")
+                                    .debug_selector(|| "confirm-leave".into())
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        chat.update(cx, |this, cx| {
+                                            call::<LeaveGroup, _>(
+                                                &this.client,
+                                                LeaveGroupParams { channel_id },
+                                                window,
+                                                cx,
+                                                |_, _, _, _| {},
+                                            )
+                                        })
+                                        .ok();
+                                    }),
+                            ),
                         ),
-                    ),
                 )
         });
     }

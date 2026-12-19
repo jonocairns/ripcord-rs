@@ -29,7 +29,7 @@ try {
     Remove-Item -Recurse -Force $stage, $zip -ErrorAction SilentlyContinue
     New-Item -ItemType Directory $stage | Out-Null
     Copy-Item (Join-Path $out "ripcord-desktop.exe") (Join-Path $stage "$name.exe")
-    Copy-Item "assets/fonts/inter/LICENSE.txt" (Join-Path $stage "Inter-LICENSE.txt")
+    Copy-Item "assets/fonts/figtree/OFL.txt" (Join-Path $stage "Figtree-LICENSE.txt")
     if ($Preview -and $env:RIPCORD_PREVIEW_URL) {
         [IO.File]::WriteAllText((Join-Path $stage "server.txt"), $env:RIPCORD_PREVIEW_URL)
     }

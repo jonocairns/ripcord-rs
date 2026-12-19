@@ -41,11 +41,9 @@ fn delete_item(
         .on_click(move |_, window, cx| {
             let title = title.clone();
             let view = view.clone();
-            window.open_alert_dialog(cx, move |dialog, _, _| {
+            window.open_alert_dialog(cx, move |dialog, _, cx| {
                 let view = view.clone();
-                dialog
-                    .confirm()
-                    .centered()
+                settings_alert(dialog.confirm(), cx)
                     .title(title.clone())
                     .description("This can’t be undone.")
                     .ok_text("Delete")
@@ -78,38 +76,42 @@ fn row_header(
     } else {
         format!("{name}, {summary}")
     };
+    let colors = palette(cx);
     Button::new(id)
-        .ghost()
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .hover(colors.hover)
+                .active(colors.selected),
+        )
         .flex_1()
         .min_w_0()
-        .h(crate::ui(if open || summary.is_empty() {
-            38.
-        } else {
-            52.
-        }))
+        .h(ui(if open || summary.is_empty() { 38. } else { 52. }))
         .debug_selector(move || format!("{}-{}", id.0, id.1))
         .accessibility_label(label)
         .toggled(open)
-        .when(open, |b| b.bg(cx.theme().accent))
 }
 
 fn row_text(name: &str, summary: &str, open: bool, cx: &gpui::App) -> gpui::Div {
     v_flex()
         .flex_1()
         .min_w_0()
-        .text_sm()
+        .type_role(Type::Navigation)
         .child(
             div()
                 .truncate()
-                .font_weight(FontWeight::MEDIUM)
+                .text_color(if open {
+                    palette(cx).heading
+                } else {
+                    palette(cx).body
+                })
                 .child(name.to_owned()),
         )
         .when(!open && !summary.is_empty(), |el| {
             el.child(
                 div()
                     .truncate()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .type_role(Type::Caption)
+                    .text_color(palette(cx).secondary)
                     .child(summary.to_owned()),
             )
         })
@@ -124,12 +126,13 @@ fn editor_actions(
     save: impl Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + 'static,
 ) -> gpui::Div {
     h_flex()
-        .gap_2()
+        .gap(space::SM)
+        .flex_wrap()
         .justify_end()
         .child(
             Button::new("cancel-edit")
                 .outline()
-                .min_w(crate::ui(84.))
+                .min_w(ui(84.))
                 .label("Cancel")
                 .debug_selector(|| "cancel-edit".into())
                 .disabled(!dirty)
@@ -162,12 +165,9 @@ impl SettingsView {
             "Rename"
         };
         let view = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
             let view = view.clone();
-            dialog
-                .confirm()
-                .centered()
-                .w(crate::ui(390.))
+            settings_alert(dialog.confirm(), cx)
                 .title(title)
                 .child(field("Name", &input))
                 .ok_text(action)
@@ -292,6 +292,7 @@ impl SettingsView {
     }
 
     pub(super) fn render_channels(&self, compact: bool, cx: &Context<Self>) -> gpui::AnyElement {
+        let colors = palette(cx);
         let s = &self.state;
         let categories = s.has_permission(Permission::ManageCategories);
         let channels = s.has_permission(Permission::ManageChannels);
@@ -300,7 +301,7 @@ impl SettingsView {
             h_flex()
                 .flex_none()
                 .justify_between()
-                .child(heading("Channels"))
+                .child(heading("Channel list"))
                 .when(categories, |el| {
                     el.child(
                         Button::new("new-category")
@@ -323,17 +324,16 @@ impl SettingsView {
                 rows.push(
                     h_flex()
                         .flex_none()
-                        .mt_2()
-                        .gap_1()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
+                        .mt(space::SM)
+                        .gap(space::XS)
+                        .type_role(Type::Section)
+                        .text_color(colors.secondary)
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .px_2()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .px(space::SM)
                                 .child(name),
                         )
                         .when(channels, |el| el.child(self.new_channel_menu(id, cx)))
@@ -351,19 +351,24 @@ impl SettingsView {
                 let down = category.is_some() && pos + 1 < ids.len();
                 let view = cx.entity().downgrade();
                 let header = h_flex()
-                    .rounded_md()
-                    .when(open, |el| el.bg(cx.theme().accent))
+                    .rounded(radius::CONTROL)
+                    .when(open, |el| el.bg(colors.selected))
                     .child(
                         row_header(("admin-channel", id as u64), &c.name, summary, open, cx)
                             .child(
                                 h_flex()
                                     .w_full()
-                                    .gap_2p5()
-                                    .child(if c.kind == ChannelKind::Text {
-                                        IconName::Hash
-                                    } else {
-                                        IconName::Volume2
-                                    })
+                                    .gap(space::SM)
+                                    .text_color(colors.secondary)
+                                    .child(
+                                        div().when(open, |el| el.text_color(colors.accent)).child(
+                                            if c.kind == ChannelKind::Text {
+                                                IconName::Hash
+                                            } else {
+                                                IconName::Volume2
+                                            },
+                                        ),
+                                    )
                                     .child(row_text(&c.name, summary, open, cx))
                                     .when(c.private, |el| el.child(IconName::Lock))
                                     .when(editable, |el| el.child(chevron(open))),
@@ -416,8 +421,8 @@ impl SettingsView {
                 rows.push(
                     v_flex()
                         .flex_none()
-                        .rounded_lg()
-                        .when(open, |el| el.bg(cx.theme().popover))
+                        .rounded(radius::PANEL)
+                        .when(open, |el| el.bg(colors.raised))
                         .child(header)
                         .when(open, |el| el.child(self.channel_editor(c, compact, cx)))
                         .into_any_element(),
@@ -425,7 +430,7 @@ impl SettingsView {
             }
         }
         v_flex()
-            .gap_1()
+            .gap(space::XS)
             .id("admin-channels")
             .role(gpui::Role::List)
             .aria_label("Channels")
@@ -439,7 +444,7 @@ impl SettingsView {
     fn channel_editor(&self, c: &Channel, compact: bool, cx: &Context<Self>) -> gpui::Div {
         let channel_id = c.id;
         let s = &self.state;
-        let theme = cx.theme();
+        let colors = palette(cx);
         let manage = s.has_permission(Permission::ManageChannels);
         let overrides = s.has_permission(Permission::ManageChannelPermissions);
         let override_rows = self.overrides.iter().map(|o| {
@@ -457,27 +462,31 @@ impl SettingsView {
             let key = o.role_id.map_or(o.user_id.unwrap_or(0) * 2, |r| r * 2 + 1);
             let allowed = o.permissions.clone();
             v_flex()
-                .gap_1()
+                .gap(space::XS)
                 .child(
                     h_flex()
-                        .gap_2()
+                        .gap(space::SM)
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
+                                .type_role(Type::Label)
+                                .text_color(colors.heading)
                                 .child(name),
                         )
-                        .child(small_button(
-                            ("override-delete", key),
-                            "Remove",
-                            cx,
-                            move |this, window, cx| this.delete_override(subject, window, cx),
-                        )),
+                        .child(
+                            Button::new(("override-delete", key as u64))
+                                .ghost()
+                                .compact()
+                                .label("Remove")
+                                .text_color(colors.danger)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.delete_override(subject, window, cx)
+                                })),
+                        ),
                 )
-                .child(h_flex().flex_wrap().gap_3().children(
+                .child(h_flex().flex_wrap().gap(space::MD).children(
                     ChannelPermission::ALL.into_iter().map(|p| {
                         let on = allowed.contains(&p);
                         let allowed = allowed.clone();
@@ -496,14 +505,8 @@ impl SettingsView {
                 ))
         });
         let tab = |id: &'static str, label: &'static str, access: bool| {
-            let selected = self.channel_access == access;
-            Button::new(id)
-                .ghost()
+            segment(id, label, self.channel_access == access, cx)
                 .small()
-                .toggled(selected)
-                .label(label)
-                .debug_selector(move || id.into())
-                .when(selected, |b| b.bg(theme.accent))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.focus.focus(window, cx);
                     this.channel_access = access;
@@ -512,8 +515,8 @@ impl SettingsView {
         };
         let access = !manage || self.channel_access;
         v_flex()
-            .p_4()
-            .gap_3()
+            .p(space::LG)
+            .gap(space::MD)
             .when(manage, |el| {
                 el.child(
                     h_flex()
@@ -521,9 +524,9 @@ impl SettingsView {
                         .role(gpui::Role::Group)
                         .aria_label("Channel view")
                         .self_start()
-                        .rounded_lg()
+                        .rounded(radius::PANEL)
                         .p_0p5()
-                        .bg(theme.sidebar)
+                        .bg(colors.navigation)
                         .child(tab("channel-details", "Details", false))
                         .child(tab("channel-access", "Access", true)),
                 )
@@ -531,7 +534,7 @@ impl SettingsView {
             .when(!access, |el| {
                 el.child(
                     h_flex()
-                        .gap_3()
+                        .gap(space::MD)
                         .when(compact, |el| el.flex_col().items_stretch())
                         .child(if compact {
                             field("Name", &self.inputs.channel_name).into_any_element()
@@ -556,14 +559,15 @@ impl SettingsView {
             .when(access && manage, |el| {
                 el.child(
                     h_flex()
-                        .gap_3()
+                        .gap(space::MD)
                         .child(
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .text_sm()
+                                .type_role(Type::Title)
+                                .text_color(colors.heading)
                                 .child("Private channel")
-                                .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                .child(div().type_role(Type::Caption).text_color(colors.secondary).child(
                                     if c.private {
                                         "Only people with access can see this channel."
                                     } else {
@@ -575,7 +579,7 @@ impl SettingsView {
                             div().debug_selector(|| "channel-private".into()).child(
                                 Switch::new("channel-private")
                                     .checked(c.private)
-                                    .color(theme.primary)
+                                    .color(colors.accent)
                                     .accessibility_label("Private channel")
                                     .on_change(cx.listener(
                                         move |this, checked: &bool, w, cx| {
@@ -590,21 +594,17 @@ impl SettingsView {
                 el.child(
                     h_flex()
                         .border_t_1()
-                        .border_color(theme.border)
-                        .pt_3()
+                        .border_color(colors.rule)
+                        .pt(space::MD)
                         .justify_between()
-                        .text_sm()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Permission overrides"),
-                        )
+                        .flex_wrap()
+                        .child(heading("Permission overrides"))
                         .child(self.override_picker(channel_id, cx)),
                 )
                 .children(override_rows)
             })
             .when(access, |el| {
-                el.child(div().text_xs().text_color(theme.muted_foreground).child(
+                el.child(div().type_role(Type::Caption).text_color(colors.secondary).child(
                     match (manage, overrides, c.private) {
                         (true, true, true) => "Privacy and overrides apply immediately.",
                         (true, true, false) => {
@@ -658,11 +658,9 @@ impl SettingsView {
             )
         };
         let view = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
             let view = view.clone();
-            dialog
-                .confirm()
-                .centered()
+            settings_alert(dialog.confirm(), cx)
                 .title(title.clone())
                 .description(detail.clone())
                 .ok_text(ok)
@@ -692,10 +690,10 @@ impl SettingsView {
             .small()
             .icon(IconName::Plus)
             .label("Add")
-            .text_color(cx.theme().primary_hover)
+            .text_color(palette(cx).accent)
             .accessibility_label("Add permission override")
             .tooltip("New overrides start with all channel permissions enabled")
-            .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |mut menu, _, cx| {
+            .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |mut menu, window, cx| {
                 let Some(entity) = view.upgrade() else {
                     return menu;
                 };
@@ -737,7 +735,10 @@ impl SettingsView {
                         );
                     }
                 }
-                menu.scrollable(true).max_h(crate::ui_px(280., cx))
+                let viewport = window.viewport_size();
+                menu.scrollable(true)
+                    .max_h(crate::ui_px(280., cx).min(viewport.height * 0.7))
+                    .max_w(crate::ui_px(360., cx).min(viewport.width - crate::ui_px(24., cx)))
             })
     }
 
@@ -781,7 +782,7 @@ impl SettingsView {
     }
 
     pub(super) fn render_roles(&self, cx: &Context<Self>) -> gpui::AnyElement {
-        let theme = cx.theme();
+        let colors = palette(cx);
         let mut roles: Vec<_> = self.state.roles.values().collect();
         roles.sort_by_key(|r| r.id);
         let rows = roles.into_iter().enumerate().map(|(index, role)| {
@@ -804,30 +805,26 @@ impl SettingsView {
             let deletable = !role.is_persistent && !role.is_default;
             let view = cx.entity().downgrade();
             let header = h_flex()
-                .rounded_md()
-                .when(open, |el| el.bg(theme.accent))
+                .rounded(radius::CONTROL)
+                .when(open, |el| el.bg(colors.selected))
                 .child(
                     row_header(("admin-role", id as u64), &role.name, &summary, open, cx)
                         .child(
                             h_flex()
                                 .w_full()
-                                .gap_2p5()
-                                .child(
-                                    div()
-                                        .size(crate::ui(11.))
-                                        .rounded_full()
-                                        .bg(crate::parse_color(&role.color)
-                                            .unwrap_or(theme.muted_foreground)),
-                                )
+                                .gap(space::SM)
+                                .child(div().size(ui(11.)).flex_none().rounded_full().bg(
+                                    crate::parse_color(&role.color).unwrap_or(colors.secondary),
+                                ))
                                 .child(row_text(&role.name, &summary, open, cx))
                                 .when(role.is_default, |el| {
                                     el.child(
                                         div()
-                                            .rounded_sm()
-                                            .bg(theme.secondary)
+                                            .rounded(radius::SM)
+                                            .bg(colors.raised)
                                             .px_1p5()
                                             .py_0p5()
-                                            .text_xs()
+                                            .type_role(Type::Caption)
                                             .child("Default"),
                                     )
                                 })
@@ -863,13 +860,13 @@ impl SettingsView {
                 });
             v_flex()
                 .flex_none()
-                .rounded_lg()
-                .when(open, |el| el.bg(theme.popover))
+                .rounded(radius::PANEL)
+                .when(open, |el| el.bg(colors.raised))
                 .child(header)
                 .when(open, |el| el.child(self.role_editor(role, cx)))
         });
         v_flex()
-            .gap_1()
+            .gap(space::XS)
             .id("admin-roles")
             .role(gpui::Role::List)
             .aria_label("Roles")
@@ -880,8 +877,8 @@ impl SettingsView {
                 h_flex()
                     .flex_none()
                     .justify_between()
-                    .mb_2()
-                    .child(heading("Roles"))
+                    .mb(space::SM)
+                    .child(heading("Server roles"))
                     .child(
                         Button::new("create-role")
                             .debug_selector(|| "create-role".into())
@@ -896,7 +893,7 @@ impl SettingsView {
     }
 
     fn role_editor(&self, role: &Role, cx: &Context<Self>) -> gpui::Div {
-        let theme = cx.theme();
+        let colors = palette(cx);
         let id = role.id;
         let owner = id == OWNER_ROLE_ID;
         let color = crate::parse_color(&value(&self.inputs.role_color, cx));
@@ -906,25 +903,25 @@ impl SettingsView {
             self.role_permissions.len()
         };
         v_flex()
-            .p_4()
-            .gap_3()
+            .p(space::LG)
+            .gap(space::MD)
             .child(
                 h_flex()
-                    .gap_3()
+                    .gap(space::MD)
                     .child(inline_field("Name", &self.inputs.role_name))
                     .child(
-                        div().w(crate::ui(130.)).child(labelled_input(
+                        div().w(ui(130.)).flex_none().child(labelled_input(
                             "Colour",
                             Input::new(&self.inputs.role_color)
                                 .aria_label("Colour")
                                 .when_some(color, |input, color| {
                                     input.suffix(
                                         div()
-                                            .size(crate::ui(15.))
-                                            .rounded_sm()
+                                            .size(ui(15.))
+                                            .rounded(radius::SM)
                                             .bg(color)
                                             .border_1()
-                                            .border_color(theme.border),
+                                            .border_color(colors.rule),
                                     )
                                 }),
                         )),
@@ -932,24 +929,35 @@ impl SettingsView {
             )
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap(space::SM)
+                    .flex_wrap()
                     .children(SWATCHES.iter().map(|&hex| {
-                        let picked = color == crate::parse_color(hex);
-                        div()
-                            .id(hex)
-                            .role(gpui::Role::Button)
-                            .aria_label(SharedString::from(format!("Colour {hex}")))
+                        let swatch = crate::parse_color(hex);
+                        let picked = color == swatch;
+                        Button::new(hex)
+                            .ghost()
+                            .toggled(picked)
+                            .accessibility_label(format!("Colour {hex}"))
+                            .tooltip(hex)
                             .debug_selector(move || format!("swatch-{hex}"))
-                            .size(crate::ui(22.))
-                            .rounded_full()
-                            .border_2()
-                            .border_color(if picked {
-                                theme.foreground
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .bg(crate::parse_color(hex).unwrap_or(theme.muted_foreground))
-                            .cursor_pointer()
+                            .size(ui(24.))
+                            .p_0()
+                            .rounded(crate::ui_px(12., cx))
+                            .child(
+                                div()
+                                    .size(ui(22.))
+                                    .rounded_full()
+                                    .bg(swatch.unwrap_or(colors.secondary))
+                                    .border_2()
+                                    .border_color(if picked {
+                                        colors.heading
+                                    } else {
+                                        colors.raised
+                                    })
+                                    .when(!picked, |el| {
+                                        el.hover(|el| el.border_color(colors.secondary))
+                                    }),
+                            )
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.inputs
                                     .role_color
@@ -961,20 +969,21 @@ impl SettingsView {
                     .child(
                         h_flex()
                             .min_w_0()
-                            .gap_1p5()
-                            .rounded_md()
-                            .bg(theme.secondary)
-                            .px_2()
+                            .max_w_full()
+                            .gap(space::SM)
+                            .rounded(radius::CONTROL)
+                            .bg(colors.chat)
+                            .px(space::SM)
                             .py_0p5()
                             .debug_selector(|| "role-badge-preview".into())
                             .child(
                                 div()
-                                    .size(crate::ui(7.))
+                                    .size(ui(7.))
                                     .flex_none()
                                     .rounded_full()
-                                    .bg(color.unwrap_or(theme.muted_foreground)),
+                                    .bg(color.unwrap_or(colors.secondary)),
                             )
-                            .child(div().text_xs().truncate().child({
+                            .child(div().type_role(Type::Caption).truncate().child({
                                 let name = value(&self.inputs.role_name, cx);
                                 if name.is_empty() {
                                     role.name.clone()
@@ -987,25 +996,21 @@ impl SettingsView {
             .when(color.is_none(), |el| {
                 el.child(
                     div()
-                        .text_sm()
-                        .text_color(theme.danger)
+                        .type_role(Type::Label)
+                        .text_color(colors.danger)
                         .child("Use a hex colour like #5865f2."),
                 )
             })
             .child(
                 h_flex()
-                    .mt_1()
+                    .mt(space::XS)
                     .justify_between()
+                    .flex_wrap()
+                    .child(heading("Permissions"))
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Permissions"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .type_role(Type::Caption)
+                            .text_color(colors.secondary)
                             .child(if owner {
                                 "All permissions locked".into()
                             } else {
@@ -1014,7 +1019,7 @@ impl SettingsView {
                     ),
             )
             .child(
-                v_flex().border_b_1().border_color(theme.border).children(
+                v_flex().border_b_1().border_color(colors.rule).children(
                     GROUPS
                         .iter()
                         .enumerate()
@@ -1026,31 +1031,39 @@ impl SettingsView {
                                 .count();
                             v_flex()
                                 .border_t_1()
-                                .border_color(theme.border)
+                                .border_color(colors.rule)
                                 .child(
                                     Button::new(("permission-group", index))
-                                        .h(crate::ui(38.))
+                                        .h(ui(38.))
                                         .ghost()
+                                        .toggled(open)
                                         .accessibility_label(*title)
                                         .debug_selector(move || format!("group-{title}"))
                                         .child(
                                             h_flex()
                                                 .w_full()
-                                                .gap_2()
+                                                .gap(space::SM)
                                                 .child(
                                                     div()
                                                         .text_color(if open {
-                                                            theme.primary_hover
+                                                            colors.accent
                                                         } else {
-                                                            theme.muted_foreground
+                                                            colors.secondary
                                                         })
                                                         .child(*icon),
                                                 )
-                                                .child(div().flex_1().child(*title))
                                                 .child(
                                                     div()
-                                                        .text_xs()
-                                                        .text_color(theme.muted_foreground)
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .type_role(Type::Navigation)
+                                                        .child(*title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .type_role(Type::Caption)
+                                                        .text_color(colors.secondary)
                                                         .child(format!(
                                                             "{count} / {}",
                                                             permissions.len()
@@ -1064,36 +1077,45 @@ impl SettingsView {
                                         })),
                                 )
                                 .when(open, |el| {
-                                    el.child(h_flex().flex_wrap().pl_3().pb_3().gap_y_2().children(
-                                        permissions.iter().copied().map(|p| {
-                                            div()
-                                                .debug_selector(move || {
-                                                    format!("perm-{}", p.as_str())
-                                                })
-                                                .min_w(crate::ui(214.))
-                                                .flex_1()
-                                                .child(
-                                                    Checkbox::new(SharedString::from(format!(
-                                                        "perm-{}",
-                                                        p.as_str()
-                                                    )))
-                                                    .label(permission_label(p.as_str()))
-                                                    .checked(
-                                                        owner || self.role_permissions.contains(&p),
+                                    el.child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .pl(space::MD)
+                                            .pb(space::MD)
+                                            .gap_y(space::SM)
+                                            .children(permissions.iter().copied().map(|p| {
+                                                div()
+                                                    .debug_selector(move || {
+                                                        format!("perm-{}", p.as_str())
+                                                    })
+                                                    .flex_1()
+                                                    .flex_basis(ui(214.))
+                                                    .min_w_0()
+                                                    .child(
+                                                        Checkbox::new(SharedString::from(format!(
+                                                            "perm-{}",
+                                                            p.as_str()
+                                                        )))
+                                                        .label(permission_label(p.as_str()))
+                                                        .checked(
+                                                            owner
+                                                                || self
+                                                                    .role_permissions
+                                                                    .contains(&p),
+                                                        )
+                                                        .disabled(
+                                                            owner || !self.state.has_permission(p),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, checked: &bool, _, cx| {
+                                                                this.toggle_role_permission(
+                                                                    p, *checked, cx,
+                                                                )
+                                                            },
+                                                        )),
                                                     )
-                                                    .disabled(
-                                                        owner || !self.state.has_permission(p),
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        move |this, checked: &bool, _, cx| {
-                                                            this.toggle_role_permission(
-                                                                p, *checked, cx,
-                                                            )
-                                                        },
-                                                    )),
-                                                )
-                                        }),
-                                    ))
+                                            })),
+                                    )
                                 })
                         }),
                 ),

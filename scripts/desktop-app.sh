@@ -74,7 +74,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
 cp "$bin" "$app/Contents/MacOS/ripcord-desktop"
 cp "$media" "$app/Contents/Frameworks/"
-cp "$rust_dir/assets/fonts/inter/LICENSE.txt" "$app/Contents/Resources/Inter-LICENSE.txt"
+cp "$rust_dir/assets/fonts/figtree/OFL.txt" "$app/Contents/Resources/Figtree-LICENSE.txt"
 # /usr/bin tools, not Nix's cctools: these must match Apple's codesign.
 /usr/bin/install_name_tool -delete_rpath "$media_dir" "$app/Contents/MacOS/ripcord-desktop" 2>/dev/null
 # The Nix shell links its own libiconv, which other Macs lack. The system's

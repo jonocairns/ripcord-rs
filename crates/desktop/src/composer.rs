@@ -14,16 +14,24 @@ use gpui::{
     Styled as _, Subscription, Window, div, img, prelude::FluentBuilder as _,
 };
 use gpui_component::{
-    ActiveTheme as _, Sizable as _, h_flex,
+    Disableable as _, Icon, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
     input::{
-        Escape, IndentInline, InlineToken, InputContent, InputEvent, MoveDown, MoveUp, Textarea,
-        TextareaState,
+        Escape, IndentInline, InlineToken, InputContent, InputEvent, InputToken, MoveDown, MoveUp,
+        Textarea, TextareaState,
     },
+    popover::Popover,
     v_flex,
 };
+use gpui_kit_assets::IconName;
 use ripcord_client::State;
 
-use crate::chat::DirectNames;
+use crate::{
+    chat::DirectNames,
+    messages::QUICK_REACTIONS,
+    theme::{Role, TypeStyle as _, palette, radius, size, space, ui},
+};
 
 /// Keep the exact input, including tokens and whitespace, until the reply.
 pub struct Submit {
@@ -376,9 +384,149 @@ pub(crate) fn from_wire(wire: &str, state: &State, names: &DirectNames) -> Input
     )
 }
 
+/// The host owns the draft and subscribes to `Submit`. The bar only needs an
+/// inline composer, the host's send state and an optional file picker.
+pub(crate) struct ComposerBar {
+    pub focused: bool,
+    pub has_attachments: bool,
+    pub ready: bool,
+}
+
+impl ComposerBar {
+    pub fn render(
+        self,
+        composer: &Entity<Composer>,
+        on_attach: Option<impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static>,
+        cx: &gpui::App,
+    ) -> gpui::Div {
+        let colors = palette(cx);
+        let input = composer.read(cx).input.read(cx);
+        let editable = input.is_editable();
+        let show_send = self.has_attachments || !input.value().trim().is_empty();
+        let picker = quick_emoji(composer.clone(), editable, cx);
+        h_flex()
+            .debug_selector(|| "composer-bar".into())
+            .min_h(size::COMPOSER)
+            .flex_none()
+            .p(space::SM)
+            .gap(space::XS)
+            .rounded(radius::CONTROL)
+            .border_1()
+            .border_color(if self.focused {
+                colors.focus.opacity(0.7)
+            } else {
+                colors.rule
+            })
+            .bg(colors.raised)
+            .when_some(on_attach, |el, on_attach| {
+                el.child(
+                    Button::new("attach")
+                        .ghost()
+                        .size(ui(32.))
+                        .p_0()
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .size(ui(20.))
+                                .rounded_full()
+                                .justify_center()
+                                .bg(colors.secondary)
+                                .text_color(colors.raised)
+                                .child(Icon::new(IconName::Plus).size(ui(14.))),
+                        )
+                        .accessibility_label("Attach files")
+                        .tooltip("Attach files")
+                        .disabled(!editable)
+                        .on_click(on_attach),
+                )
+            })
+            .child(div().flex_1().min_w_0().child(composer.clone()))
+            .child(picker)
+            .when(show_send, |el| {
+                let composer = composer.clone();
+                el.child(
+                    Button::new("send-message")
+                        .debug_selector(|| "send-message".into())
+                        .ghost()
+                        .size(ui(32.))
+                        .icon(IconName::SendHorizontal)
+                        .accessibility_label("Send message")
+                        .tooltip("Send message (Enter)")
+                        .text_color(if self.ready && editable {
+                            colors.accent
+                        } else {
+                            colors.secondary
+                        })
+                        .disabled(!self.ready || !editable)
+                        .on_click(move |_, window, cx| {
+                            composer.update(cx, |composer, cx| {
+                                composer
+                                    .input
+                                    .update(cx, |input, cx| input.focus(window, cx));
+                                composer.submit(window, cx);
+                            });
+                        }),
+                )
+            })
+    }
+}
+
+fn quick_emoji(composer: Entity<Composer>, editable: bool, cx: &gpui::App) -> Popover {
+    Popover::new("quick-emoji")
+        .anchor(gpui::Anchor::BottomRight)
+        .trigger(
+            Button::new("emoji")
+                .ghost()
+                .size(ui(32.))
+                .text_color(palette(cx).secondary)
+                .icon(IconName::FaceSlightlySmiling)
+                .accessibility_label("Emoji")
+                .tooltip("Emoji")
+                .disabled(!editable)
+                .debug_selector(|| "emoji".into()),
+        )
+        .content(move |_, _, cx| {
+            let colors = palette(cx);
+            v_flex()
+                .gap(space::SM)
+                .child(
+                    div()
+                        .type_role(Role::Section)
+                        .text_color(colors.secondary)
+                        .child("Quick emoji"),
+                )
+                .child(
+                    h_flex()
+                        .gap(ui(2.))
+                        .children(QUICK_REACTIONS.iter().enumerate().map(|(ix, &emoji)| {
+                            let composer = composer.clone();
+                            // A Button truncates a wide glyph to "…".
+                            h_flex()
+                                .id(("quick-emoji", ix))
+                                .role(gpui::Role::Button)
+                                .aria_label(SharedString::from(emoji))
+                                .tab_index(0)
+                                .size(ui(36.))
+                                .justify_center()
+                                .rounded(radius::CONTROL)
+                                .cursor_pointer()
+                                .type_role(Role::Heading)
+                                .hover(|el| el.bg(colors.selected))
+                                .focus_visible(|el| el.bg(colors.control_highlight))
+                                .child(emoji)
+                                .debug_selector(move || format!("quick-emoji-{ix}"))
+                                .on_click(cx.listener(move |state, _, window, cx| {
+                                    state.dismiss(window, cx);
+                                    composer.update(cx, |c, cx| c.insert(emoji, window, cx));
+                                }))
+                        })),
+                )
+        })
+}
+
 impl Render for Composer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let colors = palette(cx);
         let menu = self.completion.as_ref().map(|(_, candidates)| {
             v_flex()
                 .id("completions")
@@ -387,39 +535,46 @@ impl Render for Composer {
                 .absolute()
                 .bottom_full()
                 .left_0()
-                .mb_1()
-                .w(crate::ui(280.))
-                .p_1()
-                .rounded_md()
+                .mb(if self.inline { space::LG } else { space::XS })
+                .w(ui(280.))
+                .p(space::XS)
+                .rounded(radius::CONTROL)
                 .border_1()
-                .border_color(theme.border)
-                .bg(theme.popover)
+                .border_color(colors.control_border)
+                .bg(colors.raised)
+                .shadow_md()
+                .type_role(Role::Navigation)
+                .text_color(colors.body)
                 .children(candidates.iter().enumerate().map(|(ix, candidate)| {
                     let selected = ix == self.selected;
                     h_flex()
                         .id(("completion", ix))
                         .role(gpui::Role::ListBoxOption)
-                        .gap_2()
+                        .gap(space::SM)
                         .aria_label(SharedString::from(candidate.label.clone()))
                         .aria_selected(selected)
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
+                        .px(space::SM)
+                        .py(space::XS)
+                        .rounded(radius::SM)
                         .cursor_pointer()
+                        .when(!selected, |el| el.hover(|el| el.bg(colors.hover)))
                         .when(selected, |el| {
-                            el.bg(theme.accent).font_weight(FontWeight::SEMIBOLD)
+                            el.bg(colors.control_highlight)
+                                .text_color(colors.heading)
+                                .font_weight(FontWeight::SEMIBOLD)
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.selected = ix;
                             this.accept(window, cx);
+                            this.input.update(cx, |input, cx| input.focus(window, cx));
                         }))
                         .children(
                             candidate
                                 .image
                                 .clone()
-                                .map(|url| img(url).size(crate::ui(20.)).flex_none()),
+                                .map(|url| img(url).size(ui(20.)).flex_none()),
                         )
-                        .child(candidate.label.clone())
+                        .child(div().min_w_0().truncate().child(candidate.label.clone()))
                 }))
         });
         div()
@@ -452,7 +607,20 @@ impl Render for Composer {
             .child(
                 Textarea::new(&self.input)
                     .when(self.inline, |field| field.small().appearance(false))
-                    .text_size(crate::ui(15.))
+                    .type_role(Role::Input)
+                    .text_color(colors.body)
+                    .token(|token, _, cx| {
+                        let colors = palette(cx);
+                        InputToken::new(token)
+                            .rounded(radius::SM)
+                            .type_role(Role::Input)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.mention)
+                            .when(!token.is_selected(), |el| {
+                                el.bg(colors.mention.opacity(0.14))
+                                    .border_color(gpui::transparent_black())
+                            })
+                    })
                     .disabled(!self.input.read(cx).is_editable())
                     .aria_label("Message composer"),
             )
