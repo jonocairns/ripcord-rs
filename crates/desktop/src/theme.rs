@@ -223,6 +223,18 @@ fn apply_palette(colors: &'static Palette, cx: &mut App) {
         c.ring = colors.focus;
         c.caret = colors.body;
         c.selection = colors.selection;
+        c.drag_border = colors.focus;
+        c.drop_target = colors.selection;
+        c.overlay = colors.stage.opacity(0.2);
+        c.scrollbar = colors.navigation;
+        c.scrollbar_thumb = colors.secondary.opacity(0.7);
+        c.scrollbar_thumb_hover = colors.secondary;
+
+        // The markdown renderer takes these from the toolkit's table defaults.
+        c.table_head = colors.raised;
+        c.table_head_foreground = colors.secondary;
+        c.table_hover = colors.hover;
+        c.table_row_border = colors.rule;
 
         // gpui-component calls the selected fill 'accent' and the action colour 'primary'.
         c.accent = colors.control_highlight;
@@ -253,6 +265,9 @@ fn apply_palette(colors: &'static Palette, cx: &mut App) {
         c.switch = colors.switch_off;
         c.switch_thumb = colors.navigation;
         c.list = colors.raised;
+        c.list_head = colors.raised;
+        c.list_even = colors.raised;
+        c.list_highlight_foreground = colors.mention;
         c.list_hover = colors.control_highlight;
         c.list_active = colors.control_highlight;
         c.list_active_border = colors.focus;
@@ -338,6 +353,20 @@ mod tests {
             contrast(t.danger_foreground, t.danger, 4.5);
             contrast(t.warning_foreground, t.warning, 4.5);
             contrast(t.success_foreground, t.success, 4.5);
+            contrast(t.table_head_foreground, t.table_head, 4.5);
+            for surface in [t.scrollbar, p.chat, p.raised] {
+                contrast(t.scrollbar_thumb, surface, 3.);
+                contrast(t.scrollbar_thumb_hover, surface, 3.);
+            }
+            contrast(p.online, p.navigation, 4.5);
+            contrast(p.accent, p.selected, 4.5);
+            contrast(p.silenced, p.chat.blend(p.danger.opacity(0.08)), 4.5);
+            for ink in [p.heading, p.body, p.secondary] {
+                contrast(ink, p.stage, 4.5);
+            }
+            for opacity in [0.2, 0.28, 0.36] {
+                contrast(p.silenced, p.stage.blend(p.silenced.opacity(opacity)), 3.);
+            }
             contrast(t.switch_thumb, t.switch, 3.);
             contrast(t.switch_thumb, t.primary, 3.);
             contrast(t.switch, p.raised, 3.);
@@ -376,6 +405,9 @@ mod tests {
             navigation: rgb(0x003324).into(),
             chat: rgb(0x144335).into(),
             raised: rgb(0x005641).into(),
+            secondary: rgb(0xbde6d2).into(),
+            stage: rgb(0x001610).into(),
+            hover: rgba(0x69ffd01a).into(),
             accent: rgb(0xffcd42).into(),
             selected: rgb(0x11685b).into(),
             selection: rgba(0x8ceffe66).into(),
@@ -408,6 +440,16 @@ mod tests {
                 assert_eq!(theme.selection, active.selection);
                 assert_eq!(theme.success, active.online);
                 assert_eq!(theme.warning, active.away);
+                assert_eq!(theme.table_head, active.raised);
+                assert_eq!(theme.table_head_foreground, active.secondary);
+                assert_eq!(theme.table_hover, active.hover);
+                assert_eq!(theme.drag_border, active.focus);
+                assert_eq!(theme.drop_target, active.selection);
+                assert_eq!(theme.overlay, active.stage.opacity(0.2));
+                assert_eq!(theme.scrollbar, active.navigation);
+                assert_eq!(theme.scrollbar_thumb, active.secondary.opacity(0.7));
+                assert_eq!(theme.scrollbar_thumb_hover, active.secondary);
+                assert_eq!(theme.list_highlight_foreground, active.mention);
                 let quads = window.painted_quads();
                 let painted = |color| quads.iter().any(|q| q.background.as_solid() == Some(color));
                 assert!(painted(active.navigation.opacity(0.4)));
