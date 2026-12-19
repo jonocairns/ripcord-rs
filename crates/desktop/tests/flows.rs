@@ -2252,6 +2252,124 @@ fn seat(
 
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
+fn voice_stage_keeps_chat_and_watched_media() {
+    let mut h = open_app();
+    h.sign_in(&unique("stage"));
+    let chat = h.chat_view();
+    let (text, room, input, voice) = h.cx.update(|window, cx| {
+        window.activate_window();
+        let chat = chat.read(cx);
+        let room = chat
+            .ordered_channels()
+            .into_iter()
+            .find(|c| c.kind == ChannelKind::Voice)
+            .unwrap();
+        (
+            chat.selected.unwrap(),
+            room.id,
+            chat.composer.read(cx).input.clone(),
+            chat.voice.clone(),
+        )
+    });
+    let room_row: &'static str = format!("channel-{room}").leak();
+    h.cx.update(|window, cx| input.update(cx, |i, cx| i.set_value("Unsent", window, cx)));
+    h.click(room_row);
+    h.wait_until("the stage and local media", |cx| {
+        cx.debug_bounds("voice-stage").is_some()
+            && cx.update(|_, cx| voice.read(cx).session.is_some())
+    });
+    assert!(h.cx.debug_bounds("chat-pane").is_none());
+    h.click("stage-voice-mute");
+    assert!(h.cx.update(|_, cx| voice.read(cx).mic_muted));
+
+    let rt = tokio();
+    let auth = Auth::new(&url());
+    let tokens = register(&auth, &rt, &unique("speaker"));
+    let (conn, _, _events) = rt.block_on(auth.connect(&tokens.token)).unwrap();
+    let (peer, _) = rt
+        .block_on(Peer::join(
+            &conn,
+            &url(),
+            room,
+            Media {
+                mic: Some(440.),
+                camera: Some((320, 240)),
+                screen: Some((640, 360)),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let user = peer.user_id;
+    let tile: &'static str = format!("voice-tile-{user}").leak();
+    h.wait_until("speaker on stage and in sidebar", |cx| {
+        cx.debug_bounds(tile).is_some()
+            && cx.update(|window, cx| {
+                let online = ripcord_desktop::theme::palette(cx).online;
+                window
+                    .painted_quads()
+                    .iter()
+                    .filter(|q| q.border_color == online)
+                    .count()
+                    >= 2
+                    && voice.read(cx).speaking(user)
+            })
+    });
+    rt.block_on(conn.request::<SendMessage>(SendMessageParams {
+        channel_id: text,
+        content: "While on stage".into(),
+        files: vec![],
+    }))
+    .unwrap();
+    let unread = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            chat.read(cx)
+                .state
+                .read_states
+                .get(&text)
+                .map_or(0, |r| r.unread_count)
+        })
+    };
+    h.wait_until("chat behind the stage has unread messages", |cx| {
+        unread(cx) > 0
+    });
+    let stage = h.cx.update(|_, cx| voice.read(cx).stage.clone());
+    for (button, source) in [
+        (format!("tile-watch-camera-{user}"), TrackSource::Camera),
+        (format!("watch-screen-{user}"), TrackSource::Screenshare),
+    ] {
+        let button: &'static str = button.leak();
+        h.wait_until("watch action", |cx| {
+            cx.debug_bounds(button).is_some()
+                && cx.update(|_, cx| voice.read(cx).video_of(user, source).is_some())
+        });
+        h.click(button);
+        h.wait_until("selected stream playing", |cx| {
+            cx.update(|_, cx| {
+                let v = voice.read(cx);
+                v.watching().is_some()
+                    && v.watching() == v.video_of(user, source)
+                    && stage.read(cx).frame.is_some()
+            })
+        });
+    }
+    assert!(unread(h.cx) > 0);
+    h.click("back-to-chat");
+    h.wait_until("visible chat marked read", |cx| unread(cx) == 0);
+    assert_eq!(h.cx.update(|_, cx| input.read(cx).value()), "Unsent");
+    assert!(h.cx.debug_bounds("watched-video").is_some());
+    assert!(h.cx.debug_bounds("chat-pane").is_some());
+    h.click(room_row);
+    h.click("stop-watching");
+    assert!(h.cx.debug_bounds(tile).is_some());
+    h.click("stage-voice-leave");
+    h.wait_until("leave returns to chat", |cx| {
+        cx.debug_bounds("chat-pane").is_some()
+            && cx.update(|_, cx| chat.read(cx).state.my_voice().is_none())
+    });
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
 fn join_voice_talk_mute_deafen_share_and_watch() {
     // The mic is a tone (`RIPCORD_FAKE_AUDIO=1`, set by e2e.sh) and the share
     // the synthetic source, so this runs headless.

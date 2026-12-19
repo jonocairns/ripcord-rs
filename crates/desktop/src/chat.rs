@@ -25,7 +25,6 @@ use gpui_component::{
     popover::Popover,
     resizable::HandleEdge,
     resize_handle,
-    tag::Tag,
     tooltip::Tooltip,
     v_flex,
 };
@@ -137,6 +136,8 @@ pub struct ChatView {
     /// Whether the member list shows its offline rows.
     pub offline_open: bool,
     pub voice: Entity<Voice>,
+    /// The conversation stays loaded behind the stage, including its draft.
+    stage_open: bool,
     current_password: Entity<InputState>,
     new_password: Entity<InputState>,
     _watch: Task<()>,
@@ -637,7 +638,7 @@ pub(crate) fn channel_row(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .when(in_room, |el| {
+                .when(in_room && !selected, |el| {
                     el.text_color(colors.online)
                         .font_weight(FontWeight::SEMIBOLD)
                 })
@@ -755,7 +756,13 @@ impl ChatView {
             cx.subscribe_in(&voice, window, |_, _, problem: &Problem, window, cx| {
                 window.push_notification(Notification::error(problem.0.clone()), cx)
             }),
-            cx.observe(&voice, |_, _, cx| cx.notify()),
+            cx.observe_in(&voice, window, |this, voice, window, cx| {
+                if this.stage_open && voice.read(cx).channel_id.is_none() {
+                    this.stage_open = false;
+                    this.mark_read(window, cx);
+                }
+                cx.notify();
+            }),
             cx.observe(&composer, |_, _, cx| cx.notify()),
             cx.subscribe_in(&composer, window, |this, _, submit: &Submit, window, cx| {
                 if submit.serial != this.draft.serial {
@@ -817,6 +824,7 @@ impl ChatView {
             members_open: true,
             offline_open: true,
             voice,
+            stage_open: false,
             current_password: password("Current password", window, cx),
             new_password: password("New password", window, cx),
             _watch,
@@ -944,6 +952,7 @@ impl ChatView {
     pub fn select(&mut self, channel_id: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
         let destination = channel_id.map(|id| self.destination_for(id));
         self.settings = None;
+        self.stage_open = false;
         self.switch(destination, channel_id, window, cx);
     }
 
@@ -1007,7 +1016,7 @@ impl ChatView {
     }
 
     /// Marks the open channel read while someone can see it: the window is
-    /// active and the channel, not settings, is showing.
+    /// active and neither settings nor the stage covers the conversation.
     fn mark_read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(channel_id) = self.selected else {
             return;
@@ -1018,6 +1027,7 @@ impl ChatView {
         if read.unread_count == 0
             || self.marking_read
             || self.settings.is_some()
+            || self.stage_open
             || !window.is_window_active()
             || self.status != Status::Connected
         {
@@ -1939,9 +1949,13 @@ impl ChatView {
                 }
             }
             let id = channel.id;
-            let selected = self.selected == Some(id);
             let text = channel.kind == ChannelKind::Text;
             let in_room = !text && self.voice.read(cx).channel_id == Some(id);
+            let selected = if self.stage_open {
+                in_room
+            } else {
+                self.selected == Some(id)
+            };
             let seats = if text {
                 Vec::new()
             } else {
@@ -1957,7 +1971,7 @@ impl ChatView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_channel(id, text, window, cx)
                     }))
-                    .when(!seats.is_empty(), |el| {
+                    .when(!seats.is_empty() && !selected, |el| {
                         el.child(
                             div()
                                 .type_role(Role::Timestamp)
@@ -1989,13 +2003,18 @@ impl ChatView {
             .children(rows)
     }
 
-    /// A text channel opens; a voice channel joins.
+    /// Returning to the current call opens its stage without rejoining.
     fn open_channel(&mut self, id: i64, text: bool, window: &mut Window, cx: &mut Context<Self>) {
         if text {
             self.select(Some(id), window, cx)
         } else {
             self.voice
-                .update(cx, |voice, cx| voice.join(id, window, cx))
+                .update(cx, |voice, cx| voice.join(id, window, cx));
+            if self.voice.read(cx).channel_id == Some(id) {
+                self.stage_open = true;
+                window.blur(cx);
+                cx.notify();
+            }
         }
     }
 
@@ -2040,38 +2059,6 @@ impl ChatView {
             .chain(flags)
             .collect::<Vec<_>>()
             .join(", ");
-        let watch_tag = |id: &'static str, text: &'static str, source: TrackSource| {
-            let sid = voice.video_of(user_id, source);
-            let watching = sid.is_some() && sid == voice.watching();
-            let what = if source == TrackSource::Camera {
-                "camera"
-            } else {
-                "screen"
-            };
-            let action = if watching {
-                "Watching"
-            } else if sid.is_some() {
-                "Watch"
-            } else {
-                "Live"
-            };
-            let label = format!("{action}: {name}’s {what}");
-            Button::new((id, user_id as u64))
-                .debug_selector(move || format!("{id}-{user_id}"))
-                .compact()
-                .xsmall()
-                .label(text)
-                .accessibility_label(label.clone())
-                .toggled(watching)
-                .when(watching, |b| b.primary())
-                .when(!watching, |b| b.danger())
-                .disabled(sid.is_none())
-                .tooltip(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let sid = sid.clone();
-                    this.voice.update(cx, |voice, cx| voice.watch(sid, cx))
-                }))
-        };
         let member = self.state.members.get(&user_id);
         h_flex()
             .id(("voice-member", user_id as u64))
@@ -2108,7 +2095,7 @@ impl ChatView {
                         el.text_color(colors.heading)
                             .font_weight(FontWeight::SEMIBOLD)
                     })
-                    .child(name.clone()),
+                    .child(name),
             )
             .when(state.sound_muted || state.mic_muted, |el| {
                 el.child(
@@ -2120,12 +2107,7 @@ impl ChatView {
                     .size(ui(14.)),
                 )
             })
-            .when(state.webcam_enabled, |el| {
-                el.child(watch_tag("watch-camera", "CAM", TrackSource::Camera))
-            })
-            .when(state.sharing_screen, |el| {
-                el.child(watch_tag("watch-screen", "LIVE", TrackSource::Screenshare))
-            })
+            .children(self.watch_actions(seat, false, cx))
     }
 
     pub(crate) fn render_voice_panel(&self, window: &Window, cx: &gpui::App) -> impl IntoElement {
@@ -2218,12 +2200,14 @@ impl ChatView {
                                 )
                                 .child(buttons.leave),
                         )
-                        .child(
-                            h_flex()
-                                .gap(space::XS)
-                                .child(buttons.share)
-                                .child(buttons.camera),
-                        ),
+                        .when(!self.stage_open || settings.is_none(), |panel| {
+                            panel.child(
+                                h_flex()
+                                    .gap(space::XS)
+                                    .child(buttons.share)
+                                    .child(buttons.camera),
+                            )
+                        }),
                 )
             })
             .child(
@@ -2265,11 +2249,10 @@ impl ChatView {
             )
     }
 
-    /// Above the messages: what the user is sharing, with Stop sharing, and
-    /// the share or camera they are watching.
-    fn render_stage(&self, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
+    /// Keep the same live controls and watched video on stage and in chat.
+    fn render_media(&self, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
         let voice = self.voice.read(cx);
-        let theme = cx.theme();
+        let colors = palette(cx);
         let call = voice
             .channel_id
             .and_then(|id| self.state.channels.get(&id))
@@ -2286,29 +2269,34 @@ impl ChatView {
                     .role(gpui::Role::Status)
                     .aria_label(SharedString::from(format!("Sharing {name} live")))
                     .flex_none()
-                    .px_4()
-                    .py_2()
-                    .gap_3()
+                    .px(space::LG)
+                    .py(space::SM)
+                    .gap(space::MD)
                     .border_b_1()
-                    .border_color(theme.border)
-                    .bg(theme.danger.opacity(0.08))
-                    .child(Tag::danger().child("LIVE"))
+                    .border_color(colors.rule)
+                    .bg(colors.danger.opacity(0.08))
+                    .child(
+                        div()
+                            .type_role(Role::Section)
+                            .text_color(colors.silenced)
+                            .child("LIVE"),
+                    )
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_sm()
+                                    .type_role(Role::Label)
                                     .truncate()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(name),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .type_role(Role::Timestamp)
                                     .truncate()
-                                    .text_color(theme.muted_foreground)
+                                    .text_color(colors.secondary)
                                     .child(format!("Sharing in {call} · {}", preset.name)),
                             ),
                     )
@@ -2340,7 +2328,7 @@ impl ChatView {
             })
             .flatten();
         let title = watched.map_or_else(
-            || "A share that stopped".to_owned(),
+            || "Stream paused".to_owned(),
             |(user_id, source)| {
                 let what = match source {
                     TrackSource::Camera => "camera",
@@ -2352,18 +2340,25 @@ impl ChatView {
         parts.push(
             v_flex()
                 .id("stage")
+                .debug_selector(|| "watched-video".into())
                 .role(gpui::Role::Group)
-                .aria_label(SharedString::from(format!("Watching {title}")))
+                .aria_label(if watched.is_some() {
+                    format!("Watching {title}")
+                } else {
+                    title.clone()
+                })
                 .flex_1()
                 .flex_grow(1.6)
-                .min_h(crate::ui(200.))
+                .min_h(ui(120.))
                 .border_b_1()
-                .border_color(theme.border)
+                .border_color(colors.rule)
                 .child(
                     h_flex()
-                        .px_4()
-                        .py_1p5()
-                        .gap_2()
+                        .flex_none()
+                        .px(space::LG)
+                        .py(space::SM)
+                        .gap(space::SM)
+                        .bg(colors.chat)
                         .children(watched.map(|(user_id, _)| {
                             let member = self.state.members.get(&user_id);
                             let name = self.member_name(user_id);
@@ -2375,16 +2370,16 @@ impl ChatView {
                                 .min_w_0()
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .type_role(Role::Label)
                                         .truncate()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(title),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .type_role(Role::Timestamp)
                                         .truncate()
-                                        .text_color(theme.muted_foreground)
+                                        .text_color(colors.secondary)
                                         .child(call),
                                 ),
                         )
@@ -2413,6 +2408,7 @@ impl ChatView {
                         )
                         .child(
                             Button::new("stop-watching")
+                                .debug_selector(|| "stop-watching".into())
                                 .outline()
                                 .small()
                                 .label("Stop watching")
@@ -2597,7 +2593,13 @@ impl ChatView {
                         )
                     })
                     .when(self.status == Status::Reconnecting, |el| {
-                        el.child(Tag::warning().child("Reconnecting…"))
+                        el.child(
+                            div()
+                                .flex_none()
+                                .type_role(Role::Section)
+                                .text_color(colors.accent)
+                                .child("Reconnecting…"),
+                        )
                     })
                     .child({
                         let button = Button::new("show-members")
@@ -2677,7 +2679,7 @@ impl ChatView {
             .flex_1()
             .min_w_0()
             .h_full()
-            .children(self.render_stage(cx))
+            .children(self.render_media(cx))
             .child(match self.destination {
                 Some(_) => div()
                     .flex_1()
@@ -3150,7 +3152,16 @@ impl Render for ChatView {
         layout
             .bg(colors.navigation)
             .child(sidebar)
-            .child(self.render_main(use_rail, window, cx))
+            .child(
+                if self.stage_open
+                    && let Some(id) = self.voice.read(cx).channel_id
+                {
+                    self.render_call(id, width - sidebar_width, window, cx)
+                        .into_any_element()
+                } else {
+                    self.render_main(use_rail, window, cx)
+                },
+            )
             .into_any_element()
     }
 }

@@ -1,17 +1,26 @@
 //! The account strip and the stage operate the same call.
 
-use gpui::{App, InteractiveElement as _, Styled as _, Window, prelude::FluentBuilder as _};
+use gpui::{
+    AnyElement, App, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
+    relative,
+};
 use gpui_component::{
-    Disableable as _, Sizable as _,
+    Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
+    h_flex, v_flex,
 };
 use gpui_kit_assets::IconName;
-use ripcord_client::Status;
+use livekit::prelude::TrackSource;
+use ripcord_client::{
+    Status,
+    protocol::voice::{VoiceMember, VoiceState},
+};
 
-use super::ChatView;
+use super::{ChatView, member_avatar};
 use crate::{
     media::capture,
-    theme::{palette, ui, ui_px},
+    theme::{Role, TypeStyle as _, logical, palette, radius, size, space, ui, ui_px},
 };
 
 #[derive(Clone, Copy)]
@@ -67,7 +76,259 @@ pub(super) struct CallButtons {
     pub leave: Button,
 }
 
+pub(crate) fn voice_tile(
+    name: &str,
+    user_id: i64,
+    avatar: AnyElement,
+    state: VoiceState,
+    speaking: bool,
+    cx: &App,
+) -> Div {
+    let colors = palette(cx);
+    let tint = colors.avatars[user_id.unsigned_abs() as usize % colors.avatars.len()];
+    let status = if state.sound_muted {
+        Some(" · Deafened")
+    } else if state.mic_muted {
+        Some(" · Muted")
+    } else {
+        None
+    };
+    div()
+        .debug_selector(move || format!("voice-tile-{user_id}"))
+        .relative()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(radius::CONTROL)
+        .bg(colors.stage.blend(tint.opacity(0.7)))
+        .when(speaking && status.is_none(), |el| {
+            el.border(ui(2.)).border_color(colors.online)
+        })
+        .child(avatar)
+        .child(
+            h_flex()
+                .absolute()
+                .bottom(space::SM)
+                .left(space::SM)
+                .max_w(relative(0.92))
+                .rounded(radius::SM)
+                .px(space::XS)
+                .py(ui(2.))
+                .bg(colors.media_backdrop.opacity(0.56))
+                .text_color(colors.media_ink)
+                .type_role(Role::Section)
+                .child(div().min_w_0().truncate().child(name.to_owned()))
+                .when_some(status, |el, status| {
+                    el.child(div().flex_none().child(status))
+                }),
+        )
+}
+
 impl ChatView {
+    pub(super) fn render_call(
+        &self,
+        id: i64,
+        width: Pixels,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let colors = palette(cx);
+        let voice = self.voice.read(cx);
+        let buttons = self.call_buttons(false, window, cx);
+        let channel = self.state.channels.get(&id).map_or("Voice", |c| &c.name);
+        let mut seats = self.state.voice_members(id);
+        seats.sort_by_cached_key(|seat| self.member_name(seat.user_id).to_lowercase());
+        let status = if self.reconnecting_voice(cx) {
+            "Reconnecting…".to_owned()
+        } else if voice.joining {
+            "Connecting…".to_owned()
+        } else {
+            format!("{} connected", seats.len())
+        };
+        // Keep both watch actions visible; let a crowded call scroll vertically.
+        let available = width - logical(space::XL) * 2.;
+        let columns = ((seats.len() as f32).sqrt().ceil() as usize)
+            .min((available / logical(ui(192.))) as usize)
+            .max(1);
+        let rows = seats.chunks(columns).map(|row| {
+            h_flex()
+                .w_full()
+                .flex_1()
+                .min_h(ui(168.))
+                .max_h(ui(226.))
+                .justify_center()
+                .children(row.iter().map(|seat| {
+                    let user = seat.user_id;
+                    let name = self.member_name(user);
+                    let avatar = member_avatar(
+                        self.state.members.get(&user),
+                        &name,
+                        user,
+                        &self.server_url,
+                        88.,
+                    );
+                    let tile =
+                        voice_tile(&name, user, avatar, seat.state, voice.speaking(user), cx);
+                    div()
+                        .w(relative(1. / columns as f32))
+                        .min_w_0()
+                        .h_full()
+                        .p(ui(3.))
+                        .child(tile.children(self.watch_actions(seat, true, cx)))
+                }))
+        });
+        v_flex()
+            .id("voice-stage")
+            .debug_selector(|| "voice-stage".into())
+            .role(gpui::Role::Group)
+            .aria_label(format!("{channel}, {status}"))
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .rounded_tl(radius::PANEL)
+            .bg(colors.stage)
+            .child(
+                h_flex()
+                    .flex_none()
+                    .h(size::HEADER)
+                    .px(space::LG)
+                    .gap(space::SM)
+                    .rounded_tl(radius::PANEL)
+                    .bg(colors.chat)
+                    .text_color(colors.secondary)
+                    .child(Icon::new(IconName::Volume2).size(ui(20.)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .type_role(Role::Title)
+                            .text_color(colors.heading)
+                            .child(channel.to_owned()),
+                    )
+                    .child(div().flex_none().type_role(Role::Timestamp).child(status))
+                    .child(
+                        Button::new("back-to-chat")
+                            .debug_selector(|| "back-to-chat".into())
+                            .ml_auto()
+                            .ghost()
+                            .small()
+                            .icon(IconName::MessageSquare)
+                            .label("Chat")
+                            .accessibility_label("Back to chat")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.stage_open = false;
+                                this.mark_read(window, cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .children(self.render_media(cx))
+            .when(!voice.stage.read(cx).watching, |el| {
+                el.child(
+                    v_flex()
+                        .id("voice-tiles")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px(space::XL)
+                        .py(space::MD)
+                        .child(div().mt_auto())
+                        .children(rows)
+                        .child(div().mb_auto()),
+                )
+            })
+            .child(
+                h_flex()
+                    .flex_none()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap(space::SM)
+                    .pb(space::LG)
+                    .pt(space::SM)
+                    .child(buttons.camera)
+                    .child(buttons.mic)
+                    .child(buttons.sound)
+                    .child(buttons.share)
+                    .child(buttons.leave),
+            )
+    }
+
+    pub(super) fn watch_actions(
+        &self,
+        seat: &VoiceMember,
+        tile: bool,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let state = seat.state;
+        if !state.webcam_enabled && !state.sharing_screen {
+            return None;
+        }
+        Some(
+            h_flex()
+                .flex_none()
+                .gap(space::XS)
+                .when(tile, |el| el.absolute().top(space::SM).right(space::SM))
+                .when(state.webcam_enabled, |el| {
+                    el.child(self.watch_button(seat.user_id, TrackSource::Camera, tile, cx))
+                })
+                .when(state.sharing_screen, |el| {
+                    el.child(self.watch_button(seat.user_id, TrackSource::Screenshare, tile, cx))
+                }),
+        )
+    }
+
+    fn watch_button(
+        &self,
+        user: i64,
+        source: TrackSource,
+        tile: bool,
+        cx: &Context<Self>,
+    ) -> Button {
+        let voice = self.voice.read(cx);
+        let sid = voice.video_of(user, source);
+        let watching = sid.is_some() && sid == voice.watching();
+        let (id, what, badge) = if source == TrackSource::Camera {
+            ("watch-camera", "camera", "CAM")
+        } else {
+            ("watch-screen", "screen", "LIVE")
+        };
+        let action = if watching {
+            "Stop watching"
+        } else if sid.is_some() {
+            "Watch"
+        } else {
+            "Live"
+        };
+        let label = format!("{action}: {}’s {what}", self.member_name(user));
+        Button::new((id, user as u64))
+            .debug_selector(move || {
+                if tile {
+                    format!("tile-{id}-{user}")
+                } else {
+                    format!("{id}-{user}")
+                }
+            })
+            .compact()
+            .xsmall()
+            .label(if tile && sid.is_some() {
+                format!("Watch {what}")
+            } else {
+                badge.to_owned()
+            })
+            .accessibility_label(label.clone())
+            .toggled(watching)
+            .when(watching, |b| b.primary())
+            .when(!watching, |b| b.danger())
+            .disabled(sid.is_none())
+            .tooltip(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.voice.update(cx, |voice, cx| {
+                    voice.watch(if watching { None } else { sid.clone() }, cx)
+                })
+            }))
+    }
+
     pub(super) fn reconnecting_voice(&self, cx: &App) -> bool {
         let voice = self.voice.read(cx);
         self.status == Status::Reconnecting || (voice.joining && voice.session.is_some())

@@ -98,6 +98,7 @@ impl ChatView {
 
     pub fn message_peer(&mut self, peer: i64, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.can_send_direct(peer) {
+            self.stage_open = false;
             self.switch(
                 Some(Destination::Peer(peer)),
                 self.pair_id(peer),
@@ -386,7 +387,7 @@ impl ChatView {
         };
         for direct in directs {
             let id = direct.id;
-            let selected = self.selected == Some(id);
+            let selected = !self.stage_open && self.selected == Some(id);
             let unread = unread(&id);
             if unread == 0 {
                 recent += 1;
