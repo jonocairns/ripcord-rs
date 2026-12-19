@@ -226,12 +226,13 @@ fn apply_palette(colors: &'static Palette, cx: &mut App) {
         c.drag_border = colors.focus;
         c.drop_target = colors.selection;
         c.overlay = colors.stage.opacity(0.2);
-        c.scrollbar = colors.navigation;
+        // GPUI overlays the track on the right edge of the content.
+        c.scrollbar = gpui::transparent_black();
         c.scrollbar_thumb = colors.secondary.opacity(0.7);
         c.scrollbar_thumb_hover = colors.secondary;
 
         // The markdown renderer takes these from the toolkit's table defaults.
-        c.table_head = colors.raised;
+        c.table_head = colors.selected;
         c.table_head_foreground = colors.secondary;
         c.table_hover = colors.hover;
         c.table_row_border = colors.rule;
@@ -354,7 +355,7 @@ mod tests {
             contrast(t.warning_foreground, t.warning, 4.5);
             contrast(t.success_foreground, t.success, 4.5);
             contrast(t.table_head_foreground, t.table_head, 4.5);
-            for surface in [t.scrollbar, p.chat, p.raised] {
+            for surface in [p.navigation, p.chat, p.raised] {
                 contrast(t.scrollbar_thumb, surface, 3.);
                 contrast(t.scrollbar_thumb_hover, surface, 3.);
             }
@@ -440,15 +441,18 @@ mod tests {
                 assert_eq!(theme.selection, active.selection);
                 assert_eq!(theme.success, active.online);
                 assert_eq!(theme.warning, active.away);
-                assert_eq!(theme.table_head, active.raised);
+                assert_eq!(theme.table_head, active.selected);
                 assert_eq!(theme.table_head_foreground, active.secondary);
                 assert_eq!(theme.table_hover, active.hover);
                 assert_eq!(theme.drag_border, active.focus);
                 assert_eq!(theme.drop_target, active.selection);
                 assert_eq!(theme.overlay, active.stage.opacity(0.2));
-                assert_eq!(theme.scrollbar, active.navigation);
-                assert_eq!(theme.scrollbar_thumb, active.secondary.opacity(0.7));
-                assert_eq!(theme.scrollbar_thumb_hover, active.secondary);
+                assert_eq!(theme.scrollbar, gpui::transparent_black());
+                assert_eq!(
+                    theme.tokens.scrollbar_thumb.color,
+                    active.secondary.opacity(0.7)
+                );
+                assert_eq!(theme.tokens.scrollbar_thumb_hover.color, active.secondary);
                 assert_eq!(theme.list_highlight_foreground, active.mention);
                 let quads = window.painted_quads();
                 let painted = |color| quads.iter().any(|q| q.background.as_solid() == Some(color));
