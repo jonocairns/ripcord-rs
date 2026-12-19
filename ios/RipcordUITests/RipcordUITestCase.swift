@@ -118,19 +118,31 @@ struct Peer {
     let client: Client
     fileprivate let typing: TypingRecorder
 
+    /// The fixture member's tokens, kept for the run. The server allows an
+    /// account ten sign-ins in fifteen minutes, and more tests than that
+    /// use this one.
+    private static let memberTokens = OSAllocatedUnfairLock<Tokens?>(initialState: nil)
+
     /// Pass the app's test identity for another device on the same account.
     static func connect(identity: String? = nil) async throws -> Peer {
         let environment = ProcessInfo.processInfo.environment
         let url = try XCTUnwrap(environment["RIPCORD_SERVER_URL"])
         let auth = Auth(baseUrl: url)
-        let response = try await auth.login(
-            request: LoginRequest(
-                identity: try identity ?? XCTUnwrap(environment["RIPCORD_PEER_IDENTITY"]),
-                password: try identity.map { "\($0)-password" }
-                    ?? XCTUnwrap(environment["RIPCORD_PEER_PASSWORD"]),
-                invite: nil, serverPassword: nil))
-        guard case .ok(let tokens) = response else {
-            throw PeerError(message: "the peer has 2FA")
+        let tokens: Tokens
+        if identity == nil, let kept = memberTokens.withLock({ $0 }) {
+            tokens = kept
+        } else {
+            let response = try await auth.login(
+                request: LoginRequest(
+                    identity: try identity ?? XCTUnwrap(environment["RIPCORD_PEER_IDENTITY"]),
+                    password: try identity.map { "\($0)-password" }
+                        ?? XCTUnwrap(environment["RIPCORD_PEER_PASSWORD"]),
+                    invite: nil, serverPassword: nil))
+            guard case .ok(let fresh) = response else {
+                throw PeerError(message: "the peer has 2FA")
+            }
+            tokens = fresh
+            if identity == nil { memberTokens.withLock { $0 = fresh } }
         }
         let typing = TypingRecorder()
         switch await auth.connect(tokens: tokens, listener: typing) {
