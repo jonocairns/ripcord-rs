@@ -137,6 +137,15 @@ impl Harness {
         self.cx.run_until_parked();
     }
 
+    fn press_enter(&mut self) {
+        // simulate_keystrokes only sends key-down. Buttons activate on release.
+        self.cx.simulate_keystrokes("enter");
+        self.cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        self.cx.run_until_parked();
+    }
+
     fn edit_message(&mut self, id: i64, text: &str) {
         let edit: &'static str = format!("edit-{id}").leak();
         let at = self.cx.debug_bounds(edit).unwrap().center();
@@ -2338,12 +2347,14 @@ fn voice_stage_keeps_chat_and_watched_media() {
     h.cx.update(|window, cx| open_picker(voice.downgrade(), sources, window, cx));
     h.click("share-source-0");
     h.accessible("Button", "Share entire screen");
-    h.cx.simulate_keystrokes("tab enter");
+    h.cx.simulate_keystrokes("tab");
+    h.press_enter();
     h.accessible("Button", "Share window");
-    h.cx.simulate_keystrokes("tab tab enter");
+    h.cx.simulate_keystrokes("tab tab");
+    h.press_enter();
     h.accessible("Button", "Share window");
-    h.cx.simulate_keystrokes("tab enter");
-    h.cx.run_until_parked();
+    h.cx.simulate_keystrokes("tab");
+    h.press_enter();
     h.cx.update(|window, cx| {
         assert!(!window.has_active_dialog(cx));
         let v = voice.read(cx);
@@ -2637,8 +2648,8 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
             assert!(labelled(h.cx, "Share test pattern"));
             assert!(!sharing(h.cx), "selecting a source does not share it");
             // The other source, two quality choices, Cancel, then Share.
-            h.cx.simulate_keystrokes("tab tab tab tab tab enter");
-            h.cx.run_until_parked();
+            h.cx.simulate_keystrokes("tab tab tab tab tab");
+            h.press_enter();
             assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
         } else {
             h.cx.update(|_, cx| voice.update(cx, |v, cx| v.share(ShareSource::Synthetic, cx)));
