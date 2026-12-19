@@ -1,0 +1,25 @@
+[package]
+name = "win-share-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+livekit = { version = "0.13", features = ["rustls-tls-native-roots"] }
+livekit-api = { version = "0.12.1", default-features = false, features = ["access-token"] }
+env_logger = "0.11"
+futures = "0.3"
+tokio = { version = "1", features = ["full"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+# livekit/rust-sdks#1282 (Media Foundation H.264 encode and decode) applied to
+# webrtc-sys 0.4.0, plus a level fix for 1440p. LK_DISABLE_MF=1 turns it off.
+[patch.crates-io]
+webrtc-sys = { path = "vendor/webrtc-sys" }
