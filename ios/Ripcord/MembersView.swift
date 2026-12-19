@@ -131,9 +131,11 @@ struct MembersView: View {
                         }.listRowBackground(RipcordTheme.palette.raised)
                     } else {
                         if let topic = room?.welcomeTopic {
-                            Section("Channel topic") {
+                            Section {
                                 Text(topic).font(RipcordTheme.Typography.message)
                                     .foregroundStyle(RipcordTheme.palette.body)
+                            } header: {
+                                Text("Channel topic").memberSectionStyle()
                             }
                             .listRowBackground(RipcordTheme.palette.raised)
                         }

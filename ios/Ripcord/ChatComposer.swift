@@ -31,10 +31,12 @@ struct ChatComposer: View {
     var attach: (() -> Void)?
     let submit: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         let p = RipcordTheme.palette
         let shape = RoundedRectangle(cornerRadius: RipcordTheme.Radius.panel)
+        let outline = contrast == .increased ? p.border : p.controlBorder
         let shortPrompt = dynamicTypeSize.isAccessibilitySize || title.count > 24
         let hasContent = hasAttachments || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         HStack(alignment: .bottom, spacing: RipcordTheme.Space.xs) {
@@ -85,6 +87,6 @@ struct ChatComposer: View {
         .padding(.trailing, hasContent ? RipcordTheme.Space.xs : RipcordTheme.Space.lg)
         .padding(.vertical, RipcordTheme.Space.xs)
         .background(p.raised, in: shape)
-        .overlay(shape.strokeBorder(focused ? p.focus : p.controlBorder))
+        .overlay(shape.strokeBorder(focused ? p.focus : outline))
     }
 }

@@ -109,7 +109,7 @@ struct ChatView: View {
                         Image(systemName: "bubble.left.and.bubble.right")
                             .foregroundStyle(RipcordTheme.palette.secondary)
                             .overlay(alignment: .topTrailing) {
-                                Circle().fill(RipcordTheme.palette.badge).frame(width: 10, height: 10)
+                                Circle().fill(RipcordTheme.palette.heading).frame(width: 10, height: 10)
                                     .overlay(Circle().stroke(RipcordTheme.palette.navigation, lineWidth: 2))
                                     .offset(x: 3, y: -3)
                             }
