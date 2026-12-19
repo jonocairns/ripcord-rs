@@ -27,6 +27,7 @@ struct PrimaryButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         let colors = RipcordTheme.palette
         let ink = enabled ? colors.onAccent : colors.secondary
+        let shape = RoundedRectangle(cornerRadius: RipcordTheme.Radius.panel)
         configuration.label
             .font(RipcordTheme.Typography.title)
             .foregroundStyle(ink)
@@ -34,8 +35,8 @@ struct PrimaryButtonStyle: ButtonStyle {
             .padding(.vertical, RipcordTheme.Space.md)
             .padding(.horizontal, RipcordTheme.Space.lg)
             .frame(maxWidth: .infinity, minHeight: RipcordTheme.Size.touch)
-            .background(enabled ? colors.accent : colors.raised,
-                        in: RoundedRectangle(cornerRadius: RipcordTheme.Radius.panel))
+            .background(enabled ? colors.accent : colors.controlHighlight, in: shape)
+            .overlay { if !enabled { shape.strokeBorder(colors.border) } }
             .contentShape(Rectangle())
             .scaleEffect(configuration.isPressed ? 0.98 : 1)
     }

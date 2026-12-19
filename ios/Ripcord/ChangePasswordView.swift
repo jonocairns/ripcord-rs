@@ -51,7 +51,7 @@ struct ChangePasswordView: View {
                 .accessibilityIdentifier("changePassword")
                 Button(role: .destructive) { Task { await session.signOut() } } label: {
                     Text("Sign out").frame(minHeight: RipcordTheme.Size.touch)
-                        .foregroundStyle(RipcordTheme.palette.danger)
+                        .foregroundStyle(session.busy ? RipcordTheme.palette.secondary : RipcordTheme.palette.danger)
                 }
                 .disabled(session.busy)
             }
