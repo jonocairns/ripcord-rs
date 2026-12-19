@@ -97,13 +97,15 @@ struct DirectPicker: View {
     }
 
     private func fixedRecipient(_ member: Member, blocked: Bool, locked: Bool) -> some View {
-        let layout = dynamicTypeSize.isAccessibilitySize && blocked
+        let stacked = dynamicTypeSize.isAccessibilitySize && blocked
+        let layout = stacked
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: RipcordTheme.Space.xs))
             : AnyLayout(HStackLayout(spacing: RipcordTheme.Space.sm))
         return layout {
             MemberLabel(session: session, member: member, blocked: blocked)
+            if !stacked { Spacer(minLength: 0) }
             HStack(spacing: RipcordTheme.Space.sm) {
-                Spacer(minLength: 0)
+                if stacked { Spacer(minLength: 0) }
                 if blocked { BlockButton(session: session, member: member, blocked: true) }
                 if locked {
                     Image(systemName: "lock.fill").foregroundStyle(RipcordTheme.palette.secondary)

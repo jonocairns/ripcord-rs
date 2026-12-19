@@ -216,8 +216,9 @@ struct MembersView: View {
         return layout {
             MemberLabel(session: session, member: member, blocked: blocked)
             if state.supportsDirects, member.id != state.me.id {
+                if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 0) }
                 HStack(spacing: RipcordTheme.Space.xs) {
-                    Spacer(minLength: 0)
+                    if dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 0) }
                     if destination != .peer(member.id), session.client?.canSendDirect(peerId: member.id) == true {
                         Button { open(.peer(member.id)) } label: {
                             Image(systemName: "bubble.left")
