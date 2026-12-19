@@ -1,12 +1,16 @@
 //! The window's root view: sign-in until a session connects, then chat. A
 //! saved session reconnects at launch without asking again.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use gpui::{
-    App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Task, Window, WindowControlArea, deferred, div, px,
+    Task, Window, WindowControlArea, deferred, div, img, px,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Root, Sizable as _, TitleBar, WindowExt as _,
@@ -22,6 +26,7 @@ use crate::{
     chat::{ChatView, SignedOut},
     connect::{self, ConnectView, Connected},
     store,
+    theme::{Role, TypeStyle as _, palette, size, space, ui},
 };
 
 /// Only the main Windows window uses `TitleBar::window_options()`. The voice
@@ -92,21 +97,31 @@ fn invoke_caption(window: &Window, area: WindowControlArea) {
 
 impl Render for WindowsFrame {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        static MARK: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
+            Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                include_bytes!("mark.png").to_vec(),
+            ))
+        });
         let theme = cx.theme();
+        let colors = palette(cx);
         let caption = TitleBar::new()
             .window_controls(false)
-            .h(CAPTION_HEIGHT)
-            .bg(theme.title_bar)
+            .h(size::TITLE_BAR)
+            .bg(colors.navigation)
             .border_b_0()
             .pl_0()
+            // Balance the native controls inside the drag area.
+            .child(div().w(gpui_component::TITLE_BAR_HEIGHT * 3.).flex_none())
             .child(
-                div()
-                    .pl(px(14.))
-                    .truncate()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::BLACK)
-                    .text_color(theme.muted_foreground)
-                    .child(store::APP_NAME.to_ascii_uppercase()),
+                h_flex()
+                    .mx_auto()
+                    .debug_selector(|| "caption-brand".into())
+                    .gap(space::SM)
+                    .type_role(Role::Section)
+                    .text_color(colors.heading)
+                    .child(img(MARK.clone()).w(ui(19.)).h(ui(15.)))
+                    .child(div().truncate().child(store::APP_NAME)),
             );
         // The stock buttons don't expose UI Automation actions. Keep them
         // outside the drag area: Windows owns pointer clicks, AccessKit only
@@ -123,7 +138,7 @@ impl Render for WindowsFrame {
         let bar = h_flex()
             .debug_selector(|| "window-caption".into())
             .flex_none()
-            .bg(theme.title_bar)
+            .bg(colors.navigation)
             .occlude()
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                 gpui_component::GlobalState::suppress_text_selection(cx)
@@ -143,22 +158,22 @@ impl Render for WindowsFrame {
                     })
                     .flex_none()
                     .w(gpui_component::TITLE_BAR_HEIGHT)
-                    .h(CAPTION_HEIGHT)
+                    .h(size::TITLE_BAR)
                     .justify_center()
-                    .text_color(theme.muted_foreground)
+                    .text_color(colors.secondary)
                     .hover(|s| {
                         s.bg(if close {
-                            theme.danger
+                            theme.button_danger
                         } else {
-                            theme.secondary_hover
+                            colors.hover
                         })
-                        .text_color(theme.foreground)
+                        .text_color(colors.heading)
                     })
                     .active(|s| {
                         s.bg(if close {
-                            theme.danger_active
+                            theme.button_danger_active
                         } else {
-                            theme.secondary_active
+                            colors.selected
                         })
                     })
                     .child(Icon::new(icon).small())

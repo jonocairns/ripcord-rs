@@ -14,6 +14,11 @@ pub(crate) const fn ui(value: f32) -> Rems {
     rems(value / BASE)
 }
 
+/// Sidebar preferences and splitter values are stored at 100% zoom.
+pub(crate) fn logical(value: Rems) -> Pixels {
+    value.to_pixels(px(BASE))
+}
+
 pub fn resolve(value: Rems, cx: &App) -> Pixels {
     value.to_pixels(Theme::global(cx).font_size)
 }

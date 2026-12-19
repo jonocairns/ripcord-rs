@@ -541,6 +541,9 @@ fn windows_caption_stays_above_chat_and_receives_presses_with_overlays_open() {
     h.cx.run_until_parked();
     let bar = h.cx.debug_bounds("window-caption").unwrap();
     assert_eq!(bar.size, size(px(580.), px(32.)));
+    let brand = h.cx.debug_bounds("caption-brand").unwrap();
+    assert!((brand.center().x - bar.center().x).abs() <= px(0.5));
+    assert_eq!(brand.center().y, bar.center().y);
     let tree: serde_json::Value = h
         .cx
         .update(|window, _| serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap());
@@ -571,8 +574,12 @@ fn windows_caption_stays_above_chat_and_receives_presses_with_overlays_open() {
     register(&auth, &rt, "carol");
     h.sign_in_at(&server.url(), "alice");
     let chat = h.chat_view();
-    let pane = h.cx.debug_bounds("chat-pane").unwrap();
+    let pane = h.cx.debug_bounds("conversation").unwrap();
     assert_eq!((pane.top(), pane.bottom()), (bar.bottom(), px(360.)));
+    assert_eq!(
+        h.cx.debug_bounds("chat-pane").unwrap().top(),
+        bar.bottom() + px(48.)
+    );
 
     // The test platform has no OS hit tests. The caption suppresses text selection
     // on mouse down, which tells us the press reached it through the overlay.
@@ -652,9 +659,12 @@ fn resizing_navigation_preserves_chat_space_and_survives_relaunch() {
         let pane = h.cx.debug_bounds("chat-pane").unwrap();
         assert_eq!((pane.origin.x, pane.size.width), (px(left), px(chat)));
         assert_eq!(
-            h.cx.debug_bounds("collapse-members").is_some(),
-            width - left - chat == 240.
+            h.cx.debug_bounds("members-rail").is_some(),
+            width - left - chat == 224.
         );
+        let account = h.cx.debug_bounds("account-panel").unwrap();
+        assert_eq!((account.size.height, account.bottom()), (px(52.), px(548.)));
+        assert!(account.contains(&h.cx.debug_bounds("open-settings").unwrap().center()));
     };
     let drag = |h: &mut Harness, target| {
         let edge = h.cx.debug_bounds("chat-pane").unwrap().origin.x;
@@ -669,8 +679,14 @@ fn resizing_navigation_preserves_chat_space_and_survives_relaunch() {
         h.cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
         h.cx.run_until_parked();
     };
-    layout(&mut h, 935., 256., 679.);
-    layout(&mut h, 936., 256., 440.);
+    layout(&mut h, 911., 248., 663.);
+    layout(&mut h, 912., 248., 440.);
+    assert_eq!(h.cx.debug_bounds("channel-1").unwrap().size.height, px(32.));
+    assert_eq!(
+        h.cx.debug_bounds("my-member-row").unwrap().size.height,
+        px(38.)
+    );
+    assert!(h.cx.debug_bounds("members-button").unwrap().left() > px(688.));
     h.cx.simulate_accessibility_activation();
     h.accessible("Button", "New message");
     h.accessible("Button", "Server members");
@@ -690,17 +706,17 @@ fn resizing_navigation_preserves_chat_space_and_survives_relaunch() {
     });
     assert!(focused, "Tab did not reach the sidebar splitter");
     h.cx.simulate_keystrokes("right");
-    layout(&mut h, 936., 264., 672.);
+    layout(&mut h, 912., 256., 656.);
     h.cx.simulate_keystrokes("left");
-    layout(&mut h, 936., 256., 440.);
-    h.click("collapse-members");
-    layout(&mut h, 936., 256., 680.);
+    layout(&mut h, 912., 248., 440.);
+    h.click("members-button");
+    layout(&mut h, 912., 248., 664.);
     h.click("members-button");
     drag(&mut h, 190.);
-    layout(&mut h, 920., 240., 440.);
+    layout(&mut h, 904., 240., 440.);
     drag(&mut h, 500.);
-    layout(&mut h, 1099., 420., 679.);
-    layout(&mut h, 1100., 420., 440.);
+    layout(&mut h, 1083., 420., 663.);
+    layout(&mut h, 1084., 420., 440.);
     drag(&mut h, 352.);
     layout(&mut h, 740., 300., 440.);
     layout(&mut h, 580., 240., 340.);
@@ -709,7 +725,7 @@ fn resizing_navigation_preserves_chat_space_and_survives_relaunch() {
     assert!(h.cx.debug_bounds("my-member-row").is_some());
     let mut relaunched = open_app_in(h._dir.0.clone());
     relaunched.chat_view();
-    layout(&mut relaunched, 1032., 352., 440.);
+    layout(&mut relaunched, 1016., 352., 440.);
 }
 
 #[test]
@@ -718,12 +734,12 @@ fn zoom_scales_settings_and_chat_and_survives_relaunch() {
     use gpui::{px, size};
     let mut h = open_app();
     h.sign_in(&unique("zoom"));
-    let chat = h.chat_view();
+    h.chat_view();
     h.cx.simulate_resize(size(px(1000.), px(700.)));
     h.cx.run_until_parked();
-    assert_eq!(h.cx.debug_bounds("chat-pane").unwrap().origin.x, px(256.));
+    assert_eq!(h.cx.debug_bounds("chat-pane").unwrap().origin.x, px(248.));
     let dpi = h.cx.update(|window, _| window.scale_factor());
-    h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
+    h.click("open-settings");
     h.click("page-Appearance");
     h.click("zoom-125");
     let code_size = h.cx.update(|_, cx| {
@@ -736,8 +752,12 @@ fn zoom_scales_settings_and_chat_and_survives_relaunch() {
     let height = h.cx.debug_bounds("page-Appearance").unwrap().size.height;
     assert!((f32::from(height) - 35. * 1.25).abs() < 1.);
     h.click("back-to-chat");
-    assert_eq!(h.cx.debug_bounds("chat-pane").unwrap().origin.x, px(320.));
-    assert!(h.cx.debug_bounds("collapse-members").is_none());
+    assert_eq!(h.cx.debug_bounds("chat-pane").unwrap().origin.x, px(310.));
+    assert_eq!(
+        h.cx.debug_bounds("account-panel").unwrap().bottom(),
+        px(685.)
+    );
+    assert!(h.cx.debug_bounds("members-rail").is_none());
     assert_eq!(h.cx.update(|window, _| window.scale_factor()), dpi);
 
     let mut reopened = open_app_in(h._dir.0.clone());
@@ -746,7 +766,7 @@ fn zoom_scales_settings_and_chat_and_survives_relaunch() {
     reopened.cx.run_until_parked();
     assert_eq!(
         reopened.cx.debug_bounds("chat-pane").unwrap().origin.x,
-        px(320.)
+        px(310.)
     );
 }
 
@@ -3195,7 +3215,7 @@ fn direct_drafts_late_results_unread_and_reconnect() {
     h.sign_in_at(&proxy, &unique("alice"));
     let chat = h.chat_view();
     h.cx.simulate_accessibility_activation();
-    h.click("collapse-members");
+    h.click("members-button");
     let (channel, me, composer, list) = h.cx.update(|window, cx| {
         window.activate_window();
         let c = chat.read(cx);
@@ -3432,10 +3452,10 @@ fn direct_drafts_late_results_unread_and_reconnect() {
     });
     h.cx.update(|window, cx| chat.update(cx, |c, cx| c.select(Some(channel), window, cx)));
     h.cx.run_until_parked();
-    assert!(h.cx.debug_bounds("collapse-members").is_none());
+    assert!(h.cx.debug_bounds("members-rail").is_none());
     assert!(h.cx.debug_bounds("pair-start").is_none());
     h.click("members-button");
-    assert!(h.cx.debug_bounds("collapse-members").is_some());
+    assert!(h.cx.debug_bounds("members-rail").is_some());
     h.click(member);
     h.click("profile-message");
     assert_eq!(h.cx.update(|_, cx| chat.read(cx).selected), Some(pair));
@@ -3639,7 +3659,7 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     assert!(h.cx.debug_bounds("start-new-group").is_none());
     let bob_name = format!("RipcordUser #{peer}");
     h.accessible("Label", "Your conversation starts here.");
-    assert!(h.cx.debug_bounds("collapse-members").is_none());
+    assert!(h.cx.debug_bounds("members-rail").is_none());
     h.click("members-button");
     assert!(h.cx.update(|window, cx| window.has_active_sheet(cx)));
     assert!(h.cx.debug_bounds(other).is_none());
@@ -3691,7 +3711,7 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     });
     let group = h.cx.update(|_, cx| chat.read(cx).selected.unwrap());
     assert_ne!(pair, group);
-    assert!(h.cx.debug_bounds("collapse-members").is_some());
+    assert!(h.cx.debug_bounds("members-rail").is_some());
     assert!(h.cx.debug_bounds("pair-start").is_none());
     assert!(
         h.cx.update(
