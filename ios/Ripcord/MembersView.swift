@@ -130,6 +130,13 @@ struct MembersView: View {
                             row(member, state: state)
                         }.listRowBackground(RipcordTheme.palette.raised)
                     } else {
+                        if let topic = room?.welcomeTopic {
+                            Section("Channel topic") {
+                                Text(topic).font(RipcordTheme.Typography.message)
+                                    .foregroundStyle(RipcordTheme.palette.body)
+                            }
+                            .listRowBackground(RipcordTheme.palette.raised)
+                        }
                         let groups = MemberGroups(members)
                         section("Online", groups.online, state: state)
                         section("Away", groups.away, state: state)

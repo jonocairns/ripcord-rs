@@ -98,6 +98,7 @@ struct ChatView: View {
                     }
                     .font(RipcordTheme.Typography.title)
                     .accessibilityElement(children: .combine)
+                    .accessibilityValue(channel.welcomeTopic ?? "")
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("chatTitle")
                 }
