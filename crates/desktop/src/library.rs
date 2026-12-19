@@ -409,6 +409,7 @@ impl Render for Library {
             _ => self.controls(cx).into_any_element(),
         };
         h_flex()
+            .key_context("ComponentLibrary")
             .size_full()
             .items_stretch()
             .bg(colors.chat)
