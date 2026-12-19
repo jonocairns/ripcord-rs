@@ -134,6 +134,14 @@ final class VoiceFlowTests: RipcordUITestCase {
         watch.tap()
         try await assertVideoFlowing("Initial watch")
         capture("screen-share")
+        app.buttons["expandScreen"].tap()
+        let expanded = element("expandedScreenVideo")
+        XCTAssertTrue(expanded.waitForExistence(timeout: 10))
+        capture("screen-share-expanded")
+        let close = app.buttons["closeScreenPlayer"]
+        if !close.exists { expanded.tap() }
+        close.tap()
+        XCTAssertTrue(element("screenVideo").waitForExistence(timeout: 10))
         app.buttons["stopWatching"].tap()
         XCTAssertTrue(element("screenVideo").waitForNonExistence(timeout: 10), "Stop watch: \(watchState())")
 

@@ -10,21 +10,22 @@ struct VoiceBar: View {
 
     var body: some View {
         let colors = RipcordTheme.palette
-        let layout = dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(spacing: RipcordTheme.Space.sm))
-            : AnyLayout(HStackLayout(spacing: RipcordTheme.Space.sm))
-        layout {
+        HStack(spacing: RipcordTheme.Space.sm) {
             Button(action: onOpen) {
                 HStack(spacing: RipcordTheme.Space.sm) {
-                    Image(systemName: "waveform")
-                        .font(RipcordTheme.Typography.heading)
-                        .foregroundStyle(colors.online)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
-                        Text(dynamicTypeSize.isAccessibilitySize ? "In call" : "Voice connected")
-                            .font(RipcordTheme.Typography.section).foregroundStyle(colors.online)
-                        Text(channelName).font(RipcordTheme.Typography.caption)
-                            .foregroundStyle(colors.body).lineLimit(1).truncationMode(.middle)
+                    if dynamicTypeSize.isAccessibilitySize {
+                        Text("In call").font(RipcordTheme.Typography.section).foregroundStyle(colors.online)
+                    } else {
+                        Image(systemName: "waveform")
+                            .font(RipcordTheme.Typography.heading)
+                            .foregroundStyle(colors.online)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
+                            Text("Voice connected")
+                                .font(RipcordTheme.Typography.section).foregroundStyle(colors.online)
+                            Text(channelName).font(RipcordTheme.Typography.caption)
+                                .foregroundStyle(colors.body).lineLimit(1).truncationMode(.middle)
+                        }
                     }
                     Spacer(minLength: 0)
                 }
