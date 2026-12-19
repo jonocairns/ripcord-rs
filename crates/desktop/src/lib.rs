@@ -15,28 +15,11 @@ pub mod net;
 pub mod settings;
 mod sounds;
 pub mod store;
+pub mod theme;
 pub mod voice;
 
 use gpui::App;
-use gpui_component::{Theme, ThemeMode};
-
-/// A design pixel at 100% zoom. Root resolves rems before GPUI applies the display DPI.
-pub(crate) const fn ui(value: f32) -> gpui::Rems {
-    gpui::rems(value / 16.)
-}
-
-/// For component APIs and viewport geometry that require resolved logical pixels.
-pub(crate) fn ui_px(value: f32, cx: &App) -> gpui::Pixels {
-    ui(value).to_pixels(Theme::global(cx).font_size)
-}
-
-fn apply_zoom(percent: u16, cx: &mut App) {
-    let scale = f32::from(percent) / 100.;
-    Theme::update(cx, |theme| {
-        theme.font_size = gpui::px(16. * scale);
-        theme.mono_font_size = gpui::px(13. * scale);
-    });
-}
+pub(crate) use theme::{apply_zoom, ui, ui_px};
 
 gpui_kit_assets::icon_assets!(
     ChatIcons,
@@ -142,33 +125,7 @@ pub fn init(cx: &mut App) {
             Some("PeopleDialog"),
         ),
     ]);
-    Theme::change(ThemeMode::Dark, None, cx);
-    // Match the sidebar, conversation and raised surfaces in iOS's RipcordTheme.
-    Theme::update(cx, |theme| {
-        theme.font_family = "Inter".into();
-        let colors = &mut theme.colors;
-        colors.title_bar = gpui::rgb(0x06060b).into();
-        colors.sidebar = gpui::rgb(0x0e0d14).into();
-        colors.sidebar_foreground = colors.muted_foreground.opacity(0.85);
-        colors.sidebar_accent = gpui::rgb(0x2b2a35).into();
-        colors.sidebar_border = gpui::rgba(0x74737c21).into();
-        colors.background = gpui::rgb(0x16151d).into();
-        colors.popover = gpui::rgb(0x1e1c25).into();
-        colors.secondary = gpui::rgb(0x282531).into();
-        colors.border = gpui::rgb(0x373342).into();
-        colors.accent = gpui::rgb(0x393052).into();
-        colors.primary = gpui::rgb(0xa684ff).into();
-        colors.primary_hover = gpui::rgb(0xb69aff).into();
-        colors.primary_active = gpui::rgb(0x9672f2).into();
-        colors.primary_foreground = colors.sidebar;
-        colors.button_primary = colors.primary;
-        colors.button_primary_hover = colors.primary_hover;
-        colors.button_primary_active = colors.primary_active;
-        colors.button_primary_foreground = colors.primary_foreground;
-        colors.switch = gpui::rgb(0x666174).into();
-        colors.switch_thumb = colors.foreground;
-        colors.success = gpui::rgb(0x49c290).into();
-    });
+    theme::init(cx);
     net::init(cx);
 }
 
