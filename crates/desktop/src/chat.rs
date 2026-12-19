@@ -3,6 +3,7 @@
 //! the member list with presence, and profiles. Settings and administration
 //! open in place of the channel.
 
+pub(crate) mod call;
 mod directs;
 
 pub(crate) use directs::DirectNames;
@@ -50,7 +51,6 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::{
     composer::{Composer, Submit, Typed},
     connect::{Connected, describe},
-    media::capture,
     messages::{MessageError, MessageList, Thumbnails},
     net, parse_color,
     settings::SettingsView,
@@ -2006,13 +2006,13 @@ impl ChatView {
         seat: &ripcord_client::protocol::voice::VoiceMember,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let theme = cx.theme();
+        let colors = palette(cx);
         let user_id = seat.user_id;
         let name = self.member_name(user_id);
         let voice = self.voice.read(cx);
         let state = seat.state;
         // A muted seat wins over a speaking level that has not decayed yet.
-        let speaking = !state.mic_muted && voice.speaking(user_id);
+        let speaking = !state.mic_muted && !state.sound_muted && voice.speaking(user_id);
         let mut flags = Vec::new();
         if speaking {
             flags.push("speaking");
@@ -2036,14 +2036,30 @@ impl ChatView {
         let watch_tag = |id: &'static str, text: &'static str, source: TrackSource| {
             let sid = voice.video_of(user_id, source);
             let watching = sid.is_some() && sid == voice.watching();
+            let what = if source == TrackSource::Camera {
+                "camera"
+            } else {
+                "screen"
+            };
+            let action = if watching {
+                "Watching"
+            } else if sid.is_some() {
+                "Watch"
+            } else {
+                "Live"
+            };
+            let label = format!("{action}: {name}’s {what}");
             Button::new((id, user_id as u64))
+                .debug_selector(move || format!("{id}-{user_id}"))
                 .compact()
                 .xsmall()
                 .label(text)
+                .accessibility_label(label.clone())
+                .toggled(watching)
                 .when(watching, |b| b.primary())
                 .when(!watching, |b| b.danger())
                 .disabled(sid.is_none())
-                .tooltip("Watch")
+                .tooltip(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let sid = sid.clone();
                     this.voice.update(cx, |voice, cx| voice.watch(sid, cx))
@@ -2052,38 +2068,51 @@ impl ChatView {
         let member = self.state.members.get(&user_id);
         h_flex()
             .id(("voice-member", user_id as u64))
+            .debug_selector(move || format!("voice-member-{user_id}"))
             .role(gpui::Role::ListItem)
             .aria_label(SharedString::from(label))
-            .pl(crate::ui(28.))
-            .pr_1()
-            .py_0p5()
-            .gap_2()
-            .text_sm()
-            .text_color(theme.muted_foreground)
+            .flex_none()
+            .h(ui(26.))
+            .pl(ui(32.))
+            .pr(space::SM)
+            .gap(space::XS)
+            .type_role(Role::Label)
+            .text_color(colors.secondary)
             .child(
                 div()
                     .flex_none()
                     .rounded_full()
-                    .border_2()
+                    .p(ui(1.))
+                    .border(ui(2.))
                     .border_color(if speaking {
-                        theme.success
+                        colors.online
                     } else {
-                        gpui::transparent_black()
+                        colors.navigation
                     })
                     .child(member_avatar(member, &name, user_id, &self.server_url, 20.)),
             )
             .child(
                 div()
+                    .ml(space::XS)
                     .flex_1()
+                    .min_w_0()
                     .truncate()
-                    .when(speaking, |el| el.text_color(theme.success))
-                    .child(name),
+                    .when(speaking, |el| {
+                        el.text_color(colors.heading)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .child(name.clone()),
             )
-            .when(speaking, |el| {
-                el.child(div().text_color(theme.success).child(IconName::AudioLines))
+            .when(state.sound_muted || state.mic_muted, |el| {
+                el.child(
+                    Icon::new(if state.sound_muted {
+                        IconName::HeadphoneOff
+                    } else {
+                        IconName::MicOff
+                    })
+                    .size(ui(14.)),
+                )
             })
-            .when(state.mic_muted, |el| el.child(IconName::MicOff))
-            .when(state.sound_muted, |el| el.child(IconName::HeadphoneOff))
             .when(state.webcam_enabled, |el| {
                 el.child(watch_tag("watch-camera", "CAM", TrackSource::Camera))
             })
@@ -2103,15 +2132,13 @@ impl ChatView {
         window: &Window,
         cx: &gpui::App,
     ) -> impl IntoElement {
-        let theme = cx.theme();
         let colors = palette(cx);
+        let buttons = self.call_buttons(true, window, cx);
         let voice = self.voice.read(cx);
         let me = self.state.my_member();
         let name = me.map_or(&self.state.me.identity, |m| &m.name);
         let connected = voice.session.is_some();
         let allowed = voice.read(|s| s.allowed).unwrap_or_default();
-        let sharing = voice.read(|s| s.sharing.is_some()).unwrap_or(false);
-        let camera = voice.read(|s| s.camera.is_some()).unwrap_or(false);
         let deafened = voice.deafened;
         let muted = voice.mic_muted || deafened;
         // Push-to-talk temporarily opens the mic without changing the toggle.
@@ -2120,68 +2147,46 @@ impl ChatView {
         let (status, color) = if !connected {
             (presence_label(presence), colors.secondary)
         } else if deafened {
-            ("Deafened", theme.danger)
+            ("Deafened", colors.silenced)
         } else if !allowed.mic {
-            ("Listen only", theme.muted_foreground)
+            ("Listen only", colors.secondary)
         } else if talking_on_hold {
-            ("Live · key held", theme.success)
-        } else if muted {
-            ("Muted", theme.danger)
+            ("Live · key held", colors.online)
         } else {
-            ("Live mic", theme.success)
-        };
-        let control = |id: &'static str, label: &'static str, icon: IconName| {
-            Button::new(id)
-                .icon(icon)
-                .with_size(crate::ui_px(24., cx))
-                .size(crate::ui(34.))
-                .rounded(crate::ui_px(17., cx))
-                .accessibility_label(label)
-                .tooltip(label)
-                .ghost()
-                .bg(theme.secondary)
-        };
-        // Media buttons carry a visible label, so they read without hovering.
-        let media = |id: &'static str, label: &'static str, text: &'static str, icon: IconName| {
-            Button::new(id)
-                .flex_1()
-                .small()
-                .icon(icon)
-                .label(text)
-                .accessibility_label(label)
-                .tooltip(label)
-                .ghost()
-                .bg(theme.secondary)
+            ("In voice", colors.secondary)
         };
         v_flex()
             .flex_none()
+            .m(space::SM)
+            .mb(space::MD)
+            .rounded(radius::CONTROL)
+            .bg(colors.raised)
             .when_some(voice.channel_id, |panel, id| {
                 let channel = self.state.channels.get(&id).map_or("Voice", |c| &c.name);
-                let (state, state_color) = if connected {
-                    ("Connected", theme.success)
+                let (state, state_color) = if self.reconnecting_voice(cx) {
+                    ("Reconnecting…", colors.accent)
+                } else if connected {
+                    ("Voice connected", colors.online)
                 } else {
-                    ("Connecting…", theme.warning)
+                    ("Connecting…", colors.secondary)
                 };
                 panel.child(
                     v_flex()
                         .id("voice-panel")
+                        .debug_selector(|| "voice-panel".into())
                         .role(gpui::Role::Group)
                         .aria_label("Voice")
-                        .m_2()
-                        .mb_0()
-                        .p_2()
-                        .gap_2()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.background)
+                        .p(space::SM)
+                        .gap(space::XS)
+                        .border_b_1()
+                        .border_color(colors.rule)
                         .child(
                             h_flex()
-                                .gap_2()
+                                .gap(space::SM)
                                 .child(
                                     div()
                                         .flex_none()
-                                        .text_color(state_color)
+                                        .text_color(colors.body)
                                         .child(IconName::Signal),
                                 )
                                 .child(
@@ -2190,87 +2195,27 @@ impl ChatView {
                                         .min_w_0()
                                         .child(
                                             div()
-                                                .text_sm()
+                                                .type_role(Role::Label)
+                                                .truncate()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(state_color)
                                                 .child(state),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .type_role(Role::Timestamp)
                                                 .truncate()
-                                                .text_color(theme.muted_foreground)
+                                                .text_color(colors.secondary)
                                                 .child(channel.to_owned()),
                                         ),
                                 )
-                                .child(
-                                    control("voice-leave", "Leave voice", IconName::PhoneOff)
-                                        .danger()
-                                        .bg(theme.danger.opacity(0.2))
-                                        .text_color(theme.danger)
-                                        .on_click(
-                                            window.listener_for(&self.voice, |voice, _, _, cx| {
-                                                drop(voice.leave(cx))
-                                            }),
-                                        ),
-                                ),
+                                .child(buttons.leave),
                         )
                         .child(
                             h_flex()
-                                .gap_2()
-                                .child(
-                                    media(
-                                        "voice-share",
-                                        if sharing {
-                                            "Stop sharing"
-                                        } else {
-                                            "Share screen"
-                                        },
-                                        if sharing { "Stop" } else { "Share" },
-                                        if sharing {
-                                            IconName::MonitorStop
-                                        } else {
-                                            IconName::ScreenShare
-                                        },
-                                    )
-                                    .when(sharing, |b| b.primary().bg(theme.primary))
-                                    .disabled(!connected || !allowed.screen || !capture::SUPPORTED)
-                                    .on_click(
-                                        window.listener_for(
-                                            &self.voice,
-                                            move |voice, _, window, cx| {
-                                                if sharing {
-                                                    voice.stop_sharing(cx)
-                                                } else {
-                                                    voice.open_share_picker(window, cx)
-                                                }
-                                            },
-                                        ),
-                                    ),
-                                )
-                                .child(
-                                    media(
-                                        "voice-camera",
-                                        if camera {
-                                            "Turn camera off"
-                                        } else {
-                                            "Turn camera on"
-                                        },
-                                        "Camera",
-                                        if camera {
-                                            IconName::Video
-                                        } else {
-                                            IconName::VideoOff
-                                        },
-                                    )
-                                    .when(camera, |b| b.primary().bg(theme.primary))
-                                    .disabled(!connected || !allowed.camera || !capture::SUPPORTED)
-                                    .on_click(
-                                        window.listener_for(&self.voice, move |voice, _, _, cx| {
-                                            voice.set_camera(!camera, cx)
-                                        }),
-                                    ),
-                                ),
+                                .gap(space::XS)
+                                .child(buttons.share)
+                                .child(buttons.camera),
                         ),
                 )
             })
@@ -2279,11 +2224,7 @@ impl ChatView {
                     .debug_selector(|| "account-panel".into())
                     .flex_none()
                     .h(size::COMPOSER)
-                    .m(space::SM)
-                    .mb(space::MD)
                     .px(space::SM)
-                    .rounded(radius::CONTROL)
-                    .bg(colors.raised)
                     .child(presence_avatar(
                         member_avatar(me, name, self.state.me.id, &self.server_url, 32.),
                         presence,
@@ -2311,53 +2252,8 @@ impl ChatView {
                                     .child(status),
                             ),
                     )
-                    .when(voice.channel_id.is_some(), |row| {
-                        row.child(
-                            control(
-                                "voice-mute",
-                                if !allowed.mic {
-                                    "Microphone unavailable"
-                                } else if deafened {
-                                    "Unmute and undeafen"
-                                } else if talking_on_hold {
-                                    "Unmute and stay live after key release"
-                                } else if muted {
-                                    "Unmute"
-                                } else {
-                                    "Mute"
-                                },
-                                if muted || !allowed.mic {
-                                    IconName::MicOff
-                                } else {
-                                    IconName::Mic
-                                },
-                            )
-                            .when(muted, |b| b.danger().bg(theme.danger.opacity(0.2)))
-                            .disabled(!allowed.mic)
-                            .on_click(
-                                window.listener_for(&self.voice, move |voice, _, _, cx| {
-                                    voice.set_muted(!muted, cx)
-                                }),
-                            ),
-                        )
-                        .child(
-                            control(
-                                "voice-deafen",
-                                if deafened { "Undeafen" } else { "Deafen" },
-                                if deafened {
-                                    IconName::HeadphoneOff
-                                } else {
-                                    IconName::Headphones
-                                },
-                            )
-                            .when(deafened, |b| b.danger().bg(theme.danger.opacity(0.2)))
-                            .on_click(
-                                window.listener_for(&self.voice, move |voice, _, _, cx| {
-                                    voice.set_deafened(!deafened, cx)
-                                }),
-                            ),
-                        )
-                    })
+                    .child(buttons.mic)
+                    .child(buttons.sound)
                     .children(settings),
             )
     }

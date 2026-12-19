@@ -44,6 +44,7 @@ use crate::{
         ptt::{Keybind, PushToTalk},
     },
     net,
+    theme::{Role, TypeStyle as _, palette, radius, space},
 };
 
 /// Voice settings, kept per computer in `voice.json` next to the session.
@@ -1020,6 +1021,7 @@ impl Render for Stage {
             }
             self.drawn = self.frame.clone();
         }
+        let colors = palette(cx);
         let content = match &self.frame {
             #[cfg(target_os = "macos")]
             Some(frame) => gpui::surface(frame.0.clone())
@@ -1030,44 +1032,35 @@ impl Render for Stage {
             None if self.watching => v_flex()
                 .m_auto()
                 .items_center()
-                .gap_1()
-                .text_color(gpui::white().opacity(0.8))
-                .child(div().text_2xl().child(IconName::Monitor))
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Waiting for video…"),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(gpui::white().opacity(0.6))
-                        .child("The share appears here when its first frame arrives."),
-                )
+                .gap(space::SM)
+                .text_color(colors.body)
+                .child(IconName::Monitor)
+                .child(div().type_role(Role::Title).child("Waiting for video…"))
                 .into_any_element(),
             None => div()
                 .m_auto()
-                .text_color(cx.theme().muted_foreground)
+                .type_role(Role::Label)
+                .text_color(colors.secondary)
                 .child("Nothing to watch")
                 .into_any_element(),
         };
         div()
             .size_full()
             .flex()
-            .bg(gpui::black())
+            .bg(colors.media_backdrop)
             .child(content)
             .when(self.show_fps, |el| {
                 el.child(
                     div()
                         .absolute()
-                        .top_2()
-                        .right_2()
-                        .px_2()
-                        .rounded_md()
-                        .bg(gpui::black().opacity(0.6))
-                        .text_xs()
+                        .top(space::SM)
+                        .right(space::SM)
+                        .px(space::SM)
+                        .rounded(radius::SM)
+                        .bg(colors.media_backdrop.opacity(0.7))
+                        .type_role(Role::Timestamp)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(gpui::white().opacity(0.85))
+                        .text_color(colors.media_ink)
                         .child(format!("{:.0} fps", self.fps)),
                 )
             })

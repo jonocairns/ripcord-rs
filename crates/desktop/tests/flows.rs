@@ -2201,6 +2201,15 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     });
     let voice = h.cx.update(|_, cx| chat.read(cx).voice.clone());
 
+    // Account controls are available before a call, including the combined
+    // unmute/undeafen action. Leave the mic open for the peer below.
+    h.click("voice-deafen");
+    assert!(h.cx.update(|_, cx| voice.read(cx).deafened));
+    h.click("voice-mute");
+    h.cx.update(|_, cx| {
+        let voice = voice.read(cx);
+        assert!(!voice.deafened && !voice.mic_muted && voice.channel_id.is_none());
+    });
     let (_sounds, cues) = h.sounds(&voice);
 
     // Joining takes a seat and connects media. The cue answers the click at
@@ -2264,7 +2273,7 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
 
     // Mute and deafen reach the server; undeafening restores the mic.
     let my_state = |h: &mut Harness| seat(h, &chat, me).map(|s| s.state).unwrap_or_default();
-    h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_muted(true, cx)));
+    h.click("voice-mute");
     let c = chat.clone();
     h.wait_until("muted on the server", |cx| {
         cx.update(|_, cx| {
@@ -2302,8 +2311,8 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
                 .any(|node| node["aria"]["label"] == action)
         );
     }
-    h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_muted(false, cx)));
-    h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_deafened(true, cx)));
+    h.click("voice-mute");
+    h.click("voice-deafen");
     h.wait_until("deafened on the server", |cx| {
         cx.update(|_, cx| {
             c.read(cx)
@@ -2312,7 +2321,7 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
                 .is_some_and(|v| v.state.sound_muted && v.state.mic_muted)
         })
     });
-    h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_deafened(false, cx)));
+    h.click("voice-deafen");
     h.wait_until("undeafened on the server", |cx| {
         cx.update(|_, cx| {
             c.read(cx)
