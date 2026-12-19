@@ -902,9 +902,7 @@ impl MessageList {
         let (markdown, mentioned) =
             to_markdown(&message.content, state, &self.direct_names, &self.origin);
         let body = (!markdown.is_empty()).then(|| {
-            TextView::markdown(("body", id as u64), markdown)
-                .type_role(Role::Message)
-                .text_color(colors.body)
+            message_markdown(("body", id as u64), markdown, colors)
                 .markdown_extensions(self.markdown.clone())
         });
         let attachments = message.files.iter().filter(|_| !direct).map(|file| {
@@ -1485,6 +1483,20 @@ fn plain_text(nodes: &[markdown_ast::Node]) -> String {
             other => other.children().map(|c| plain_text(c)).unwrap_or_default(),
         })
         .collect()
+}
+
+pub(crate) fn message_markdown(
+    id: impl Into<gpui::ElementId>,
+    text: impl Into<SharedString>,
+    colors: &Palette,
+) -> TextView {
+    // GPUI measures implicit table padding at 12px but paints it in rems.
+    // Explicit padding keeps measurement and wrapping in step at every zoom.
+    let cell = gpui::StyleRefinement::default().px(space::MD);
+    TextView::markdown(id, text)
+        .style(gpui_component::text::TextViewStyle::default().table_cell(cell))
+        .type_role(Role::Message)
+        .text_color(colors.body)
 }
 
 pub(crate) fn mention_tag(name: &str, colors: &Palette) -> gpui::Div {

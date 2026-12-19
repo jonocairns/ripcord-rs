@@ -17,7 +17,7 @@ use gpui_component::{
     menu::{DropdownMenu as _, PopupMenuItem},
     notification::{Notification, NotificationType},
     switch::Switch,
-    text::{MarkdownExtensions, TextView},
+    text::MarkdownExtensions,
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -150,14 +150,13 @@ impl Library {
                     cx.notify();
                 }))
         });
-        let markdown = TextView::markdown(
+        let markdown = crate::messages::message_markdown(
             "library-markdown",
             "Use `join` for [tonight’s game](#game).\n\n\
              ```\njoin lobby\n```\n\n\
              | Map | Start |\n| --- | --- |\n| Harbour | 20:00 |",
+            colors,
         )
-        .type_role(Role::Message)
-        .text_color(colors.body)
         .markdown_extensions(MarkdownExtensions::default().raw_html(false))
         .on_link_click(|_, _, window, cx| {
             window.push_notification(Notification::info("Preview link only."), cx);
