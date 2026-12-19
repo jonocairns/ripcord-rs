@@ -45,6 +45,7 @@ struct MessageContent<Extras: View>: View {
                 .accessibilityLabel(
                     "\(author), \(date.formatted(date: .omitted, time: .shortened)): \(String(text.characters))\(edited ? ", edited" : "")"
                 )
+                .accessibilityValue(mentioned ? "Mentions you" : "")
                 .accessibilityIdentifier("message-\(id)")
                 extras
             }

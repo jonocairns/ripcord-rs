@@ -171,7 +171,7 @@ final class ChatFlowTests: RipcordUITestCase {
         XCTAssertTrue(message(containing: "Friday works").waitForExistence(timeout: 10))
         try await peer.send("Great, I'll write the *release notes* 🎉", in: "General Text 2")
         XCTAssertTrue(message(containing: "release notes").waitForExistence(timeout: 10))
-        XCTAssertTrue(message(containing: "@Olive could you").exists, app.debugDescription)
+        XCTAssertEqual(message(containing: "@Olive could you").value as? String, "Mentions you")
         app.buttons["dismissKeyboard"].tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
         // Lets the history settle at the latest message.
