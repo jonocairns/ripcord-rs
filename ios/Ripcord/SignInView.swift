@@ -21,9 +21,9 @@ struct SignInView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
+            VStack(alignment: .leading, spacing: RipcordTheme.Space.xl) {
                 branding
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: RipcordTheme.Space.lg) {
                     if verifying {
                         codeStep
                     } else {
@@ -31,37 +31,33 @@ struct SignInView: View {
                     }
                     if let error = session.errorMessage {
                         Label(error, systemImage: "exclamationmark.triangle")
-                            .font(.callout)
-                            .foregroundStyle(RipcordTheme.danger)
-                            .padding(12)
+                            .font(RipcordTheme.Typography.label)
+                            .foregroundStyle(RipcordTheme.palette.danger)
+                            .padding(RipcordTheme.Space.md)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(
-                                RipcordTheme.dangerSurface, in: RoundedRectangle(cornerRadius: 10)
+                                RipcordTheme.palette.dangerSurface,
+                                in: RoundedRectangle(cornerRadius: RipcordTheme.Radius.panel)
                             )
                             .accessibilityIdentifier("signInError")
                     }
                     Button(action: submit) {
                         HStack {
-                            Spacer()
-                            Text(verifying ? "Verify" : "Sign in").bold()
-                            Spacer()
+                            Text(verifying ? "Verify" : "Sign in")
                             if session.busy { ProgressView() }
                         }
-                        .frame(minHeight: 28)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .buttonBorderShape(.roundedRectangle)
-                    .foregroundStyle(canSubmit ? RipcordTheme.onAccent : RipcordTheme.muted)
+                    .buttonStyle(PrimaryButtonStyle())
                     .disabled(!canSubmit)
                     .accessibilityIdentifier("signIn")
                 }
             }
-            .padding(24)
+            .padding(RipcordTheme.Space.xl)
             .frame(maxWidth: 480)
             .frame(maxWidth: .infinity)
         }
         .scrollDismissesKeyboard(.interactively)
-        .background(RipcordTheme.sidebar)
+        .background(RipcordTheme.palette.navigation)
         // Fetches the server's details once the address has settled, to learn
         // whether it has a join password.
         .task(id: session.serverURL) {
@@ -72,28 +68,26 @@ struct SignInView: View {
     }
 
     private var branding: some View {
-        let layout =
-            dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(HStackLayout(spacing: 16))
-            : AnyLayout(VStackLayout(alignment: .leading, spacing: 16))
-        return layout {
-            Image("RipcordLogo").resizable().scaledToFit()
-                .frame(width: dynamicTypeSize.isAccessibilitySize ? 48 : 76, height: 60)
-                .accessibilityHidden(true)
-            Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Ripcord")
-                .font(dynamicTypeSize.isAccessibilitySize ? .title2.bold() : .largeTitle.bold())
-                .tracking(-1)
+        VStack(alignment: .leading, spacing: RipcordTheme.Space.md) {
+            HStack(spacing: RipcordTheme.Space.md) {
+                Image("RipcordLogo").resizable().scaledToFit()
+                    .frame(width: 42, height: 36)
+                    .foregroundStyle(RipcordTheme.palette.accent)
+                    .accessibilityHidden(true)
+                Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Ripcord")
+                    .font(dynamicTypeSize.isAccessibilitySize ? RipcordTheme.Typography.heading : .largeTitle.bold())
+                    .foregroundStyle(RipcordTheme.palette.heading)
+            }
             if !dynamicTypeSize.isAccessibilitySize {
-                Text("Your people. Your server.").font(.title3.weight(.medium))
                 Text("Sign in to catch up with your server.")
-                    .font(.subheadline).foregroundStyle(RipcordTheme.muted)
+                    .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.secondary)
             }
         }
-        .padding(.top, 16)
+        .padding(.top, RipcordTheme.Space.lg)
     }
 
     @ViewBuilder private var credentials: some View {
-        field("Server URL") {
+        CredentialField(title: "Server URL") {
             TextField("Server URL", text: $session.serverURL, prompt: prompt("https://your-server.example"))
                 .textContentType(.URL).keyboardType(.URL)
                 .autocorrectionDisabled().textInputAutocapitalization(.never)
@@ -101,7 +95,7 @@ struct SignInView: View {
                 .onSubmit { focus = .identity }
                 .accessibilityIdentifier("serverURL")
         }
-        field("Username or email") {
+        CredentialField(title: "Username or email") {
             TextField("Username or email", text: $session.identity, prompt: prompt("Username or email"))
                 .textContentType(.username)
                 .autocorrectionDisabled().textInputAutocapitalization(.never)
@@ -109,7 +103,7 @@ struct SignInView: View {
                 .onSubmit { focus = .password }
                 .accessibilityIdentifier("identity")
         }
-        field("Password") {
+        CredentialField(title: "Password") {
             SecureField("Password", text: $session.password, prompt: prompt("Password"))
                 .textContentType(.password)
                 .focused($focus, equals: .password)
@@ -120,14 +114,14 @@ struct SignInView: View {
                 .accessibilityIdentifier("password")
         }
         if session.needsJoinPassword {
-            field("Server join password") {
+            CredentialField(title: "Server join password") {
                 SecureField("Server join password", text: $session.joinPassword, prompt: prompt("Join password"))
                     .focused($focus, equals: .joinPassword).submitLabel(.go)
                     .onSubmit(submit)
                     .accessibilityIdentifier("joinPassword")
             }
         }
-        field("Invite code (optional)") {
+        CredentialField(title: "Invite code (optional)") {
             TextField("Invite code", text: $session.invite, prompt: prompt("Only for invite-only servers"))
                 .autocorrectionDisabled().textInputAutocapitalization(.never)
                 .focused($focus, equals: .invite)
@@ -137,8 +131,8 @@ struct SignInView: View {
 
     @ViewBuilder private var codeStep: some View {
         Text("Enter the code from your authenticator app for \(session.identity).")
-            .font(.callout).foregroundStyle(RipcordTheme.muted)
-        field(session.useRecoveryCode ? "Recovery code" : "Two-factor code") {
+            .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.secondary)
+        CredentialField(title: session.useRecoveryCode ? "Recovery code" : "Two-factor code") {
             TextField("Code", text: $session.code, prompt: prompt(session.useRecoveryCode ? "Recovery code" : "123456"))
                 .textContentType(.oneTimeCode)
                 .keyboardType(session.useRecoveryCode ? .asciiCapable : .numberPad)
@@ -148,11 +142,13 @@ struct SignInView: View {
                 .accessibilityIdentifier("code")
         }
         Toggle("Use a recovery code", isOn: $session.useRecoveryCode)
-            .font(.callout)
+            .font(RipcordTheme.Typography.label)
             .accessibilityIdentifier("useRecoveryCode")
-        Button("Start over") { session.startOver() }
-            .font(.callout)
-            .accessibilityIdentifier("startOver")
+        Button { session.startOver() } label: {
+            Text("Start over").font(RipcordTheme.Typography.label)
+                .frame(minHeight: RipcordTheme.Size.touch)
+        }
+        .accessibilityIdentifier("startOver")
     }
 
     private func submit() {
@@ -162,27 +158,18 @@ struct SignInView: View {
     }
 
     private func prompt(_ text: String) -> Text {
-        Text(text).foregroundColor(RipcordTheme.muted)
-    }
-
-    private func field<Content: View>(_ title: String, @ViewBuilder field: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.caption.weight(.semibold)).foregroundStyle(RipcordTheme.muted)
-            field().font(.body).padding(14)
-                .background(RipcordTheme.surface, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(RipcordTheme.border))
-        }
+        Text(text).foregroundColor(RipcordTheme.palette.secondary)
     }
 }
 
 #Preview("Sign in · Light") {
     SignInView(session: SessionModel(store: KeychainStore(service: "preview")))
-        .tint(RipcordTheme.accent).foregroundStyle(RipcordTheme.text)
+        .tint(RipcordTheme.palette.accent).foregroundStyle(RipcordTheme.palette.body)
         .preferredColorScheme(.light)
 }
 
 #Preview("Sign in · Dark · Accessibility") {
     SignInView(session: SessionModel(store: KeychainStore(service: "preview")))
-        .tint(RipcordTheme.accent).foregroundStyle(RipcordTheme.text)
+        .tint(RipcordTheme.palette.accent).foregroundStyle(RipcordTheme.palette.body)
         .preferredColorScheme(.dark).dynamicTypeSize(.accessibility3)
 }

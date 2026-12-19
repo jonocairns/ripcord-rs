@@ -21,7 +21,7 @@ struct ContentView: View {
                 }
             }
         }
-        .foregroundStyle(RipcordTheme.text)
+        .foregroundStyle(RipcordTheme.palette.body)
     }
 }
 
@@ -31,27 +31,35 @@ private struct ResumeView: View {
     let problem: String?
 
     var body: some View {
-        VStack(spacing: 20) {
-            Image("RipcordLogo").resizable().scaledToFit().frame(width: 76, height: 60)
-                .accessibilityHidden(true)
-            if let problem {
-                Label(problem, systemImage: "wifi.exclamationmark")
-                    .multilineTextAlignment(.center)
-                    .foregroundStyle(RipcordTheme.danger)
-                    .accessibilityIdentifier("resumeError")
-                Button("Try again") { Task { await session.retry() } }
-                    .buttonStyle(.borderedProminent)
-                    .foregroundStyle(RipcordTheme.onAccent)
+        ScrollView {
+            VStack(spacing: RipcordTheme.Space.lg) {
+                Image("RipcordLogo").resizable().scaledToFit().frame(width: 76, height: 60)
+                    .foregroundStyle(RipcordTheme.palette.accent)
+                    .accessibilityHidden(true)
+                if let problem {
+                    Label(problem, systemImage: "wifi.exclamationmark")
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(RipcordTheme.palette.danger)
+                        .accessibilityIdentifier("resumeError")
+                    Button("Try again") { Task { await session.retry() } }
+                        .buttonStyle(PrimaryButtonStyle())
+                        .disabled(session.busy)
+                    Button(role: .destructive) { Task { await session.signOut() } } label: {
+                        Text("Sign out").frame(minHeight: RipcordTheme.Size.touch)
+                            .foregroundStyle(RipcordTheme.palette.danger)
+                    }
                     .disabled(session.busy)
-                Button("Sign out", role: .destructive) { Task { await session.signOut() } }
-                    .disabled(session.busy)
-            } else {
-                ProgressView("Connecting…")
-                    .foregroundStyle(RipcordTheme.muted)
+                } else {
+                    ProgressView("Connecting…")
+                        .foregroundStyle(RipcordTheme.palette.secondary)
+                }
             }
+            .font(RipcordTheme.Typography.label)
+            .padding(RipcordTheme.Space.xl)
+            .frame(maxWidth: 480)
+            .frame(maxWidth: .infinity)
         }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(RipcordTheme.sidebar)
+        .defaultScrollAnchor(.center)
+        .background(RipcordTheme.palette.navigation)
     }
 }
