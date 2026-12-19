@@ -65,7 +65,7 @@ struct ChangePasswordView: View {
 
     private func secure(_ title: String, _ text: Binding<String>, id: String) -> some View {
         CredentialField(title: title) {
-            SecureField(title, text: text)
+            SecureField(title, text: text, prompt: Text(title).foregroundColor(RipcordTheme.palette.secondary))
                 .textContentType(id == "currentPassword" ? .password : .newPassword)
                 .accessibilityIdentifier(id)
         }
