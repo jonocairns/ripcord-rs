@@ -117,6 +117,10 @@ final class ChatFlowTests: RipcordUITestCase {
             app.debugDescription)
         XCTAssertTrue(app.descendants(matching: .any)["readOnly"].exists, app.debugDescription)
         XCTAssertFalse(composer.exists)
+        let topic = "News from the team"
+        XCTAssertEqual(app.descendants(matching: .any)["chatTitle"].value as? String, topic)
+        app.buttons["showMembers"].tap()
+        XCTAssertTrue(app.staticTexts[topic].waitForExistence(timeout: 5))
     }
 
     /// The fixture's proxy cuts the app off while the peer, connected
