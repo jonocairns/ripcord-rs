@@ -515,8 +515,6 @@ impl gpui::RenderOnce for Initial {
     }
 }
 
-pub(crate) const CONVERSATION_RULE: Hsla = gpui::hsla(0.685, 0.04, 0.47, 0.22);
-
 fn navigation_heading(cx: &gpui::App) -> gpui::Div {
     div()
         .type_role(Role::Section)
@@ -2811,8 +2809,6 @@ impl ChatView {
     /// Above the composer: failed uploads with Retry and Dismiss, and a note
     /// that the draft waits while the app reconnects.
     fn render_feedback(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
-        use crate::theme::{Role, TypeStyle as _, palette, radius, space};
-
         let colors = palette(cx);
         let reconnecting = self.status == Status::Reconnecting;
         let restriction = self.direct_restriction(cx);
@@ -2942,8 +2938,6 @@ impl ChatView {
     }
 
     fn render_composer(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
-        use crate::theme::{Role, TypeStyle as _, palette, radius, space, ui};
-
         let colors = palette(cx);
         let input = self.composer.read(cx).input.read(cx);
         let bar = crate::composer::ComposerBar {
@@ -3030,8 +3024,6 @@ impl ChatView {
     }
 
     fn render_must_change_password(&self, cx: &Context<Self>) -> impl IntoElement {
-        use crate::theme::space;
-
         let body = v_flex()
             .gap(space::LG)
             .child(crate::connect::field(
