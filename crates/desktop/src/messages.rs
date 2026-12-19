@@ -895,10 +895,10 @@ impl MessageList {
         let can_edit = mine && message.editable && can_send;
         let can_delete = mine || (!direct && state.has_permission(Permission::ManageMessages));
 
-        let avatar = (!continued).then(|| {
-            let image = author.filter(|_| self.show_avatars);
-            member_avatar(image, &name, message.user_id, &self.origin, 40.)
-        });
+        let image = author.filter(|_| self.show_avatars);
+        let avatar =
+            (!continued).then(|| member_avatar(image, &name, message.user_id, &self.origin, 40.));
+        let has_image = image.is_some_and(|m| m.avatar.is_some());
         let (markdown, mentioned) =
             to_markdown(&message.content, state, &self.direct_names, &self.origin);
         let body = (!markdown.is_empty()).then(|| {
@@ -1093,6 +1093,12 @@ impl MessageList {
             colors,
         )
         .aria_label(label)
+        .when(!continued, |el| {
+            el.debug_selector(move || {
+                let kind = if has_image { "avatar" } else { "initial" };
+                format!("message-{kind}-{id}")
+            })
+        })
         .when(can_react || can_edit || can_delete, |el| el.child(toolbar));
         let divider = new_day.then(|| {
             let line = || div().flex_1().h(px(1.)).bg(colors.rule);

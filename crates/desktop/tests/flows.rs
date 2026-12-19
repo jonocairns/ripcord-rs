@@ -732,9 +732,35 @@ fn resizing_navigation_preserves_chat_space_and_survives_relaunch() {
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn zoom_scales_settings_and_chat_and_survives_relaunch() {
     use gpui::{px, size};
+    use ripcord_client::protocol::methods::{SetAvatar, SetImageParams};
     let mut h = open_app();
     h.sign_in(&unique("zoom"));
-    h.chat_view();
+    let chat = h.chat_view();
+    let (client, channel_id) = h.cx.update(|_, cx| {
+        let chat = chat.read(cx);
+        (chat.client.clone(), chat.selected.unwrap())
+    });
+    let rt = tokio();
+    let png = include_bytes!("../../../spikes/desktop-chat/assets/emoji/cat.png");
+    let file = rt
+        .block_on(Auth::new(&url()).upload(&client.tokens().token, "cat.png", png.to_vec()))
+        .unwrap();
+    rt.block_on(client.request::<SetAvatar>(SetImageParams {
+        file_id: Some(file.id),
+    }))
+    .unwrap();
+    let message = rt
+        .block_on(client.request::<SendMessage>(SendMessageParams {
+            channel_id,
+            content: "Check my avatar".into(),
+            files: vec![],
+        }))
+        .unwrap();
+    let photo: &'static str = format!("message-avatar-{}", message.id).leak();
+    let initial: &'static str = format!("message-initial-{}", message.id).leak();
+    h.wait_until("the uploaded avatar in chat", |cx| {
+        cx.debug_bounds(photo).is_some()
+    });
     h.cx.simulate_resize(size(px(1000.), px(700.)));
     h.cx.run_until_parked();
     assert_eq!(h.cx.debug_bounds("chat-pane").unwrap().origin.x, px(248.));
@@ -772,6 +798,8 @@ fn zoom_scales_settings_and_chat_and_survives_relaunch() {
     let height = h.cx.debug_bounds("page-Appearance").unwrap().size.height;
     assert!((f32::from(height) - 32. * 1.25).abs() < 1.);
     h.click("back-to-chat");
+    assert!(h.cx.debug_bounds(initial).is_some());
+    assert!(h.cx.debug_bounds(photo).is_none());
     assert_eq!(h.cx.debug_bounds("chat-pane").unwrap().origin.x, px(310.));
     assert_eq!(
         h.cx.debug_bounds("account-panel").unwrap().bottom(),
@@ -808,6 +836,9 @@ fn zoom_scales_settings_and_chat_and_survives_relaunch() {
     reopened.click("back-to-chat");
     reopened.cx.simulate_resize(size(px(1000.), px(700.)));
     reopened.cx.run_until_parked();
+    reopened.wait_until("the restored avatar in chat", |cx| {
+        cx.debug_bounds(photo).is_some()
+    });
     assert_eq!(
         reopened.cx.debug_bounds("chat-pane").unwrap().origin.x,
         px(248.)
