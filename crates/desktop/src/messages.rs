@@ -99,16 +99,17 @@ pub(crate) struct MessageRow {
     pub mentioned: bool,
 }
 
+fn edited_mark(colors: &Palette) -> gpui::Div {
+    div()
+        .type_role(Role::Timestamp)
+        .text_color(colors.secondary)
+        .child("edited")
+}
+
 impl MessageRow {
     pub fn render(self, body: impl IntoElement, colors: &Palette) -> gpui::Stateful<gpui::Div> {
         let id = self.id;
         let continued = self.avatar.is_none();
-        let edited_mark = || {
-            div()
-                .type_role(Role::Timestamp)
-                .text_color(colors.secondary)
-                .child("edited")
-        };
         let header = (!continued).then(|| {
             h_flex()
                 .items_baseline()
@@ -128,7 +129,7 @@ impl MessageRow {
                         .text_color(colors.secondary)
                         .child(self.time),
                 )
-                .when(self.edited, |el| el.child(edited_mark()))
+                .when(self.edited, |el| el.child(edited_mark(colors)))
         });
         h_flex()
             .id(("message", id as u64))
@@ -157,7 +158,7 @@ impl MessageRow {
                             .bg(colors.accent.opacity(0.68)),
                     )
             })
-            .hover(|el| el.bg(colors.hover))
+            .when(!self.mentioned, |el| el.hover(|el| el.bg(colors.hover)))
             .child(
                 div()
                     .w(size::AVATAR)
@@ -165,14 +166,7 @@ impl MessageRow {
                     .mt(ui(2.))
                     .children(self.avatar),
             )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .children(header)
-                    .child(body)
-                    .when(continued && self.edited, |el| el.child(edited_mark())),
-            )
+            .child(v_flex().flex_1().min_w_0().children(header).child(body))
     }
 }
 
@@ -1016,7 +1010,11 @@ impl MessageList {
         let toolbar = h_flex()
             .absolute()
             .top_0()
-            .right(space::MESSAGE_INSET)
+            .right(if mentioned {
+                space::XS
+            } else {
+                space::MESSAGE_INSET
+            })
             .gap(ui(2.))
             .p(ui(2.))
             .rounded(radius::CONTROL)
@@ -1073,6 +1071,7 @@ impl MessageList {
         .render(
             v_flex()
                 .children(body)
+                .when(continued && edited, |el| el.child(edited_mark(colors)))
                 .when_some(message.preview.as_ref(), |el, preview| {
                     el.child(self.link_preview(id, preview, can_delete, cx))
                 })
