@@ -2981,7 +2981,7 @@ impl SettingsView {
                 crate::library::entry()
                     .h(size::CHANNEL_ROW)
                     .when(icons_only, |b| {
-                        b.icon(IconName::Monitor).tooltip("Component library")
+                        b.icon(IconName::AppWindow).tooltip("Component library")
                     })
                     .when(!icons_only, |b| b.label("Component library")),
             );

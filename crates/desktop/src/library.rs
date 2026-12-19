@@ -8,7 +8,7 @@ use gpui::{
     div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    Disableable as _, Selectable as _,
+    Disableable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     switch::Switch,

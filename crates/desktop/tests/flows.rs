@@ -743,6 +743,7 @@ fn component_library_keeps_examples_local_before_and_after_sign_in() {
     h.click("library-Navigation");
     h.click("library-Voice");
     h.click("sample-mic");
+    h.cx.simulate_accessibility_activation();
     h.accessible("Button", "Unmute");
     h.click("library-Controls");
     h.cx.simulate_keystrokes("escape");
