@@ -15,7 +15,8 @@ struct ChannelListView: View {
     @State private var inboxOpen = true
     @State private var showAll = false
     @State private var inboxVisit = 0
-    @ScaledMetric(relativeTo: .body) private var channelIconSize = 17
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .body) private var seatSize = RipcordTheme.Size.avatar * 0.6
 
     /// Channels without a category first, then each category in order, each
     /// with its channels in order. Empty categories stay, as on desktop.
@@ -35,27 +36,34 @@ struct ChannelListView: View {
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: RipcordTheme.Space.lg) {
                     if session.status == .reconnecting {
                         Label("Reconnecting…", systemImage: "arrow.triangle.2.circlepath")
-                            .font(.callout.weight(.medium))
-                            .foregroundStyle(RipcordTheme.danger)
-                            .padding(12)
+                            .font(RipcordTheme.Typography.label)
+                            .foregroundStyle(RipcordTheme.palette.danger)
+                            .padding(RipcordTheme.Space.md)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(RipcordTheme.dangerSurface, in: RoundedRectangle(cornerRadius: 10))
+                            .background(RipcordTheme.palette.dangerSurface,
+                                        in: RoundedRectangle(cornerRadius: RipcordTheme.Radius.control))
                             .accessibilityIdentifier("reconnecting")
                     }
                     if let state = session.state, state.supportsDirects {
                         inbox(state)
                     }
+                    if session.state?.channels.isEmpty == true {
+                        Text("No channels available.")
+                            .font(RipcordTheme.Typography.caption)
+                            .foregroundStyle(RipcordTheme.palette.secondary)
+                            .padding(.horizontal, RipcordTheme.Space.sm)
+                    }
                     ForEach(sections, id: \.category?.id) { section in
                         VStack(alignment: .leading, spacing: 0) {
                             if let category = section.category {
                                 Text(category.name)
-                                    .textCase(.uppercase).font(.caption.weight(.semibold)).tracking(0.8)
-                                    .foregroundStyle(RipcordTheme.muted)
-                                    .frame(minHeight: 32, alignment: .bottom)
-                                    .padding(.horizontal, 8)
+                                    .font(RipcordTheme.Typography.section)
+                                    .foregroundStyle(RipcordTheme.palette.secondary)
+                                    .padding(.top, RipcordTheme.Space.sm)
+                                    .padding(.horizontal, RipcordTheme.Space.sm)
                                     .accessibilityAddTraits(.isHeader)
                             }
                             ForEach(section.channels, id: \.id) { channel in
@@ -64,19 +72,22 @@ struct ChannelListView: View {
                         }
                     }
                 }
-                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, RipcordTheme.Space.lg)
+                .padding(.vertical, RipcordTheme.Space.sm)
             }
             // The unread shortcut returns to the top. Back keeps the current scroll position.
             .id(inboxVisit)
-            .background(RipcordTheme.sidebar)
-            .safeAreaInset(edge: .bottom) { footer }
+            .background(RipcordTheme.palette.navigation)
+            .safeAreaInset(edge: .bottom, spacing: 0) { footer }
             .navigationTitle(session.state?.server.name ?? "")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(RipcordTheme.sidebar, for: .navigationBar)
+            .toolbarBackground(RipcordTheme.palette.navigation, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Image("RipcordLogo").resizable().scaledToFit().frame(width: 30, height: 26)
+                        .foregroundStyle(RipcordTheme.palette.accent)
                         .accessibilityLabel("Ripcord")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -93,7 +104,8 @@ struct ChannelListView: View {
                         }
                         .accessibilityIdentifier("signOut")
                     } label: {
-                        Image(systemName: "ellipsis.circle").accessibilityLabel("Server menu")
+                        Image(systemName: "ellipsis.circle").foregroundStyle(RipcordTheme.palette.body)
+                            .accessibilityLabel("Server menu")
                     }
                     .accessibilityIdentifier("serverMenu")
                 }
@@ -147,31 +159,36 @@ struct ChannelListView: View {
                 Button {
                     inboxOpen.toggle()
                 } label: {
-                    HStack {
+                    HStack(spacing: RipcordTheme.Space.sm) {
+                        Text("Direct Messages").font(RipcordTheme.Typography.section)
+                            .multilineTextAlignment(.leading)
                         Image(systemName: inboxOpen ? "chevron.down" : "chevron.right")
-                            .font(.caption.bold()).foregroundStyle(RipcordTheme.muted)
-                            .frame(width: 12).accessibilityHidden(true)
-                        Text("Direct Messages").font(.headline)
-                        if !inboxOpen { badge(unread.values.reduce(0, +)) }
+                            .font(RipcordTheme.Typography.timestamp).accessibilityHidden(true)
+                        if !inboxOpen { UnreadBadge(count: unread.values.reduce(0, +)) }
                         Spacer(minLength: 0)
                     }
-                    .frame(minHeight: 44).contentShape(Rectangle())
+                    .foregroundStyle(RipcordTheme.palette.secondary)
+                    .frame(minHeight: RipcordTheme.Size.touch).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityValue(inboxOpen ? "Expanded" : "Collapsed")
                 .accessibilityIdentifier("toggleDirects")
                 Button { sheet = .picker } label: {
-                    Image(systemName: "square.and.pencil").frame(width: 44, height: 44)
+                    Image(systemName: "square.and.pencil")
+                        .font(RipcordTheme.Typography.navigation)
+                        .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
+                        .contentShape(Rectangle())
                 }
+                .tint(RipcordTheme.palette.secondary)
                 .disabled(!canSend)
                 .accessibilityLabel("New message")
                 .accessibilityIdentifier("newMessage")
             }
-            .padding(.leading, 8)
+            .padding(.leading, RipcordTheme.Space.sm)
             if inboxOpen {
                 if state.directs.isEmpty || !canSend {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
                         if canSend {
                             Text("No conversations yet. Tap \(Image(systemName: "square.and.pencil")) to start one.")
                                 .accessibilityLabel("No conversations yet. Choose New message to start one.")
@@ -180,16 +197,19 @@ struct ChannelListView: View {
                             Text("You don’t have permission to send messages on this server.")
                         }
                     }
-                    .font(.callout).foregroundStyle(RipcordTheme.muted)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8)
+                    .font(RipcordTheme.Typography.caption).foregroundStyle(RipcordTheme.palette.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, RipcordTheme.Space.sm)
                 }
                 ForEach(rows, id: \.id) { direct in
                     directRow(direct, state: state, unread: unread[direct.id] ?? 0)
                 }
                 if read.count > recent.count {
-                    Button(showAll ? "Show less" : "Show all (\(state.directs.count))") { showAll.toggle() }
-                        .font(.callout.weight(.medium)).frame(minHeight: 44)
-                        .accessibilityIdentifier("showAllDirects")
+                    Button { showAll.toggle() } label: {
+                        Text(showAll ? "Show less" : "Show all (\(state.directs.count))")
+                            .font(RipcordTheme.Typography.label).frame(minHeight: RipcordTheme.Size.touch)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityIdentifier("showAllDirects")
                 }
             }
         }
@@ -203,23 +223,33 @@ struct ChannelListView: View {
         if let destination {
             let date = direct.lastActivity
             NavigationLink(value: destination) {
-                HStack(spacing: 12) {
+                HStack(spacing: RipcordTheme.Space.sm) {
                     DirectAvatar(session: session, memberIds: direct.memberIds, group: group)
-                    VStack(alignment: .leading, spacing: 2) {
+                        .overlay(alignment: .bottomTrailing) {
+                            if let peer, !peer.banned, !state.blockedUserIds.contains(peer.id) {
+                                PresenceDot(color: peer.status.color, background: RipcordTheme.palette.navigation)
+                            }
+                        }
+                    VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
                         Text(direct.title(excluding: state.me.id, directory: session.directory))
-                            .font(.body.weight(unread > 0 ? .bold : .medium))
-                            .lineLimit(1).truncationMode(.middle)
-                        HStack {
+                            .font(RipcordTheme.Typography.navigation).bold(unread > 0)
+                            .foregroundStyle(unread > 0 ? RipcordTheme.palette.heading : RipcordTheme.palette.body)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1).truncationMode(.middle)
+                        let layout = dynamicTypeSize.isAccessibilitySize
+                            ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
+                        layout {
                             Text(peer?.directStatus(in: state) ?? direct.memberCount)
-                            Spacer(minLength: 0)
+                            if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 0) }
                             Text(activityTime(date))
                                 .accessibilityLabel("Last activity \(date.formatted(date: .abbreviated, time: .shortened))")
                         }
-                        .font(.caption).foregroundStyle(RipcordTheme.muted)
+                        .font(RipcordTheme.Typography.timestamp).foregroundStyle(RipcordTheme.palette.secondary)
                     }
-                    badge(unread).fixedSize()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    UnreadBadge(count: unread)
                 }
-                .padding(.horizontal, 8).padding(.vertical, 4)
+                .padding(.horizontal, RipcordTheme.Space.sm).padding(.vertical, RipcordTheme.Space.xs)
+                .unreadDot(unread > 0)
                 .contentShape(Rectangle())
                 .accessibilityElement(children: .combine)
             }
@@ -236,46 +266,15 @@ struct ChannelListView: View {
         return date.formatted(date: .numeric, time: .omitted)
     }
 
-    @ViewBuilder private func badge(_ unread: Int64) -> some View {
-        if unread > 0 {
-            Text(unread > 99 ? "99+" : "\(unread)")
-                .font(.caption.weight(.bold)).monospacedDigit()
-                .foregroundStyle(RipcordTheme.onAccent)
-                .padding(.horizontal, 7)
-                .frame(minWidth: 22, minHeight: 22)
-                .background(RipcordTheme.accent, in: Capsule())
-                .accessibilityLabel("\(unread) unread")
-        }
-    }
-
     @ViewBuilder private func row(_ channel: Channel) -> some View {
         let unread = session.state?.readStates.first { $0.channelId == channel.id }?.unreadCount ?? 0
-        let label = HStack(spacing: 12) {
-            Image(systemName: channel.kind == .voice ? "speaker.wave.2" : "number")
-                .font(.system(size: min(channelIconSize, 24)))
-                .foregroundStyle(RipcordTheme.muted)
-                .frame(width: 24)
-                .accessibilityHidden(true)
-            Text(channel.name).font(.body.weight(unread > 0 ? .bold : .medium))
-                .foregroundStyle(RipcordTheme.text)
-                .multilineTextAlignment(.leading)
-            if channel.private {
-                Image(systemName: "lock.fill").font(.caption)
-                    .foregroundStyle(RipcordTheme.muted)
-                    .accessibilityLabel("Private")
-            }
-            Spacer()
-            badge(unread)
+        let voiceKind: ChannelRow.Kind = session.voice?.channelId == channel.id ? .currentVoice : .voice
+        NavigationLink(value: ChatDestination.channel(channel.id)) {
+            ChannelRow(name: channel.name, kind: channel.kind == .voice ? voiceKind : .text,
+                       isPrivate: channel.private, unread: unread)
         }
-        .padding(.horizontal, 8).padding(.vertical, 10)
-        .frame(minHeight: 44)
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
-        .accessibilityHint(channel.kind == .voice ? "Voice channel" : "Text channel")
-
-        NavigationLink(value: ChatDestination.channel(channel.id)) { label }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("channel-\(channel.name)")
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("channel-\(channel.name)")
         if channel.kind == .voice {
             voiceMembers(channel)
         }
@@ -285,24 +284,38 @@ struct ChannelListView: View {
     @ViewBuilder private func voiceMembers(_ channel: Channel) -> some View {
         let seats = (session.state?.voice ?? []).filter { $0.channelId == channel.id }
             .sorted { $0.userId < $1.userId }
+        let call = session.voice?.channelId == channel.id ? session.voice : nil
         ForEach(seats, id: \.userId) { seat in
-            let name = session.state?.members.first { $0.id == seat.userId }?.name ?? "User \(seat.userId)"
-            HStack(spacing: 8) {
-                MemberAvatar(name: name, userId: seat.userId)
-                    .scaleEffect(0.6).frame(width: 24, height: 24)
-                Text(name).font(.subheadline).foregroundStyle(RipcordTheme.muted)
-                if seat.state.micMuted {
-                    Image(systemName: "mic.slash.fill").font(.caption)
-                        .foregroundStyle(RipcordTheme.danger).accessibilityLabel("Muted")
+            let name = session.directory.profileNames[seat.userId] ?? "User \(seat.userId)"
+            let avatar = session.directory.byId[seat.userId]?.avatar
+            let speaking = call?.speaking.contains(seat.userId) == true
+            let local = seat.userId == call?.myId ? call : nil
+            let deafened = local?.deafened ?? seat.state.soundMuted
+            HStack(spacing: RipcordTheme.Space.sm) {
+                MemberAvatar(name: name, userId: seat.userId, imageURL: avatar.flatMap(session.url(of:)))
+                    .overlay {
+                        if speaking { Circle().stroke(RipcordTheme.palette.speaking, lineWidth: 3) }
+                    }
+                    .scaleEffect(0.6).frame(width: min(seatSize, 32), height: min(seatSize, 32))
+                Text(name).font(RipcordTheme.Typography.navigation)
+                    .foregroundStyle(speaking ? RipcordTheme.palette.heading : RipcordTheme.palette.secondary)
+                Spacer(minLength: 0)
+                if deafened || (local?.micMuted ?? seat.state.micMuted) {
+                    Image(systemName: deafened ? "headphones.slash" : "mic.slash.fill")
+                        .font(RipcordTheme.Typography.caption).foregroundStyle(RipcordTheme.palette.silenced)
+                        .accessibilityLabel(deafened ? "Deafened" : "Muted")
                 }
                 if seat.state.sharingScreen {
-                    Text("Live").font(.caption2.bold()).foregroundStyle(RipcordTheme.liveScreen)
+                    Text("Live").font(RipcordTheme.Typography.section).foregroundStyle(RipcordTheme.palette.liveScreen)
+                        .padding(.horizontal, RipcordTheme.Space.sm).padding(.vertical, RipcordTheme.Space.xs)
+                        .background(RipcordTheme.palette.liveBadge, in: Capsule())
                         .accessibilityLabel("Sharing screen")
                 }
-                Spacer()
             }
-            .padding(.leading, 44).padding(.vertical, 2)
+            .padding(.leading, RipcordTheme.Space.xl + RipcordTheme.Space.sm)
+            .padding(.horizontal, RipcordTheme.Space.sm).padding(.vertical, RipcordTheme.Space.xs)
             .accessibilityElement(children: .combine)
+            .accessibilityValue(speaking ? "Speaking" : "")
             .accessibilityIdentifier("voiceSeat-\(name)")
         }
     }
@@ -321,24 +334,103 @@ struct ChannelListView: View {
 
     @ViewBuilder private var footer: some View {
         if let me = session.state?.me {
-            let name = session.state?.members.first { $0.id == me.id }?.name ?? me.identity
-            HStack(spacing: 12) {
-                MemberAvatar(name: name, userId: me.id)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(name).font(.subheadline.weight(.semibold))
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(session.status == .connected ? RipcordTheme.online : RipcordTheme.muted)
-                            .frame(width: 8, height: 8)
-                        Text(session.status == .connected ? "Online" : "Reconnecting")
-                            .font(.caption).foregroundStyle(RipcordTheme.muted)
+            let name = session.directory.profileNames[me.id] ?? me.identity
+            let avatar = session.directory.byId[me.id]?.avatar
+            let connected = session.status == .connected
+            HStack(spacing: RipcordTheme.Space.md) {
+                MemberAvatar(name: name, userId: me.id, imageURL: avatar.flatMap(session.url(of:)))
+                    .overlay(alignment: .bottomTrailing) {
+                        PresenceDot(color: connected ? RipcordTheme.palette.online : RipcordTheme.palette.away,
+                                    background: RipcordTheme.palette.raised)
                     }
+                VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
+                    Text(name).font(RipcordTheme.Typography.navigation).fontWeight(.semibold)
+                        .foregroundStyle(RipcordTheme.palette.heading).lineLimit(1).truncationMode(.middle)
+                    Text(connected ? "Online" : "Reconnecting")
+                        .font(RipcordTheme.Typography.timestamp).foregroundStyle(RipcordTheme.palette.secondary)
                 }
-                Spacer()
+                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 16).padding(.vertical, 10)
-            .background(RipcordTheme.sidebar)
+            .padding(RipcordTheme.Space.md)
+            .background(RipcordTheme.palette.raised, in: RoundedRectangle(cornerRadius: RipcordTheme.Radius.panel))
+            .padding(RipcordTheme.Space.sm)
+            .background(RipcordTheme.palette.navigation)
             .accessibilityElement(children: .combine)
+        }
+    }
+}
+
+struct ChannelRow: View {
+    enum Kind { case text, voice, currentVoice }
+
+    let name: String
+    let kind: Kind
+    var isPrivate = false
+    var unread: Int64 = 0
+
+    var body: some View {
+        let colors = RipcordTheme.palette
+        let ink = unread > 0 ? colors.heading : colors.secondary
+        HStack(spacing: RipcordTheme.Space.sm) {
+            Image(systemName: kind == .text ? "number" : "speaker.wave.2")
+                .font(RipcordTheme.Typography.navigation)
+                .foregroundStyle(kind == .currentVoice ? colors.accent : ink)
+                .frame(minWidth: RipcordTheme.Space.xl)
+                .accessibilityHidden(true)
+            Text(name).font(RipcordTheme.Typography.navigation).bold(unread > 0)
+                .foregroundStyle(ink).multilineTextAlignment(.leading)
+            if isPrivate {
+                Image(systemName: "lock.fill").font(RipcordTheme.Typography.timestamp)
+                    .foregroundStyle(colors.secondary).accessibilityLabel("Private")
+            }
+            Spacer(minLength: 0)
+            UnreadBadge(count: unread)
+        }
+        .padding(RipcordTheme.Space.sm)
+        .frame(minHeight: RipcordTheme.Size.touch)
+        .unreadDot(unread > 0)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityHint(kind == .text ? "Text channel" : "Voice channel")
+        .accessibilityValue(kind == .currentVoice ? "In call" : "")
+    }
+}
+
+struct PresenceDot: View {
+    let color: Color
+    let background: Color
+
+    var body: some View {
+        Circle().fill(color)
+            .frame(width: RipcordTheme.Space.md, height: RipcordTheme.Space.md)
+            .overlay(Circle().stroke(background, lineWidth: 2))
+            .accessibilityHidden(true)
+    }
+}
+
+private extension View {
+    func unreadDot(_ visible: Bool) -> some View {
+        overlay(alignment: .leading) {
+            if visible {
+                Circle().fill(RipcordTheme.palette.heading).frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+}
+
+private struct UnreadBadge: View {
+    let count: Int64
+
+    var body: some View {
+        if count > 0 {
+            Text(count > 99 ? "99+" : "\(count)")
+                .font(RipcordTheme.Typography.timestamp.bold()).monospacedDigit()
+                .foregroundStyle(RipcordTheme.palette.onBadge)
+                .padding(.horizontal, RipcordTheme.Space.sm).padding(.vertical, RipcordTheme.Space.xs)
+                .background(RipcordTheme.palette.badge, in: Capsule())
+                .fixedSize()
+                .accessibilityLabel("\(count) unread")
         }
     }
 }
