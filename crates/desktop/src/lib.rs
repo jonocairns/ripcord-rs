@@ -91,19 +91,22 @@ impl gpui::AssetSource for Assets {
 /// Sets up gpui-component, the theme, and the network runtime.
 pub fn init(cx: &mut App) {
     gpui_component::init(cx);
-    // Inter 4.1, under the OFL in assets/fonts/inter. Static faces, because
+    // ClearType leaves coloured edges on small text against dark surfaces.
+    #[cfg(windows)]
+    cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
+    // Figtree, under the OFL in assets/fonts/figtree. Static faces, because
     // Linux picks the face whose stored weight is closest and draws at that
     // weight, so a variable file would render every weight the same.
-    macro_rules! inter {
+    macro_rules! figtree {
         ($($face:literal),*) => {
             vec![$(std::borrow::Cow::Borrowed(
-                include_bytes!(concat!("../../../assets/fonts/inter/Inter-", $face, ".ttf"))
+                include_bytes!(concat!("../../../assets/fonts/figtree/Figtree-", $face, ".ttf"))
                     .as_slice(),
             )),*]
         };
     }
     cx.text_system()
-        .add_fonts(inter!(
+        .add_fonts(figtree!(
             "Regular",
             "Italic",
             "Medium",

@@ -153,7 +153,7 @@ pub(crate) fn apply_zoom(percent: u16, cx: &mut App) {
 pub(crate) fn init(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |theme| {
-        theme.font_family = "Inter".into();
+        theme.font_family = "Figtree".into();
         set_zoom(theme, 100);
 
         let c = &mut theme.colors;

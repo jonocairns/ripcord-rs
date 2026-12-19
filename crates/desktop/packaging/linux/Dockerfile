@@ -40,7 +40,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends imagemagick \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /ripcord-desktop /pkg/bin/ripcord-desktop
 COPY crates/desktop/packaging/linux/com.ripcord.desktop.desktop /pkg/share/applications/
-COPY --from=assets fonts/inter/LICENSE.txt /pkg/share/licenses/ripcord-desktop/Inter-LICENSE.txt
+COPY --from=assets fonts/figtree/OFL.txt /pkg/share/licenses/ripcord-desktop/Figtree-LICENSE.txt
 COPY --from=assets icons/icon.png /tmp/icon.png
 COPY crates/desktop/Cargo.toml /tmp/Cargo.toml
 RUN set -eu; \
