@@ -8,7 +8,6 @@ struct VoiceChannelView: View {
     let channelId: Int64
     @State private var expanded = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ScaledMetric(relativeTo: .body) private var controlIconSize = 17
 
     private var channel: Channel? {
         session.state?.channels.first { $0.id == channelId }
@@ -27,10 +26,10 @@ struct VoiceChannelView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background { RipcordTheme.background.ignoresSafeArea() }
+        .background { RipcordTheme.palette.chat.ignoresSafeArea() }
         .navigationTitle(channel?.name ?? "")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(RipcordTheme.sidebar, for: .navigationBar)
+        .toolbarBackground(RipcordTheme.palette.navigation, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
         .fullScreenCover(isPresented: $expanded) {
             if let voice = session.voice {
@@ -44,90 +43,93 @@ struct VoiceChannelView: View {
         let smallCall = voice.channelId == channelId && voice.watching == nil && seats.count <= 2
         let minimumWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 250 : 150
         return ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: RipcordTheme.Space.lg) {
                 if voice.channelId != channelId {
                     invitation(voice, channel: channel)
                 } else if let watching = voice.watching {
                     watched(voice, userId: watching)
                 }
                 Text("\(seats.count) in this channel")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(RipcordTheme.muted)
+                    .font(RipcordTheme.Typography.section)
+                    .foregroundStyle(RipcordTheme.palette.secondary)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("voiceMemberCount")
                 LazyVGrid(
                     columns: [
                         GridItem(
                             .adaptive(minimum: smallCall || seats.count == 1 ? 320 : minimumWidth),
-                            spacing: 12, alignment: .top)
-                    ], spacing: 12
+                            spacing: RipcordTheme.Space.md, alignment: .top)
+                    ], spacing: RipcordTheme.Space.md
                 ) {
                     ForEach(seats, id: \.userId) { member in
                         tile(member, voice: voice)
                             .frame(maxWidth: .infinity, minHeight: smallCall ? 250 : 204)
-                            .background(RipcordTheme.surface, in: RoundedRectangle(cornerRadius: 20))
+                            .background(RipcordTheme.palette.raised,
+                                        in: RoundedRectangle(cornerRadius: RipcordTheme.Radius.panel))
                     }
                 }
                 if let error = voice.errorMessage {
                     Label(error, systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(RipcordTheme.danger)
+                        .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.danger)
                         .accessibilityIdentifier("voiceError")
                 }
             }
-            .padding()
+            .padding(RipcordTheme.Space.lg)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
     private func invitation(_ voice: VoiceModel, channel: Channel) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Image(systemName: "speaker.wave.2.fill")
-                .font(.system(size: 36)).foregroundStyle(RipcordTheme.accent)
-                .frame(width: 80, height: 80)
-                .background(RipcordTheme.raised, in: RoundedRectangle(cornerRadius: 24))
-                .accessibilityHidden(true)
-            Text("Hang out in \(channel.name)")
-                .font(.title2.bold()).fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: RipcordTheme.Space.md) {
+            HStack(spacing: RipcordTheme.Space.sm) {
+                Image(systemName: "speaker.wave.2")
+                    .foregroundStyle(RipcordTheme.palette.accent).accessibilityHidden(true)
+                Text("Hang out in \(channel.name)")
+                    .foregroundStyle(RipcordTheme.palette.heading).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            .font(RipcordTheme.Typography.heading)
             Text("Talk, listen, or watch someone’s screen.")
-                .foregroundStyle(RipcordTheme.muted)
+                .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.secondary)
             Button {
                 Task { await voice.join(channelId) }
             } label: {
-                HStack {
+                HStack(spacing: RipcordTheme.Space.sm) {
                     if voice.joiningChannel == channelId { ProgressView() }
-                    Text("Join voice").bold()
+                    Text("Join voice")
                 }
-                .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent).controlSize(.large)
-            .buttonBorderShape(.roundedRectangle)
-            .foregroundStyle(RipcordTheme.onAccent)
+            .buttonStyle(PrimaryButtonStyle())
             .disabled(voice.joiningChannel != nil || session.status != .connected)
             .accessibilityIdentifier("joinVoice")
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, RipcordTheme.Space.sm)
     }
 
     @ViewBuilder private func watched(_ voice: VoiceModel, userId: Int64) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text(name(of: userId)).font(.subheadline.weight(.semibold)).lineLimit(2)
-                    .layoutPriority(1)
-                Text("Live").font(.caption2.bold()).foregroundStyle(RipcordTheme.liveScreen)
-                    .padding(.horizontal, 7).padding(.vertical, 4)
-                    .background(RipcordTheme.liveScreen.opacity(0.15), in: Capsule())
-                Spacer()
+        let colors = RipcordTheme.palette
+        VStack(alignment: .leading, spacing: RipcordTheme.Space.md) {
+            HStack(spacing: RipcordTheme.Space.sm) {
+                Text(name(of: userId)).font(RipcordTheme.Typography.title)
+                    .foregroundStyle(colors.heading).lineLimit(2)
+                Text("Live").font(RipcordTheme.Typography.section).foregroundStyle(colors.liveScreen)
+                    .padding(.horizontal, RipcordTheme.Space.sm).padding(.vertical, RipcordTheme.Space.xs)
+                    .background(colors.liveBadge, in: Capsule()).fixedSize()
             }
             ZStack {
-                Color.black
                 if let track = voice.watchedTrack {
+                    colors.mediaBackdrop
                     SwiftUIVideoView(track, layoutMode: .fit)
                 } else {
-                    ProgressView("Connecting to screen share…").tint(.white).foregroundStyle(.white)
+                    colors.stage
+                    ProgressView("Connecting to screen share…")
+                        .font(RipcordTheme.Typography.label).multilineTextAlignment(.center)
+                        .tint(colors.mediaInk).foregroundStyle(colors.mediaInk)
+                        .padding(.top, RipcordTheme.Size.touch)
                 }
             }
             .aspectRatio(16 / 9, contentMode: .fit)
-            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .clipShape(RoundedRectangle(cornerRadius: RipcordTheme.Radius.panel))
             .contentShape(Rectangle())
             .onTapGesture { expanded = true }
             .accessibilityElement()
@@ -135,25 +137,29 @@ struct VoiceChannelView: View {
             .accessibilityValue(videoValue(voice.watchedVideo))
             .accessibilityIdentifier("screenVideo")
             .accessibilityAddTraits(.isButton)
+            .accessibilityAction { expanded = true }
             .overlay(alignment: .topTrailing) {
                 HStack(spacing: 0) {
                     Button {
                         voice.stopWatching()
                     } label: {
-                        Image(systemName: "xmark").frame(minWidth: 44, minHeight: 44)
+                        Image(systemName: "xmark")
+                            .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Stop watching").accessibilityIdentifier("stopWatching")
                     Button {
                         expanded = true
                     } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .frame(minWidth: 44, minHeight: 44)
+                            .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Expand screen share").accessibilityIdentifier("expandScreen")
                 }
-                .font(.system(size: min(controlIconSize, 22), weight: .semibold))
-                .foregroundStyle(RipcordTheme.text)
-                .background(RipcordTheme.sidebar.opacity(0.95), in: Capsule()).padding(6)
+                .buttonStyle(.plain).font(RipcordTheme.Typography.title).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                .foregroundStyle(colors.mediaInk)
+                .background(colors.mediaBackdrop.opacity(0.8), in: Capsule()).padding(RipcordTheme.Space.sm)
             }
         }
     }
@@ -168,18 +174,20 @@ struct VoiceChannelView: View {
         let sharing = voice.channelId == channelId
             ? voice.sharers.contains(member.userId) : member.state.sharingScreen
         let name = name(of: member.userId)
-        return VStack(spacing: 10) {
-            VStack(spacing: 10) {
+        let colors = RipcordTheme.palette
+        return VStack(spacing: RipcordTheme.Space.sm) {
+            VStack(spacing: RipcordTheme.Space.md) {
                 MemberAvatar(
                     name: name, userId: member.userId, imageURL: avatarURL(of: member.userId),
                     prominent: true
                 )
-                .padding(3)
+                .padding(RipcordTheme.Space.xs)
                 .overlay {
-                    Circle().strokeBorder(RipcordTheme.online, lineWidth: 3).opacity(speaking ? 1 : 0)
+                    if speaking { Circle().strokeBorder(colors.online, lineWidth: 3) }
                 }
                 Text(mine ? "\(name) (you)" : name)
-                    .font(.subheadline.weight(.medium)).multilineTextAlignment(.center)
+                    .font(RipcordTheme.Typography.title).foregroundStyle(colors.heading)
+                    .multilineTextAlignment(.center)
             }
             .accessibilityElement(children: .combine)
             .accessibilityValue(speaking ? "Speaking" : "Not speaking")
@@ -196,37 +204,40 @@ struct VoiceChannelView: View {
                         voice.watching == member.userId ? "Watching" : "Watch live",
                         systemImage: "rectangle.on.rectangle"
                     )
-                        .font(.caption.weight(.semibold)).foregroundStyle(RipcordTheme.liveScreen)
-                        .padding(.horizontal, 10).padding(.vertical, 7)
-                        .background(RipcordTheme.liveScreen.opacity(0.15), in: Capsule())
-                        .frame(minHeight: 44)
+                    .font(RipcordTheme.Typography.section).foregroundStyle(colors.liveScreen)
+                    .padding(RipcordTheme.Space.sm)
+                    .background(colors.liveBadge, in: RoundedRectangle(cornerRadius: RipcordTheme.Radius.control))
+                    .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(
                     "\(voice.watching == member.userId ? "Stop watching" : "Watch") \(name)’s screen")
                 .accessibilityIdentifier("watch-\(name)")
             } else if sharing {
-                Text("Sharing screen").font(.caption).foregroundStyle(RipcordTheme.liveScreen)
+                Text("Sharing screen").font(RipcordTheme.Typography.section).foregroundStyle(colors.liveScreen)
+                    .padding(.horizontal, RipcordTheme.Space.sm).padding(.vertical, RipcordTheme.Space.xs)
+                    .background(colors.liveBadge, in: Capsule())
             } else if voice.channelId == channelId && !micMuted && !deafened {
                 Label(
                     speaking ? "Speaking" : "Listening",
                     systemImage: speaking ? "waveform" : "headphones"
                 )
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(speaking ? RipcordTheme.online : RipcordTheme.muted)
-                    .frame(minHeight: 44)
+                .font(RipcordTheme.Typography.caption)
+                .foregroundStyle(speaking ? colors.online : colors.secondary)
+                .frame(minHeight: RipcordTheme.Size.touch)
             }
             if micMuted || deafened {
                 Label(
                     deafened ? "Deafened" : "Muted",
                     systemImage: deafened ? "headphones.slash" : "mic.slash.fill"
                 )
-                .font(.caption.weight(.medium))
-                .foregroundStyle(RipcordTheme.danger)
-                .frame(minHeight: sharing ? 0 : 44)
+                .font(RipcordTheme.Typography.caption)
+                .foregroundStyle(colors.silenced)
+                .frame(minHeight: sharing ? 0 : RipcordTheme.Size.touch)
             }
         }
-        .padding(16)
+        .padding(RipcordTheme.Space.lg)
     }
 
     /// The watched share's decoded size and frame count, for VoiceOver and

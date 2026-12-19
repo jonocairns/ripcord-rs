@@ -140,8 +140,21 @@ final class VoiceFlowTests: RipcordUITestCase {
         await waitForValue(microphone, "Unmuted")
         microphone.tap()
         await waitForValue(microphone, "Muted")
+
+        // The channel list reflects the active call and the local controls.
+        app.navigationBars.buttons.firstMatch.tap()
+        let current = app.buttons["channel-General Voice"]
+        XCTAssertTrue(current.waitForExistence(timeout: 10))
+        await waitForValue(current, "In call")
+        XCTAssertNotEqual(app.buttons["channel-General Voice 2"].value as? String, "In call")
+        let mine = element("voiceSeat-RipcordUser")
+        let peer = element("voiceSeat-Tone")
+        await waitUntil(mine, NSPredicate(format: "label CONTAINS 'Muted'"))
+        await waitForValue(peer, "Speaking", timeout: 20)
+        capture("channels-in-call")
         microphone.tap()
         await waitForValue(microphone, "Unmuted")
+        await waitUntil(mine, NSPredicate(format: "NOT (label CONTAINS 'Muted')"))
 
         // Deafening stops what arrives and the microphone; undeafening
         // brings both back.
@@ -149,13 +162,14 @@ final class VoiceFlowTests: RipcordUITestCase {
         deafen.tap()
         await waitForValue(deafen, "Deafened")
         await waitForValue(microphone, "Muted")
+        await waitUntil(mine, NSPredicate(format: "label CONTAINS 'Deafened'"))
         deafen.tap()
         await waitForValue(deafen, "Listening")
         await waitForValue(microphone, "Unmuted")
-        await waitForValue(tone, "Speaking", timeout: 20)
+        await waitUntil(mine, NSPredicate(format: "NOT (label CONTAINS 'Deafened' OR label CONTAINS 'Muted')"))
+        await waitForValue(peer, "Speaking", timeout: 20)
 
         // The voice bar stays while browsing chat.
-        app.navigationBars.buttons.firstMatch.tap()
         openChannel("General Text")
         XCTAssertTrue(app.buttons["toggleMicrophone"].exists, app.debugDescription)
         app.navigationBars.buttons.firstMatch.tap()
@@ -169,10 +183,9 @@ final class VoiceFlowTests: RipcordUITestCase {
         app.buttons["leaveVoice"].tap()
         XCTAssertTrue(app.buttons["toggleMicrophone"].waitForNonExistence(timeout: 10))
         app.navigationBars.buttons.firstMatch.tap()
-        XCTAssertTrue(element("voiceSeat-Tone").waitForExistence(timeout: 10))
-        XCTAssertTrue(
-            element("voiceSeat-RipcordUser").waitForNonExistence(timeout: 10),
-            "My seat remained after leaving voice")
+        XCTAssertTrue(peer.waitForExistence(timeout: 10))
+        XCTAssertTrue(mine.waitForNonExistence(timeout: 10), "My seat remained after leaving voice")
+        XCTAssertNotEqual(current.value as? String, "In call")
     }
 
     /// Members may join the stage but not speak, so the token has no

@@ -7,86 +7,100 @@ struct VoiceBar: View {
     let channelName: String
     let onOpen: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ScaledMetric(relativeTo: .body) private var iconSize = 19
 
     var body: some View {
-        HStack(spacing: 8) {
+        let colors = RipcordTheme.palette
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: RipcordTheme.Space.sm))
+            : AnyLayout(HStackLayout(spacing: RipcordTheme.Space.sm))
+        layout {
             Button(action: onOpen) {
-                HStack(spacing: 8) {
+                HStack(spacing: RipcordTheme.Space.sm) {
                     Image(systemName: "waveform")
-                        .font(.system(size: min(iconSize, 24), weight: .semibold))
-                        .foregroundStyle(RipcordTheme.online)
+                        .font(RipcordTheme.Typography.heading)
+                        .foregroundStyle(colors.online)
                         .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
                         Text(dynamicTypeSize.isAccessibilitySize ? "In call" : "Voice connected")
-                            .font(.caption.weight(.semibold)).foregroundStyle(RipcordTheme.online)
-                        if !dynamicTypeSize.isAccessibilitySize {
-                            Text(channelName).font(.caption).foregroundStyle(RipcordTheme.text)
-                                .lineLimit(1)
-                        }
+                            .font(RipcordTheme.Typography.section).foregroundStyle(colors.online)
+                        Text(channelName).font(RipcordTheme.Typography.caption)
+                            .foregroundStyle(colors.body).lineLimit(1).truncationMode(.middle)
                     }
                     Spacer(minLength: 0)
                 }
-                .frame(minHeight: 44)
+                .frame(minHeight: RipcordTheme.Size.touch)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Voice connected to \(channelName)")
             .accessibilityIdentifier("openVoice")
 
-            if voice.canSpeak {
-                control(
-                    voice.micMuted ? "Unmute" : "Mute",
-                    symbol: voice.micMuted ? "mic.slash.fill" : "mic.fill",
-                    muted: voice.micMuted, value: voice.micMuted ? "Muted" : "Unmuted",
-                    identifier: "toggleMicrophone"
-                ) { voice.toggleMute() }
-            } else {
-                // Listen-only: the token has no microphone.
-                Image(systemName: "mic.slash")
-                    .font(.system(size: min(iconSize, 24), weight: .semibold))
-                    .foregroundStyle(RipcordTheme.muted)
-                    .frame(width: 44, height: 44)
-                    .accessibilityLabel("Listen only")
-                    .accessibilityValue(voice.publishing ? "Publishing" : "Not publishing")
-                    .accessibilityIdentifier("listenOnly")
+            HStack(spacing: RipcordTheme.Space.sm) {
+                if voice.canSpeak {
+                    VoiceControl(kind: .microphone(muted: voice.micMuted)) { voice.toggleMute() }
+                } else {
+                    // Listen-only: the token has no microphone.
+                    Image(systemName: "mic.slash")
+                        .font(RipcordTheme.Typography.heading).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                        .foregroundStyle(colors.silenced)
+                        .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
+                        .accessibilityLabel("Listen only")
+                        .accessibilityValue(voice.publishing ? "Publishing" : "Not publishing")
+                        .accessibilityIdentifier("listenOnly")
+                }
+                VoiceControl(kind: .headphones(deafened: voice.deafened)) { voice.toggleDeafen() }
+                VoiceControl(kind: .leave) { Task { await voice.leave() } }
             }
-            control(
-                voice.deafened ? "Undeafen" : "Deafen",
-                symbol: voice.deafened ? "headphones.slash" : "headphones",
-                muted: voice.deafened, value: voice.deafened ? "Deafened" : "Listening",
-                identifier: "toggleDeafen"
-            ) { voice.toggleDeafen() }
-            control(
-                "Leave", symbol: "phone.down.fill", destructive: true, identifier: "leaveVoice"
-            ) { Task { await voice.leave() } }
         }
-        .padding(.horizontal, 16).padding(.vertical, 8)
-        .background(RipcordTheme.sidebar)
-        .overlay(alignment: .top) { Rectangle().fill(RipcordTheme.border).frame(height: 1) }
+        .padding(.horizontal, RipcordTheme.Space.lg).padding(.vertical, RipcordTheme.Space.sm)
+        .background(colors.navigation)
+        .overlay(alignment: .top) { colors.rule.frame(height: 1) }
         .sensoryFeedback(.selection, trigger: voice.micMuted)
         .sensoryFeedback(.selection, trigger: voice.deafened)
     }
+}
 
-    private func control(
-        _ title: String, symbol: String, muted: Bool = false, destructive: Bool = false,
-        value: String = "", identifier: String, action: @escaping () -> Void
-    ) -> some View {
+struct VoiceControl: View {
+    enum Kind {
+        case microphone(muted: Bool)
+        case headphones(deafened: Bool)
+        case leave
+    }
+
+    let kind: Kind
+    let action: () -> Void
+
+    var body: some View {
+        let colors = RipcordTheme.palette
+        switch kind {
+        case .microphone(let muted):
+            button(muted ? "mic.slash.fill" : "mic.fill", ink: muted ? colors.silenced : colors.body,
+                   fill: muted ? colors.dangerSurface : colors.controlHighlight)
+                .accessibilityLabel(muted ? "Unmute" : "Mute")
+                .accessibilityValue(muted ? "Muted" : "Unmuted")
+                .accessibilityIdentifier("toggleMicrophone")
+        case .headphones(let deafened):
+            button(deafened ? "headphones.slash" : "headphones", ink: deafened ? colors.silenced : colors.body,
+                   fill: deafened ? colors.dangerSurface : colors.controlHighlight)
+                .accessibilityLabel(deafened ? "Undeafen" : "Deafen")
+                .accessibilityValue(deafened ? "Deafened" : "Listening")
+                .accessibilityIdentifier("toggleDeafen")
+        case .leave:
+            button("phone.down.fill", ink: colors.onDangerFill, fill: colors.dangerFill)
+                .accessibilityLabel("Leave")
+                .accessibilityIdentifier("leaveVoice")
+        }
+    }
+
+    private func button(_ symbol: String, ink: Color, fill: Color) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: min(iconSize, 24), weight: .semibold))
-                .foregroundStyle(
-                    destructive ? RipcordTheme.onDanger : muted ? RipcordTheme.danger : RipcordTheme.text
-                )
-                .frame(width: 44, height: 44)
-                .background(
-                    destructive
-                        ? RipcordTheme.danger : muted ? RipcordTheme.dangerSurface : RipcordTheme.raised,
-                    in: Circle())
+                .font(RipcordTheme.Typography.heading).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                .foregroundStyle(ink)
+                .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
+                .background(fill, in: Circle())
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(title)
-        .accessibilityValue(value)
-        .accessibilityIdentifier(identifier)
     }
 }
