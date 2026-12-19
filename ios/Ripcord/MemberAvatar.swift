@@ -7,18 +7,15 @@ struct MemberAvatar: View {
     let userId: Int64
     var imageURL: URL? = nil
     var prominent = false
-    @ScaledMetric(relativeTo: .body) private var size = 38
-    @ScaledMetric(relativeTo: .subheadline) private var initialsSize = 15
+    @ScaledMetric(relativeTo: .body) private var size = RipcordTheme.Size.avatar
 
     var body: some View {
         let side = prominent ? min(size * 1.8, 88) : min(size, 52)
         Text(name.split(separator: " ").prefix(2).map { String($0.prefix(1)) }.joined().uppercased())
-            .font(
-                .system(
-                    size: prominent ? min(initialsSize * 1.3, 30) : min(initialsSize, 22),
-                    weight: .semibold)
-            )
-            .foregroundStyle(.white)
+            .font(prominent ? RipcordTheme.Typography.heading : RipcordTheme.Typography.author)
+            .lineLimit(1)
+            .minimumScaleFactor(0.5)
+            .foregroundStyle(RipcordTheme.palette.avatarInk)
             .frame(width: side, height: side)
             .background(RipcordTheme.avatarColor(for: userId), in: Circle())
             .overlay {
@@ -54,15 +51,15 @@ struct DirectAvatar: View {
                             name: session.directory.profileNames[id] ?? member.name, userId: id,
                             imageURL: member.avatar.flatMap(session.url(of:))
                         )
-                        .overlay(Circle().strokeBorder(RipcordTheme.sidebar, lineWidth: 2))
-                        .scaleEffect(faces.count == 2 ? 0.78 : 1)
+                        .overlay(Circle().strokeBorder(RipcordTheme.palette.navigation, lineWidth: 2))
+                        .scaleEffect(faces.count == 2 ? 0.75 : 1)
                         .offset(x: faces.count == 2 ? offset : 0, y: faces.count == 2 ? offset : 0)
                     }
                 }
             }
         }
         .dynamicTypeSize(...DynamicTypeSize.large)
-        .frame(width: 44, height: 44)
+        .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
         .accessibilityHidden(true)
     }
 }
