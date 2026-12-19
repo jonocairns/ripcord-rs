@@ -8,10 +8,16 @@ use gpui::{
     div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    Disableable as _,
+    Disableable as _, WindowExt as _,
+    alert::Alert,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     h_flex,
+    input::{Input, InputGroup, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
+    notification::{Notification, NotificationType},
     switch::Switch,
+    text::{MarkdownExtensions, TextView},
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -24,7 +30,7 @@ use crate::{
         channel_row, member_row,
     },
     composer::{Composer, ComposerBar, Submit},
-    messages::{MessageRow, mention_tag, reaction_chip},
+    messages::{MessageRow, mention_tag, reaction_chip, unavailable_notice},
     theme::{Role, TypeStyle as _, palette, radius, size, space},
     ui, ui_px,
 };
@@ -55,6 +61,8 @@ struct Library {
     reacted: [bool; 2],
     voice: VoiceState,
     show_avatar: bool,
+    show_errors: bool,
+    inputs: [Entity<InputState>; 3],
     action: Option<&'static str>,
     composer: Entity<Composer>,
     sent: Option<String>,
@@ -105,6 +113,12 @@ impl Library {
             reacted: [true, false],
             voice: VoiceState::default(),
             show_avatar: true,
+            show_errors: true,
+            inputs: [
+                cx.new(|cx| InputState::new(window, cx).placeholder("Display name")),
+                cx.new(|cx| InputState::new(window, cx).default_value("#12")),
+                cx.new(|cx| InputState::new(window, cx).default_value("jonosma")),
+            ],
             action: None,
             composer,
             sent: None,
@@ -136,27 +150,18 @@ impl Library {
                     cx.notify();
                 }))
         });
-        let quote = h_flex()
-            .ml(size::AVATAR)
-            .gap(space::SM)
-            .type_role(Role::Caption)
-            .child(
-                div()
-                    .w(ui(32.))
-                    .h(space::SM)
-                    .border_l_1()
-                    .border_t_1()
-                    .border_color(colors.secondary),
-            )
-            .child(avatar("jonosma", 1, 16.))
-            .child(div().type_role(Role::Section).child("jonosma"))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(colors.secondary)
-                    .child("Just in time. Here’s the view from spawn."),
-            );
+        let markdown = TextView::markdown(
+            "library-markdown",
+            "Use `join` for [tonight’s game](#game).\n\n\
+             ```\njoin lobby\n```\n\n\
+             | Map | Start |\n| --- | --- |\n| Harbour | 20:00 |",
+        )
+        .type_role(Role::Message)
+        .text_color(colors.body)
+        .markdown_extensions(MarkdownExtensions::default().raw_html(false))
+        .on_link_click(|_, _, window, cx| {
+            window.push_notification(Notification::info("Preview link only."), cx);
+        });
         let focused = self
             .composer
             .read(cx)
@@ -193,9 +198,6 @@ impl Library {
                     colors,
                 ),
             )
-            .child(section("Reply · one-line quote", cx))
-            .child(quote)
-            .child(row(4, 3, "19:45").render("Love the sky! I’ll jump into voice now.", colors))
             .child(section("Composer · sends stay here", cx))
             .child(
                 div()
@@ -210,20 +212,17 @@ impl Library {
                         .mt(space::GROUP_GAP),
                 )
             })
+            .child(section("Markdown · link, code and table", cx))
+            .child(row(4, 3, "19:45").render(markdown, colors))
     }
 
     fn navigation(&self, cx: &Context<Self>) -> impl IntoElement {
-        let panel = || {
-            v_flex()
-                .max_w_full()
-                .bg(palette(cx).navigation)
-                .p(space::SM)
-                .rounded(radius::CONTROL)
-        };
+        let panel = || v_flex().max_w_full().p(space::SM).rounded(radius::CONTROL);
         v_flex()
             .child(section("Channels · selected, unread and private", cx))
             .child(
                 panel()
+                    .bg(palette(cx).navigation)
                     .w(size::CHANNELS)
                     .children(self.examples.channels.values().map(|ch| {
                         let id = ch.id;
@@ -242,7 +241,7 @@ impl Library {
             )
             .child(section("Members · online, away and offline", cx))
             .child(
-                panel().w(size::MEMBERS).children(
+                panel().bg(palette(cx).chat).w(size::MEMBERS).children(
                     self.examples
                         .members
                         .values()
@@ -333,6 +332,32 @@ impl Library {
     }
 
     fn controls(&self, cx: &Context<Self>) -> impl IntoElement {
+        let [name, colour, identity] = &self.inputs;
+        let field = || div().flex_1().flex_basis(ui(160.)).min_w_0();
+        let notifications = Button::new("preview-notifications")
+            .debug_selector(|| "preview-notifications".into())
+            .outline()
+            .label("Preview notification")
+            .tooltip("Choose an in-app notification to preview")
+            .dropdown_caret(true)
+            .dropdown_menu(|mut menu, _, _| {
+                for (label, kind) in [
+                    ("Info", NotificationType::Info),
+                    ("Success", NotificationType::Success),
+                    ("Warning", NotificationType::Warning),
+                    ("Error", NotificationType::Error),
+                ] {
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        window.push_notification(
+                            Notification::new()
+                                .with_type(kind)
+                                .message(format!("{label} preview")),
+                            cx,
+                        );
+                    }));
+                }
+                menu
+            });
         let button = |label: &'static str| {
             Button::new(label)
                 .label(label)
@@ -368,9 +393,27 @@ impl Library {
                         .child(format!("{label} preview only.")),
                 )
             })
-            .child(section("Switch", cx))
+            .child(section("Inputs · normal, error and disabled", cx))
             .child(
                 h_flex()
+                    .flex_wrap()
+                    .gap(space::SM)
+                    .child(field().child(Input::new(name).aria_label("Display name")))
+                    .child(
+                        field().child(
+                            InputGroup::new("preview-colour")
+                                .invalid(true)
+                                .input(Input::new(colour).aria_label("Invalid banner colour")),
+                        ),
+                    )
+                    .child(
+                        field().child(Input::new(identity).aria_label("Username").disabled(true)),
+                    ),
+            )
+            .child(section("Switch and checkbox", cx))
+            .child(
+                h_flex()
+                    .flex_wrap()
                     .gap(space::MD)
                     .child(
                         Switch::new("preview-avatar")
@@ -382,8 +425,28 @@ impl Library {
                             })),
                     )
                     .child("Show avatar")
-                    .when(self.show_avatar, |el| el.child(avatar("Ben", 2, 32.))),
+                    .when(self.show_avatar, |el| el.child(avatar("Ben", 2, 32.)))
+                    .child(
+                        Checkbox::new("preview-errors")
+                            .debug_selector(|| "preview-errors".into())
+                            .label("Show alerts")
+                            .checked(self.show_errors)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.show_errors = *checked;
+                                cx.notify();
+                            })),
+                    ),
             )
+            .child(section("Notifications · tooltip and popup menu", cx))
+            .child(h_flex().child(notifications))
+            .when(self.show_errors, |el| {
+                el.child(section("Error banner and unavailable conversation", cx))
+                    .child(
+                        Alert::error("preview-error", "Couldn’t load messages. Try again.")
+                            .banner(),
+                    )
+                    .child(div().mt(space::SM).child(unavailable_notice(cx)))
+            })
     }
 }
 

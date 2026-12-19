@@ -755,6 +755,13 @@ fn component_library_keeps_examples_local_before_and_after_sign_in() {
     h.cx.simulate_accessibility_activation();
     h.accessible("Button", "Unmute");
     h.click("library-Controls");
+    assert!(h.cx.debug_bounds("direct-unavailable").is_some());
+    h.click("preview-errors");
+    assert!(h.cx.debug_bounds("direct-unavailable").is_none());
+    h.click("preview-notifications");
+    h.cx.simulate_keystrokes("down enter");
+    h.cx.run_until_parked();
+    assert!(h.cx.update(|window, cx| !window.notifications(cx).is_empty()));
     h.cx.simulate_keystrokes("escape");
     h.cx.run_until_parked();
 
