@@ -82,7 +82,11 @@ fn row_header(
         .ghost()
         .flex_1()
         .min_w_0()
-        .h(px(if open || summary.is_empty() { 38. } else { 52. }))
+        .h(crate::ui(if open || summary.is_empty() {
+            38.
+        } else {
+            52.
+        }))
         .debug_selector(move || format!("{}-{}", id.0, id.1))
         .accessibility_label(label)
         .toggled(open)
@@ -125,7 +129,7 @@ fn editor_actions(
         .child(
             Button::new("cancel-edit")
                 .outline()
-                .min_w(px(84.))
+                .min_w(crate::ui(84.))
                 .label("Cancel")
                 .debug_selector(|| "cancel-edit".into())
                 .disabled(!dirty)
@@ -163,7 +167,7 @@ impl SettingsView {
             dialog
                 .confirm()
                 .centered()
-                .w(px(390.))
+                .w(crate::ui(390.))
                 .title(title)
                 .child(field("Name", &input))
                 .ok_text(action)
@@ -733,7 +737,7 @@ impl SettingsView {
                         );
                     }
                 }
-                menu.scrollable(true).max_h(px(280.))
+                menu.scrollable(true).max_h(crate::ui_px(280., cx))
             })
     }
 
@@ -810,7 +814,7 @@ impl SettingsView {
                                 .gap_2p5()
                                 .child(
                                     div()
-                                        .size(px(11.))
+                                        .size(crate::ui(11.))
                                         .rounded_full()
                                         .bg(crate::parse_color(&role.color)
                                             .unwrap_or(theme.muted_foreground)),
@@ -909,14 +913,14 @@ impl SettingsView {
                     .gap_3()
                     .child(inline_field("Name", &self.inputs.role_name))
                     .child(
-                        div().w(px(130.)).child(labelled_input(
+                        div().w(crate::ui(130.)).child(labelled_input(
                             "Colour",
                             Input::new(&self.inputs.role_color)
                                 .aria_label("Colour")
                                 .when_some(color, |input, color| {
                                     input.suffix(
                                         div()
-                                            .size(px(15.))
+                                            .size(crate::ui(15.))
                                             .rounded_sm()
                                             .bg(color)
                                             .border_1()
@@ -936,7 +940,7 @@ impl SettingsView {
                             .role(gpui::Role::Button)
                             .aria_label(SharedString::from(format!("Colour {hex}")))
                             .debug_selector(move || format!("swatch-{hex}"))
-                            .size(px(22.))
+                            .size(crate::ui(22.))
                             .rounded_full()
                             .border_2()
                             .border_color(if picked {
@@ -965,7 +969,7 @@ impl SettingsView {
                             .debug_selector(|| "role-badge-preview".into())
                             .child(
                                 div()
-                                    .size(px(7.))
+                                    .size(crate::ui(7.))
                                     .flex_none()
                                     .rounded_full()
                                     .bg(color.unwrap_or(theme.muted_foreground)),
@@ -1025,7 +1029,7 @@ impl SettingsView {
                                 .border_color(theme.border)
                                 .child(
                                     Button::new(("permission-group", index))
-                                        .h(px(38.))
+                                        .h(crate::ui(38.))
                                         .ghost()
                                         .accessibility_label(*title)
                                         .debug_selector(move || format!("group-{title}"))
@@ -1066,7 +1070,7 @@ impl SettingsView {
                                                 .debug_selector(move || {
                                                     format!("perm-{}", p.as_str())
                                                 })
-                                                .min_w(px(214.))
+                                                .min_w(crate::ui(214.))
                                                 .flex_1()
                                                 .child(
                                                     Checkbox::new(SharedString::from(format!(

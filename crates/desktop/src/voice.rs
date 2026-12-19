@@ -11,7 +11,7 @@ use std::{path::PathBuf, sync::Arc};
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Task, Window, div, prelude::FluentBuilder as _, px,
+    Styled as _, Task, Window, div, prelude::FluentBuilder as _,
 };
 use gpui_component::{
     ActiveTheme as _, Sizable as _, WindowExt as _,
@@ -960,7 +960,7 @@ pub fn open_picker(
         };
         dialog
             .title("Share your screen")
-            .w(px(520.))
+            .w(crate::ui_px(520., cx))
             .child(
                 v_flex()
                     .gap_3()
@@ -976,7 +976,7 @@ pub fn open_picker(
                             .role(gpui::Role::ListBox)
                             .aria_label("Screens and windows")
                             .gap_1()
-                            .max_h(px(320.))
+                            .max_h(crate::ui(320.))
                             .overflow_y_scroll()
                             .children(rows),
                     )

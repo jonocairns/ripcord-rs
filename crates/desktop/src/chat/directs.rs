@@ -8,7 +8,7 @@ use std::{collections::HashMap, sync::Arc};
 use gpui::{
     AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
@@ -249,7 +249,7 @@ impl ChatView {
                     restriction.is_none().then_some(surface),
                     cx,
                 )
-                .size(px(size));
+                .size(crate::ui(size));
                 (
                     face,
                     restriction.unwrap_or_else(|| presence_label(status)).into(),
@@ -257,7 +257,7 @@ impl ChatView {
                 )
             }
             Destination::Room(id) => {
-                let face = div().relative().flex_none().size(px(size));
+                let face = div().relative().flex_none().size(crate::ui(size));
                 let ids = &self.state.directs[&id].member_ids;
                 let me = self.state.me.id;
                 let mut others = ids.iter().copied().filter(|&id| id != me);
@@ -266,7 +266,7 @@ impl ChatView {
                 };
                 let second = others.next().unwrap_or(me);
                 let face = face
-                    .text_size(px(initial))
+                    .text_size(crate::ui(initial))
                     .child(avatar(first, small))
                     .child(
                         div()
@@ -517,7 +517,7 @@ impl ChatView {
             .ghost()
             .flex_shrink_1()
             .min_w_0()
-            .h(px(42.))
+            .h(crate::ui(42.))
             .px_1()
             .accessibility_label(format!("Conversation details for {name}, {detail}"))
             .tooltip(format!("{name} · Conversation details"))
@@ -549,7 +549,7 @@ impl ChatView {
             dialog
                 .centered()
                 .title("Conversation details")
-                .w(px(460.))
+                .w(crate::ui_px(460., cx))
                 .children(content)
         });
     }
@@ -575,11 +575,12 @@ impl ChatView {
             }
             _ => self.direct_title(target),
         };
+        let scaled = |value| crate::ui_px(value, cx);
         let members = v_flex()
             .id("direct-participants")
             .role(gpui::Role::List)
             .aria_label("Conversation members")
-            .max_h((window.viewport_size().height - px(260.)).clamp(px(84.), px(340.)))
+            .max_h((window.viewport_size().height - scaled(260.)).clamp(scaled(84.), scaled(340.)))
             .overflow_y_scroll()
             .children(participants.iter().map(|&id| {
                 let member = self.state.members.get(&id);
@@ -599,7 +600,7 @@ impl ChatView {
                     .role(gpui::Role::ListItem)
                     .aria_label(format!("{name}, {detail}"))
                     .flex_none()
-                    .h(px(42.))
+                    .h(crate::ui(42.))
                     .gap_3()
                     .text_sm()
                     .child(member_avatar(member, &name, id, &self.server_url, 30.))
@@ -723,7 +724,7 @@ impl ChatView {
         }
         let chat = cx.entity().downgrade();
         let name = self.direct_member_name(id);
-        crate::app::open_dialog(window, cx, move |dialog, _, _| {
+        crate::app::open_dialog(window, cx, move |dialog, _, cx| {
             let chat = chat.clone();
             let consequences = format!(
                 "You and {name} won’t be able to message each other directly or start new groups together. Existing groups won’t change."
@@ -740,7 +741,7 @@ impl ChatView {
             dialog
                 .centered()
                 .title(format!("Block {name}?"))
-                .w(px(410.))
+                .w(crate::ui_px(410., cx))
                 .child(
                     v_flex()
                         .key_context("PeopleDialog")
@@ -774,61 +775,66 @@ impl ChatView {
         };
         let name = name_field(group.name.clone(), window, cx);
         let chat = cx.entity().downgrade();
-        crate::app::open_dialog(window, cx, move |dialog, _, _| {
+        crate::app::open_dialog(window, cx, move |dialog, _, cx| {
             let chat = chat.clone();
             let name = name.clone();
             let label = "Up to 64 characters. Leave blank to use members’ names.";
-            dialog.centered().title("Rename group").w(px(420.)).child(
-                v_flex()
-                    .gap_4()
-                    .child(div().text_sm().child(label))
-                    .child(
-                        div()
-                            .id("rename-input")
-                            .debug_selector(|| "rename-input".into())
-                            .child(
-                                gpui_component::input::Input::new(&name).aria_label("Group name"),
+            dialog
+                .centered()
+                .title("Rename group")
+                .w(crate::ui_px(420., cx))
+                .child(
+                    v_flex()
+                        .gap_4()
+                        .child(div().text_sm().child(label))
+                        .child(
+                            div()
+                                .id("rename-input")
+                                .debug_selector(|| "rename-input".into())
+                                .child(
+                                    gpui_component::input::Input::new(&name)
+                                        .aria_label("Group name"),
+                                ),
+                        )
+                        .child(
+                            h_flex().justify_end().gap_2().child(cancel()).child(
+                                Button::new("save-group-name")
+                                    .primary()
+                                    .label("Save")
+                                    .debug_selector(|| "save-group-name".into())
+                                    .on_click(move |_, window, cx| {
+                                        let params = RenameGroupParams {
+                                            channel_id,
+                                            name: group_name(&name, cx),
+                                        };
+                                        window.close_dialog(cx);
+                                        chat.update(cx, |this, cx| {
+                                            call::<RenameGroup, _>(
+                                                &this.client,
+                                                params,
+                                                window,
+                                                cx,
+                                                |_, _, _, _| {},
+                                            )
+                                        })
+                                        .ok();
+                                    }),
                             ),
-                    )
-                    .child(
-                        h_flex().justify_end().gap_2().child(cancel()).child(
-                            Button::new("save-group-name")
-                                .primary()
-                                .label("Save")
-                                .debug_selector(|| "save-group-name".into())
-                                .on_click(move |_, window, cx| {
-                                    let params = RenameGroupParams {
-                                        channel_id,
-                                        name: group_name(&name, cx),
-                                    };
-                                    window.close_dialog(cx);
-                                    chat.update(cx, |this, cx| {
-                                        call::<RenameGroup, _>(
-                                            &this.client,
-                                            params,
-                                            window,
-                                            cx,
-                                            |_, _, _, _| {},
-                                        )
-                                    })
-                                    .ok();
-                                }),
                         ),
-                    ),
-            )
+                )
         });
     }
 
     fn confirm_leave(&self, channel_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let chat = cx.entity().downgrade();
-        crate::app::open_dialog(window, cx, move |dialog, _, _| {
+        crate::app::open_dialog(window, cx, move |dialog, _, cx| {
             let chat = chat.clone();
             let warning =
                 "You’ll lose access to this conversation and its history on every device.";
             dialog
                 .centered()
                 .title("Leave this group?")
-                .w(px(400.))
+                .w(crate::ui_px(400., cx))
                 .child(
                     v_flex().gap_4().child(warning).child(
                         h_flex().justify_end().gap_2().child(cancel()).child(

@@ -11,7 +11,7 @@ use std::{ops::Range, sync::Arc};
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, img, prelude::FluentBuilder as _, px,
+    Styled as _, Subscription, Window, div, img, prelude::FluentBuilder as _,
 };
 use gpui_component::{
     ActiveTheme as _, Sizable as _, h_flex,
@@ -388,7 +388,7 @@ impl Render for Composer {
                 .bottom_full()
                 .left_0()
                 .mb_1()
-                .w(px(280.))
+                .w(crate::ui(280.))
                 .p_1()
                 .rounded_md()
                 .border_1()
@@ -417,7 +417,7 @@ impl Render for Composer {
                             candidate
                                 .image
                                 .clone()
-                                .map(|url| img(url).size(px(20.)).flex_none()),
+                                .map(|url| img(url).size(crate::ui(20.)).flex_none()),
                         )
                         .child(candidate.label.clone())
                 }))
@@ -452,7 +452,7 @@ impl Render for Composer {
             .child(
                 Textarea::new(&self.input)
                     .when(self.inline, |field| field.small().appearance(false))
-                    .text_size(px(15.))
+                    .text_size(crate::ui(15.))
                     .disabled(!self.input.read(cx).is_editable())
                     .aria_label("Message composer"),
             )

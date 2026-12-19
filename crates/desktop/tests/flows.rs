@@ -463,7 +463,7 @@ fn sign_in_pick_a_channel_and_see_presence() {
     assert_eq!(h.cx.update(|_, cx| settings.read(cx).page), Page::Account);
     assert_eq!(
         h.cx.update(|_, cx| settings.read(cx).pages()),
-        [Page::Account, Page::Voice, Page::Server]
+        [Page::Account, Page::Appearance, Page::Voice, Page::Server]
     );
     assert!(h.cx.debug_bounds("page-Roles").is_none());
 
@@ -714,6 +714,44 @@ fn resizing_navigation_preserves_chat_space_and_survives_relaunch() {
 
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
+fn zoom_scales_settings_and_chat_and_survives_relaunch() {
+    use gpui::{px, size};
+    let mut h = open_app();
+    h.sign_in(&unique("zoom"));
+    let chat = h.chat_view();
+    h.cx.simulate_resize(size(px(1000.), px(700.)));
+    h.cx.run_until_parked();
+    assert_eq!(h.cx.debug_bounds("chat-pane").unwrap().origin.x, px(256.));
+    let dpi = h.cx.update(|window, _| window.scale_factor());
+    h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
+    h.click("page-Appearance");
+    h.click("zoom-125");
+    let code_size = h.cx.update(|_, cx| {
+        gpui_component::Theme::global(cx)
+            .typography_tokens()
+            .mono_md
+            .size
+    });
+    assert_eq!(code_size, px(16.25));
+    let height = h.cx.debug_bounds("page-Appearance").unwrap().size.height;
+    assert!((f32::from(height) - 35. * 1.25).abs() < 1.);
+    h.click("back-to-chat");
+    assert_eq!(h.cx.debug_bounds("chat-pane").unwrap().origin.x, px(320.));
+    assert!(h.cx.debug_bounds("collapse-members").is_none());
+    assert_eq!(h.cx.update(|window, _| window.scale_factor()), dpi);
+
+    let mut reopened = open_app_in(h._dir.0.clone());
+    reopened.chat_view();
+    reopened.cx.simulate_resize(size(px(1000.), px(700.)));
+    reopened.cx.run_until_parked();
+    assert_eq!(
+        reopened.cx.debug_bounds("chat-pane").unwrap().origin.x,
+        px(320.)
+    );
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
 fn two_factor_sign_in_with_a_code_and_a_recovery_code() {
     // Enrol carol in 2FA directly, keeping her secret and recovery codes.
     let rt = tokio();
@@ -909,6 +947,7 @@ fn an_owner_opens_every_admin_page() {
         pages,
         [
             Page::Account,
+            Page::Appearance,
             Page::Voice,
             Page::Server,
             Page::Channels,
@@ -1812,7 +1851,7 @@ fn attach_edit_react_delete_page_back_and_read() {
     assert_eq!(bounds.size, gpui::size(gpui::px(180.), gpui::px(240.)));
     assert_eq!(
         bounds.origin.x,
-        h.cx.debug_bounds("chat-pane").unwrap().origin.x + gpui::px(64.)
+        h.cx.debug_bounds("chat-pane").unwrap().origin.x + gpui::px(16. + 40. + 16.)
     );
     let wide = h.cx.debug_bounds(landscape).unwrap();
     assert_eq!(wide.size, gpui::size(gpui::px(360.), gpui::px(90.)));
@@ -1851,7 +1890,8 @@ fn attach_edit_react_delete_page_back_and_read() {
     let chip = format!("react-{id}-0").leak();
     draw(&mut h);
     let tail = h.cx.debug_bounds(chip).unwrap().origin.y;
-    for (width, height) in [(580., 65.), (760., 90.)] {
+    // At 580px the image has 252px after the sidebar, avatar, gap and gutters.
+    for (width, height) in [(580., 63.), (760., 90.)] {
         h.cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(660.)));
         draw(&mut h);
         let wide = h.cx.debug_bounds(landscape).unwrap();

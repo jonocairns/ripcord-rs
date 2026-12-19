@@ -61,6 +61,7 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Account,
+    Appearance,
     Voice,
     Server,
     Channels,
@@ -73,6 +74,7 @@ impl Page {
     fn label(self) -> &'static str {
         match self {
             Page::Account => "My account",
+            Page::Appearance => "Appearance",
             Page::Voice => "Voice & video",
             Page::Server => "Overview",
             Page::Channels => "Channels",
@@ -85,6 +87,7 @@ impl Page {
     fn icon(self) -> IconName {
         match self {
             Page::Account => IconName::UserRound,
+            Page::Appearance => IconName::Monitor,
             Page::Voice => IconName::Mic,
             Page::Server => IconName::Server,
             Page::Channels => IconName::Hash,
@@ -432,7 +435,7 @@ impl SettingsView {
     /// The pages the caller may open.
     pub fn pages(&self) -> Vec<Page> {
         let s = &self.state;
-        let mut pages = vec![Page::Account, Page::Voice, Page::Server];
+        let mut pages = vec![Page::Account, Page::Appearance, Page::Voice, Page::Server];
         if s.has_permission(Permission::ManageChannels)
             || s.has_permission(Permission::ManageCategories)
             || s.has_permission(Permission::ManageChannelPermissions)
@@ -543,6 +546,41 @@ impl SettingsView {
         }
         self.editing_push_to_talk = !self.editing_push_to_talk;
         cx.notify();
+    }
+
+    fn render_appearance(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let selected = (cx.theme().font_size / px(16.) * 100.).round() as u16;
+        v_flex()
+            .gap_3()
+            .child(heading("App zoom"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "Choose the size of text and controls on this device. The default is 100%.",
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(crate::store::ZOOM_LEVELS.map(|percent| {
+                        Button::new(("zoom", u64::from(percent)))
+                            .outline()
+                            .when(selected == percent, |button| button.primary())
+                            .label(format!("{percent}%"))
+                            .debug_selector(move || format!("zoom-{percent}"))
+                            .toggled(selected == percent)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(chat) = this.chat.upgrade() {
+                                    crate::store::save_zoom(&chat.read(cx).dir, percent);
+                                    crate::apply_zoom(percent, cx);
+                                }
+                            }))
+                    })),
+            )
+            .into_any_element()
     }
 
     fn render_voice(&self, cx: &Context<Self>) -> gpui::AnyElement {
@@ -708,6 +746,7 @@ impl SettingsView {
                     .iter()
                     .any(|i| !i.read(cx).value().is_empty())
             }
+            Page::Appearance => false,
             Page::Voice => {
                 ptt::SUPPORTED
                     && self.devices.is_some()
@@ -1780,7 +1819,7 @@ impl SettingsView {
                             .when_some(colour, |input, color| {
                                 input.suffix(
                                     div()
-                                        .size(px(18.))
+                                        .size(crate::ui(18.))
                                         .rounded_sm()
                                         .bg(color)
                                         .border_1()
@@ -1819,7 +1858,7 @@ impl SettingsView {
                     .child(
                         Button::new("cancel-profile")
                             .ghost()
-                            .min_w(px(84.))
+                            .min_w(crate::ui(84.))
                             .label("Cancel")
                             .debug_selector(|| "cancel-profile".into())
                             .disabled(!dirty)
@@ -1833,7 +1872,7 @@ impl SettingsView {
                     .child(
                         Button::new("save-profile")
                             .primary()
-                            .min_w(px(102.))
+                            .min_w(crate::ui(102.))
                             .label("Save profile")
                             .disabled(!dirty || invalid_colour || changes.name.is_none())
                             .on_click(
@@ -1882,9 +1921,9 @@ impl SettingsView {
                 profile_cover(&preview, &self.origin, cx).pb_2().child(
                     div()
                         .absolute()
-                        .left(px(96.))
+                        .left(crate::ui(96.))
                         .right_3()
-                        .top(px(94.))
+                        .top(crate::ui(94.))
                         .truncate()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(preview.name.clone()),
@@ -1908,10 +1947,10 @@ impl SettingsView {
             card.relative()
                 .child(
                     edit("avatar")
-                        .size(px(28.))
+                        .size(crate::ui(28.))
                         .rounded_full()
-                        .left(px(58.))
-                        .top(px(94.))
+                        .left(crate::ui(58.))
+                        .top(crate::ui(94.))
                         .icon(IconName::Camera)
                         .accessibility_label("Edit avatar")
                         .tooltip("Edit avatar"),
@@ -1952,7 +1991,7 @@ impl SettingsView {
                         .children(
                             self.recovery_codes
                                 .iter()
-                                .map(|code| div().w(px(150.)).child(code.clone())),
+                                .map(|code| div().w(crate::ui(150.)).child(code.clone())),
                         ),
                 )
                 .child(
@@ -2133,12 +2172,12 @@ impl SettingsView {
         let server = &self.state.server;
         let logo = match &server.logo {
             Some(file) => img(self.file_url(file))
-                .size(px(48.))
+                .size(crate::ui(48.))
                 .rounded_lg()
                 .object_fit(gpui::ObjectFit::Cover)
                 .into_any_element(),
             None => div()
-                .size(px(48.))
+                .size(crate::ui(48.))
                 .rounded_lg()
                 .bg(theme.accent)
                 .flex()
@@ -2282,7 +2321,7 @@ impl SettingsView {
                             Button::new("cancel-server")
                                 .debug_selector(|| "cancel-server".into())
                                 .outline()
-                                .min_w(px(84.))
+                                .min_w(crate::ui(84.))
                                 .label("Cancel")
                                 .disabled(!dirty)
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -2490,7 +2529,7 @@ impl SettingsView {
                         Button::new(("invite-copy", id as u64))
                             .outline()
                             .small()
-                            .min_w(px(84.))
+                            .min_w(crate::ui(84.))
                             .icon(if copied {
                                 IconName::Check
                             } else {
@@ -2601,7 +2640,7 @@ impl SettingsView {
                     row.child(
                         img(self.file_url(file))
                             .flex_none()
-                            .size(px(32.))
+                            .size(crate::ui(32.))
                             .rounded_md()
                             .object_fit(gpui::ObjectFit::Cover),
                     )
@@ -2640,7 +2679,11 @@ impl SettingsView {
                 .py_2p5()
                 .border_t_1()
                 .border_color(theme.border)
-                .child(img(self.file_url(&emoji.file)).flex_none().size(px(32.)));
+                .child(
+                    img(self.file_url(&emoji.file))
+                        .flex_none()
+                        .size(crate::ui(32.)),
+                );
             if self.renaming_emoji == Some(id) {
                 return row
                     .child(
@@ -2802,7 +2845,7 @@ fn device_menu(
     let view = cx.entity().downgrade();
     v_flex()
         .flex_1()
-        .min_w(px(220.))
+        .min_w(crate::ui(220.))
         .gap_1p5()
         .child(
             h_flex()
@@ -2820,8 +2863,11 @@ fn device_menu(
                 .accessibility_label(label)
                 .debug_selector(move || id.into())
                 .child(div().flex_1().min_w_0().truncate().child(selected))
-                .dropdown_menu(move |mut menu, _, _| {
-                    menu = menu.min_w(px(260.)).max_h(px(320.)).scrollable(true);
+                .dropdown_menu(move |mut menu, _, cx| {
+                    menu = menu
+                        .min_w(crate::ui_px(260., cx))
+                        .max_h(crate::ui_px(320., cx))
+                        .scrollable(true);
                     for (value, name) in &choices {
                         let view = view.clone();
                         let value = value.clone();
@@ -2890,7 +2936,7 @@ impl SettingsView {
             nav = nav.child(
                 Button::new(SharedString::from(format!("page-{}", page.label())))
                     .ghost()
-                    .h(px(35.))
+                    .h(crate::ui(35.))
                     .debug_selector(move || format!("page-{}", page.label()))
                     .accessibility_label(if draft {
                         format!("{}, unsaved changes", page.label())
@@ -2921,7 +2967,7 @@ impl SettingsView {
                             .when(draft, |row| {
                                 row.child(
                                     div()
-                                        .size(px(7.))
+                                        .size(crate::ui(7.))
                                         .rounded_full()
                                         .bg(theme.primary)
                                         .debug_selector(move || format!("draft-{}", page.label())),
@@ -2940,19 +2986,21 @@ impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let page = self.page;
-        let compact = window.viewport_size().width < px(740.);
+        let width = window.viewport_size().width / (theme.font_size / px(16.));
+        let compact = width < px(740.);
         let chat = self.chat.upgrade().unwrap();
         let chat = chat.read(cx);
         let in_voice = chat.voice.read(cx).channel_id.is_some();
         let header = || {
             h_flex()
-                .h(px(48.))
+                .h(crate::ui(48.))
                 .flex_none()
                 .border_b_1()
                 .border_color(theme.border)
         };
         let sidebar = v_flex()
-            .w(px(if compact && !in_voice { 188. } else { 240. }))
+            .w(crate::ui(if compact && !in_voice { 188. } else { 240. }))
+            .max_w(gpui::relative(0.48))
             .h_full()
             .flex_none()
             .bg(theme.sidebar)
@@ -2972,10 +3020,11 @@ impl Render for SettingsView {
             .child(self.navigation(cx))
             .child(chat.render_voice_panel(window, cx));
         let content = match page {
-            Page::Account => self.render_account(window.viewport_size().width < px(990.), cx),
+            Page::Account => self.render_account(width < px(990.), cx),
+            Page::Appearance => self.render_appearance(cx),
             Page::Voice => self.render_voice(cx),
             Page::Server => self.render_server(cx),
-            Page::Channels => self.render_channels(window.viewport_size().width < px(840.), cx),
+            Page::Channels => self.render_channels(width < px(840.), cx),
             Page::Roles => self.render_roles(cx),
             Page::Invites => self.render_invites(cx),
             Page::Emoji => self.render_emoji(cx),
@@ -3017,7 +3066,7 @@ impl Render for SettingsView {
                     .child(
                         div()
                             .when(scrolls_rows, |el| el.h_full())
-                            .max_w(px(match page {
+                            .max_w(crate::ui(match page {
                                 Page::Account => 800.,
                                 Page::Channels | Page::Roles | Page::Invites | Page::Emoji => 900.,
                                 _ => 600.,

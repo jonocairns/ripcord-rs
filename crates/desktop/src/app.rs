@@ -192,6 +192,7 @@ pub struct RipcordApp {
 impl RipcordApp {
     /// Opens the session saved in `dir`, or the sign-in screen.
     pub fn new(dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::apply_zoom(store::zoom(&dir), cx);
         let saved = store::load(&dir);
         let mut this = Self {
             dir,

@@ -2,15 +2,16 @@ Ripcord is a self-hosted, Discord-like app: a Rust server that supervises LiveKi
 
 ## Where work runs
 
-- All agents and threads run on the runner `macbook-pro-4-amp-app`, never in cloud orbs or Mac satellites. Start new threads with `executor: runner`, `runner_id: macbook-pro-4-amp-app`, and `working_directory: /Users/jono`, then work in absolute paths. The runner refuses other directories.
-- `main` is the integration branch, checked out at `/Users/jono/ripcord-rs`. Build each chunk in its own worktree: `git -C /Users/jono/ripcord-rs worktree add /Users/jono/rc-<chunk> -b <chunk> main`. Remove the worktree after merging.
-- Run cargo through Nix from the repo root, for example `nix develop -c cargo test`.
+- Desktop work can run on Windows, macOS or Linux. Use the current runner by default and verify platform-specific behaviour on the affected OS.
+- Run iOS builds and simulator tests on `macbook-pro-4-amp-app`. For a new thread there, use `executor: runner`, `runner_id: macbook-pro-4-amp-app` and `working_directory: /Users/jono`. The repo is at `/Users/jono/ripcord-rs`.
+- `main` is the integration branch. Build each chunk in its own worktree from the repo root: `git worktree add ../rc-<chunk> -b <chunk> main`. Remove the worktree after merging.
+- Run Cargo from the repo root through Nix where available (`nix develop -c cargo test`), or use the native toolchain (`cargo test`).
 
 ## Disk and CPU
 
-The Mac has 12 cores and 48 GB of RAM, and the disk is tight. **Give each worktree its own target directory**, `CARGO_TARGET_DIR=/Users/jono/.cache/rc-target/<worktree-dir-name>`, which the scripts use by default. Worktrees of the same workspace get the same artifact names, and Cargo judges freshness by file times, so a shared directory silently builds one worktree against another's sources. Delete a chunk's target directory when its worktree is removed. Standalone crates with their own names, such as the spikes under `spikes/`, may share `CARGO_TARGET_DIR=/Users/jono/.cache/rc-target/desktop`.
+- **Give each worktree its own target directory.** Use Cargo's local `target/` or the scripts' default `$HOME/.cache/rc-target/<worktree-dir-name>`. Sharing a target directory across worktrees can silently build against another worktree's sources. Delete the chunk's target directory when removing its worktree. Standalone crates with their own names, such as the spikes under `spikes/`, may share `$HOME/.cache/rc-target/desktop`.
 
-Each coordinator runs at most two builder threads at a time. Check `df -h /Users/jono` before a first heavy build and stop to report when under 15 GB is free.
+- Each coordinator runs at most two builder threads at a time. Before the first heavy build, check free space on the volume holding the target directory (`Get-PSDrive` on Windows or `df -h` on macOS and Linux). Stop and report if less than 15 GB is free.
 
 ## Engineering rules
 

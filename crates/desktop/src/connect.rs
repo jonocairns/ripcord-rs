@@ -10,7 +10,7 @@ use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -439,7 +439,7 @@ pub fn auth_screen(
     let theme = cx.theme();
     let heading = h_flex()
         .gap_3()
-        .child(img(MARK.clone()).flex_none().w(px(36.)))
+        .child(img(MARK.clone()).flex_none().w(crate::ui(36.)))
         .child(
             v_flex()
                 .min_w_0()
@@ -483,7 +483,7 @@ pub fn auth_screen(
                 .bg(gpui::black().opacity(0.3))
                 .child(
                     v_flex()
-                        .w(px(420.))
+                        .w(crate::ui(420.))
                         .max_w_full()
                         .p_6()
                         .gap_5()
@@ -522,8 +522,8 @@ impl ConnectView {
                     ButtonGroup::new("login-mode")
                         .ghost()
                         .w_full()
-                        .p(px(3.))
-                        .gap(px(2.))
+                        .p(crate::ui(3.))
+                        .gap(crate::ui(2.))
                         .rounded_lg()
                         .bg(theme.background)
                         .child(choice("mode-sign-in", "Sign in", !self.register))
@@ -673,7 +673,7 @@ impl Render for ConnectView {
                     Icon::new(IconName::CircleAlert)
                         .small()
                         .flex_none()
-                        .mt(px(2.))
+                        .mt(crate::ui(2.))
                         .text_color(theme.danger),
                 )
                 .child(
