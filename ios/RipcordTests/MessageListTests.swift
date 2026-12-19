@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 
 @testable import Ripcord
@@ -233,5 +234,25 @@ final class MessageListTests: XCTestCase {
         let mention = try XCTUnwrap(text.range(of: "@Sam *Ops*"))
         XCTAssertEqual(text[mention].runs.count, 1)
         XCTAssertEqual(text[mention].inlinePresentationIntent, .stronglyEmphasized)
+        XCTAssertEqual(text[mention].swiftUI.foregroundColor, RipcordTheme.palette.mention)
+        XCTAssertEqual(text[mention].swiftUI.backgroundColor, RipcordTheme.palette.mentionTag)
+    }
+
+    func testMentionHighlightUsesTokenIdentityAndSkipsCode() throws {
+        let text = MessageText.attributed(
+            "**@Sam** `<@2>` \\<@4\\> *<@12><@3>* [notes](https://example.org)",
+            names: [2: "Sam", 12: "Sam", 3: "Jo"], emojis: [:])
+        XCTAssertEqual(String(text.characters), "@Sam <@2> <@4> @Sam@Jo notes")
+        XCTAssertFalse(MessageText.mentions(2, in: text))
+        XCTAssertFalse(MessageText.mentions(4, in: text))
+        XCTAssertFalse(MessageText.mentions(nil, in: text))
+        XCTAssertTrue(MessageText.mentions(12, in: text))
+        XCTAssertTrue(MessageText.mentions(3, in: text))
+        let typedName = try XCTUnwrap(text.range(of: "@Sam"))
+        XCTAssertNil(text[typedName].swiftUI.backgroundColor)
+        let jo = try XCTUnwrap(text.range(of: "@Jo"))
+        XCTAssertEqual(text[jo].inlinePresentationIntent, [.emphasized, .stronglyEmphasized])
+        let notes = try XCTUnwrap(text.range(of: "notes"))
+        XCTAssertEqual(text[notes].link?.absoluteString, "https://example.org")
     }
 }

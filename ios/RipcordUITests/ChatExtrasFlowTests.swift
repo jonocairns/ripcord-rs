@@ -32,6 +32,9 @@ final class ChatExtrasFlowTests: RipcordUITestCase {
         XCTAssertEqual(app.buttons["reaction-🎉"].label, "🎉, 1")
         XCTAssertEqual(app.buttons["reaction-:cat:"].label, ":cat:, 1")
         XCTAssertFalse(app.buttons["reaction-👍"].isSelected)
+        let target = app.buttons["reaction-👍"].frame
+        XCTAssertGreaterThanOrEqual(target.width, 44)
+        XCTAssertGreaterThanOrEqual(target.height, 44)
 
         let image = app.buttons["attachment-ripcord-logo.png"]
         XCTAssertTrue(image.exists, app.debugDescription)

@@ -1,4 +1,4 @@
-import Foundation
+import SwiftUI
 
 /// A channel's loaded history, oldest first: pages from `messages.list`
 /// merged with the live message events.
@@ -106,26 +106,61 @@ extension Message {
 /// Message content for display. Content is Markdown with `<@userId>` mention
 /// and `<:name:emojiId>` custom emoji tokens.
 enum MessageText {
+    // Keep the wire identity in the cached text. Two members can share a
+    // display name, and plain @names aren't mentions.
+    private enum Mention: AttributedStringKey {
+        typealias Value = Int64
+        static let name = "Ripcord.Mention"
+    }
+
+    static func mentions(_ userId: Int64?, in text: AttributedString) -> Bool {
+        guard let userId else { return false }
+        return text.runs.contains { $0[Mention.self] == userId }
+    }
+
     /// The inline Markdown as an attributed string: emphasis, code, links,
     /// and strikethrough, with line breaks kept. Mentions read as a bold
     /// `@name` and custom emoji as `:name:`, by their current names.
     static func attributed(
         _ content: String, names: [Int64: String], emojis: [Int64: String]
     ) -> AttributedString {
-        let markdown =
-            content
-            .replacing(/<@(\d+)>/) { match in
-                let name = Int64(match.1).flatMap { names[$0] } ?? "unknown user"
-                return "**@\(escaped(name))**"
-            }
-            .replacing(/<:([a-z0-9_]+):(\d+)>/) { match in
-                ":\(escaped(Int64(match.2).flatMap { emojis[$0] } ?? String(match.1))):"
-            }
+        let markdown = content.replacing(/<:([a-z0-9_]+):(\d+)>/) { match in
+            ":\(escaped(Int64(match.2).flatMap { emojis[$0] } ?? String(match.1))):"
+        }
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace,
             failurePolicy: .returnPartiallyParsedIfPossible)
-        return (try? AttributedString(markdown: markdown, options: options))
+        let parsed = (try? AttributedString(markdown: markdown, options: options))
             ?? AttributedString(content)
+        // Escaped brackets in legacy messages can look like tokens once
+        // Markdown has removed the backslashes. Only expand wire tokens.
+        let pattern = /<@(\d+)>/
+        let tokens = Set(content.matches(of: pattern).map { $0.0 })
+        guard !tokens.isEmpty else { return parsed }
+
+        // Insert names after parsing so punctuation stays literal, and code
+        // examples neither expand tokens nor highlight the reader's row.
+        var result = AttributedString()
+        for run in parsed.runs {
+            let string = String(parsed[run.range].characters)
+            var rest = string[...]
+            if run.inlinePresentationIntent?.contains(.code) != true {
+                for match in string.matches(of: pattern) where tokens.contains(match.0) {
+                    result += AttributedString(rest[..<match.range.lowerBound], attributes: run.attributes)
+                    let id = Int64(match.1)
+                    let name = id.flatMap { names[$0] } ?? "unknown user"
+                    var tag = AttributedString("@\(name)", attributes: run.attributes)
+                    tag[Mention.self] = id
+                    tag.inlinePresentationIntent = (run.inlinePresentationIntent ?? []).union(.stronglyEmphasized)
+                    tag.swiftUI.foregroundColor = RipcordTheme.palette.mention
+                    tag.swiftUI.backgroundColor = RipcordTheme.palette.mentionTag
+                    result += tag
+                    rest = string[match.range.upperBound...]
+                }
+            }
+            result += AttributedString(rest, attributes: run.attributes)
+        }
+        return result
     }
 
     /// Backslash-escapes Markdown punctuation, so a name renders as written.

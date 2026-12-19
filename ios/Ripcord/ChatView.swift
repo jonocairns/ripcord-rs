@@ -28,7 +28,6 @@ struct ChatView: View {
     @State private var bottomVisible = true
     @FocusState private var composing: Bool
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ScaledMetric(relativeTo: .body) private var avatarSize = 38
     @ScaledMetric(relativeTo: .body) private var composerIconSize = 17
 
     private var channel: ChatRoom? {
@@ -251,6 +250,7 @@ struct ChatView: View {
         let scroll = ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 top(channel, proxy: proxy)
+                    .padding(.horizontal, RipcordTheme.Space.messageInset)
                 ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
                     row(
                         message, previous: index > 0 ? messages[index - 1] : nil,
@@ -258,7 +258,7 @@ struct ChatView: View {
                 }
                 bottomMarker
             }
-            .padding()
+            .padding(.vertical, RipcordTheme.Space.lg)
         }
         .scrollDismissesKeyboard(.interactively)
         .defaultScrollAnchor(.bottom)
@@ -411,63 +411,26 @@ struct ChatView: View {
                 ?? false
         let text = chat?.text(of: message) ?? AttributedString(message.content)
         if newDay {
-            HStack {
-                Rectangle().fill(RipcordTheme.border).frame(height: 1)
+            HStack(spacing: RipcordTheme.Space.sm) {
+                Rectangle().fill(RipcordTheme.palette.rule).frame(height: 1)
                 Text(message.date, format: .dateTime.month(.abbreviated).day())
-                    .font(.caption.weight(.medium)).foregroundStyle(RipcordTheme.muted)
+                    .font(RipcordTheme.Typography.timestamp).foregroundStyle(RipcordTheme.palette.secondary)
                     .fixedSize()
-                Rectangle().fill(RipcordTheme.border).frame(height: 1)
+                Rectangle().fill(RipcordTheme.palette.rule).frame(height: 1)
             }
-            .padding(.vertical, 14)
+            .padding(.horizontal, RipcordTheme.Space.messageInset)
+            .padding(.top, RipcordTheme.Space.groupGap)
             .accessibilityHidden(true)
         }
-        let layout =
-            dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 5))
-            : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
         let avatar = MemberAvatar(
             name: session.directory.profileNames[message.userId] ?? name, userId: message.userId,
             imageURL: session.directory.byId[message.userId]?.avatar.flatMap(session.url(of:)))
-        VStack(alignment: .leading, spacing: 6) {
-            layout {
-                if dynamicTypeSize.isAccessibilitySize {
-                    if !grouped {
-                        HStack(spacing: 12) {
-                            avatar
-                            author(name, message)
-                        }
-                    }
-                } else if !grouped {
-                    avatar
-                } else {
-                    Color.clear.frame(width: avatarSize, height: 1).accessibilityHidden(true)
-                }
-                VStack(alignment: .leading, spacing: 5) {
-                    if !grouped && !dynamicTypeSize.isAccessibilitySize {
-                        author(name, message)
-                    }
-                    // A message of attachments alone has no text.
-                    if !message.content.isEmpty || message.updatedAt != nil {
-                        Text(withEditedMark(text, message))
-                            .font(.callout).lineSpacing(3)
-                            .foregroundStyle(RipcordTheme.text)
-                    }
-                }
-                if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 0) }
-            }
-            .contentShape(Rectangle())
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(
-                "\(name), \(message.date.formatted(date: .omitted, time: .shortened)): \(String(text.characters))\(message.updatedAt == nil ? "" : ", edited")"
-            )
-            .accessibilityIdentifier("message-\(message.id)")
-            // Attachments and reactions are controls of their own, so they
-            // stay out of the row's combined element.
+        MessageContent(
+            id: message.id, author: name, avatar: avatar, date: message.date, text: text,
+            edited: message.updatedAt != nil, grouped: grouped, myId: directory.myId
+        ) {
             extras(message, directory: directory, canReact: canReact)
-                .padding(
-                    .leading, dynamicTypeSize.isAccessibilitySize ? 0 : min(avatarSize, 52) + 12)
         }
-        .padding(.top, grouped ? 4 : 12)
         .overlay(alignment: .bottom) {
             if destination.isDirect { readMarker(message.id) }
         }
@@ -497,7 +460,7 @@ struct ChatView: View {
     {
         let chips = ReactionChip.chips(message.reactions, me: directory.myId)
         if message.preview != nil || !message.files.isEmpty || !chips.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: RipcordTheme.Space.sm) {
                 if !destination.isDirect {
                     if let preview = message.preview, let url = URL(string: preview.url) {
                         let imageURL = preview.image.flatMap(session.url(path:))
@@ -512,7 +475,7 @@ struct ChatView: View {
                     }
                 }
                 if !chips.isEmpty {
-                    WrappingHStack(spacing: 6) {
+                    WrappingHStack {
                         ForEach(chips, id: \.emoji) { chip in
                             reaction(chip, message: message, directory: directory, canReact: canReact)
                         }
@@ -531,8 +494,10 @@ struct ChatView: View {
                     viewing = file
                 } label: {
                     Thumbnail(file: file, url: url, chat: chat)
-                        .frame(maxWidth: 260, maxHeight: 220, alignment: .leading)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .frame(minWidth: RipcordTheme.Size.touch, maxWidth: 260,
+                               minHeight: RipcordTheme.Size.touch, maxHeight: 220, alignment: .leading)
+                        .clipShape(RoundedRectangle(cornerRadius: RipcordTheme.Radius.control))
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(file.originalName)
@@ -541,16 +506,16 @@ struct ChatView: View {
                 .accessibilityIdentifier("attachment-\(file.originalName)")
             } else {
                 Link(destination: url) {
-                    HStack(spacing: 10) {
-                        Image(systemName: "doc.text").font(.title3)
-                            .foregroundStyle(RipcordTheme.accent)
+                    HStack(spacing: RipcordTheme.Space.md) {
+                        Image(systemName: "doc.text").font(RipcordTheme.Typography.heading)
+                            .foregroundStyle(RipcordTheme.palette.secondary)
                             .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(file.originalName).font(.callout.weight(.medium))
-                                .foregroundStyle(RipcordTheme.accent)
+                        VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
+                            Text(file.originalName).font(RipcordTheme.Typography.label)
+                                .foregroundStyle(RipcordTheme.palette.accent)
                                 .lineLimit(1).truncationMode(.middle)
                             Text(ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file))
-                                .font(.caption).foregroundStyle(RipcordTheme.muted)
+                                .font(RipcordTheme.Typography.timestamp).foregroundStyle(RipcordTheme.palette.secondary)
                         }
                         Spacer(minLength: 0)
                     }
@@ -571,51 +536,12 @@ struct ChatView: View {
         let removeOnly = chip.reacted && destination.isDirect && !destination.isGroup
         let enabled = canReact
             || (removeOnly && session.client?.canRetractPairReaction(channelId: message.channelId) == true)
-        return Button {
+        let imageURL = chip.custom.flatMap { directory.emojis[$0.id] }.flatMap { session.url(of: $0.file) }
+        return ReactionButton(chip: chip, imageURL: imageURL) {
             Task { await chat?.changeReaction(message.id, emoji: chip.emoji, removeOnly: removeOnly) }
-        } label: {
-            HStack(spacing: 4) {
-                if let custom = chip.custom, let emoji = directory.emojis[custom.id] {
-                    EmojiImage(url: session.url(of: emoji.file), size: 18)
-                } else {
-                    Text(chip.text).font(.callout)
-                }
-                Text("\(chip.count)").font(.caption.weight(.semibold)).monospacedDigit()
-                    .foregroundStyle(chip.reacted ? RipcordTheme.accent : RipcordTheme.muted)
-            }
-            .padding(.horizontal, 9)
-            .frame(minHeight: 30)
-            .background(
-                chip.reacted ? RipcordTheme.accent.opacity(0.15) : RipcordTheme.raised, in: Capsule()
-            )
-            .overlay(Capsule().stroke(chip.reacted ? RipcordTheme.accent : .clear, lineWidth: 1))
-            .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
         // The server refuses reactions with a deleted custom emoji.
         .disabled(!enabled || chip.deleted(emojis: directory.emojis))
-        .accessibilityLabel("\(chip.text), \(chip.count)")
-        .accessibilityAddTraits(chip.reacted ? .isSelected : [])
-        .accessibilityIdentifier("reaction-\(chip.text)")
-    }
-
-    private func author(_ name: String, _ message: Message) -> some View {
-        let layout =
-            dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
-            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
-        return layout {
-            Text(name).font(.callout.weight(.semibold))
-            Text(message.date, style: .time).font(.caption2).foregroundStyle(RipcordTheme.muted)
-        }
-    }
-
-    private func withEditedMark(_ text: AttributedString, _ message: Message) -> AttributedString {
-        guard message.updatedAt != nil else { return text }
-        var mark = AttributedString(" (edited)")
-        mark.swiftUI.font = .caption2
-        mark.swiftUI.foregroundColor = RipcordTheme.muted
-        return text + mark
     }
 
     @ViewBuilder private func menu(
@@ -905,10 +831,11 @@ private struct Directory {
 
 private extension View {
     func attachmentCard() -> some View {
-        padding(10)
-            .frame(maxWidth: 260, alignment: .leading)
-            .background(RipcordTheme.surface, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(RipcordTheme.border.opacity(0.5)))
+        let shape = RoundedRectangle(cornerRadius: RipcordTheme.Radius.control)
+        return padding(RipcordTheme.Space.md)
+            .frame(maxWidth: 260, minHeight: RipcordTheme.Size.touch, alignment: .leading)
+            .background(RipcordTheme.palette.raised, in: shape)
+            .overlay(shape.strokeBorder(RipcordTheme.palette.controlBorder))
             .contentShape(Rectangle())
     }
 }
@@ -921,17 +848,17 @@ private struct PreviewCard: View {
 
     var body: some View {
         let image = loaded ?? imageURL.flatMap { chat?.cachedThumbnail(url: $0) }
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: RipcordTheme.Space.md) {
+            HStack(alignment: .top, spacing: RipcordTheme.Space.md) {
+                VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
                     if let site = preview.siteName {
-                        Text(site).font(.caption).foregroundStyle(RipcordTheme.muted)
-                            .lineLimit(1).padding(.bottom, 2)
+                        Text(site).font(RipcordTheme.Typography.timestamp).foregroundStyle(RipcordTheme.palette.secondary)
+                            .lineLimit(1)
                     }
-                    Text(preview.title).font(.subheadline.weight(.semibold))
-                        .foregroundStyle(RipcordTheme.text).lineLimit(2)
+                    Text(preview.title).font(RipcordTheme.Typography.title)
+                        .foregroundStyle(RipcordTheme.palette.heading).lineLimit(2)
                     if let description = preview.description {
-                        Text(description).font(.footnote).foregroundStyle(RipcordTheme.muted)
+                        Text(description).font(RipcordTheme.Typography.caption).foregroundStyle(RipcordTheme.palette.secondary)
                             .lineLimit(image == nil ? 4 : 2)
                     }
                 }
@@ -939,17 +866,17 @@ private struct PreviewCard: View {
                 if let image, !preview.video {
                     Image(uiImage: image).resizable().scaledToFill()
                         .frame(width: 64, height: 64)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .clipShape(RoundedRectangle(cornerRadius: RipcordTheme.Radius.sm))
                 }
             }
             if let image, preview.video {
                 Color.clear.aspectRatio(16 / 9, contentMode: .fit)
                     .overlay { Image(uiImage: image).resizable().scaledToFill() }
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                    .clipShape(RoundedRectangle(cornerRadius: RipcordTheme.Radius.sm))
                     .overlay {
-                        Image(systemName: "play.fill").foregroundStyle(.white)
-                            .frame(width: 52, height: 37)
-                            .background(Color(red: 1, green: 0, blue: 0.2), in: RoundedRectangle(cornerRadius: 10))
+                        Image(systemName: "play.fill").foregroundStyle(RipcordTheme.palette.mediaInk)
+                            .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
+                            .background(RipcordTheme.palette.mediaBackdrop.opacity(0.65), in: Circle())
                     }
             }
         }
@@ -975,11 +902,11 @@ private struct Thumbnail: View {
             if let image = image ?? chat?.cachedThumbnail(of: file, url: url) {
                 Image(uiImage: image).resizable().scaledToFit()
             } else {
-                RoundedRectangle(cornerRadius: 10).fill(RipcordTheme.raised)
+                RoundedRectangle(cornerRadius: RipcordTheme.Radius.control).fill(RipcordTheme.palette.raised)
                     .frame(width: 200, height: 150)
                     .overlay {
                         if failed {
-                            Image(systemName: "photo").foregroundStyle(RipcordTheme.muted)
+                            Image(systemName: "photo").foregroundStyle(RipcordTheme.palette.secondary)
                         } else {
                             ProgressView()
                         }
