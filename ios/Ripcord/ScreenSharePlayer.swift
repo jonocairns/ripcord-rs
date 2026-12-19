@@ -72,7 +72,7 @@ struct ScreenSharePlayer: View {
                     }
                     .padding(.horizontal, RipcordTheme.Space.lg).padding(.vertical, RipcordTheme.Space.sm)
                     .foregroundStyle(colors.mediaInk)
-                    .background { colors.mediaBackdrop.opacity(0.8).ignoresSafeArea(edges: .top) }
+                    .background { colors.mediaScrim.ignoresSafeArea(edges: .top) }
                     Spacer(minLength: 0)
                     let stacked = dynamicTypeSize.isAccessibilitySize
                     let layout = stacked
@@ -87,7 +87,7 @@ struct ScreenSharePlayer: View {
                                 Text("Reset zoom")
                                     .frame(minHeight: RipcordTheme.Size.touch).padding(.horizontal, RipcordTheme.Space.lg)
                                     .foregroundStyle(colors.mediaInk)
-                                    .background(colors.mediaBackdrop.opacity(0.8), in: Capsule())
+                                    .background(colors.mediaScrim, in: Capsule())
                                     .contentShape(Rectangle())
                             }
                         }

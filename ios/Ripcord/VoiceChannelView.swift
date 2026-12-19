@@ -159,7 +159,7 @@ struct VoiceChannelView: View {
                 }
                 .buttonStyle(.plain).font(RipcordTheme.Typography.title).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                 .foregroundStyle(colors.mediaInk)
-                .background(colors.mediaBackdrop.opacity(0.8), in: Capsule()).padding(RipcordTheme.Space.sm)
+                .background(colors.mediaScrim, in: Capsule()).padding(RipcordTheme.Space.sm)
             }
         }
     }

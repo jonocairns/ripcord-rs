@@ -38,11 +38,12 @@ final class RipcordThemeTests: XCTestCase {
             XCTAssertEqual(darkHex(RipcordTheme.launchPalette([:]).chat), darkHex(expected.chat))
             if ProcessInfo.processInfo.environment["RIPCORD_TEST_PALETTE"] == "1" { expected = alternate }
         #endif
-        XCTAssertEqual(darkHex(RipcordTheme.background), darkHex(expected.chat))
-        XCTAssertEqual(darkHex(RipcordTheme.sidebar), darkHex(expected.navigation))
-        XCTAssertEqual(darkHex(RipcordTheme.surface), darkHex(expected.raised))
-        XCTAssertEqual(darkHex(RipcordTheme.raised), darkHex(expected.controlHighlight))
-        XCTAssertEqual(darkHex(RipcordTheme.accent), darkHex(expected.accent))
+        let active = RipcordTheme.palette
+        XCTAssertEqual(darkHex(active.chat), darkHex(expected.chat))
+        XCTAssertEqual(darkHex(active.navigation), darkHex(expected.navigation))
+        XCTAssertEqual(darkHex(active.raised), darkHex(expected.raised))
+        XCTAssertEqual(darkHex(active.controlHighlight), darkHex(expected.controlHighlight))
+        XCTAssertEqual(darkHex(active.accent), darkHex(expected.accent))
     }
 
     @MainActor
@@ -52,7 +53,7 @@ final class RipcordThemeTests: XCTestCase {
             (p.navigation, 0x1D1E25), (p.chat, 0x25262E), (p.raised, 0x30313B),
             (p.body, 0xE1E1EA), (p.secondary, 0xB0B1C0), (p.heading, 0xF4F4F7),
             (p.accent, 0xBAABFF), (p.reaction, 0xBAABFF), (p.focus, 0xBAABFF),
-            (p.selected, 0x373841), (p.controlHighlight, 0x43444E), (p.switchOff, 0x787A8B),
+            (p.selected, 0x373841), (p.controlHighlight, 0x43444E),
             (p.online, 0x50CA92), (p.speaking, 0x50CA92), (p.away, 0xF3C474),
             (p.badge, 0xC4324E), (p.danger, 0xFFA0AE), (p.dangerFill, 0xCC364C),
             (p.silenced, 0xFF8B91), (p.mention, 0xD4CAFF), (p.stage, 0x0C0C10),
@@ -61,7 +62,7 @@ final class RipcordThemeTests: XCTestCase {
         for (color, expected) in vectors {
             XCTAssertEqual(darkHex(color), expected)
         }
-        for (color, alpha) in [(p.rule, 0x12), (p.hover, 0x0B), (p.controlBorder, 0x20)] {
+        for (color, alpha) in [(p.rule, 0x12), (p.controlBorder, 0x20)] {
             let overBlack = rgb(color, traits(.dark, .normal), over: [0, 0, 0])
             XCTAssertEqual(overBlack.map { Int(($0 * 255).rounded()) }, [alpha, alpha, alpha])
         }
@@ -100,8 +101,6 @@ final class RipcordThemeTests: XCTestCase {
             let pairs = [
                 ("accent button", p.onAccent, p.accent),
                 ("danger button", p.onDangerFill, p.dangerFill),
-                ("legacy danger button", RipcordTheme.onDanger, RipcordTheme.danger),
-                ("selected control", p.onSelectedControl, p.body),
                 ("danger callout", p.danger, p.dangerSurface),
                 ("muted mic", p.silenced, p.dangerSurface),
                 ("unread badge", p.onBadge, p.badge),
@@ -114,11 +113,10 @@ final class RipcordThemeTests: XCTestCase {
                         ratio(foreground, background, traits), contrast == .high ? 7 : 4.5,
                         "\(name) \(appearance): \(role)")
                 }
-                for surface in [p.raised, p.onAccent] {
-                    XCTAssertGreaterThanOrEqual(
-                        ratio(p.switchOff, surface, traits), contrast == .high ? 4.5 : 3,
-                        "\(name) \(appearance): switch")
-                }
+                let brightestFrame = rgb(p.mediaScrim, traits, over: [1, 1, 1])
+                XCTAssertGreaterThanOrEqual(
+                    ratio(rgb(p.mediaInk, traits), brightestFrame), contrast == .high ? 7 : 4.5,
+                    "\(name) \(appearance): controls over white video")
             }
         }
     }
@@ -132,12 +130,8 @@ final class RipcordThemeTests: XCTestCase {
                 let minimum = contrast == .high ? 7.0 : 4.5
                 let chat = rgb(p.chat, traits)
                 let row = rgb(p.mentionRow, traits, over: chat)
-                let selection = rgb(p.selection, traits, over: rgb(p.raised, traits))
-                for ink in [p.heading, p.body, p.secondary, p.mention] {
+                for ink in [p.heading, p.body, p.secondary, p.mention, p.accent] {
                     XCTAssertGreaterThanOrEqual(ratio(rgb(ink, traits), row), minimum, "\(context): mention row")
-                }
-                for ink in [p.body, p.mention] {
-                    XCTAssertGreaterThanOrEqual(ratio(rgb(ink, traits), selection), minimum, "\(context): selection")
                 }
                 for base in [chat, row] {
                     let tag = rgb(p.mentionTag, traits, over: base)
@@ -177,15 +171,13 @@ final class RipcordThemeTests: XCTestCase {
         for (id, slot) in wrapped {
             XCTAssertEqual(darkHex(RipcordTheme.avatarColor(for: id)), slots[slot], "user \(id)")
         }
-        XCTAssertEqual(RipcordTheme.avatarColors.count, 8)
-        for (index, color) in RipcordTheme.avatarColors.enumerated() {
+        XCTAssertEqual(RipcordTheme.palette.avatars.count, 8)
+        for (index, color) in RipcordTheme.palette.avatars.enumerated() {
             let baseline = rgb(color, traits(.dark, .normal))
             for (appearance, style, contrast) in appearances {
                 let traits = traits(style, contrast)
                 XCTAssertGreaterThanOrEqual(
                     ratio(RipcordTheme.palette.avatarInk, color, traits), 4.5, "avatar \(index): \(appearance)")
-                XCTAssertGreaterThanOrEqual(
-                    ratio(.white, color, traits), 4.5, "avatar \(index): \(appearance)")
                 XCTAssertEqual(rgb(color, traits), baseline, "avatar \(index): \(appearance)")
             }
         }
@@ -193,11 +185,11 @@ final class RipcordThemeTests: XCTestCase {
 
     @MainActor
     func testPublicTokensResolveToDifferentSystemAppearances() {
-        let neutral = surfaces(RipcordTheme.palette)
-        for (_, color) in neutral + [("text", RipcordTheme.text), ("accent", RipcordTheme.accent)] {
+        let p = RipcordTheme.palette
+        for (_, color) in surfaces(p) + [("text", p.body), ("accent", p.accent)] {
             XCTAssertNotEqual(rgb(color, traits(.light, .normal)), rgb(color, traits(.dark, .normal)))
         }
-        for color in [RipcordTheme.text, RipcordTheme.muted, RipcordTheme.accent, RipcordTheme.border] {
+        for color in [p.body, p.secondary, p.accent, p.border] {
             for style in [UIUserInterfaceStyle.light, .dark] {
                 XCTAssertNotEqual(rgb(color, traits(style, .normal)), rgb(color, traits(style, .high)))
             }

@@ -26,17 +26,13 @@ enum RipcordTheme {
         let heading = adaptive(light: 0x1D1E25, dark: 0xF4F4F7, highLight: 0x08090D, highDark: 0xFFFFFF)
         var accent = adaptive(light: 0x562DAA, dark: 0xBAABFF, highLight: 0x35117C, highDark: 0xD7CEFF)
         let onAccent = adaptive(light: 0xFFFFFF, dark: 0x1D1E25, highLight: 0xFFFFFF, highDark: 0x08090D)
-        var onSelectedControl: Color { onAccent } // A solid body-colored control.
         var focus: Color { accent }
-        var selection: Color { accent.opacity(0.25) }
 
         // Quiet hairlines decorate surfaces. Use the opaque border for essential boundaries.
         private let overlay = adaptive(light: 0, dark: 0xFFFFFF, highLight: 0, highDark: 0xFFFFFF)
         var rule: Color { overlay.opacity(18.0 / 255) }
-        var hover: Color { overlay.opacity(11.0 / 255) }
         var controlBorder: Color { overlay.opacity(32.0 / 255) }
         let border = adaptive(light: 0x6D6B79, dark: 0x9698AB, highLight: 0x4A475D, highDark: 0xA8AABC)
-        let switchOff = adaptive(light: 0x747583, dark: 0x787A8B, highLight: 0x4A475D, highDark: 0xA8AABC)
 
         let badge = adaptive(light: 0xC4324E, dark: 0xC4324E, highLight: 0x991932, highDark: 0x991932)
         let onBadge = Color.white
@@ -60,6 +56,7 @@ enum RipcordTheme {
         var liveBadge: Color { liveScreen.opacity(0.15) }
         let stage = Color(uiColor: uiColor(0x0C0C10))
         let mediaBackdrop = Color.black
+        var mediaScrim: Color { mediaBackdrop.opacity(0.8) }
         let mediaInk = Color.white
 
         // Desktop's heading ink stays light on the same eight dark fills in either appearance.
@@ -115,27 +112,8 @@ enum RipcordTheme {
         static let avatar: CGFloat = 40
     }
 
-    // The widget runs in its own process, with Quiet as its default too.
-    static let background = palette.chat
-    static let sidebar = palette.navigation
-    static let surface = palette.raised
-    static let raised = palette.controlHighlight
-    static let text = palette.body
-    static let muted = palette.secondary
-    static let accent = palette.accent
-    static let online = palette.online
-    static let away = palette.away
-    static let danger = palette.danger
-    static let dangerSurface = palette.dangerSurface
-    static let liveScreen = palette.liveScreen
-    static let border = palette.border
-    static let onAccent = palette.onAccent
-    static let onDanger = palette.onAccent // Legacy controls fill with danger, not dangerFill.
-    static let onSelectedControl = palette.onSelectedControl
-    static let avatarColors = palette.avatars
-
     static func avatarColor(for userId: Int64) -> Color {
-        avatarColors[Int(userId.magnitude % 8)]
+        palette.avatars[Int(userId.magnitude % 8)]
     }
 
     private static func adaptive(light: UInt32, dark: UInt32, highLight: UInt32, highDark: UInt32)

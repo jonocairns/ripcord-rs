@@ -251,7 +251,7 @@ struct ImageViewer: View {
                 Image(systemName: "xmark")
                     .font(RipcordTheme.Typography.heading).foregroundStyle(RipcordTheme.palette.mediaInk)
                     .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
-                    .background(RipcordTheme.palette.mediaBackdrop.opacity(0.6), in: Circle())
+                    .background(RipcordTheme.palette.mediaScrim, in: Circle())
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("Close")

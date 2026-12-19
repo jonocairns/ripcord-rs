@@ -729,7 +729,7 @@ struct ChatView: View {
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .symbolRenderingMode(.palette)
-                                .foregroundStyle(p.mediaInk, p.mediaBackdrop.opacity(0.7))
+                                .foregroundStyle(p.mediaInk, p.mediaScrim)
                                 .font(RipcordTheme.Typography.heading)
                                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                                 .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch,
@@ -862,7 +862,7 @@ private struct PreviewCard: View {
                     .overlay {
                         Image(systemName: "play.fill").foregroundStyle(RipcordTheme.palette.mediaInk)
                             .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
-                            .background(RipcordTheme.palette.mediaBackdrop.opacity(0.65), in: Circle())
+                            .background(RipcordTheme.palette.mediaScrim, in: Circle())
                     }
             }
         }
