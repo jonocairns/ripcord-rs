@@ -221,6 +221,7 @@ pub struct MessageList {
     origin: String,
     state: Arc<State>,
     pub channel_id: Option<i64>,
+    pub(crate) show_avatars: bool,
     /// Oldest first.
     pub messages: Vec<Message>,
     pub next_cursor: Option<String>,
@@ -251,6 +252,7 @@ impl MessageList {
         client: Arc<Client>,
         origin: String,
         thumbnails: Entity<Thumbnails>,
+        show_avatars: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let state = client.state();
@@ -271,6 +273,7 @@ impl MessageList {
             origin,
             state,
             channel_id: None,
+            show_avatars,
             messages: Vec::new(),
             next_cursor: None,
             loading: false,
@@ -892,8 +895,10 @@ impl MessageList {
         let can_edit = mine && message.editable && can_send;
         let can_delete = mine || (!direct && state.has_permission(Permission::ManageMessages));
 
-        let avatar =
-            (!continued).then(|| member_avatar(author, &name, message.user_id, &self.origin, 40.));
+        let avatar = (!continued).then(|| {
+            let image = author.filter(|_| self.show_avatars);
+            member_avatar(image, &name, message.user_id, &self.origin, 40.)
+        });
         let (markdown, mentioned) =
             to_markdown(&message.content, state, &self.direct_names, &self.origin);
         let body = (!markdown.is_empty()).then(|| {

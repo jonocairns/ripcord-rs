@@ -169,10 +169,14 @@ static QUIET: LazyLock<Palette> = LazyLock::new(|| {
     }
 });
 
+pub(crate) fn zoom_size(percent: u16) -> Pixels {
+    px(BASE * f32::from(percent) / 100.)
+}
+
 // gpui-component stores radii as pixels. Recompute from the design sizes on
 // every zoom change, never from the previously resolved values.
 fn set_zoom(theme: &mut Theme, percent: u16) {
-    theme.font_size = px(BASE * f32::from(percent) / 100.);
+    theme.font_size = zoom_size(percent);
     theme.mono_font_size = ui(13.).to_pixels(theme.font_size);
     theme.radius = radius::CONTROL.to_pixels(theme.font_size);
     theme.radius_lg = radius::PANEL.to_pixels(theme.font_size);

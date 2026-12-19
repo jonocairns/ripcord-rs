@@ -741,7 +741,27 @@ fn zoom_scales_settings_and_chat_and_survives_relaunch() {
     let dpi = h.cx.update(|window, _| window.scale_factor());
     h.click("open-settings");
     h.click("page-Appearance");
+    assert_eq!(
+        h.cx.debug_bounds("preview-avatar").unwrap().size.width,
+        px(40.)
+    );
+    h.click("show-avatars");
     h.click("zoom-125");
+    assert_eq!(
+        h.cx.debug_bounds("preview-initial").unwrap().size.width,
+        px(50.)
+    );
+    assert_eq!(
+        h.cx.debug_bounds("page-Appearance").unwrap().size.height,
+        px(32.)
+    );
+    assert!(h.cx.debug_bounds("draft-Appearance").is_some());
+    h.click("apply-preview");
+    assert!(h.cx.debug_bounds("draft-Appearance").is_none());
+    assert_eq!(
+        h.cx.debug_bounds("preview-initial").unwrap().size.width,
+        px(50.)
+    );
     let code_size = h.cx.update(|_, cx| {
         gpui_component::Theme::global(cx)
             .typography_tokens()
@@ -750,7 +770,7 @@ fn zoom_scales_settings_and_chat_and_survives_relaunch() {
     });
     assert_eq!(code_size, px(16.25));
     let height = h.cx.debug_bounds("page-Appearance").unwrap().size.height;
-    assert!((f32::from(height) - 35. * 1.25).abs() < 1.);
+    assert!((f32::from(height) - 32. * 1.25).abs() < 1.);
     h.click("back-to-chat");
     assert_eq!(h.cx.debug_bounds("chat-pane").unwrap().origin.x, px(310.));
     assert_eq!(
@@ -767,6 +787,30 @@ fn zoom_scales_settings_and_chat_and_survives_relaunch() {
     assert_eq!(
         reopened.cx.debug_bounds("chat-pane").unwrap().origin.x,
         px(310.)
+    );
+    // The compact icon rail still exposes the same pages at high zoom.
+    reopened.cx.simulate_resize(size(px(580.), px(820.)));
+    reopened.cx.run_until_parked();
+    reopened.click("open-settings");
+    reopened.click("page-Appearance");
+    assert!(reopened.cx.debug_bounds("preview-initial").is_some());
+    reopened.click("restore-defaults");
+    assert_eq!(
+        reopened
+            .cx
+            .debug_bounds("preview-avatar")
+            .unwrap()
+            .size
+            .width,
+        px(40.)
+    );
+    reopened.click("apply-preview");
+    reopened.click("back-to-chat");
+    reopened.cx.simulate_resize(size(px(1000.), px(700.)));
+    reopened.cx.run_until_parked();
+    assert_eq!(
+        reopened.cx.debug_bounds("chat-pane").unwrap().origin.x,
+        px(248.)
     );
 }
 

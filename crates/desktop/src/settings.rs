@@ -8,6 +8,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 mod admin;
+mod appearance;
 
 use gpui::{
     AppContext as _, ClipboardItem, Context, Entity, FontWeight, InteractiveElement as _,
@@ -16,7 +17,7 @@ use gpui::{
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     checkbox::Checkbox,
     dialog::DialogFooter,
     h_flex,
@@ -55,6 +56,7 @@ use crate::{
     chat::{ChatView, call, call_renewing, local_date, profile_card, profile_cover, upload_file},
     media::{audio, capture, ptt},
     net,
+    theme::{Role as Type, TypeStyle as _, palette, radius, size, space, ui},
     voice::{Prefs, Voice},
 };
 
@@ -182,6 +184,7 @@ pub struct SettingsView {
     /// The emoji whose row shows the rename field.
     pub renaming_emoji: Option<i64>,
     pub page: Page,
+    appearance: Option<appearance::Preview>,
     pub inputs: Inputs,
     /// `Me::totp_enabled` holds until the next `ready`, so enrolment here
     /// tracks its own result.
@@ -250,18 +253,15 @@ fn value(input: &Entity<InputState>, cx: &gpui::App) -> String {
 }
 
 fn heading(text: impl Into<SharedString>) -> impl IntoElement {
-    div()
-        .text_base()
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(text.into())
+    div().type_role(Type::Title).child(text.into())
 }
 
 fn section(title: &'static str, cx: &gpui::App) -> impl IntoElement {
     div()
-        .mt_1()
+        .mt(space::XS)
         .border_t_1()
-        .border_color(cx.theme().border)
-        .pt_4()
+        .border_color(palette(cx).rule)
+        .pt(space::LG)
         .child(heading(title))
 }
 
@@ -270,14 +270,26 @@ fn field(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
 }
 
 fn inline_field(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
-    div().flex_1().min_w_0().child(field(label, input))
+    div().flex_auto().min_w_0().child(field(label, input))
 }
 
 fn labelled_input(label: &'static str, input: impl IntoElement) -> impl IntoElement {
     v_flex()
-        .gap_1()
-        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
+        .gap(space::XS)
+        .child(div().type_role(Type::Label).child(label))
         .child(input)
+}
+
+fn segment(id: &'static str, label: &'static str, selected: bool, cx: &gpui::App) -> Button {
+    let colors = palette(cx);
+    Button::new(id)
+        .ghost()
+        .toggled(selected)
+        .label(label)
+        .debug_selector(move || id.into())
+        .when(selected, |b| {
+            b.bg(colors.selected).text_color(colors.heading)
+        })
 }
 
 impl SettingsView {
@@ -370,6 +382,7 @@ impl SettingsView {
             server_access: false,
             password_form: false,
             page: Page::Account,
+            appearance: None,
             inputs,
             totp_setup: None,
             recovery_codes: Vec::new(),
@@ -548,67 +561,32 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn render_appearance(&self, cx: &Context<Self>) -> gpui::AnyElement {
-        let selected = (cx.theme().font_size / px(16.) * 100.).round() as u16;
-        v_flex()
-            .gap_3()
-            .child(heading("App zoom"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(
-                        "Choose the size of text and controls on this device. The default is 100%.",
-                    ),
-            )
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .children(crate::store::ZOOM_LEVELS.map(|percent| {
-                        Button::new(("zoom", u64::from(percent)))
-                            .outline()
-                            .when(selected == percent, |button| button.primary())
-                            .label(format!("{percent}%"))
-                            .debug_selector(move || format!("zoom-{percent}"))
-                            .toggled(selected == percent)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(chat) = this.chat.upgrade() {
-                                    crate::store::save_zoom(&chat.read(cx).dir, percent);
-                                    crate::apply_zoom(percent, cx);
-                                }
-                            }))
-                    })),
-            )
-            .into_any_element()
-    }
-
     fn render_voice(&self, cx: &Context<Self>) -> gpui::AnyElement {
-        let theme = cx.theme();
+        let colors = palette(cx);
         let prefs = self
             .voice(cx)
             .map(|v| v.read(cx).prefs.clone())
             .unwrap_or_default();
         let Some((inputs, outputs, cameras)) = &self.devices else {
             return div()
-                .text_color(theme.muted_foreground)
+                .text_color(colors.secondary)
                 .child("Listing devices…")
                 .into_any_element();
         };
         let names = |list: &Vec<String>| list.iter().map(|n| (n.clone(), n.clone())).collect();
         let editing = self.editing_push_to_talk;
         v_flex()
-            .gap_4()
+            .gap(space::LG)
             .child(
                 div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
+                    .type_role(Type::Label)
+                    .text_color(colors.secondary)
                     .child("Device changes apply immediately."),
             )
             .child(
                 h_flex()
                     .flex_wrap()
-                    .gap_4()
+                    .gap(space::LG)
                     .child(device_menu(
                         "voice-input",
                         "Microphone",
@@ -630,7 +608,7 @@ impl SettingsView {
             )
             .when(capture::SUPPORTED, |page| {
                 page.child(
-                    div().pt_4().border_t_1().border_color(theme.border).child(device_menu(
+                    div().pt(space::LG).border_t_1().border_color(colors.rule).child(device_menu(
                         "voice-camera",
                         "Camera",
                         IconName::Video,
@@ -642,45 +620,47 @@ impl SettingsView {
                 )
             })
             .when(ptt::SUPPORTED, |page| {
-                let plus = || div().text_color(theme.muted_foreground).child("+");
+                let plus = || div().text_color(colors.secondary).child("+");
                 let key = h_flex()
-                    .gap_1()
-                    .text_sm()
+                    .flex_wrap()
+                    .gap(space::XS)
+                    .type_role(Type::Label)
                     .map(|el| match &prefs.push_to_talk {
                         Some(keybind) => el.children(keybind.split('+').enumerate().map(
                             |(ix, part)| {
                                 h_flex()
-                                    .gap_1()
+                                    .gap(space::XS)
                                     .when(ix > 0, |el| el.child(plus()))
                                     .child(Kbd::label(part.trim().to_string()).outline())
                             },
                         )),
-                        None => el.text_color(theme.muted_foreground).child("Off"),
+                        None => el.text_color(colors.secondary).child("Off"),
                     });
                 page.child(
                     v_flex()
-                        .gap_3()
-                        .py_3()
+                        .gap(space::MD)
+                        .py(space::MD)
                         .border_t_1()
                         .border_b_1()
-                        .border_color(theme.border)
+                        .border_color(colors.rule)
                         .child(
                             h_flex()
-                                .gap_3()
+                                .flex_wrap()
+                                .gap(space::MD)
                                 .child(
-                                    div().text_color(theme.primary_hover).child(IconName::Key),
+                                    div().text_color(colors.accent).child(IconName::Key),
                                 )
                                 .child(
                                     v_flex()
                                         .flex_1()
-                                        .min_w_0()
+                                        .min_w(ui(160.))
                                         .child(
                                             div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .type_role(Type::Title)
+                                                .text_color(colors.heading)
                                                 .child("Push to talk"),
                                         )
-                                        .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                        .child(div().type_role(Type::Caption).text_color(colors.secondary).child(
                                             "Hold to speak while muted, even in the background.",
                                         )),
                                 )
@@ -698,17 +678,17 @@ impl SettingsView {
                         .when(editing, |el| {
                             el.child(
                                 v_flex()
-                                    .gap_3()
-                                    .p_3()
-                                    .rounded_lg()
-                                    .bg(theme.secondary.opacity(0.6))
-                                    .child(div().text_sm().text_color(theme.muted_foreground).child(
+                                    .gap(space::MD)
+                                    .p(space::MD)
+                                    .rounded(radius::PANEL)
+                                    .bg(colors.raised)
+                                    .child(div().type_role(Type::Label).text_color(colors.secondary).child(
                                         "Clear the key to turn push to talk off.",
                                     ))
                                     .child(
                                         h_flex()
                                             .items_end()
-                                            .gap_2()
+                                            .gap(space::SM)
                                             .child(inline_field(
                                                 "Key, such as Control+Space or F13",
                                                 &self.inputs.push_to_talk,
@@ -746,7 +726,7 @@ impl SettingsView {
                     .iter()
                     .any(|i| !i.read(cx).value().is_empty())
             }
-            Page::Appearance => false,
+            Page::Appearance => self.appearance.is_some(),
             Page::Voice => {
                 ptt::SUPPORTED
                     && self.devices.is_some()
@@ -812,7 +792,7 @@ impl SettingsView {
         };
         let message = format!("Returning to chat will discard your edits in {pages}.");
         let discard = cx.focus_handle();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
             let discard = discard.clone();
             let leave = leave.clone();
             let confirm = leave.clone();
@@ -820,6 +800,7 @@ impl SettingsView {
             // The stock alert maps Enter to OK even when Keep editing has focus.
             dialog
                 .centered()
+                .width(crate::ui_px(420., cx))
                 .title("Discard unsaved changes?")
                 .description(message.clone())
                 .when_some(review, |dialog, page| {
@@ -1691,29 +1672,24 @@ fn swap_with_neighbour(ids: &mut [i64], id: i64, by: isize) -> bool {
 
 impl SettingsView {
     fn render_account(&self, stacked: bool, cx: &Context<Self>) -> gpui::AnyElement {
-        let theme = cx.theme();
+        let colors = palette(cx);
         let me = self.state.my_member();
         let status = me.map(|m| m.status);
         let status_button = |id: &'static str, label: &'static str, value: PresenceStatus| {
-            Button::new(id)
-                .ghost()
-                .toggled(status == Some(value))
-                .label(label)
-                .when(status == Some(value), |b| b.bg(theme.accent))
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.set_status(value, window, cx)),
-                )
+            segment(id, label, status == Some(value), cx).on_click(
+                cx.listener(move |this, _, window, cx| this.set_status(value, window, cx)),
+            )
         };
         let totp = if self.totp_enabled {
             v_flex()
-                .gap_2()
+                .gap(space::SM)
                 .child(field("Password", &self.inputs.totp_password))
                 .child(field("Authenticator code", &self.inputs.totp_code))
                 .child(
                     h_flex()
                         .justify_end()
                         .flex_wrap()
-                        .gap_2()
+                        .gap(space::SM)
                         .child(
                             Button::new("regenerate-codes")
                                 .outline()
@@ -1735,18 +1711,18 @@ impl SettingsView {
                 )
         } else if let Some(setup) = &self.totp_setup {
             v_flex()
-                .gap_2()
-                .child(div().text_sm().child(
+                .gap(space::SM)
+                .child(div().type_role(Type::Label).child(
                     "Add this secret to your authenticator app, then enter the code it shows.",
                 ))
                 .child(
                     div()
                         .id("totp-secret")
                         .aria_label("Authenticator secret")
-                        .p_2()
-                        .rounded_md()
-                        .bg(theme.muted)
-                        .font_family("Menlo")
+                        .p(space::SM)
+                        .rounded(radius::CONTROL)
+                        .bg(colors.raised)
+                        .font_family(cx.theme().mono_font_family.clone())
                         .child(setup.secret.clone()),
                 )
                 .child(field("Authenticator code", &self.inputs.totp_code))
@@ -1759,7 +1735,7 @@ impl SettingsView {
                 )
         } else {
             v_flex()
-                .gap_2()
+                .gap(space::SM)
                 .child(field("Password", &self.inputs.totp_password))
                 .child(
                     Button::new("start-totp")
@@ -1777,12 +1753,12 @@ impl SettingsView {
             && (changes.banner_color.is_some() || me.is_some_and(|m| m.banner_color.is_some()));
         let editor = v_flex()
             .min_w_0()
-            .gap_3()
-            .when(!stacked, |el| el.flex_1().gap_4())
+            .gap(space::MD)
+            .when(!stacked, |el| el.flex_1().gap(space::LG))
             .when_some(self.editing_image, |el, image| {
                 el.child(
                     v_flex()
-                        .gap_2()
+                        .gap(space::SM)
                         .when(image == "avatar", |el| {
                             el.child(self.image_row(
                                 "avatar",
@@ -1803,8 +1779,8 @@ impl SettingsView {
                         })
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
+                                .type_role(Type::Caption)
+                                .text_color(colors.secondary)
                                 .child("Image uploads and removals apply immediately."),
                         ),
                 )
@@ -1819,19 +1795,19 @@ impl SettingsView {
                             .when_some(colour, |input, color| {
                                 input.suffix(
                                     div()
-                                        .size(crate::ui(18.))
-                                        .rounded_sm()
+                                        .size(ui(18.))
+                                        .rounded(radius::SM)
                                         .bg(color)
                                         .border_1()
-                                        .border_color(theme.border),
+                                        .border_color(colors.rule),
                                 )
                             }),
                     ))
                     .when(invalid_colour, |el| {
                         el.child(
                             div()
-                                .text_sm()
-                                .text_color(theme.danger)
+                                .type_role(Type::Label)
+                                .text_color(colors.danger)
                                 .child("Use a hex colour like #5865f2."),
                         )
                     })
@@ -1845,20 +1821,22 @@ impl SettingsView {
             .child(
                 h_flex()
                     .justify_end()
-                    .gap_2()
+                    .flex_wrap()
+                    .gap(space::SM)
                     .when(dirty, |el| {
                         el.child(
                             div()
                                 .flex_1()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
+                                .min_w(ui(108.))
+                                .type_role(Type::Caption)
+                                .text_color(colors.secondary)
                                 .child("Unsaved changes"),
                         )
                     })
                     .child(
                         Button::new("cancel-profile")
                             .ghost()
-                            .min_w(crate::ui(84.))
+                            .min_w(ui(84.))
                             .label("Cancel")
                             .debug_selector(|| "cancel-profile".into())
                             .disabled(!dirty)
@@ -1872,7 +1850,7 @@ impl SettingsView {
                     .child(
                         Button::new("save-profile")
                             .primary()
-                            .min_w(crate::ui(102.))
+                            .min_w(ui(102.))
                             .label("Save profile")
                             .disabled(!dirty || invalid_colour || changes.name.is_none())
                             .on_click(
@@ -1883,14 +1861,16 @@ impl SettingsView {
             .child(
                 h_flex()
                     .justify_between()
-                    .pt_4()
+                    .flex_wrap()
+                    .gap(space::SM)
+                    .pt(space::LG)
                     .border_t_1()
-                    .border_color(theme.border)
+                    .border_color(colors.rule)
                     .child(
-                        v_flex().text_sm().child("Status").child(
+                        v_flex().type_role(Type::Label).child("Status").child(
                             div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
+                                .type_role(Type::Caption)
+                                .text_color(colors.secondary)
                                 .child("Updates immediately"),
                         ),
                     )
@@ -1899,9 +1879,9 @@ impl SettingsView {
                             .id("status")
                             .role(gpui::Role::Group)
                             .aria_label("Status")
-                            .rounded_lg()
+                            .rounded(radius::PANEL)
                             .p_0p5()
-                            .bg(theme.sidebar)
+                            .bg(colors.navigation)
                             .child(status_button(
                                 "status-online",
                                 "Online",
@@ -1918,16 +1898,19 @@ impl SettingsView {
             preview.bio = changes.bio;
             preview.banner_color = changes.banner_color.or(preview.banner_color);
             let card = if stacked {
-                profile_cover(&preview, &self.origin, cx).pb_2().child(
-                    div()
-                        .absolute()
-                        .left(crate::ui(96.))
-                        .right_3()
-                        .top(crate::ui(94.))
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(preview.name.clone()),
-                )
+                profile_cover(&preview, &self.origin, cx)
+                    .pb(space::SM)
+                    .child(
+                        div()
+                            .absolute()
+                            .left(ui(96.))
+                            .right(space::MD)
+                            .top(ui(94.))
+                            .truncate()
+                            .type_role(Type::Title)
+                            .text_color(colors.heading)
+                            .child(preview.name.clone()),
+                    )
             } else {
                 profile_card(&preview, &self.state, &self.origin, cx)
             };
@@ -1936,8 +1919,11 @@ impl SettingsView {
                     .absolute()
                     .small()
                     .ghost()
-                    .bg(theme.sidebar.opacity(0.9))
+                    .bg(colors.navigation.opacity(0.9))
                     .toggled(self.editing_image == Some(image))
+                    .when(self.editing_image == Some(image), |b| {
+                        b.text_color(colors.accent)
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.focus.focus(window, cx);
                         this.editing_image = (this.editing_image != Some(image)).then_some(image);
@@ -1947,10 +1933,10 @@ impl SettingsView {
             card.relative()
                 .child(
                     edit("avatar")
-                        .size(crate::ui(28.))
+                        .size(ui(28.))
                         .rounded_full()
-                        .left(crate::ui(58.))
-                        .top(crate::ui(94.))
+                        .left(ui(58.))
+                        .top(ui(94.))
                         .icon(IconName::Camera)
                         .accessibility_label("Edit avatar")
                         .tooltip("Edit avatar"),
@@ -1965,15 +1951,15 @@ impl SettingsView {
         });
         if !self.recovery_codes.is_empty() {
             return v_flex()
-                .gap_4()
+                .gap(space::LG)
                 .child(
                     h_flex()
-                        .gap_2()
-                        .text_color(theme.primary_hover)
+                        .gap(space::SM)
+                        .text_color(colors.accent)
                         .child(IconName::Shield)
                         .child(heading("Save your recovery codes")),
                 )
-                .child(div().text_sm().child(
+                .child(div().type_role(Type::Label).child(
                     "You'll only see these once. Save them somewhere safe. Each code signs in once if you lose your authenticator.",
                 ))
                 .child(
@@ -1982,16 +1968,16 @@ impl SettingsView {
                         .debug_selector(|| "recovery-codes".into())
                         .aria_label("Recovery codes")
                         .flex_wrap()
-                        .gap_x_6()
-                        .gap_y_2()
-                        .p_4()
-                        .rounded_lg()
-                        .bg(theme.muted)
-                        .font_family("Menlo")
+                        .gap_x(space::XL)
+                        .gap_y(space::SM)
+                        .p(space::LG)
+                        .rounded(radius::PANEL)
+                        .bg(colors.raised)
+                        .font_family(cx.theme().mono_font_family.clone())
                         .children(
                             self.recovery_codes
                                 .iter()
-                                .map(|code| div().w(crate::ui(150.)).child(code.clone())),
+                                .map(|code| div().w(ui(150.)).child(code.clone())),
                         ),
                 )
                 .child(
@@ -2008,39 +1994,34 @@ impl SettingsView {
                 .into_any_element();
         }
         let tab = |id: &'static str, label: &'static str, security: bool| {
-            let selected = self.account_security == security;
-            Button::new(id)
-                .ghost()
-                .toggled(selected)
-                .label(label)
-                .debug_selector(move || id.into())
-                .when(selected, |b| b.bg(theme.accent))
-                .on_click(cx.listener(move |this, _, window, cx| {
+            segment(id, label, self.account_security == security, cx).on_click(cx.listener(
+                move |this, _, window, cx| {
                     this.focus.focus(window, cx);
                     this.account_security = security;
                     cx.notify();
-                }))
+                },
+            ))
         };
         let tabs = h_flex()
             .id("account-view")
             .role(gpui::Role::Group)
             .aria_label("Account view")
             .self_start()
-            .rounded_lg()
+            .rounded(radius::PANEL)
             .p_0p5()
-            .bg(theme.sidebar)
+            .bg(colors.navigation)
             .child(tab("account-profile", "Profile", false))
             .child(tab("account-security", "Security", true));
         if !self.account_security {
             return v_flex()
-                .gap_4()
+                .gap(space::LG)
                 .child(tabs)
                 .child(if stacked {
-                    v_flex().gap_3().children(preview).child(editor)
+                    v_flex().gap(space::MD).children(preview).child(editor)
                 } else {
                     h_flex()
                         .items_start()
-                        .gap_6()
+                        .gap(space::XL)
                         .child(editor)
                         .children(preview)
                 })
@@ -2049,25 +2030,25 @@ impl SettingsView {
         let server = &self.state.server.name;
         let row = |icon: IconName, title: &'static str, detail: String, action: Button| {
             h_flex()
-                .gap_3()
-                .py_3()
+                .gap(space::MD)
+                .py(space::MD)
                 .border_b_1()
-                .border_color(theme.border)
-                .child(div().text_color(theme.primary_hover).child(icon))
+                .border_color(colors.rule)
+                .child(div().text_color(colors.accent).child(icon))
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
                         .child(
                             div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .type_role(Type::Title)
+                                .text_color(colors.heading)
                                 .child(title),
                         )
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
+                                .type_role(Type::Caption)
+                                .text_color(colors.secondary)
                                 .child(detail),
                         ),
                 )
@@ -2089,16 +2070,17 @@ impl SettingsView {
         };
         let form = |content: gpui::Div| {
             content
-                .p_4()
-                .mt_3()
-                .rounded_lg()
-                .bg(theme.secondary.opacity(0.6))
+                .p(space::LG)
+                .mt(space::MD)
+                .rounded(radius::PANEL)
+                .bg(colors.raised)
         };
         let password = v_flex()
-            .gap_3()
+            .gap(space::MD)
             .child(
                 h_flex()
-                    .gap_3()
+                    .when(stacked, |row| row.flex_col().items_stretch())
+                    .gap(space::MD)
                     .child(inline_field(
                         "Current password",
                         &self.inputs.current_password,
@@ -2114,12 +2096,12 @@ impl SettingsView {
             );
         let name = me.map_or(String::new(), |m| m.name.clone());
         v_flex()
-            .gap_4()
+            .gap(space::LG)
             .child(tabs)
             .child(
                 v_flex()
                     .border_t_1()
-                    .border_color(theme.border)
+                    .border_color(colors.rule)
                     .child(row(
                         IconName::Key,
                         "Password",
@@ -2156,7 +2138,7 @@ impl SettingsView {
                         format!("Signed in as {name} on {server}."),
                         Button::new("sign-out")
                             .outline()
-                            .text_color(theme.danger)
+                            .text_color(colors.danger)
                             .label("Sign out")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.chat.update(cx, |chat, cx| chat.sign_out(cx)).ok();
@@ -2633,15 +2615,16 @@ impl SettingsView {
             "Upload"
         };
         h_flex()
-            .gap_1()
+            .gap(space::XS)
+            .flex_wrap()
             .when_some(
                 current.filter(|_| !matches!(id, "avatar" | "banner")),
                 |row, file| {
                     row.child(
                         img(self.file_url(file))
                             .flex_none()
-                            .size(crate::ui(32.))
-                            .rounded_md()
+                            .size(ui(32.))
+                            .rounded(radius::CONTROL)
                             .object_fit(gpui::ObjectFit::Cover),
                     )
                 },
@@ -2656,6 +2639,7 @@ impl SettingsView {
                 el.child(
                     Button::new(SharedString::from(format!("remove-{id}")))
                         .ghost()
+                        .text_color(palette(cx).danger)
                         .accessibility_label(format!("Remove {id}"))
                         .label("Remove")
                         .on_click(cx.listener(move |this, _, window, cx| remove(this, window, cx))),
@@ -2832,7 +2816,7 @@ fn device_menu(
     cx: &Context<SettingsView>,
     set: fn(&mut Prefs, Option<String>),
 ) -> impl IntoElement {
-    let theme = cx.theme();
+    let colors = palette(cx);
     let choices: Vec<(Option<String>, String)> =
         std::iter::once((None, "System default".to_string()))
             .chain(devices.into_iter().map(|(value, name)| (Some(value), name)))
@@ -2845,14 +2829,15 @@ fn device_menu(
     let view = cx.entity().downgrade();
     v_flex()
         .flex_1()
-        .min_w(crate::ui(220.))
-        .gap_1p5()
+        .flex_basis(ui(220.))
+        .min_w_0()
+        .gap(space::SM)
         .child(
             h_flex()
-                .gap_2()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(div().text_color(theme.primary_hover).child(icon))
+                .gap(space::SM)
+                .type_role(Type::Title)
+                .text_color(colors.heading)
+                .child(div().text_color(colors.accent).child(icon))
                 .child(label),
         )
         .child(
@@ -2863,10 +2848,13 @@ fn device_menu(
                 .accessibility_label(label)
                 .debug_selector(move || id.into())
                 .child(div().flex_1().min_w_0().truncate().child(selected))
-                .dropdown_menu(move |mut menu, _, cx| {
+                .dropdown_menu(move |mut menu, window, cx| {
+                    let viewport = window.viewport_size();
+                    let available = viewport.width - crate::ui_px(24., cx);
                     menu = menu
-                        .min_w(crate::ui_px(260., cx))
-                        .max_h(crate::ui_px(320., cx))
+                        .min_w(crate::ui_px(260., cx).min(available))
+                        .max_w(crate::ui_px(440., cx).min(available))
+                        .max_h(crate::ui_px(320., cx).min(viewport.height * 0.7))
                         .scrollable(true);
                     for (value, name) in &choices {
                         let view = view.clone();
@@ -2902,8 +2890,8 @@ fn small_button(
 }
 
 impl SettingsView {
-    fn navigation(&self, cx: &Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn navigation(&self, icons_only: bool, cx: &Context<Self>) -> impl IntoElement {
+        let colors = palette(cx);
         let mut nav = v_flex()
             .id("settings-navigation")
             .role(gpui::Role::Navigation)
@@ -2911,32 +2899,40 @@ impl SettingsView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p_2()
-            .gap_0p5();
+            .p(space::SM)
+            .gap(ui(2.));
         for page in self.pages() {
             let draft = self.has_draft(page, cx);
-            if matches!(page, Page::Account | Page::Server) {
+            if !icons_only && matches!(page, Page::Account | Page::Server) {
                 nav = nav.child(
                     div()
-                        .px_2p5()
-                        .pt_2()
-                        .when(page == Page::Server, |el| el.mt_2())
-                        .pb_1()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.muted_foreground)
+                        .px(space::SM)
+                        .pt(space::SM)
+                        .when(page == Page::Server, |el| el.mt(space::SM))
+                        .pb(space::XS)
+                        .type_role(Type::Section)
+                        .text_color(colors.secondary)
                         .child(if page == Page::Account {
-                            "Personal"
+                            "User settings"
                         } else {
-                            "Server"
+                            "Server settings"
                         }),
                 );
             }
             let selected = self.page == page;
             nav = nav.child(
                 Button::new(SharedString::from(format!("page-{}", page.label())))
-                    .ghost()
-                    .h(crate::ui(35.))
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .hover(if selected {
+                                colors.selected
+                            } else {
+                                colors.hover
+                            })
+                            .active(colors.selected),
+                    )
+                    .px(space::SM)
+                    .h(size::CHANNEL_ROW)
                     .debug_selector(move || format!("page-{}", page.label()))
                     .accessibility_label(if draft {
                         format!("{}, unsaved changes", page.label())
@@ -2944,37 +2940,53 @@ impl SettingsView {
                         page.label().to_string()
                     })
                     .toggled(selected)
-                    .when(selected, |b| b.bg(theme.accent))
+                    .when(selected, |b| b.bg(colors.selected))
                     .child(
                         h_flex()
+                            .relative()
                             .w_full()
-                            .gap_2p5()
+                            .gap(space::SM)
+                            .when(icons_only, |el| el.justify_center())
                             .child(
                                 div()
                                     .text_color(if selected {
-                                        theme.primary_hover
+                                        colors.accent
                                     } else {
-                                        theme.muted_foreground
+                                        colors.secondary
                                     })
                                     .child(page.icon()),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
-                                    .child(page.label()),
-                            )
+                            .when(!icons_only, |row| {
+                                row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .type_role(Type::Navigation)
+                                        .text_color(if selected {
+                                            colors.heading
+                                        } else {
+                                            colors.body
+                                        })
+                                        .child(page.label()),
+                                )
+                            })
                             .when(draft, |row| {
                                 row.child(
                                     div()
-                                        .size(crate::ui(7.))
+                                        .when(icons_only, |dot| {
+                                            dot.absolute().right(ui(-4.)).top(ui(-3.))
+                                        })
+                                        .flex_none()
+                                        .size(ui(7.))
                                         .rounded_full()
-                                        .bg(theme.primary)
+                                        .bg(colors.accent)
                                         .debug_selector(move || format!("draft-{}", page.label())),
                                 )
                             }),
                     )
-                    .when(draft, |b| b.tooltip("Unsaved changes"))
+                    .when(icons_only, |b| b.tooltip(page.label()))
+                    .when(!icons_only && draft, |b| b.tooltip("Unsaved changes"))
                     .on_click(cx.listener(move |this, _, window, cx| this.open(page, window, cx))),
             );
         }
@@ -2984,41 +2996,55 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let colors = palette(cx);
         let page = self.page;
-        let width = window.viewport_size().width / (theme.font_size / px(16.));
+        let width =
+            window.viewport_size().width / (cx.theme().font_size / crate::theme::zoom_size(100));
         let compact = width < px(740.);
+        let icons_only = width < px(540.);
         let chat = self.chat.upgrade().unwrap();
         let chat = chat.read(cx);
         let in_voice = chat.voice.read(cx).channel_id.is_some();
         let header = || {
             h_flex()
-                .h(crate::ui(48.))
+                .h(size::HEADER)
                 .flex_none()
+                .type_role(Type::Title)
+                .text_color(colors.heading)
                 .border_b_1()
-                .border_color(theme.border)
+                .border_color(colors.rule)
         };
         let sidebar = v_flex()
-            .w(crate::ui(if compact && !in_voice { 188. } else { 240. }))
-            .max_w(gpui::relative(0.48))
+            .w(if icons_only {
+                ui(56.)
+            } else if compact && !in_voice {
+                ui(188.)
+            } else {
+                size::CHANNELS
+            })
             .h_full()
             .flex_none()
-            .bg(theme.sidebar)
-            .border_r_1()
-            .border_color(theme.border)
+            .bg(colors.navigation)
             .child(
-                header().px_2().child(
-                    Button::new("close-settings")
-                        .debug_selector(|| "back-to-chat".into())
-                        .ghost()
-                        .icon(IconName::ArrowLeft)
-                        .label("Back to chat")
-                        .tooltip("Back to chat (Esc)")
-                        .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
-                ),
+                header()
+                    .px(space::SM)
+                    .gap(space::XS)
+                    .child(
+                        Button::new("close-settings")
+                            .debug_selector(|| "back-to-chat".into())
+                            .ghost()
+                            .icon(IconName::ArrowLeft)
+                            .text_color(colors.secondary)
+                            .accessibility_label("Back to chat")
+                            .tooltip("Back to chat (Esc)")
+                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                    )
+                    .when(!icons_only, |el| el.child("Settings")),
             )
-            .child(self.navigation(cx))
-            .child(chat.render_voice_panel(window, cx));
+            .child(self.navigation(icons_only, cx))
+            .when(!icons_only, |el| {
+                el.child(chat.render_voice_panel(window, cx))
+            });
         let content = match page {
             Page::Account => self.render_account(width < px(990.), cx),
             Page::Appearance => self.render_appearance(cx),
@@ -3035,22 +3061,25 @@ impl Render for SettingsView {
             .flex_1()
             .h_full()
             .min_w_0()
+            .bg(colors.chat)
+            .border_l_1()
+            .border_color(colors.rule)
+            .rounded_tl(radius::PANEL)
+            .overflow_hidden()
             .child(
                 header()
-                    .px_4()
-                    .gap_2()
-                    .text_sm()
-                    .when(!compact, |el| {
-                        el.px_6()
-                            .text_color(theme.muted_foreground)
-                            .child("Settings")
-                            .child(IconName::ChevronRight)
-                    })
+                    .pl(space::LG)
+                    .pr(space::SM)
+                    .gap(space::SM)
+                    .child(div().flex_1().min_w_0().truncate().child(page.label()))
                     .child(
-                        div()
-                            .text_color(theme.foreground)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(page.label()),
+                        Button::new("dismiss-settings")
+                            .ghost()
+                            .icon(gpui_component::IconName::Close)
+                            .accessibility_label("Close settings")
+                            .tooltip("Close settings (Esc)")
+                            .text_color(colors.secondary)
+                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                     ),
             )
             .child(
@@ -3061,21 +3090,30 @@ impl Render for SettingsView {
                     .flex_1()
                     .min_h_0()
                     .when(!scrolls_rows, |el| el.overflow_y_scroll())
-                    .p_6()
-                    .when(compact, |el| el.p_4())
+                    .p(if compact { space::MD } else { space::XL })
                     .child(
                         div()
                             .when(scrolls_rows, |el| el.h_full())
-                            .max_w(crate::ui(match page {
+                            .max_w(ui(match page {
                                 Page::Account => 800.,
-                                Page::Channels | Page::Roles | Page::Invites | Page::Emoji => 900.,
+                                Page::Appearance
+                                | Page::Channels
+                                | Page::Roles
+                                | Page::Invites
+                                | Page::Emoji => 900.,
                                 _ => 600.,
                             }))
                             .child(content),
                     ),
-            );
+            )
+            .when(icons_only && in_voice, |el| {
+                el.child(chat.render_voice_panel(window, cx))
+            });
         h_flex()
             .size_full()
+            .bg(colors.navigation)
+            .type_role(Type::Label)
+            .text_color(colors.body)
             .track_focus(&self.focus)
             .key_context("Settings")
             .capture_action(

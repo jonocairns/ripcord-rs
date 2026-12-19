@@ -301,7 +301,7 @@ pub fn member_avatar(
 }
 
 /// The default profile banner art.
-static DUSK: std::sync::LazyLock<Arc<gpui::Image>> = std::sync::LazyLock::new(|| {
+pub(crate) static DUSK: std::sync::LazyLock<Arc<gpui::Image>> = std::sync::LazyLock::new(|| {
     Arc::new(gpui::Image::from_bytes(
         gpui::ImageFormat::Png,
         include_bytes!("dusk.png").to_vec(),
@@ -736,8 +736,15 @@ impl ChatView {
             }
         });
         let thumbnails = cx.new(|cx| Thumbnails::new(&server_url, cx));
-        let messages = cx
-            .new(|cx| MessageList::new(client.clone(), server_url.clone(), thumbnails.clone(), cx));
+        let messages = cx.new(|cx| {
+            MessageList::new(
+                client.clone(),
+                server_url.clone(),
+                thumbnails.clone(),
+                store::show_avatars(&dir),
+                cx,
+            )
+        });
         let scroller = messages.read(cx).scroller.clone();
         let root = window
             .root::<gpui_component::Root>()

@@ -66,9 +66,19 @@ pub(crate) fn zoom(dir: &Path) -> u16 {
         .unwrap_or(100)
 }
 
-pub(crate) fn save_zoom(dir: &Path, percent: u16) {
+pub(crate) fn show_avatars(dir: &Path) -> bool {
+    !matches!(
+        std::fs::read_to_string(dir.join("show-avatars")).as_deref(),
+        Ok("false")
+    )
+}
+
+pub(crate) fn save_appearance(dir: &Path, percent: u16, show_avatars: bool) {
     if let Err(error) = std::fs::write(dir.join("zoom-percent"), percent.to_string()) {
         tracing::warn!(%error, "saving the zoom level");
+    }
+    if let Err(error) = std::fs::write(dir.join("show-avatars"), show_avatars.to_string()) {
+        tracing::warn!(%error, "saving the chat avatar preference");
     }
 }
 
