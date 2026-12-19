@@ -18,8 +18,12 @@
             let reply = "Just in time!"
             send(reply)
             XCTAssertTrue(message(containing: reply).waitForExistence(timeout: 5))
+            let mic = app.buttons["toggleMicrophone"]
+            mic.tap()
+            XCTAssertEqual(mic.value as? String, "Unmuted")
             app.buttons["Reset examples"].tap()
             XCTAssertFalse(message(containing: reply).exists)
+            XCTAssertEqual(mic.value as? String, "Muted")
             XCTAssertFalse(fire.isSelected)
             XCTAssertEqual(fire.label, "🔥, 1")
             closeLibrary()

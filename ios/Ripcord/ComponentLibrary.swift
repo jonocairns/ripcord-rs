@@ -9,6 +9,7 @@
         @State private var reply = ""
         @State private var watching = true
         @State private var fire = false
+        @State private var muted = true
 
         var body: some View {
             let p = RipcordTheme.palette
@@ -92,15 +93,22 @@
                     draft = ""
                     composing = false
                 }
+                HStack(spacing: RipcordTheme.Space.md) {
+                    VoiceControl(kind: .microphone(muted: muted)) { muted.toggle() }
+                    Text(muted ? "Muted" : "Unmuted")
+                        .font(RipcordTheme.Typography.label)
+                        .foregroundStyle(RipcordTheme.palette.body)
+                }
                 Button("Reset examples") {
                     composing = false
                     draft = ""
                     reply = ""
                     watching = true
                     fire = false
+                    muted = true
                 }
                 .buttonStyle(PrimaryButtonStyle())
-                .disabled(draft.isEmpty && reply.isEmpty && watching && !fire)
+                .disabled(draft.isEmpty && reply.isEmpty && watching && !fire && muted)
             }
             .padding(RipcordTheme.Space.lg)
         }
