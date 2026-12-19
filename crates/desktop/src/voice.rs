@@ -10,15 +10,16 @@ use std::{path::PathBuf, sync::Arc};
 
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Task, Window, div, prelude::FluentBuilder as _,
+    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Task,
+    Window, div, prelude::FluentBuilder as _,
 };
 use gpui_component::{
-    ActiveTheme as _, Sizable as _, WindowExt as _,
+    Disableable as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::DialogFooter,
     h_flex,
     notification::Notification,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -44,7 +45,7 @@ use crate::{
         ptt::{Keybind, PushToTalk},
     },
     net,
-    theme::{Role, TypeStyle as _, palette, radius, space},
+    theme::{Role, TypeStyle as _, palette, radius, space, ui},
 };
 
 /// Voice settings, kept per computer in `voice.json` next to the session.
@@ -858,20 +859,33 @@ pub fn open_picker(
 ) {
     let picked = std::rc::Rc::new(std::cell::Cell::new(0));
     crate::app::open_dialog(window, cx, move |dialog, _, cx| {
-        let theme = cx.theme();
-        let preset = voice
-            .upgrade()
-            .map_or(media::P1080_60, |v| v.read(cx).share_preset);
+        let colors = palette(cx);
+        let current = voice.upgrade();
+        let call = current.as_ref().map(|v| v.read(cx));
+        let preset = call.map_or(media::P1080_60, |v| v.share_preset);
+        let can_share = call.is_some_and(|v| {
+            !v.joining
+                && v.client.status() == Status::Connected
+                && v.read(|s| s.allowed.screen) == Some(true)
+        });
         let selected = picked.get();
         let presets = h_flex()
-            .gap_2()
-            .child(div().flex_1().text_sm().child("Quality"))
+            .gap(space::SM)
+            .child(
+                div()
+                    .flex_1()
+                    .type_role(Role::Section)
+                    .text_color(colors.heading)
+                    .child("Quality"),
+            )
             .children(media::SCREEN_PRESETS.iter().map(|p| {
                 let voice = voice.clone();
                 let p = *p;
                 Button::new(p.name)
+                    .debug_selector(move || format!("share-quality-{}", p.name))
                     .small()
                     .label(p.name)
+                    .toggled(p == preset)
                     .when(p == preset, |b| b.primary())
                     .when(p != preset, |b| b.outline())
                     .on_click(move |_, _, cx| {
@@ -886,56 +900,76 @@ pub fn open_picker(
         let rows = sources.iter().enumerate().map(|(ix, source)| {
             let chosen = ix == selected;
             let picked = picked.clone();
+            let select = move |window: &mut Window| {
+                picked.set(ix);
+                window.refresh();
+            };
+            let kind = source_kind(source.source);
+            let label = format!("{}, {kind}", source.name);
             h_flex()
                 .id(("share-source", ix))
                 .debug_selector(move || format!("share-source-{ix}"))
                 .role(gpui::Role::ListBoxOption)
-                .aria_label(SharedString::from(format!(
-                    "{}, {}",
-                    source.name,
-                    source_kind(source.source)
-                )))
+                .aria_label(label.clone())
                 .aria_selected(chosen)
-                .px_3()
-                .py_2()
-                .gap_3()
-                .rounded_md()
+                .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+                .tab_index(0)
+                .flex_none()
+                .px(space::MD)
+                .py(space::SM)
+                .gap(space::MD)
+                .rounded(radius::CONTROL)
                 .border_1()
-                .border_color(if chosen {
-                    theme.primary
-                } else {
-                    gpui::transparent_black()
+                .border_color(colors.rule)
+                .when(chosen, |el| {
+                    el.bg(colors.selected).border_color(colors.accent)
                 })
-                .when(chosen, |el| el.bg(theme.accent))
+                .when(!chosen, |el| el.hover(|el| el.bg(colors.hover)))
+                .focus_visible(|el| el.border_color(colors.focus).bg(colors.control_highlight))
                 .cursor_pointer()
-                .hover(|el| el.bg(theme.accent))
                 .child(
-                    div()
-                        .text_color(theme.muted_foreground)
-                        .child(match source.source {
-                            ShareSource::Window(_) => IconName::AppWindow,
-                            _ => IconName::Monitor,
-                        }),
+                    Icon::new(match source.source {
+                        ShareSource::Window(_) => IconName::AppWindow,
+                        _ => IconName::Monitor,
+                    })
+                    .size(ui(20.))
+                    .text_color(if chosen {
+                        colors.accent
+                    } else {
+                        colors.secondary
+                    }),
                 )
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().text_sm().truncate().child(source.name.clone()))
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(source_kind(source.source)),
+                                .type_role(Role::Navigation)
+                                .text_color(colors.heading)
+                                .truncate()
+                                .child(source.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .type_role(Role::Timestamp)
+                                .text_color(colors.secondary)
+                                .child(kind),
                         ),
                 )
                 .when(chosen, |el| {
-                    el.child(div().text_color(theme.primary).child(IconName::Check))
+                    el.child(
+                        Icon::new(IconName::Check)
+                            .size(ui(18.))
+                            .text_color(colors.accent),
+                    )
                 })
-                .on_click(move |_, window, _| {
-                    picked.set(ix);
-                    window.refresh();
+                // The dialog binds Enter to Confirm before GPUI synthesises a click.
+                .on_action({
+                    let select = select.clone();
+                    move |_: &gpui_component::dialog::Confirm, window, _| select(window)
                 })
+                .on_click(move |_, window, _| select(window))
         });
         let start = {
             let voice = voice.clone();
@@ -943,6 +977,7 @@ pub fn open_picker(
             Button::new("share-start")
                 .debug_selector(|| "share-start".into())
                 .primary()
+                .disabled(!can_share)
                 .icon(IconName::ScreenShare)
                 .label(match source.source {
                     ShareSource::Window(_) => "Share window",
@@ -960,24 +995,34 @@ pub fn open_picker(
                 })
         };
         dialog
+            .centered()
             .title("Share your screen")
+            .on_ok(|_, _, _| false)
             .w(crate::ui_px(520., cx))
             .child(
                 v_flex()
-                    .gap_3()
+                    .gap(space::MD)
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child("Choose what people in the call will see."),
+                            .type_role(Role::Label)
+                            .text_color(if can_share {
+                                colors.secondary
+                            } else {
+                                colors.danger
+                            })
+                            .child(if can_share {
+                                "Choose what people in the call will see."
+                            } else {
+                                "Screen sharing is unavailable in this call."
+                            }),
                     )
                     .child(
                         v_flex()
                             .id("share-sources")
                             .role(gpui::Role::ListBox)
                             .aria_label("Screens and windows")
-                            .gap_1()
-                            .max_h(crate::ui(320.))
+                            .gap(space::XS)
+                            .max_h(ui(320.))
                             .overflow_y_scroll()
                             .children(rows),
                     )
@@ -987,6 +1032,8 @@ pub fn open_picker(
                 DialogFooter::new()
                     .child(
                         Button::new("share-cancel")
+                            .debug_selector(|| "share-cancel".into())
+                            .ghost()
                             .label("Cancel")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )

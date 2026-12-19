@@ -2322,6 +2322,33 @@ fn voice_stage_keeps_chat_and_watched_media() {
     h.click("stage-voice-mute");
     assert!(h.cx.update(|_, cx| voice.read(cx).mic_muted));
 
+    // Switching from a whole display to a window and choosing quality must
+    // never start capture until the user confirms the selected source.
+    h.cx.simulate_accessibility_activation();
+    let sources = vec![
+        Source {
+            source: ShareSource::Display(1),
+            name: "Main display".into(),
+        },
+        Source {
+            source: ShareSource::Window(2),
+            name: "Notes".into(),
+        },
+    ];
+    h.cx.update(|window, cx| open_picker(voice.downgrade(), sources, window, cx));
+    h.click("share-source-0");
+    h.accessible("Button", "Share entire screen");
+    h.cx.simulate_keystrokes("tab enter");
+    h.accessible("Button", "Share window");
+    h.click("share-quality-1440p30");
+    h.click("share-cancel");
+    h.cx.update(|window, cx| {
+        assert!(!window.has_active_dialog(cx));
+        let v = voice.read(cx);
+        assert_eq!(v.share_preset, ripcord_desktop::media::P1440_30);
+        assert!(v.share_name.is_none());
+    });
+
     let rt = tokio();
     let auth = Auth::new(&url());
     let tokens = register(&auth, &rt, &unique("speaker"));
