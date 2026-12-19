@@ -11,15 +11,15 @@ mod admin;
 mod appearance;
 
 use gpui::{
-    AppContext as _, ClipboardItem, Context, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
+    AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     checkbox::Checkbox,
-    dialog::DialogFooter,
+    dialog::{AlertDialog, DialogFooter},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     kbd::Kbd,
@@ -254,6 +254,39 @@ fn value(input: &Entity<InputState>, cx: &gpui::App) -> String {
 
 fn heading(text: impl Into<SharedString>) -> impl IntoElement {
     div().type_role(Type::Title).child(text.into())
+}
+
+fn settings_alert(dialog: AlertDialog, cx: &gpui::App) -> AlertDialog {
+    dialog.centered().width(crate::ui_px(420., cx))
+}
+
+fn setting_row(
+    icon: IconName,
+    title: impl Into<SharedString>,
+    detail: String,
+    cx: &gpui::App,
+) -> gpui::Div {
+    let colors = palette(cx);
+    h_flex()
+        .flex_wrap()
+        .gap(space::MD)
+        .py(space::MD)
+        .border_b_1()
+        .border_color(colors.rule)
+        .child(div().text_color(colors.accent).child(icon))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w(ui(166.))
+                .text_color(colors.heading)
+                .child(heading(title))
+                .child(
+                    div()
+                        .type_role(Type::Caption)
+                        .text_color(colors.secondary)
+                        .child(detail),
+                ),
+        )
 }
 
 fn section(title: &'static str, cx: &gpui::App) -> impl IntoElement {
@@ -798,9 +831,7 @@ impl SettingsView {
             let confirm = leave.clone();
             let view = view.clone();
             // The stock alert maps Enter to OK even when Keep editing has focus.
-            dialog
-                .centered()
-                .width(crate::ui_px(420., cx))
+            settings_alert(dialog, cx)
                 .title("Discard unsaved changes?")
                 .description(message.clone())
                 .when_some(review, |dialog, page| {
@@ -1127,11 +1158,9 @@ impl SettingsView {
 
     fn confirm_remove_server_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
             let view = view.clone();
-            dialog
-                .confirm()
-                .centered()
+            settings_alert(dialog.confirm(), cx)
                 .title("Remove the server password?")
                 .description("Members will no longer need the shared password when signing in.")
                 .ok_text("Remove")
@@ -1549,11 +1578,9 @@ impl SettingsView {
         };
         let title = format!("Delete :{}:?", emoji.name);
         let view = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
             let view = view.clone();
-            dialog
-                .confirm()
-                .centered()
+            settings_alert(dialog.confirm(), cx)
                 .title(title.clone())
                 .description("This can’t be undone.")
                 .ok_text("Delete")
@@ -1625,11 +1652,9 @@ impl SettingsView {
         };
         let title = format!("Revoke {}?", invite.code);
         let view = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
             let view = view.clone();
-            dialog
-                .confirm()
-                .centered()
+            settings_alert(dialog.confirm(), cx)
                 .title(title.clone())
                 .description("People can no longer use this code to join.")
                 .ok_text("Revoke")
@@ -2029,30 +2054,7 @@ impl SettingsView {
         }
         let server = &self.state.server.name;
         let row = |icon: IconName, title: &'static str, detail: String, action: Button| {
-            h_flex()
-                .gap(space::MD)
-                .py(space::MD)
-                .border_b_1()
-                .border_color(colors.rule)
-                .child(div().text_color(colors.accent).child(icon))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .type_role(Type::Title)
-                                .text_color(colors.heading)
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .type_role(Type::Caption)
-                                .text_color(colors.secondary)
-                                .child(detail),
-                        ),
-                )
-                .child(action)
+            setting_row(icon, title, detail, cx).child(action)
         };
         let toggle = |form: &'static str, closed: &'static str| {
             let id = format!("toggle-{form}");
@@ -2149,24 +2151,24 @@ impl SettingsView {
     }
 
     fn render_server(&self, cx: &Context<Self>) -> gpui::AnyElement {
-        let theme = cx.theme();
+        let colors = palette(cx);
         let can_manage = self.state.has_permission(Permission::ManageSettings);
         let server = &self.state.server;
         let logo = match &server.logo {
             Some(file) => img(self.file_url(file))
-                .size(crate::ui(48.))
-                .rounded_lg()
+                .size(ui(48.))
+                .rounded(radius::PANEL)
                 .object_fit(gpui::ObjectFit::Cover)
                 .into_any_element(),
             None => div()
-                .size(crate::ui(48.))
-                .rounded_lg()
-                .bg(theme.accent)
+                .size(ui(48.))
+                .rounded(radius::PANEL)
+                .bg(colors.navigation)
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_xl()
-                .font_weight(FontWeight::BOLD)
+                .type_role(Type::Heading)
+                .text_color(colors.accent)
                 .child(
                     server
                         .name
@@ -2179,25 +2181,32 @@ impl SettingsView {
                 .into_any_element(),
         };
         let identity = v_flex()
-            .gap_3()
-            .p_4()
-            .rounded_lg()
+            .gap(space::MD)
+            .p(space::LG)
+            .rounded(radius::PANEL)
             .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
+            .border_color(colors.rule)
+            .bg(colors.raised)
             .child(
                 h_flex()
-                    .gap_3()
+                    .flex_wrap()
+                    .gap(space::MD)
                     .child(div().flex_none().child(logo))
                     .child(
                         v_flex()
                             .flex_1()
-                            .min_w_0()
-                            .child(heading(server.name.clone()))
+                            .min_w(ui(140.))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .type_role(Type::Heading)
+                                    .text_color(colors.heading)
+                                    .child(server.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .type_role(Type::Caption)
+                                    .text_color(colors.secondary)
                                     .child(format!("Version {}", server.version)),
                             ),
                     )
@@ -2220,6 +2229,7 @@ impl SettingsView {
                                 Button::new("remove-logo")
                                     .ghost()
                                     .small()
+                                    .text_color(colors.danger)
                                     .label("Remove")
                                     .accessibility_label("Remove logo")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -2231,16 +2241,16 @@ impl SettingsView {
             )
             .when_some(
                 server.description.clone().filter(|d| !d.is_empty()),
-                |el, d| el.child(div().text_sm().child(d)),
+                |el, d| el.child(div().type_role(Type::Label).child(d)),
             );
         let claim = (!self.state.is_owner()).then(|| {
             v_flex()
-                .gap_3()
+                .gap(space::MD)
                 .child(section("Claim ownership", cx))
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
+                        .type_role(Type::Label)
+                        .text_color(colors.secondary)
                         .child("Enter the secret token from the server log to become its owner."),
                 )
                 .child(field("Secret token", &self.inputs.claim_token))
@@ -2256,40 +2266,35 @@ impl SettingsView {
         });
         if !can_manage {
             return v_flex()
-                .gap_3()
+                .gap(space::MD)
                 .child(identity)
                 .children(claim)
                 .into_any_element();
         }
 
         let tab = |id: &'static str, label: &'static str, access: bool| {
-            let selected = self.server_access == access;
-            Button::new(id)
-                .ghost()
-                .toggled(selected)
-                .label(label)
-                .debug_selector(move || id.into())
-                .when(selected, |b| b.bg(theme.accent))
-                .on_click(cx.listener(move |this, _, window, cx| {
+            segment(id, label, self.server_access == access, cx).on_click(cx.listener(
+                move |this, _, window, cx| {
                     this.focus.focus(window, cx);
                     this.server_access = access;
                     cx.notify();
-                }))
+                },
+            ))
         };
         let tabs = h_flex()
             .id("overview-view")
             .role(gpui::Role::Group)
             .aria_label("Overview view")
             .self_start()
-            .rounded_lg()
+            .rounded(radius::PANEL)
             .p_0p5()
-            .bg(theme.sidebar)
+            .bg(colors.navigation)
             .child(tab("overview-details", "Server details", false))
             .child(tab("overview-access", "Access", true));
         let content = if !self.server_access {
             let dirty = self.server_dirty(cx);
             v_flex()
-                .gap_3()
+                .gap(space::MD)
                 .child(field("Server name", &self.inputs.server_name))
                 .child(labelled_input(
                     "Description",
@@ -2298,12 +2303,12 @@ impl SettingsView {
                 .child(
                     h_flex()
                         .justify_end()
-                        .gap_2()
+                        .gap(space::SM)
                         .child(
                             Button::new("cancel-server")
                                 .debug_selector(|| "cancel-server".into())
                                 .outline()
-                                .min_w(crate::ui(84.))
+                                .min_w(ui(84.))
                                 .label("Cancel")
                                 .disabled(!dirty)
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -2322,28 +2327,8 @@ impl SettingsView {
                         ),
                 )
         } else {
-            let row = |icon: IconName, title: String, detail: String| {
-                h_flex()
-                    .gap_3()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(div().text_color(theme.primary_hover).child(icon))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(detail),
-                            ),
-                    )
-            };
             let has_password = server.has_password;
-            let password_row = row(
+            let password_row = setting_row(
                 IconName::Lock,
                 format!("Server password · {}", if has_password { "On" } else { "Off" }),
                 if has_password {
@@ -2352,6 +2337,7 @@ impl SettingsView {
                     "Set one to make everyone enter it at every sign-in, including existing members."
                 }
                 .into(),
+                cx,
             )
             .child(
                 Button::new("change-server-password")
@@ -2382,7 +2368,7 @@ impl SettingsView {
                         .ghost()
                         .small()
                         .label("Remove")
-                        .text_color(theme.danger)
+                        .text_color(colors.danger)
                         .accessibility_label("Remove server password")
                         .debug_selector(|| "remove-server-password".into())
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -2393,10 +2379,10 @@ impl SettingsView {
             let new_password = self.inputs.server_password.read(cx).value().to_string();
             let password_form = self.password_form.then(|| {
                 h_flex()
-                    .gap_2()
-                    .py_3()
+                    .gap(space::SM)
+                    .py(space::MD)
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(colors.rule)
                     .child(div().flex_1().min_w_0().child(
                         Input::new(&self.inputs.server_password).aria_label("New server password"),
                     ))
@@ -2412,9 +2398,9 @@ impl SettingsView {
                     )
             });
             let open = server.allow_new_users;
-            let registration = row(
+            let registration = setting_row(
                 IconName::Users,
-                "Registration without an invite".into(),
+                "Registration without an invite",
                 match (open, has_password) {
                     (true, false) => "Anyone with the server address can create an account.",
                     (true, true) => {
@@ -2423,12 +2409,13 @@ impl SettingsView {
                     (false, _) => "New members need an invite code.",
                 }
                 .into(),
+                cx,
             )
             .child(
                 div().debug_selector(|| "allow-new-users".into()).child(
                     gpui_component::switch::Switch::new("allow-new-users")
                         .checked(open)
-                        .color(theme.primary)
+                        .color(colors.accent)
                         .accessibility_label("Allow registration without an invite")
                         .on_change(cx.listener(|this, checked: &bool, window, cx| {
                             this.set_registration(*checked, window, cx)
@@ -2438,22 +2425,22 @@ impl SettingsView {
             v_flex()
                 .child(
                     div()
-                        .pb_1()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
+                        .pb(space::XS)
+                        .type_role(Type::Caption)
+                        .text_color(colors.secondary)
                         .child("Access changes apply as soon as you make them."),
                 )
                 .child(
                     v_flex()
                         .border_t_1()
-                        .border_color(theme.border)
+                        .border_color(colors.rule)
                         .child(password_row)
                         .children(password_form)
                         .child(registration),
                 )
         };
         v_flex()
-            .gap_4()
+            .gap(space::LG)
             .child(identity)
             .child(tabs)
             .child(content)
@@ -2462,7 +2449,7 @@ impl SettingsView {
     }
 
     fn render_invites(&self, cx: &Context<Self>) -> gpui::AnyElement {
-        let theme = cx.theme();
+        let colors = palette(cx);
         let rows =
             self.invites.iter().map(|invite| {
                 let id = invite.id;
@@ -2480,27 +2467,27 @@ impl SettingsView {
                     .id(("invite", id as u64))
                     .role(gpui::Role::ListItem)
                     .aria_label(SharedString::from(invite.code.clone()))
-                    .gap_2()
-                    .px_3()
-                    .py_2p5()
+                    .flex_wrap()
+                    .gap(space::SM)
+                    .py(space::MD)
                     .border_t_1()
-                    .border_color(theme.border)
+                    .border_color(colors.rule)
                     .child(
                         v_flex()
                             .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
+                            .min_w(ui(140.))
+                            .gap(ui(2.))
                             .child(
                                 div()
                                     .truncate()
-                                    .font_family("Menlo")
+                                    .font_family(cx.theme().mono_font_family.clone())
                                     .child(invite.code.clone()),
                             )
                             .child(
                                 div()
                                     .truncate()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
+                                    .type_role(Type::Caption)
+                                    .text_color(colors.secondary)
                                     .child(format!(
                                         "{uses} · {creator} · {}",
                                         local_date(invite.created_at)
@@ -2511,7 +2498,8 @@ impl SettingsView {
                         Button::new(("invite-copy", id as u64))
                             .outline()
                             .small()
-                            .min_w(crate::ui(84.))
+                            .min_w(ui(84.))
+                            .when(copied, |button| button.text_color(colors.online))
                             .icon(if copied {
                                 IconName::Check
                             } else {
@@ -2528,7 +2516,7 @@ impl SettingsView {
                             .ghost()
                             .small()
                             .label("Revoke")
-                            .text_color(theme.danger)
+                            .text_color(colors.danger)
                             .debug_selector(move || format!("invite-revoke-{id}"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.confirm_revoke_invite(id, window, cx)
@@ -2538,37 +2526,40 @@ impl SettingsView {
         let empty = self.invites.is_empty().then(|| {
             v_flex()
                 .items_center()
-                .gap_1()
-                .py_10()
+                .gap(space::XS)
+                .py(space::XL)
                 .border_t_1()
-                .border_color(theme.border)
-                .text_color(theme.muted_foreground)
+                .border_color(colors.rule)
+                .text_color(colors.secondary)
                 .child(IconName::Link2)
                 .child(
                     div()
-                        .mt_1()
-                        .text_color(theme.foreground)
-                        .font_weight(FontWeight::MEDIUM)
+                        .mt(space::XS)
+                        .text_color(colors.heading)
+                        .type_role(Type::Title)
                         .child("No active invites"),
                 )
-                .child(div().text_sm().child(format!(
+                .child(div().type_role(Type::Label).child(format!(
                     "Create a code to bring someone into {}.",
                     self.state.server.name
                 )))
         });
         v_flex()
-            .gap_3()
+            .gap(space::MD)
             .child(
-                v_flex().gap_0p5().child(heading("Invites")).child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child("New codes copy automatically."),
-                ),
+                v_flex()
+                    .gap(space::XS)
+                    .child(heading("Create an invite"))
+                    .child(
+                        div()
+                            .type_role(Type::Label)
+                            .text_color(colors.secondary)
+                            .child("New codes copy automatically."),
+                    ),
             )
             .child(
                 h_flex()
-                    .gap_3()
+                    .gap(space::MD)
                     .items_end()
                     .child(inline_field(
                         "Maximum uses (empty for unlimited)",
@@ -2589,9 +2580,9 @@ impl SettingsView {
                     .id("invite-list")
                     .role(gpui::Role::List)
                     .aria_label("Invites")
-                    .mt_1()
+                    .mt(space::XS)
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(colors.rule)
                     .children(rows)
                     .children(empty),
             )
@@ -2648,7 +2639,7 @@ impl SettingsView {
     }
 
     fn render_emoji(&self, cx: &Context<Self>) -> gpui::AnyElement {
-        let theme = cx.theme();
+        let colors = palette(cx);
         let mut emojis: Vec<_> = self.state.emojis.values().collect();
         emojis.sort_by(|a, b| a.name.cmp(&b.name));
         let empty = emojis.is_empty();
@@ -2658,22 +2649,18 @@ impl SettingsView {
                 .id(("emoji", id as u64))
                 .role(gpui::Role::ListItem)
                 .aria_label(SharedString::from(format!(":{}:", emoji.name)))
-                .gap_3()
-                .px_3()
-                .py_2p5()
+                .flex_wrap()
+                .gap(space::SM)
+                .py(space::MD)
                 .border_t_1()
-                .border_color(theme.border)
-                .child(
-                    img(self.file_url(&emoji.file))
-                        .flex_none()
-                        .size(crate::ui(32.)),
-                );
+                .border_color(colors.rule)
+                .child(img(self.file_url(&emoji.file)).flex_none().size(ui(32.)));
             if self.renaming_emoji == Some(id) {
                 return row
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(ui(124.))
                             .child(Input::new(&self.inputs.emoji_rename).aria_label("Emoji name")),
                     )
                     .child(
@@ -2704,19 +2691,19 @@ impl SettingsView {
             row.child(
                 v_flex()
                     .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
+                    .min_w(ui(124.))
+                    .gap(ui(2.))
                     .child(
                         div()
                             .truncate()
-                            .font_family("Menlo")
+                            .font_family(cx.theme().mono_font_family.clone())
                             .child(format!(":{}:", emoji.name)),
                     )
                     .child(
                         div()
                             .truncate()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .type_role(Type::Caption)
+                            .text_color(colors.secondary)
                             .child(format!(
                                 "Added by {creator} · {}",
                                 local_date(emoji.created_at)
@@ -2738,7 +2725,7 @@ impl SettingsView {
                     .ghost()
                     .small()
                     .label("Delete")
-                    .text_color(theme.danger)
+                    .text_color(colors.danger)
                     .debug_selector(move || format!("emoji-delete-{id}"))
                     .on_click(
                         cx.listener(move |this, _, w, cx| this.confirm_delete_emoji(id, w, cx)),
@@ -2748,38 +2735,38 @@ impl SettingsView {
         let empty = empty.then(|| {
             v_flex()
                 .items_center()
-                .gap_1()
-                .py_10()
+                .gap(space::XS)
+                .py(space::XL)
                 .border_t_1()
-                .border_color(theme.border)
-                .text_color(theme.muted_foreground)
+                .border_color(colors.rule)
+                .text_color(colors.secondary)
                 .child(IconName::FaceSlightlySmiling)
                 .child(
                     div()
-                        .mt_1()
-                        .text_color(theme.foreground)
-                        .font_weight(FontWeight::MEDIUM)
+                        .mt(space::XS)
+                        .text_color(colors.heading)
+                        .type_role(Type::Title)
                         .child(format!("Give {} its first emoji", self.state.server.name)),
                 )
                 .child(
                     div()
-                        .text_sm()
+                        .type_role(Type::Label)
                         .child("Name it, then choose an image to upload."),
                 )
         });
         v_flex()
-            .gap_3()
+            .gap(space::MD)
             .child(
-                v_flex().gap_0p5().child(heading("Custom emoji")).child(
+                v_flex().gap(ui(2.)).child(heading("Custom emoji")).child(
                     div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
+                        .type_role(Type::Label)
+                        .text_color(colors.secondary)
                         .child("Use 2 to 32 lowercase letters, digits or underscores."),
                 ),
             )
             .child(
                 h_flex()
-                    .gap_3()
+                    .gap(space::MD)
                     .items_end()
                     .child(inline_field("New emoji name", &self.inputs.emoji_name))
                     .child(
@@ -2796,9 +2783,9 @@ impl SettingsView {
                     .id("emoji-list")
                     .role(gpui::Role::List)
                     .aria_label("Custom emoji")
-                    .mt_1()
+                    .mt(space::XS)
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(colors.rule)
                     .children(rows)
                     .children(empty),
             )
@@ -2874,19 +2861,6 @@ fn device_menu(
                     menu
                 }),
         )
-}
-
-fn small_button(
-    id: (&'static str, i64),
-    label: &str,
-    cx: &Context<SettingsView>,
-    run: impl Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + 'static,
-) -> Button {
-    Button::new(SharedString::from(format!("{}-{}", id.0, id.1)))
-        .ghost()
-        .compact()
-        .label(label.to_string())
-        .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
 }
 
 impl SettingsView {
