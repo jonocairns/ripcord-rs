@@ -5,7 +5,7 @@
         @MainActor
         func testLocalExamplesInBothPalettes() throws {
             try launchFresh(environment: ["RIPCORD_TEST_PALETTE": "1"])
-            signIn()
+            signIn(try fixture("RIPCORD_OWNER_IDENTITY"), password: try fixture("RIPCORD_OWNER_PASSWORD"))
             openLibrary()
             capture("component-library-test-palette")
 
