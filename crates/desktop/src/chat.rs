@@ -247,9 +247,9 @@ fn presence_avatar(
             el.child(
                 div()
                     .absolute()
-                    .bottom_0()
-                    .right_0()
-                    .size(ui(14.))
+                    .bottom(ui(-2.))
+                    .right(ui(-2.))
+                    .size(gpui::relative(0.48))
                     .rounded_full()
                     .border(ui(2.))
                     .border_color(surface)
@@ -309,7 +309,7 @@ static DUSK: std::sync::LazyLock<Arc<gpui::Image>> = std::sync::LazyLock::new(||
 });
 
 pub(crate) fn profile_cover(member: &Member, origin: &str, cx: &gpui::App) -> gpui::Div {
-    let theme = cx.theme();
+    let colors = palette(cx);
     let color = member.banner_color.as_deref().and_then(parse_color);
     let image = match &member.banner {
         Some(file) => Some(img(format!("{origin}{}", file.path()))),
@@ -320,26 +320,25 @@ pub(crate) fn profile_cover(member: &Member, origin: &str, cx: &gpui::App) -> gp
         .flex_none()
         .h(crate::ui(84.))
         .overflow_hidden()
-        .rounded_t_xl()
-        .bg(color.unwrap_or(theme.accent))
+        .rounded_t(radius::PANEL)
+        .bg(color.unwrap_or(colors.selected))
         .when_some(image, |el, image| {
             el.child(
                 image
                     .w_full()
                     .h(crate::ui(84.))
-                    .rounded_t_xl()
+                    .rounded_t(radius::PANEL)
                     .object_fit(gpui::ObjectFit::Cover),
             )
         });
     let avatar = div()
         .relative()
         .mt(crate::ui(-34.))
-        .ml(crate::ui(12.))
-        .p_1()
+        .ml(space::MD)
+        .p(space::XS)
         .self_start()
-        .bg(theme.popover)
+        .bg(colors.raised)
         .rounded_full()
-        .text_2xl()
         .child(member_avatar(
             Some(member),
             &member.name,
@@ -350,20 +349,20 @@ pub(crate) fn profile_cover(member: &Member, origin: &str, cx: &gpui::App) -> gp
         .child(
             div()
                 .absolute()
-                .right_1()
-                .bottom_1()
+                .right(space::XS)
+                .bottom(space::XS)
                 .size(crate::ui(21.))
                 .rounded_full()
-                .border_color(theme.popover)
+                .border_color(colors.raised)
                 .border(crate::ui(3.))
                 .bg(presence_color(member.status, cx)),
         );
     v_flex()
         .flex_none()
-        .rounded_xl()
+        .rounded(radius::PANEL)
         .overflow_hidden()
-        .bg(theme.popover)
-        .text_color(theme.foreground)
+        .bg(colors.raised)
+        .text_color(colors.body)
         .child(banner)
         .child(avatar)
 }
@@ -375,61 +374,71 @@ pub(crate) fn profile_card(
     origin: &str,
     cx: &gpui::App,
 ) -> gpui::Div {
-    let theme = cx.theme();
+    let colors = palette(cx);
     let roles = member.role_ids.iter().filter_map(|id| state.roles.get(id));
     profile_cover(member, origin, cx).w(crate::ui(324.)).child(
         v_flex()
-            .gap_3()
-            .px_4()
-            .pt_1p5()
-            .pb_4()
+            .gap(space::MD)
+            .px(space::LG)
+            .pt(space::SM)
+            .pb(space::LG)
             .child(
                 v_flex()
                     .child(
                         div()
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
+                            .type_role(Role::Heading)
+                            .text_color(colors.heading)
                             .child(member.name.clone()),
                     )
                     .child(
                         h_flex()
-                            .gap_2()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
+                            .gap(space::SM)
+                            .type_role(Role::Caption)
+                            .text_color(colors.secondary)
                             .child(presence_label(member.status))
                             .when(member.banned, |el| {
-                                el.child(div().text_color(theme.danger).child("Banned"))
+                                el.child(div().text_color(colors.danger).child("Banned"))
                             }),
                     ),
             )
             .when_some(
                 member.bio.as_ref().filter(|bio| !bio.trim().is_empty()),
-                |el, bio| el.child(div().text_sm().child(bio.clone())),
+                |el, bio| el.child(div().type_role(Role::Message).child(bio.clone())),
             )
             .when(!member.role_ids.is_empty(), |el| {
-                el.child(h_flex().flex_wrap().gap_1p5().children(roles.map(|role| {
+                el.child(
                     h_flex()
-                        .max_w_full()
-                        .gap_1p5()
-                        .rounded_md()
-                        .bg(theme.secondary)
-                        .px_2()
-                        .py_0p5()
-                        .child(
-                            div()
-                                .size(crate::ui(7.))
-                                .flex_none()
-                                .rounded_full()
-                                .bg(parse_color(&role.color).unwrap_or(theme.muted_foreground)),
-                        )
-                        .child(div().text_xs().truncate().child(role.name.clone()))
-                })))
+                        .flex_wrap()
+                        .gap(space::XS)
+                        .children(roles.map(|role| {
+                            h_flex()
+                                .max_w_full()
+                                .gap(space::XS)
+                                .rounded(radius::SM)
+                                .bg(colors.chat)
+                                .px(space::SM)
+                                .py(ui(2.))
+                                .child(
+                                    div()
+                                        .size(crate::ui(7.))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(parse_color(&role.color).unwrap_or(colors.secondary)),
+                                )
+                                .child(
+                                    div()
+                                        .type_role(Role::Caption)
+                                        .truncate()
+                                        .child(role.name.clone()),
+                                )
+                        })),
+                )
             })
             .child(
                 h_flex()
-                    .gap_1p5()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
+                    .gap(space::XS)
+                    .type_role(Role::Timestamp)
+                    .text_color(colors.secondary)
                     .child(gpui_component::Icon::new(IconName::CalendarDays).size_3p5())
                     .child(format!("Member since {}", local_date(member.created_at))),
             ),
@@ -437,10 +446,10 @@ pub(crate) fn profile_card(
 }
 
 fn profile_header(member: &Member, origin: &str, cx: &gpui::App) -> gpui::Div {
-    let theme = cx.theme();
+    let colors = palette(cx);
     h_flex()
         .min_w_0()
-        .gap_3()
+        .gap(space::MD)
         .child(member_avatar(
             Some(member),
             &member.name,
@@ -454,16 +463,16 @@ fn profile_header(member: &Member, origin: &str, cx: &gpui::App) -> gpui::Div {
                 .child(
                     div()
                         .truncate()
-                        .text_xl()
-                        .font_weight(FontWeight::BOLD)
+                        .type_role(Role::Heading)
+                        .text_color(colors.heading)
                         .child(member.name.clone()),
                 )
                 .child(
                     h_flex()
                         .flex_wrap()
-                        .gap_1p5()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
+                        .gap(space::XS)
+                        .type_role(Role::Caption)
+                        .text_color(colors.secondary)
                         .child(
                             div()
                                 .size(crate::ui(8.))
@@ -472,7 +481,7 @@ fn profile_header(member: &Member, origin: &str, cx: &gpui::App) -> gpui::Div {
                         )
                         .child(presence_label(member.status))
                         .when(member.banned, |el| {
-                            el.child(div().text_color(theme.danger).child("Banned"))
+                            el.child(div().text_color(colors.danger).child("Banned"))
                         })
                         .child("·")
                         .child(format!("Member since {}", local_date(member.created_at))),
@@ -522,10 +531,6 @@ fn navigation_heading(cx: &gpui::App) -> gpui::Div {
         .truncate()
 }
 
-fn sidebar_selection(cx: &gpui::App) -> Hsla {
-    palette(cx).selected
-}
-
 fn sidebar_row(
     id: (&'static str, u64),
     selected: bool,
@@ -560,7 +565,7 @@ fn sidebar_row(
         .when(!selected, |el| {
             el.hover(|el| el.bg(colors.hover).text_color(colors.heading))
         })
-        .when(selected, |el| el.bg(sidebar_selection(cx)))
+        .when(selected, |el| el.bg(colors.selected))
         .when(unread > 0, |el| {
             el.child(
                 div()
@@ -1346,7 +1351,7 @@ impl ChatView {
             .offset(crate::ui_px(18., cx))
             .trigger(trigger)
             .p_0()
-            .rounded_xl()
+            .rounded(radius::PANEL)
             .content(move |_, _, cx| {
                 let Some(view) = chat.upgrade() else {
                     return div();
@@ -1366,9 +1371,10 @@ impl ChatView {
                             .rounded(crate::ui_px(14., cx))
                             .size(crate::ui(28.))
                             .absolute()
-                            .top_2()
-                            .right_2()
-                            .bg(cx.theme().sidebar.opacity(0.8))
+                            .top(space::SM)
+                            .right(space::SM)
+                            .bg(palette(cx).navigation.opacity(0.8))
+                            .text_color(palette(cx).heading)
                             .icon(gpui_component::IconName::Close)
                             .debug_selector(|| "close-profile".into())
                             .accessibility_label("Close profile")
@@ -1414,7 +1420,14 @@ impl ChatView {
                                     })
                                     .ok();
                             }));
-                        el.child(h_flex().px_4().pb_4().gap_2().child(message).child(toggle))
+                        el.child(
+                            h_flex()
+                                .px(space::LG)
+                                .pb(space::LG)
+                                .gap(space::SM)
+                                .child(message)
+                                .child(toggle),
+                        )
                     })
                     .when(is_me || this.can_manage(member), |el| {
                         el.child(
@@ -1424,7 +1437,7 @@ impl ChatView {
                                 .h(crate::ui(30.))
                                 .absolute()
                                 .top(crate::ui(94.))
-                                .right_4()
+                                .right(space::LG)
                                 .debug_selector(|| "profile-action".into())
                                 .icon(if is_me {
                                     IconName::Pencil
@@ -1518,17 +1531,21 @@ impl ChatView {
         owner_actions: &Entity<bool>,
         cx: &gpui::App,
     ) -> gpui::AnyElement {
+        let colors = palette(cx);
         let Some(member) = self.state.members.get(&user_id) else {
             return div()
+                .type_role(Role::Label)
+                .text_color(colors.secondary)
                 .child("This user no longer exists.")
                 .into_any_element();
         };
-        let theme = cx.theme();
         let state = &self.state;
         let mut roles: Vec<_> = state.roles.values().collect();
         roles.sort_by_key(|r| r.id);
         if !self.can_manage(member) {
             return div()
+                .type_role(Role::Label)
+                .text_color(colors.secondary)
                 .child("You can no longer manage this member.")
                 .into_any_element();
         }
@@ -1559,36 +1576,36 @@ impl ChatView {
         let section = |title: &'static str| {
             div()
                 .border_t_1()
-                .border_color(theme.border)
-                .pt_3()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
+                .border_color(colors.rule)
+                .pt(space::MD)
+                .type_role(Role::Section)
+                .text_color(colors.heading)
                 .child(title)
         };
         v_flex()
-            .gap_3()
-            .child(profile_header(member, &self.server_url, cx).pr_6())
+            .gap(space::MD)
+            .child(profile_header(member, &self.server_url, cx).pr(space::XL))
             .child(
                 h_flex()
                     .justify_between()
                     .border_t_1()
-                    .border_color(theme.border)
-                    .pt_3()
+                    .border_color(colors.rule)
+                    .pt(space::MD)
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .type_role(Role::Section)
+                            .text_color(colors.heading)
                             .child("Roles"),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .type_role(Role::Caption)
+                            .text_color(colors.secondary)
                             .child("Applies immediately"),
                     ),
             )
             .child(
-                h_flex().flex_wrap().gap_3().children(
+                h_flex().flex_wrap().gap(space::MD).children(
                     roles
                         .iter()
                         .filter(|r| member.role_ids.contains(&r.id) || can_grant(state, r))
@@ -1612,7 +1629,7 @@ impl ChatView {
             .child(section("Moderation"))
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap(space::SM)
                     .child(
                         div()
                             .flex_1()
@@ -1632,51 +1649,52 @@ impl ChatView {
                 let open = *owner_actions.read(cx);
                 let owner_actions = owner_actions.clone();
                 el.child(
-                    div().border_t_1().border_color(theme.border).pt_1().child(
-                        Button::new("owner-actions")
-                            .ghost()
-                            .w_full()
-                            .debug_selector(|| "owner-actions".into())
-                            .accessibility_label("Account access")
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .gap_2()
-                                    .text_sm()
-                                    .child(
-                                        div().text_color(theme.primary_hover).child(IconName::Lock),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Account access"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child("Owner only"),
-                                    )
-                                    .child(if open {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    }),
-                            )
-                            .on_click(move |_, window, cx| {
-                                owner_actions.update(cx, |open, cx| {
-                                    *open = !*open;
-                                    cx.notify();
-                                });
-                                window.refresh();
-                            }),
-                    ),
+                    div()
+                        .border_t_1()
+                        .border_color(colors.rule)
+                        .pt(space::XS)
+                        .child(
+                            Button::new("owner-actions")
+                                .ghost()
+                                .w_full()
+                                .aria_expanded(open)
+                                .debug_selector(|| "owner-actions".into())
+                                .accessibility_label("Account access")
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap(space::SM)
+                                        .type_role(Role::Section)
+                                        .text_color(colors.heading)
+                                        .child(
+                                            div().text_color(colors.accent).child(IconName::Lock),
+                                        )
+                                        .child(div().flex_1().child("Account access"))
+                                        .child(
+                                            div()
+                                                .type_role(Role::Caption)
+                                                .text_color(colors.secondary)
+                                                .child("Owner only"),
+                                        )
+                                        .child(if open {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        }),
+                                )
+                                .on_click(move |_, window, cx| {
+                                    owner_actions.update(cx, |open, cx| {
+                                        *open = !*open;
+                                        cx.notify();
+                                    });
+                                    window.refresh();
+                                }),
+                        ),
                 )
                 .when(open, |el| {
                     el.child(
                         h_flex()
-                            .gap_2()
+                            .gap(space::SM)
                             .child(
                                 div()
                                     .flex_1()
@@ -1753,16 +1771,16 @@ impl ChatView {
                 .w(crate::ui_px(400., cx))
                 .child(
                     v_flex()
-                        .gap_4()
+                        .gap(space::LG)
                         .child(
                             div()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
+                                .type_role(Role::Label)
+                                .text_color(palette(cx).body)
                                 .child(detail.clone()),
                         )
                         .child(
                             h_flex()
-                                .gap_2()
+                                .gap(space::SM)
                                 .justify_end()
                                 .child(
                                     Button::new("cancel-moderation")
