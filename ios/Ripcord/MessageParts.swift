@@ -53,10 +53,11 @@ struct MessageContent<Extras: View>: View {
         .padding(.leading, grouped && !stacked ? min(avatarSize, 52) + RipcordTheme.Space.avatarGap : 0)
         .padding(.horizontal, RipcordTheme.Space.messageInset)
         .padding(.vertical, mentioned ? RipcordTheme.Space.xs : 0)
-        .background(alignment: .leading) {
+        .background {
             if mentioned {
-                RipcordTheme.palette.mentionRow
-                Rectangle().fill(RipcordTheme.palette.mention).frame(width: 2)
+                RipcordTheme.palette.mentionRow.overlay(alignment: .leading) {
+                    RipcordTheme.palette.mention.frame(width: 2)
+                }
             }
         }
         .padding(.top, grouped ? RipcordTheme.Space.xs : RipcordTheme.Space.groupGap)
