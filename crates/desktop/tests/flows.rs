@@ -1721,8 +1721,19 @@ fn preview_opens_the_link_and_leaves_the_message_on_removal() {
     assert!(h.cx.debug_bounds("preview-101").is_none());
     assert_eq!(
         h.cx.update(|_, cx| list.read(cx).messages.last().cloned()),
-        Some(message)
+        Some(message.clone())
     );
+
+    // Only a real mention of me gets the row highlight, even after an edit.
+    message.content = format!("hey <@{}>", message.user_id);
+    deliver(&mut h, Event::MessageUpdated(message.clone()));
+    assert_eq!(
+        h.cx.debug_bounds("mention-101").unwrap().size.width,
+        gpui::px(2.)
+    );
+    message.content = format!("`<@{}>`", message.user_id);
+    deliver(&mut h, Event::MessageUpdated(message));
+    assert!(h.cx.debug_bounds("mention-101").is_none());
 }
 
 #[test]

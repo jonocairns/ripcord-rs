@@ -21,7 +21,7 @@ use gpui::{
     StyledImage as _, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Sizable as _, WindowExt as _,
+    Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     message_scroller::{MessageScroller, MessageScrollerState},
@@ -48,6 +48,7 @@ use crate::{
     chat::{DirectNames, call, member_avatar},
     composer::{Composer, Submit},
     net,
+    theme::{Palette, Role, TypeStyle as _, palette, radius, size, space, ui, ui_px},
 };
 
 /// Messages per `messages.list` page.
@@ -82,9 +83,142 @@ pub(crate) fn unavailable_notice(cx: &gpui::App) -> impl IntoElement {
         .id("direct-unavailable")
         .debug_selector(|| "direct-unavailable".into())
         .role(gpui::Role::Alert)
-        .text_sm()
-        .text_color(cx.theme().muted_foreground)
+        .type_role(Role::Label)
+        .text_color(palette(cx).secondary)
         .child(gpui::text!("This conversation is unavailable."))
+}
+
+/// A missing avatar continues the previous speaker's group. Chat supplies
+/// Markdown and actions; a preview can supply plain text and a local avatar.
+pub(crate) struct MessageRow {
+    pub id: i64,
+    pub author: String,
+    pub time: String,
+    pub avatar: Option<gpui::AnyElement>,
+    pub edited: bool,
+    pub mentioned: bool,
+}
+
+impl MessageRow {
+    pub fn render(self, body: impl IntoElement, colors: &Palette) -> gpui::Stateful<gpui::Div> {
+        let id = self.id;
+        let continued = self.avatar.is_none();
+        let edited_mark = || {
+            div()
+                .type_role(Role::Timestamp)
+                .text_color(colors.secondary)
+                .child("edited")
+        };
+        let header = (!continued).then(|| {
+            h_flex()
+                .items_baseline()
+                .gap(space::SM)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .type_role(Role::Author)
+                        .text_color(colors.heading)
+                        .child(self.author),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .type_role(Role::Timestamp)
+                        .text_color(colors.secondary)
+                        .child(self.time),
+                )
+                .when(self.edited, |el| el.child(edited_mark()))
+        });
+        h_flex()
+            .id(("message", id as u64))
+            .group("message-row")
+            .role(gpui::Role::ListItem)
+            .relative()
+            .items_start()
+            .gap(space::AVATAR_GAP)
+            .px(space::MESSAGE_INSET)
+            .py(ui(2.))
+            .type_role(Role::Message)
+            .text_color(colors.body)
+            .when(self.mentioned, |el| {
+                el.mr(space::MD)
+                    .pr(space::XS)
+                    .rounded_r(radius::SM)
+                    .bg(colors.mention)
+                    .child(
+                        div()
+                            .debug_selector(move || format!("mention-{id}"))
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(ui(2.))
+                            .bg(colors.accent.opacity(0.68)),
+                    )
+            })
+            .hover(|el| el.bg(colors.hover))
+            .child(
+                div()
+                    .w(size::AVATAR)
+                    .flex_none()
+                    .mt(ui(2.))
+                    .children(self.avatar),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .children(header)
+                    .child(body)
+                    .when(continued && self.edited, |el| el.child(edited_mark())),
+            )
+    }
+}
+
+pub(crate) fn reaction_chip(
+    index: usize,
+    emoji: &str,
+    image: Option<String>,
+    count: usize,
+    reacted: bool,
+    colors: &Palette,
+) -> gpui::Stateful<gpui::Div> {
+    let label = match image {
+        Some(url) => img(url).size(ui(16.)).into_any_element(),
+        None => div()
+            .type_role(Role::Navigation)
+            .child(emoji.trim_matches(['<', '>']).to_string())
+            .into_any_element(),
+    };
+    h_flex()
+        .id(("reaction", index))
+        .role(gpui::Role::Button)
+        .aria_label(SharedString::from(format!("{emoji}, {count}")))
+        .aria_toggled(if reacted {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
+        .h(ui(25.))
+        .gap(ui(6.))
+        .px(ui(7.))
+        .rounded(radius::CONTROL)
+        .border_1()
+        .border_color(if reacted {
+            colors.accent.opacity(0.6)
+        } else {
+            gpui::transparent_black()
+        })
+        .bg(if reacted {
+            colors.mention_tag
+        } else {
+            colors.raised
+        })
+        .type_role(Role::Section)
+        .text_color(colors.body)
+        .child(label)
+        .child(count.to_string())
 }
 
 pub struct MessageList {
@@ -439,57 +573,61 @@ impl MessageList {
                 return dialog;
             };
             let this = view.read(cx);
+            let colors = palette(cx);
             let mut choices: Vec<(String, gpui::AnyElement)> = QUICK_REACTIONS
                 .iter()
-                .map(|e| (e.to_string(), div().text_xl().child(*e).into_any_element()))
+                .map(|e| {
+                    (
+                        e.to_string(),
+                        div().type_role(Role::Heading).child(*e).into_any_element(),
+                    )
+                })
                 .collect();
             choices.extend(this.state.emojis.values().map(|e| {
                 (
                     format!("<:{}:{}>", e.name, e.id),
-                    img(this.url(&e.file))
-                        .size(crate::ui(28.))
-                        .into_any_element(),
+                    img(this.url(&e.file)).size(ui(28.)).into_any_element(),
                 )
             }));
-            dialog
-                .title("Add a reaction")
-                .w(crate::ui_px(360., cx))
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .image_cache(this.thumbnails.clone())
-                        .children(
-                            choices
-                                .into_iter()
-                                .enumerate()
-                                .map(|(ix, (emoji, element))| {
-                                    let list = list.clone();
-                                    div()
-                                        .id(("reaction-choice", ix))
-                                        .role(gpui::Role::Button)
-                                        .aria_label(SharedString::from(emoji.clone()))
-                                        .p_1()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .hover(|el| el.bg(cx.theme().accent))
-                                        .on_click(move |_, window, cx| {
-                                            window.close_dialog(cx);
-                                            list.update(cx, |this, cx| {
-                                                this.change_reaction(
-                                                    message_id,
-                                                    emoji.clone(),
-                                                    false,
-                                                    window,
-                                                    cx,
-                                                )
-                                            })
-                                            .ok();
+            dialog.title("Add a reaction").w(ui_px(360., cx)).child(
+                h_flex()
+                    .flex_wrap()
+                    .gap(space::XS)
+                    .image_cache(this.thumbnails.clone())
+                    .children(
+                        choices
+                            .into_iter()
+                            .enumerate()
+                            .map(|(ix, (emoji, element))| {
+                                let list = list.clone();
+                                h_flex()
+                                    .id(("reaction-choice", ix))
+                                    .role(gpui::Role::Button)
+                                    .aria_label(SharedString::from(emoji.clone()))
+                                    .tab_index(0)
+                                    .size(ui(36.))
+                                    .justify_center()
+                                    .rounded(radius::CONTROL)
+                                    .cursor_pointer()
+                                    .hover(|el| el.bg(colors.selected))
+                                    .focus_visible(|el| el.bg(colors.selected))
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        list.update(cx, |this, cx| {
+                                            this.change_reaction(
+                                                message_id,
+                                                emoji.clone(),
+                                                false,
+                                                window,
+                                                cx,
+                                            )
                                         })
-                                        .child(element)
-                                }),
-                        ),
-                )
+                                        .ok();
+                                    })
+                                    .child(element)
+                            }),
+                    ),
+            )
         });
     }
 
@@ -506,7 +644,7 @@ impl MessageList {
                 .title("Edit message")
                 // Enter also confirms the dialog. Only the save reply can close it.
                 .on_ok(|_, _, _| false)
-                .w(crate::ui_px(560., cx))
+                .w(ui_px(560., cx))
                 .child(view.clone())
         });
         editor.update(cx, |editor, cx| {
@@ -556,10 +694,10 @@ impl MessageList {
             let list = list.clone();
             dialog
                 .title("Delete this message?")
-                .w(crate::ui_px(360., cx))
+                .w(ui_px(360., cx))
                 .child(
                     h_flex()
-                        .gap_2()
+                        .gap(space::SM)
                         .justify_end()
                         .child(
                             Button::new("cancel-delete")
@@ -588,7 +726,7 @@ impl MessageList {
         removable: bool,
         cx: &Context<Self>,
     ) -> gpui::Div {
-        let theme = cx.theme();
+        let colors = palette(cx);
         let url = preview.url.clone();
         let image_url = preview
             .image
@@ -609,22 +747,21 @@ impl MessageList {
         let text = v_flex()
             .flex_1()
             .min_w_0()
-            .text_sm()
-            .line_height(crate::ui(20.))
+            .type_role(Role::Label)
             .when_some(preview.site_name.clone(), |el, site| {
                 el.child(
                     div()
-                        .mb_1()
-                        .text_xs()
-                        .line_height(crate::ui(16.))
-                        .text_color(theme.muted_foreground)
+                        .mb(space::XS)
+                        .type_role(Role::Timestamp)
+                        .text_color(colors.secondary)
                         .truncate()
                         .child(site),
                 )
             })
             .child(
                 div()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .type_role(Role::Title)
+                    .text_color(colors.heading)
                     .line_clamp(2)
                     .text_ellipsis()
                     .group_hover("preview", |s| s.underline())
@@ -633,10 +770,11 @@ impl MessageList {
             .when_some(preview.description.clone(), |el, description| {
                 el.child(
                     div()
-                        .mt_0p5()
+                        .mt(ui(2.))
+                        .type_role(Role::Caption)
                         .line_clamp(if image_url.is_some() { 2 } else { 4 })
                         .text_ellipsis()
-                        .text_color(theme.muted_foreground)
+                        .text_color(colors.secondary)
                         .child(description),
                 )
             });
@@ -647,21 +785,21 @@ impl MessageList {
             .role(gpui::Role::Link)
             .aria_label(SharedString::from(label))
             .tab_index(0)
-            .focus_visible(|el| el.border_color(theme.primary))
+            .focus_visible(|el| el.border_color(colors.focus))
             .cursor_pointer()
             .on_click(move |_, _, cx| cx.open_url(&url))
             .items_start()
-            .gap_3()
-            .p_3()
-            .rounded_md()
+            .gap(space::MD)
+            .p(space::MD)
+            .rounded(radius::CONTROL)
             .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
+            .border_color(colors.rule)
+            .bg(colors.raised)
             .child(text)
             .when_some(image_url, |el, url| {
-                let image = img(url).rounded_sm().object_fit(ObjectFit::Cover);
+                let image = img(url).rounded(radius::SM).object_fit(ObjectFit::Cover);
                 if preview.video {
-                    el.flex_col().items_stretch().gap(crate::ui(10.)).child(
+                    el.flex_col().items_stretch().gap(space::SM).child(
                         h_flex()
                             .relative()
                             .w_full()
@@ -671,23 +809,23 @@ impl MessageList {
                             .child(
                                 h_flex()
                                     .justify_center()
-                                    .w(crate::ui(52.))
-                                    .h(crate::ui(37.))
-                                    .rounded(crate::ui(10.))
-                                    .bg(gpui::rgb(0xff0033))
-                                    .text_color(gpui::white())
+                                    .w(ui(52.))
+                                    .h(ui(37.))
+                                    .rounded(radius::CONTROL)
+                                    .bg(colors.navigation.opacity(0.9))
+                                    .text_color(colors.heading)
                                     .child("▶"),
                             ),
                     )
                 } else {
-                    el.child(image.flex_none().size(crate::ui(64.)))
+                    el.child(image.flex_none().size(ui(64.)))
                 }
             });
         // Sibling controls so removing a preview never opens the link.
         div()
             .relative()
-            .mt_1p5()
-            .w(crate::ui(360.))
+            .mt(space::SM)
+            .w(ui(360.))
             .max_w_full()
             .child(card)
             .when(removable, |el| {
@@ -699,18 +837,18 @@ impl MessageList {
                         .aria_label("Remove preview")
                         .tab_index(0)
                         .absolute()
-                        .top(crate::ui(-9.))
-                        .right(crate::ui(-9.))
-                        .size(crate::ui(22.))
+                        .top(ui(-9.))
+                        .right(ui(-9.))
+                        .size(ui(22.))
                         .justify_center()
                         .rounded_full()
-                        .bg(theme.secondary)
+                        .bg(colors.raised)
                         .border_1()
-                        .border_color(theme.border)
+                        .border_color(colors.rule)
                         .opacity(0.)
                         .group_hover("message-row", |s| s.opacity(1.))
-                        .focus_visible(|s| s.opacity(1.).border_color(theme.primary))
-                        .hover(|s| s.bg(theme.accent))
+                        .focus_visible(|s| s.opacity(1.).border_color(colors.focus))
+                        .hover(|s| s.bg(colors.selected))
                         .cursor_pointer()
                         .child("×")
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -731,7 +869,7 @@ impl MessageList {
         let Some(message) = self.messages.get(ix) else {
             return div().into_any_element();
         };
-        let theme = cx.theme();
+        let colors = palette(cx);
         let state = &self.state;
         let id = message.id;
         let author = state.members.get(&message.user_id);
@@ -760,47 +898,14 @@ impl MessageList {
         let can_edit = mine && message.editable && can_send;
         let can_delete = mine || (!direct && state.has_permission(Permission::ManageMessages));
 
-        let avatar_column = div().w(crate::ui(40.)).flex_none().when(!continued, |el| {
-            el.child(member_avatar(
-                author,
-                &name,
-                message.user_id,
-                &self.origin,
-                40.,
-            ))
-        });
-        let edited_mark = || {
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child("edited")
-        };
-        let header = (!continued).then(|| {
-            h_flex()
-                .gap_2()
-                .items_baseline()
-                .child(
-                    div()
-                        .text_base()
-                        .line_height(crate::ui(20.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child(name.clone()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(time.clone()),
-                )
-                .when(edited, |el| el.child(edited_mark()))
-        });
-        let body = (!message.content.is_empty()).then(|| {
-            let markdown = to_markdown(&message.content, state, &self.direct_names, &self.origin);
+        let avatar =
+            (!continued).then(|| member_avatar(author, &name, message.user_id, &self.origin, 40.));
+        let (markdown, mentioned) =
+            to_markdown(&message.content, state, &self.direct_names, &self.origin);
+        let body = (!markdown.is_empty()).then(|| {
             TextView::markdown(("body", id as u64), markdown)
-                .text_base()
-                .line_height(crate::ui(21.75))
-                .text_color(theme.foreground.opacity(0.85))
+                .type_role(Role::Message)
+                .text_color(colors.body)
                 .markdown_extensions(self.markdown.clone())
         });
         let attachments = message.files.iter().filter(|_| !direct).map(|file| {
@@ -817,9 +922,9 @@ impl MessageList {
                     .unwrap_or(360. / 240.);
                 div()
                     .self_start()
-                    .mt_1()
+                    .mt(space::SM)
                     .w_full()
-                    .max_w(crate::ui((240. * ratio).min(360.)))
+                    .max_w(ui((240. * ratio).min(360.)))
                     .child(
                         div().relative().w_full().aspect_ratio(ratio).child(
                             img(url)
@@ -830,7 +935,7 @@ impl MessageList {
                                 .inset_0()
                                 .size_full()
                                 .debug_selector(move || format!("thumbnail-{file_id}"))
-                                .rounded_md()
+                                .rounded(radius::CONTROL)
                                 .object_fit(ObjectFit::Contain),
                         ),
                     )
@@ -840,18 +945,20 @@ impl MessageList {
                     .id(SharedString::from(format!("file-{}", file.id)))
                     .role(gpui::Role::Link)
                     .aria_label(SharedString::from(file.original_name.clone()))
-                    .mt_1()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .w(crate::ui(360.))
+                    .mt(space::SM)
+                    .px(space::MD)
+                    .py(space::SM)
+                    .gap(space::SM)
+                    .w(ui(360.))
                     .max_w_full()
-                    .rounded_md()
+                    .rounded(radius::CONTROL)
+                    .type_role(Role::Label)
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(colors.rule)
+                    .bg(colors.raised)
                     .tab_index(0)
-                    .focus_visible(|el| el.border_color(theme.primary))
-                    .hover(|el| el.bg(theme.secondary))
+                    .focus_visible(|el| el.border_color(colors.focus))
+                    .hover(|el| el.bg(colors.selected))
                     .cursor_pointer()
                     .on_click(move |_, _, cx| cx.open_url(&url))
                     .child(gpui_kit_assets::IconName::FileText)
@@ -865,8 +972,8 @@ impl MessageList {
                     .child(
                         div()
                             .flex_none()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .type_role(Role::Timestamp)
+                            .text_color(colors.secondary)
                             .child(human_size(file.size)),
                     )
                     .into_any_element()
@@ -878,62 +985,24 @@ impl MessageList {
                 .into_iter()
                 .enumerate()
                 .map(|(rx, (emoji, count, reacted))| {
-                    let label = match custom_emoji(&emoji).and_then(|(_, id)| state.emojis.get(&id))
-                    {
-                        Some(e) => img(self.url(&e.file))
-                            .size(crate::ui(16.))
-                            .into_any_element(),
-                        None => div()
-                            .child(emoji.trim_matches(['<', '>']).to_string())
-                            .into_any_element(),
-                    };
-                    let emoji_for_click = emoji.clone();
+                    let image = custom_emoji(&emoji)
+                        .and_then(|(_, id)| state.emojis.get(&id))
+                        .map(|e| self.url(&e.file));
                     // The other person's block is private. Always send a removal
                     // for a selected pair chip, even if we can still add locally.
                     let remove_only = pair && reacted;
                     let enabled = can_react
                         || (remove_only && state.can_retract_pair_reaction(message.channel_id));
-                    h_flex()
-                        .id(("reaction", rx))
-                        .role(gpui::Role::Button)
-                        .aria_label(SharedString::from(format!("{emoji}, {count}")))
-                        .aria_toggled(if reacted {
-                            gpui::Toggled::True
-                        } else {
-                            gpui::Toggled::False
-                        })
-                        .h(crate::ui(24.))
-                        .gap_1p5()
-                        .px_2()
-                        .rounded_md()
-                        .border_1()
-                        .text_sm()
-                        .border_color(if reacted {
-                            theme.primary.opacity(0.6)
-                        } else {
-                            theme.border
-                        })
-                        .bg(if reacted {
-                            theme.primary.opacity(0.15)
-                        } else {
-                            theme.secondary
-                        })
-                        .when(enabled, |el| {
-                            el.debug_selector(move || format!("react-{id}-{rx}"))
-                                .cursor_pointer()
-                                .hover(|el| el.border_color(theme.primary))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.change_reaction(
-                                        id,
-                                        emoji_for_click.clone(),
-                                        remove_only,
-                                        window,
-                                        cx,
-                                    )
-                                }))
-                        })
-                        .child(label)
-                        .child(count.to_string())
+                    reaction_chip(rx, &emoji, image, count, reacted, colors).when(enabled, |el| {
+                        el.debug_selector(move || format!("react-{id}-{rx}"))
+                            .cursor_pointer()
+                            .tab_index(0)
+                            .hover(|el| el.border_color(colors.accent))
+                            .focus_visible(|el| el.border_color(colors.focus))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.change_reaction(id, emoji.clone(), remove_only, window, cx)
+                            }))
+                    })
                 });
         let action = |key: &'static str, label: &'static str, icon: IconName| {
             Button::new(SharedString::from(format!("{key}-{id}")))
@@ -946,14 +1015,15 @@ impl MessageList {
         };
         let toolbar = h_flex()
             .absolute()
-            .top_1()
-            .right_4()
-            .gap_0p5()
-            .p_0p5()
-            .rounded_md()
+            .top_0()
+            .right(space::MESSAGE_INSET)
+            .gap(ui(2.))
+            .p(ui(2.))
+            .rounded(radius::CONTROL)
             .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
+            .border_color(colors.rule)
+            .bg(colors.raised)
+            .text_color(colors.secondary)
             .shadow_sm()
             .opacity(0.)
             .group_hover("message-row", |s| s.opacity(1.))
@@ -991,61 +1061,58 @@ impl MessageList {
                 .to_string();
         }
         let edited_label = if edited { ", edited" } else { "" };
-        let row = h_flex()
-            .id(("message", id as u64))
-            .group("message-row")
-            .role(gpui::Role::ListItem)
-            .aria_label(SharedString::from(format!(
-                "{name}, {time}{edited_label}: {preview}"
-            )))
-            .relative()
-            .items_start()
-            .gap_4()
-            .px_4()
-            .pb_0p5()
-            .when(!continued, |el| el.pt_4())
-            .hover(|el| el.bg(gpui::rgba(0x22222a73)))
-            .child(avatar_column)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .children(header)
-                    .children(body)
-                    // A continued row has no header to carry it.
-                    .when(continued && edited, |el| el.child(edited_mark()))
-                    .when_some(message.preview.as_ref(), |el, preview| {
-                        el.child(self.link_preview(id, preview, can_delete, cx))
-                    })
-                    .children(attachments)
-                    .when(!message.reactions.is_empty(), |el| {
-                        el.child(h_flex().flex_wrap().gap_1().mt_1().children(reaction_chips))
-                    }),
-            )
-            .child(toolbar);
+        let label = SharedString::from(format!("{name}, {time}{edited_label}: {preview}"));
+        let row = MessageRow {
+            id,
+            author: name,
+            time,
+            avatar,
+            edited,
+            mentioned,
+        }
+        .render(
+            v_flex()
+                .children(body)
+                .when_some(message.preview.as_ref(), |el, preview| {
+                    el.child(self.link_preview(id, preview, can_delete, cx))
+                })
+                .children(attachments)
+                .when(!message.reactions.is_empty(), |el| {
+                    el.child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap(space::XS)
+                            .mt(space::XS)
+                            .children(reaction_chips),
+                    )
+                }),
+            colors,
+        )
+        .aria_label(label)
+        .when(can_react || can_edit || can_delete, |el| el.child(toolbar));
         let divider = new_day.then(|| {
-            let line = || div().flex_1().h(px(1.)).bg(crate::chat::CONVERSATION_RULE);
+            let line = || div().flex_1().h(px(1.)).bg(colors.rule);
             h_flex()
-                .px_4()
-                .pt_4()
-                .pb_1()
-                .gap_3()
+                .px(space::MESSAGE_INSET)
+                .pb(ui(10.))
+                .gap(space::SM)
                 .child(line())
                 .child(
                     div()
-                        .text_xs()
+                        .type_role(Role::Timestamp)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.muted_foreground)
+                        .text_color(colors.secondary)
                         .child(day.map(|day| day_label(day, today)).unwrap_or_default()),
                 )
                 .child(line())
         });
-        if divider.is_none() {
+        if continued {
             return row.into_any_element();
         }
         v_flex()
+            .pt(space::GROUP_GAP)
             .when(ix == 0 && self.loaded && self.next_cursor.is_none(), |el| {
-                el.children(self.pair_start(cx))
+                el.children(self.pair_start(colors))
             })
             .children(divider)
             .child(row)
@@ -1055,6 +1122,7 @@ impl MessageList {
 
 impl gpui::Render for MessageList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = palette(cx);
         let this = cx.entity().downgrade();
         let empty = self.messages.is_empty();
         let channel = self
@@ -1064,6 +1132,8 @@ impl gpui::Render for MessageList {
             .unwrap_or_else(|| "this conversation".into());
         div()
             .id("messages")
+            .bg(colors.chat)
+            .text_color(colors.body)
             .role(gpui::Role::List)
             .aria_label(SharedString::from(format!("Messages in {channel}")))
             .flex_1()
@@ -1104,41 +1174,42 @@ impl gpui::Render for MessageList {
                 div()
                     .id("typing")
                     .role(gpui::Role::Status)
-                    .h(crate::ui(20.))
+                    .h(space::LG)
                     .flex_none()
-                    .px_4()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .px(space::MESSAGE_INSET)
+                    .truncate()
+                    .type_role(Role::Timestamp)
+                    .text_color(colors.secondary)
                     .children(self.typing_line()),
             )
     }
 }
 
 impl MessageList {
-    fn pair_start(&self, cx: &Context<Self>) -> Option<gpui::Div> {
+    fn pair_start(&self, colors: &Palette) -> Option<gpui::Div> {
         let peer = self.state.members.get(&self.pair_peer?)?;
         let name = self.direct_names.label(peer);
         Some(
             v_flex()
                 .debug_selector(|| "pair-start".into())
-                .px_4()
-                .pt_4()
-                .pb_2()
-                .gap_1()
-                .text_2xl()
+                .px(space::MESSAGE_INSET)
+                .pt(space::LG)
+                .pb(space::SM)
+                .gap(space::XS)
                 .child(member_avatar(Some(peer), name, peer.id, &self.origin, 56.))
                 .child(
                     div()
-                        .mt_1()
+                        .mt(space::XS)
                         .truncate()
                         .when(name != peer.name, |el| el.text_ellipsis_start())
-                        .font_weight(FontWeight::BOLD)
+                        .type_role(Role::Heading)
+                        .text_color(colors.heading)
                         .child(name.to_owned()),
                 )
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
+                        .type_role(Role::Label)
+                        .text_color(colors.secondary)
                         .child(gpui::text!("Your conversation starts here.")),
                 ),
         )
@@ -1146,11 +1217,11 @@ impl MessageList {
 
     /// An open channel with no rows: loading, failed or truly empty.
     fn render_empty(&self, channel: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let theme = cx.theme();
+        let colors = palette(cx);
         let muted = |text: String| {
             div()
-                .text_sm()
-                .text_color(theme.muted_foreground)
+                .type_role(Role::Label)
+                .text_color(colors.secondary)
                 .child(text)
         };
         if let Some((error, _)) = &self.error {
@@ -1161,16 +1232,18 @@ impl MessageList {
                 .id("history-failed")
                 .role(gpui::Role::Alert)
                 .items_center()
-                .gap_2()
+                .px(space::MESSAGE_INSET)
+                .gap(space::SM)
                 .child(
                     div()
-                        .text_2xl()
-                        .text_color(theme.danger)
+                        .type_role(Role::Heading)
+                        .text_color(colors.danger)
                         .child(gpui_kit_assets::IconName::CircleAlert),
                 )
                 .child(
                     div()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .type_role(Role::Title)
+                        .text_color(colors.heading)
                         .child("Couldn\u{2019}t load messages"),
                 )
                 .child(muted(error.clone()))
@@ -1192,7 +1265,7 @@ impl MessageList {
                 .child(muted("Loading messages\u{2026}".into()))
                 .into_any_element();
         }
-        if let Some(start) = self.pair_start(cx) {
+        if let Some(start) = self.pair_start(colors) {
             return v_flex()
                 .flex_1()
                 .w_full()
@@ -1204,17 +1277,17 @@ impl MessageList {
             return v_flex()
                 .debug_selector(|| "channel-welcome".into())
                 .max_w_full()
-                .px_4()
+                .px(space::MESSAGE_INSET)
                 .items_center()
-                .gap_2()
+                .gap(space::SM)
                 .child(
                     h_flex()
-                        .size(crate::ui(52.))
+                        .size(ui(52.))
                         .rounded_full()
-                        .bg(theme.accent)
+                        .bg(colors.raised)
                         .justify_center()
-                        .text_2xl()
-                        .text_color(theme.primary)
+                        .type_role(Role::Heading)
+                        .text_color(colors.accent)
                         .child(if room.private {
                             IconName::Lock
                         } else {
@@ -1225,8 +1298,8 @@ impl MessageList {
                     div()
                         .max_w_full()
                         .truncate()
-                        .text_2xl()
-                        .font_weight(FontWeight::BOLD)
+                        .type_role(Role::Heading)
+                        .text_color(colors.heading)
                         .child(format!("Welcome to {channel}")),
                 )
                 .child(muted("This is the start of the channel.".into()))
@@ -1238,18 +1311,19 @@ impl MessageList {
             .is_some_and(|d| d.kind == ChannelKind::GroupDirect)
         {
             return v_flex()
-                .px_4()
-                .gap_1()
+                .px(space::MESSAGE_INSET)
+                .gap(space::XS)
                 .text_center()
                 .child(
                     div()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .type_role(Role::Title)
+                        .text_color(colors.heading)
                         .child(gpui::text!("This group starts fresh.")),
                 )
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
+                        .type_role(Role::Label)
+                        .text_color(colors.secondary)
                         .child(gpui::text!(
                             "Messages from other conversations aren’t shared here."
                         )),
@@ -1261,7 +1335,7 @@ impl MessageList {
 
     /// A failed refresh or older page, above the rows already shown.
     fn render_error(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let theme = cx.theme();
+        let colors = palette(cx);
         let (error, _) = self.error.as_ref()?;
         let MessageError::Retryable(error) = error else {
             return Some(unavailable_notice(cx).into_any_element());
@@ -1271,19 +1345,19 @@ impl MessageList {
                 .id("history-failed")
                 .role(gpui::Role::Alert)
                 .flex_none()
-                .mx_4()
-                .mt_2()
-                .px_3()
-                .py_1p5()
-                .gap_2()
-                .rounded_md()
+                .mx(space::MESSAGE_INSET)
+                .mt(space::SM)
+                .px(space::MD)
+                .py(space::XS)
+                .gap(space::SM)
+                .rounded(radius::CONTROL)
                 .border_1()
-                .border_color(theme.danger.opacity(0.5))
-                .bg(theme.danger.opacity(0.08))
-                .text_sm()
+                .border_color(colors.danger.opacity(0.5))
+                .bg(colors.danger.opacity(0.08))
+                .type_role(Role::Label)
                 .child(
                     div()
-                        .text_color(theme.danger)
+                        .text_color(colors.danger)
                         .child(gpui_kit_assets::IconName::CircleAlert),
                 )
                 .child(
@@ -1334,8 +1408,10 @@ fn custom_emoji(token: &str) -> Option<(&str, i64)> {
 /// The wire content with each `<@id>` as `[@name](mention:id)` and each
 /// `<:name:id>` as `![:name:](emoji:url)`, leaving code spans and blocks
 /// alone. Unknown members read `@unknown`; deleted emoji read `:name:`.
-fn to_markdown(content: &str, state: &State, names: &DirectNames, origin: &str) -> String {
+/// The flag marks a mention of the signed-in user outside code.
+fn to_markdown(content: &str, state: &State, names: &DirectNames, origin: &str) -> (String, bool) {
     let mut out = String::with_capacity(content.len());
+    let mut mentioned = false;
     let mut rest = content;
     while let Some(at) = rest.find(['`', '<']) {
         out.push_str(&rest[..at]);
@@ -1356,6 +1432,7 @@ fn to_markdown(content: &str, state: &State, names: &DirectNames, origin: &str) 
         let mention =
             token.and_then(|t| t.strip_prefix("<@")?.strip_suffix('>')?.parse::<i64>().ok());
         if let (Some(token), Some(id)) = (token, mention) {
+            mentioned |= id == state.me.id;
             let name = state.members.get(&id).map_or("unknown", |m| names.label(m));
             out.push_str(&format!("[@{}](mention:{id})", escape(name)));
             rest = &rest[token.len()..];
@@ -1375,7 +1452,7 @@ fn to_markdown(content: &str, state: &State, names: &DirectNames, origin: &str) 
         }
     }
     out.push_str(rest);
-    out
+    (out, mentioned)
 }
 
 /// Backslash-escapes ASCII punctuation so a name reads as plain text.
@@ -1400,7 +1477,17 @@ fn plain_text(nodes: &[markdown_ast::Node]) -> String {
         .collect()
 }
 
-/// Renders `[@name](mention:id)` as a highlighted name.
+pub(crate) fn mention_tag(name: &str, colors: &Palette) -> gpui::Div {
+    div()
+        .px(ui(3.))
+        .rounded(radius::SM)
+        .bg(colors.mention_tag)
+        .type_role(Role::Message)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(colors.accent)
+        .child(format!("@{name}"))
+}
+
 /// Renders `[@name](mention:id)` as the member's current name. The link
 /// text is ignored, so a sender who writes the link by hand cannot show one
 /// member's name on another's mention.
@@ -1435,12 +1522,7 @@ impl MarkdownPlugin for MentionPlugin {
             .data::<i64>()
             .and_then(|id| self.names.read().ok()?.get(id).cloned())
             .unwrap_or_else(|| "unknown".into());
-        div()
-            .px_0p5()
-            .rounded_sm()
-            .bg(cx.theme().primary.opacity(0.2))
-            .text_color(cx.theme().primary)
-            .child(format!("@{name}"))
+        mention_tag(&name, palette(cx))
     }
 }
 
@@ -1477,7 +1559,7 @@ impl MarkdownPlugin for ImagePlugin {
 
     fn render(&self, node: &MarkdownNode, _: &mut Window, _: &mut gpui::App) -> impl IntoElement {
         match node.data::<Option<String>>().cloned().flatten() {
-            Some(url) => img(url).size(crate::ui(22.)).into_any_element(),
+            Some(url) => img(url).size(ui(22.)).into_any_element(),
             None => div().child(node.as_text().to_string()).into_any_element(),
         }
     }
@@ -1789,7 +1871,10 @@ mod tests {
     #[test]
     fn tokens_become_markdown_outside_code() {
         let state = state();
-        let md = |s| to_markdown(s, &state, &DirectNames::default(), "http://h");
+        let parse = |s| to_markdown(s, &state, &DirectNames::default(), "http://h");
+        assert!(parse("<@1> and <@12>").1);
+        assert!(!parse("`<@1>` and <@12>").1);
+        let md = |s| parse(s).0;
         assert_eq!(md("hi <@12>!"), "hi [@al\\_\\[ice\\]](mention:12)!");
         assert_eq!(md("<@99>"), "[@unknown](mention:99)");
         assert_eq!(md("<:party:3>"), "![:party:](emoji:http://h/public/e.png)");
