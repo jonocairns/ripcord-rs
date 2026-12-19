@@ -7,10 +7,9 @@
 use std::{path::PathBuf, sync::Arc};
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img,
-    prelude::FluentBuilder as _,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Window, div, img, prelude::FluentBuilder as _,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -27,7 +26,10 @@ use ripcord_client::{
     },
 };
 
-use crate::{net, store};
+use crate::{
+    net, store,
+    theme::{COLORS, Role, TypeStyle as _, radius, space},
+};
 use ripcord_client::protocol::{self, http::LoginMode};
 
 /// A connected session, handed from sign-in to the chat view.
@@ -403,15 +405,15 @@ fn host(url: &str) -> &str {
 /// A labelled input on a sign-in card.
 pub fn field(label: &'static str, input: &Entity<InputState>) -> gpui::Div {
     v_flex()
-        .gap_1p5()
-        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
+        .gap(space::XS)
+        .child(div().type_role(Role::Label).child(label))
         .child(Input::new(input).aria_label(label))
 }
 
 /// Short help under a field.
 fn hint(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
     div()
-        .text_xs()
+        .type_role(Role::Caption)
         .text_color(cx.theme().muted_foreground)
         .child(text.into())
 }
@@ -438,22 +440,22 @@ pub fn auth_screen(
     });
     let theme = cx.theme();
     let heading = h_flex()
-        .gap_3()
+        .gap(space::MD)
         .child(img(MARK.clone()).flex_none().w(crate::ui(36.)))
         .child(
             v_flex()
                 .min_w_0()
                 .child(
                     div()
-                        .text_xl()
-                        .font_weight(FontWeight::BOLD)
+                        .type_role(Role::Heading)
+                        .text_color(COLORS.heading)
                         .truncate()
                         .child(title),
                 )
                 .when_some(subtitle, |el, subtitle| {
                     el.child(
                         div()
-                            .text_sm()
+                            .type_role(Role::Label)
                             .text_color(theme.muted_foreground)
                             .child(subtitle),
                     )
@@ -478,16 +480,16 @@ pub fn auth_screen(
                 .flex()
                 .items_center()
                 .justify_center()
-                .p_4()
+                .p(space::LG)
                 .overflow_y_scroll()
-                .bg(gpui::black().opacity(0.3))
+                .bg(COLORS.navigation.opacity(0.4))
                 .child(
                     v_flex()
                         .w(crate::ui(420.))
                         .max_w_full()
-                        .p_6()
-                        .gap_5()
-                        .rounded_xl()
+                        .p(space::XL)
+                        .gap(space::LG)
+                        .rounded(radius::PANEL)
                         .border_1()
                         .border_color(theme.border)
                         .bg(theme.popover)
@@ -504,7 +506,7 @@ impl ConnectView {
         let registering = separate && self.register;
         let wants_invite = !info.allow_new_users && (registering || !separate);
         v_flex()
-            .gap_3()
+            .gap(space::MD)
             .when(separate, |form| {
                 let theme = cx.theme();
                 let choice = |id: &'static str, label: &'static str, selected: bool| {
@@ -522,9 +524,9 @@ impl ConnectView {
                     ButtonGroup::new("login-mode")
                         .ghost()
                         .w_full()
-                        .p(crate::ui(3.))
-                        .gap(crate::ui(2.))
-                        .rounded_lg()
+                        .p(space::XS)
+                        .gap(space::XS)
+                        .rounded(radius::CONTROL)
                         .bg(theme.background)
                         .child(choice("mode-sign-in", "Sign in", !self.register))
                         .child(choice("mode-register", "Create account", self.register))
@@ -565,7 +567,7 @@ impl ConnectView {
 
     fn code_form(&self, cx: &Context<Self>) -> gpui::Div {
         v_flex()
-            .gap_3()
+            .gap(space::MD)
             .child(field(
                 if self.recovery {
                     "Recovery code"
@@ -663,12 +665,12 @@ impl Render for ConnectView {
             h_flex()
                 .id("sign-in-error")
                 .items_start()
-                .gap_2()
-                .px_3()
-                .py_2p5()
-                .rounded_md()
+                .gap(space::SM)
+                .px(space::MD)
+                .py(space::SM)
+                .rounded(radius::CONTROL)
                 .bg(theme.danger.opacity(0.16))
-                .text_sm()
+                .type_role(Role::Label)
                 .child(
                     Icon::new(IconName::CircleAlert)
                         .small()
@@ -680,14 +682,14 @@ impl Render for ConnectView {
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap_2()
+                        .gap(space::SM)
                         .child(error)
                         .children(switch.map(|switch| switch.self_start())),
                 )
         });
-        let body = v_flex().gap_4().child(form).children(error).child(
+        let body = v_flex().gap(space::LG).child(form).children(error).child(
             v_flex()
-                .gap_2()
+                .gap(space::SM)
                 .child(
                     Button::new("submit")
                         .primary()

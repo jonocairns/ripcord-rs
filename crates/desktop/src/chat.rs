@@ -3068,8 +3068,10 @@ impl ChatView {
     }
 
     fn render_must_change_password(&self, cx: &Context<Self>) -> impl IntoElement {
+        use crate::theme::space;
+
         let body = v_flex()
-            .gap_4()
+            .gap(space::LG)
             .child(crate::connect::field(
                 "Current password",
                 &self.current_password,
@@ -3077,7 +3079,7 @@ impl ChatView {
             .child(crate::connect::field("New password", &self.new_password))
             .child(
                 v_flex()
-                    .gap_2()
+                    .gap(space::SM)
                     .child(
                         Button::new("change-password")
                             .primary()

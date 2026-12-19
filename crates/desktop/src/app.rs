@@ -324,6 +324,8 @@ impl RipcordApp {
 
 impl Render for RipcordApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::theme::{Role, TypeStyle as _, space};
+
         match &self.screen {
             Screen::Resuming { server_url, failed } => div()
                 .size_full()
@@ -334,7 +336,8 @@ impl Render for RipcordApp {
                 .child(
                     v_flex()
                         .items_center()
-                        .gap_3()
+                        .gap(space::MD)
+                        .type_role(Role::Navigation)
                         .child(Spinner::new())
                         .child(match failed {
                             Some(_) => format!("Reconnecting to {server_url}…"),
@@ -342,7 +345,7 @@ impl Render for RipcordApp {
                         })
                         .children(failed.clone().map(|failed| {
                             div()
-                                .text_sm()
+                                .type_role(Role::Caption)
                                 .text_color(cx.theme().muted_foreground)
                                 .child(failed)
                         }))
