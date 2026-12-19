@@ -1503,10 +1503,18 @@ pub(crate) fn message_markdown(
     colors: &Palette,
 ) -> TextView {
     // GPUI measures implicit table padding at 12px but paints it in rems.
-    // Explicit padding keeps measurement and wrapping in step at every zoom.
-    let cell = gpui::StyleRefinement::default().px(space::MD);
+    // Keep whole cells together even when fractional scaling rounds down
+    // the measured width, and let wide tables scroll inside the message.
+    let mut table = gpui::StyleRefinement::default();
+    table.overflow.x = Some(gpui::Overflow::Scroll);
+    let mut cell = gpui::StyleRefinement::default().px(space::MD);
+    cell.text.white_space = Some(gpui::WhiteSpace::Nowrap);
     TextView::markdown(id, text)
-        .style(gpui_component::text::TextViewStyle::default().table_cell(cell))
+        .style(
+            gpui_component::text::TextViewStyle::default()
+                .table(table)
+                .table_cell(cell),
+        )
         .type_role(Role::Message)
         .text_color(colors.body)
 }
