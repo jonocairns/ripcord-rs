@@ -103,6 +103,7 @@ final class RipcordThemeTests: XCTestCase {
                 ("danger button", p.onDangerFill, p.dangerFill),
                 ("danger callout", p.danger, p.dangerSurface),
                 ("muted mic", p.silenced, p.dangerSurface),
+                ("blocked member", p.silenced, p.raised),
                 ("unread badge", p.onBadge, p.badge),
                 ("media", p.mediaInk, p.mediaBackdrop), ("stage", p.mediaInk, p.stage),
             ]
