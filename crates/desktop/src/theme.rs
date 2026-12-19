@@ -104,6 +104,9 @@ pub struct Palette {
     pub rule: Hsla,
     pub hover: Hsla,
     pub selected: Hsla,
+    pub control_border: Hsla,
+    pub control_highlight: Hsla,
+    switch_off: Hsla,
     pub badge: Hsla,
     pub danger: Hsla,
     danger_fill: Hsla,
@@ -127,6 +130,9 @@ pub static COLORS: LazyLock<Palette> = LazyLock::new(|| {
         rule: rgba(0xffffff12).into(),
         hover: rgba(0xffffff0b).into(),
         selected: rgb(0x373841).into(),
+        control_border: rgba(0xffffff20).into(),
+        control_highlight: rgb(0x484954).into(),
+        switch_off: rgb(0x686976).into(),
         badge: rgb(0xc4324e).into(),
         danger: rgb(0xfa6376).into(),
         danger_fill: rgb(0xcc364c).into(),
@@ -171,13 +177,13 @@ pub(crate) fn init(cx: &mut App) {
         c.muted = COLORS.raised;
         c.muted_foreground = COLORS.secondary;
         c.border = COLORS.rule;
-        c.input = COLORS.rule;
+        c.input = COLORS.control_border;
         c.ring = COLORS.focus;
         c.caret = COLORS.body;
         c.selection = COLORS.accent.opacity(0.25);
 
         // gpui-component calls the selected fill 'accent' and the action colour 'primary'.
-        c.accent = COLORS.selected;
+        c.accent = COLORS.control_highlight;
         c.accent_foreground = COLORS.heading;
         c.primary = COLORS.accent;
         c.primary_hover = c.primary.lighten(0.1);
@@ -202,11 +208,11 @@ pub(crate) fn init(cx: &mut App) {
         c.button_hover = c.secondary_hover;
         c.button_active = c.secondary_active;
         c.button_foreground = c.secondary_foreground;
-        c.switch = COLORS.secondary;
+        c.switch = COLORS.switch_off;
         c.switch_thumb = COLORS.navigation;
         c.list = COLORS.raised;
-        c.list_hover = COLORS.hover;
-        c.list_active = COLORS.selected;
+        c.list_hover = COLORS.selected;
+        c.list_active = COLORS.control_highlight;
         c.list_active_border = COLORS.focus;
         c.success = COLORS.online;
         c.danger = COLORS.danger;
