@@ -28,7 +28,7 @@ use ripcord_client::{
 
 use crate::{
     net, store,
-    theme::{COLORS, Role, TypeStyle as _, radius, space},
+    theme::{Role, TypeStyle as _, palette, radius, space},
 };
 use ripcord_client::protocol::{self, http::LoginMode};
 
@@ -448,7 +448,7 @@ pub fn auth_screen(
                 .child(
                     div()
                         .type_role(Role::Heading)
-                        .text_color(COLORS.heading)
+                        .text_color(palette(cx).heading)
                         .truncate()
                         .child(title),
                 )
@@ -482,7 +482,7 @@ pub fn auth_screen(
                 .justify_center()
                 .p(space::LG)
                 .overflow_y_scroll()
-                .bg(COLORS.navigation.opacity(0.4))
+                .bg(palette(cx).navigation.opacity(0.4))
                 .child(
                     v_flex()
                         .w(crate::ui(420.))

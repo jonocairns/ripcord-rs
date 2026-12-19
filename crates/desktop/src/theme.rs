@@ -1,5 +1,5 @@
 //! Dusk Quiet. Components choose their own state, e.g. a selected channel
-//! uses `COLORS.selected` for the row and `COLORS.accent` for the icon.
+//! uses `palette(cx).selected` for the row and `palette(cx).accent` for the icon.
 //! Pass rems directly to GPUI. Only pixel-only APIs need [`resolve`].
 
 use std::sync::LazyLock;
@@ -92,6 +92,15 @@ pub trait TypeStyle: Styled {
 
 impl<T: Styled> TypeStyle for T {}
 
+struct ActivePalette(&'static Palette);
+
+impl gpui::Global for ActivePalette {}
+
+pub fn palette(cx: &App) -> &'static Palette {
+    cx.global::<ActivePalette>().0
+}
+
+#[derive(Clone, Copy)]
 pub struct Palette {
     pub navigation: Hsla,
     pub chat: Hsla,
@@ -100,6 +109,7 @@ pub struct Palette {
     pub secondary: Hsla,
     pub heading: Hsla,
     pub accent: Hsla,
+    pub avatars: [Hsla; 8],
     pub online: Hsla,
     pub rule: Hsla,
     pub hover: Hsla,
@@ -116,7 +126,7 @@ pub struct Palette {
     pub focus: Hsla,
 }
 
-pub static COLORS: LazyLock<Palette> = LazyLock::new(|| {
+static QUIET: LazyLock<Palette> = LazyLock::new(|| {
     let accent: Hsla = rgb(0xbaabff).into();
     Palette {
         navigation: rgb(0x1d1e25).into(),
@@ -126,6 +136,10 @@ pub static COLORS: LazyLock<Palette> = LazyLock::new(|| {
         secondary: rgb(0xb0b1c0).into(),
         heading: rgb(0xf4f4f7).into(),
         accent,
+        avatars: [
+            0x804459, 0x8c4939, 0x306a60, 0x295181, 0x67508d, 0x883967, 0x50519a, 0x24616b,
+        ]
+        .map(|color| rgb(color).into()),
         online: rgb(0x50ca92).into(),
         rule: rgba(0xffffff12).into(),
         hover: rgba(0xffffff0b).into(),
@@ -134,7 +148,7 @@ pub static COLORS: LazyLock<Palette> = LazyLock::new(|| {
         control_highlight: rgb(0x484954).into(),
         switch_off: rgb(0x686976).into(),
         badge: rgb(0xc4324e).into(),
-        danger: rgb(0xfa6376).into(),
+        danger: rgb(0xff98a6).into(),
         danger_fill: rgb(0xcc364c).into(),
         silenced: rgb(0xff8b91).into(),
         mention: accent.opacity(0.05),
@@ -161,41 +175,48 @@ pub(crate) fn init(cx: &mut App) {
     Theme::update(cx, |theme| {
         theme.font_family = "Figtree".into();
         set_zoom(theme, 100);
+    });
+    apply_palette(&QUIET, cx);
+}
 
+// Theme::update reconciles the toolkit tokens and invalidates cached views.
+fn apply_palette(colors: &'static Palette, cx: &mut App) {
+    cx.set_global(ActivePalette(colors));
+    Theme::update(cx, |theme| {
         let c = &mut theme.colors;
-        c.title_bar = COLORS.navigation;
-        c.title_bar_border = COLORS.rule;
-        c.sidebar = COLORS.navigation;
-        c.sidebar_foreground = COLORS.secondary;
-        c.sidebar_accent = COLORS.selected;
-        c.sidebar_accent_foreground = COLORS.heading;
-        c.sidebar_border = COLORS.rule;
-        c.background = COLORS.chat;
-        c.foreground = COLORS.body;
-        c.popover = COLORS.raised;
-        c.popover_foreground = COLORS.body;
-        c.muted = COLORS.raised;
-        c.muted_foreground = COLORS.secondary;
-        c.border = COLORS.rule;
-        c.input = COLORS.control_border;
-        c.ring = COLORS.focus;
-        c.caret = COLORS.body;
-        c.selection = COLORS.accent.opacity(0.25);
+        c.title_bar = colors.navigation;
+        c.title_bar_border = colors.rule;
+        c.sidebar = colors.navigation;
+        c.sidebar_foreground = colors.secondary;
+        c.sidebar_accent = colors.selected;
+        c.sidebar_accent_foreground = colors.heading;
+        c.sidebar_border = colors.rule;
+        c.background = colors.chat;
+        c.foreground = colors.body;
+        c.popover = colors.raised;
+        c.popover_foreground = colors.body;
+        c.muted = colors.raised;
+        c.muted_foreground = colors.secondary;
+        c.border = colors.rule;
+        c.input = colors.control_border;
+        c.ring = colors.focus;
+        c.caret = colors.body;
+        c.selection = colors.accent.opacity(0.25);
 
         // gpui-component calls the selected fill 'accent' and the action colour 'primary'.
-        c.accent = COLORS.control_highlight;
-        c.accent_foreground = COLORS.heading;
-        c.primary = COLORS.accent;
+        c.accent = colors.control_highlight;
+        c.accent_foreground = colors.heading;
+        c.primary = colors.accent;
         c.primary_hover = c.primary.lighten(0.1);
         c.primary_active = c.primary.darken(0.1);
-        c.primary_foreground = COLORS.navigation;
+        c.primary_foreground = colors.navigation;
         c.link = c.primary;
         c.link_hover = c.primary_hover;
         c.link_active = c.primary_active;
-        c.secondary = COLORS.raised;
-        c.secondary_hover = COLORS.selected;
-        c.secondary_active = COLORS.selected.lighten(0.1);
-        c.secondary_foreground = COLORS.body;
+        c.secondary = colors.raised;
+        c.secondary_hover = colors.selected;
+        c.secondary_active = colors.selected.lighten(0.1);
+        c.secondary_foreground = colors.body;
         c.button_primary = c.primary;
         c.button_primary_hover = c.primary_hover;
         c.button_primary_active = c.primary_active;
@@ -208,15 +229,15 @@ pub(crate) fn init(cx: &mut App) {
         c.button_hover = c.secondary_hover;
         c.button_active = c.secondary_active;
         c.button_foreground = c.secondary_foreground;
-        c.switch = COLORS.switch_off;
-        c.switch_thumb = COLORS.navigation;
-        c.list = COLORS.raised;
-        c.list_hover = COLORS.selected;
-        c.list_active = COLORS.control_highlight;
-        c.list_active_border = COLORS.focus;
-        c.success = COLORS.online;
-        c.danger = COLORS.danger;
-        c.button_danger = COLORS.danger_fill;
+        c.switch = colors.switch_off;
+        c.switch_thumb = colors.navigation;
+        c.list = colors.raised;
+        c.list_hover = colors.control_highlight;
+        c.list_active = colors.control_highlight;
+        c.list_active_border = colors.focus;
+        c.success = colors.online;
+        c.danger = colors.danger;
+        c.button_danger = colors.danger_fill;
         c.button_danger_hover = c.button_danger.darken(0.08);
         c.button_danger_active = c.button_danger.darken(0.16);
         c.button_danger_foreground = gpui::white();
@@ -226,6 +247,51 @@ pub(crate) fn init(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn switching_palettes_repaints_cached_sign_in_and_submit(cx: &mut gpui::TestAppContext) {
+        use crate::connect::ConnectView;
+        use gpui::{
+            AppContext as _, Context, Entity, IntoElement, Render, StyleRefinement, Window,
+        };
+
+        struct CachedSignIn(Entity<ConnectView>);
+        impl Render for CachedSignIn {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0
+                    .clone()
+                    .cached(StyleRefinement::default().size_full())
+            }
+        }
+
+        static OTHER: LazyLock<Palette> = LazyLock::new(|| Palette {
+            navigation: rgb(0x003324).into(),
+            accent: rgb(0xffcd42).into(),
+            ..*QUIET
+        });
+        cx.update(|cx| {
+            crate::init(cx);
+            apply_zoom(125, cx);
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| ConnectView::new(Default::default(), None, None, window, cx));
+            let cached = cx.new(|_| CachedSignIn(view));
+            gpui_component::Root::new(cached, window, cx)
+        });
+        for (active, inactive) in [(&*QUIET, &*OTHER), (&*OTHER, &*QUIET), (&*QUIET, &*OTHER)] {
+            cx.update(|_, cx| apply_palette(active, cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert_eq!(Theme::global(cx).font_size, px(20.));
+                let quads = window.painted_quads();
+                let painted = |color| quads.iter().any(|q| q.background.as_solid() == Some(color));
+                assert!(painted(active.navigation.opacity(0.4)));
+                assert!(painted(active.accent));
+                assert!(!painted(inactive.navigation.opacity(0.4)));
+                assert!(!painted(inactive.accent));
+            });
+        }
+    }
 
     #[gpui::test]
     fn zoom_keeps_component_and_view_measurements_in_step(cx: &mut gpui::TestAppContext) {
@@ -244,8 +310,8 @@ mod tests {
                 assert_eq!(resolve(size::CHANNELS, cx), px(width));
                 assert_eq!(theme.radius, resolve(radius::CONTROL, cx));
                 assert_eq!(size::TITLE_BAR, px(32.));
-                assert_eq!(theme.tokens.button_primary.color, COLORS.accent);
-                assert_eq!(theme.tokens.sidebar_accent.color, COLORS.selected);
+                assert_eq!(theme.tokens.button_primary.color, palette(cx).accent);
+                assert_eq!(theme.tokens.sidebar_accent.color, palette(cx).selected);
             }
         });
     }
