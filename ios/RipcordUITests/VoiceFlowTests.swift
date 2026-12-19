@@ -139,7 +139,9 @@ final class VoiceFlowTests: RipcordUITestCase {
         XCTAssertTrue(expanded.waitForExistence(timeout: 10))
         capture("screen-share-expanded")
         let close = app.buttons["closeScreenPlayer"]
-        if !close.exists { expanded.tap() }
+        XCTAssertTrue(close.waitForNonExistence(timeout: 6), "Controls never auto-hid")
+        expanded.tap()
+        XCTAssertTrue(close.waitForExistence(timeout: 3))
         close.tap()
         XCTAssertTrue(element("screenVideo").waitForExistence(timeout: 10))
         app.buttons["stopWatching"].tap()
