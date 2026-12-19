@@ -1343,49 +1343,61 @@ impl MessageList {
 
     /// A failed refresh or older page, above the rows already shown.
     fn render_error(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let colors = palette(cx);
         let (error, _) = self.error.as_ref()?;
         let MessageError::Retryable(error) = error else {
             return Some(unavailable_notice(cx).into_any_element());
         };
-        Some(
-            h_flex()
-                .id("history-failed")
-                .role(gpui::Role::Alert)
-                .flex_none()
-                .mx(space::MESSAGE_INSET)
-                .mt(space::SM)
-                .px(space::MD)
-                .py(space::XS)
-                .gap(space::SM)
-                .rounded(radius::CONTROL)
-                .border_1()
-                .border_color(colors.danger.opacity(0.5))
-                .bg(colors.danger.opacity(0.08))
-                .type_role(Role::Label)
-                .child(
-                    div()
-                        .text_color(colors.danger)
-                        .child(gpui_kit_assets::IconName::CircleAlert),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(format!("Couldn\u{2019}t load messages: {error}")),
-                )
-                .child(
-                    Button::new("retry-history")
-                        .debug_selector(|| "retry-history".into())
-                        .outline()
-                        .label("Retry")
-                        .loading(self.loading)
-                        .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
-                )
-                .into_any_element(),
-        )
+        Some(history_error(
+            error,
+            self.loading,
+            cx.listener(|this, _, _, cx| this.retry(cx)),
+            cx,
+        ))
     }
+}
+
+pub(crate) fn history_error(
+    error: &str,
+    loading: bool,
+    retry: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    cx: &gpui::App,
+) -> gpui::AnyElement {
+    let colors = palette(cx);
+    h_flex()
+        .id("history-failed")
+        .role(gpui::Role::Alert)
+        .flex_none()
+        .mx(space::MESSAGE_INSET)
+        .mt(space::SM)
+        .px(space::MD)
+        .py(space::XS)
+        .gap(space::SM)
+        .rounded(radius::CONTROL)
+        .border_1()
+        .border_color(colors.danger.opacity(0.5))
+        .bg(colors.danger.opacity(0.08))
+        .type_role(Role::Label)
+        .child(
+            div()
+                .text_color(colors.danger)
+                .child(gpui_kit_assets::IconName::CircleAlert),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(format!("Couldn\u{2019}t load messages: {error}")),
+        )
+        .child(
+            Button::new("retry-history")
+                .debug_selector(|| "retry-history".into())
+                .outline()
+                .label("Retry")
+                .loading(loading)
+                .on_click(retry),
+        )
+        .into_any_element()
 }
 
 /// Groups a message's reactions by emoji in the order each was first used:

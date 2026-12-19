@@ -758,6 +758,9 @@ fn component_library_keeps_examples_local_before_and_after_sign_in() {
     assert!(h.cx.debug_bounds("direct-unavailable").is_some());
     h.click("preview-errors");
     assert!(h.cx.debug_bounds("direct-unavailable").is_none());
+    h.click("preview-errors");
+    h.click("retry-history");
+    assert!(h.cx.debug_bounds("retry-history").is_none());
     h.click("preview-notifications");
     h.cx.simulate_keystrokes("down enter");
     h.cx.run_until_parked();

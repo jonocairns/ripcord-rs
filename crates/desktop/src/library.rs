@@ -9,11 +9,10 @@ use gpui::{
 };
 use gpui_component::{
     Disableable as _, WindowExt as _,
-    alert::Alert,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
-    input::{Input, InputGroup, InputState},
+    input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     notification::{Notification, NotificationType},
     switch::Switch,
@@ -30,7 +29,8 @@ use crate::{
         channel_row, member_row,
     },
     composer::{Composer, ComposerBar, Submit},
-    messages::{MessageRow, mention_tag, reaction_chip, unavailable_notice},
+    messages::{MessageRow, history_error, mention_tag, reaction_chip, unavailable_notice},
+    settings::{labelled_input, with_banner_colour},
     theme::{Role, TypeStyle as _, palette, radius, size, space},
     ui, ui_px,
 };
@@ -66,7 +66,7 @@ struct Library {
     action: Option<&'static str>,
     composer: Entity<Composer>,
     sent: Option<String>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl Library {
@@ -91,7 +91,13 @@ impl Library {
         composer.update(cx, |composer, cx| {
             composer.set_placeholder("Message #General Text".into(), window, cx)
         });
+        let colour = cx.new(|cx| InputState::new(window, cx).default_value("#12"));
         let subscriptions = [
+            cx.subscribe(&colour, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
             cx.observe(&composer, |_, _, cx| cx.notify()),
             cx.subscribe_in(
                 &composer,
@@ -115,8 +121,8 @@ impl Library {
             show_avatar: true,
             show_errors: true,
             inputs: [
-                cx.new(|cx| InputState::new(window, cx).placeholder("Display name")),
-                cx.new(|cx| InputState::new(window, cx).default_value("#12")),
+                cx.new(|cx| InputState::new(window, cx).placeholder("Your name")),
+                colour,
                 cx.new(|cx| InputState::new(window, cx).default_value("jonosma")),
             ],
             action: None,
@@ -332,7 +338,14 @@ impl Library {
 
     fn controls(&self, cx: &Context<Self>) -> impl IntoElement {
         let [name, colour, identity] = &self.inputs;
-        let field = || div().flex_1().flex_basis(ui(160.)).min_w_0();
+        let swatch = crate::parse_color(colour.read(cx).value().trim());
+        let field = || {
+            v_flex()
+                .flex_1()
+                .flex_basis(ui(160.))
+                .min_w_0()
+                .gap(space::XS)
+        };
         let notifications = Button::new("preview-notifications")
             .debug_selector(|| "preview-notifications".into())
             .outline()
@@ -395,19 +408,24 @@ impl Library {
             .child(section("Inputs · normal, error and disabled", cx))
             .child(
                 h_flex()
+                    .items_start()
                     .flex_wrap()
                     .gap(space::SM)
-                    .child(field().child(Input::new(name).aria_label("Display name")))
-                    .child(
-                        field().child(
-                            InputGroup::new("preview-colour")
-                                .invalid(true)
-                                .input(Input::new(colour).aria_label("Invalid banner colour")),
-                        ),
-                    )
-                    .child(
-                        field().child(Input::new(identity).aria_label("Username").disabled(true)),
-                    ),
+                    .child(field().child(labelled_input(
+                        "Display name",
+                        Input::new(name).aria_label("Display name"),
+                    )))
+                    .child(with_banner_colour(
+                        field(),
+                        colour,
+                        swatch,
+                        swatch.is_none(),
+                        cx,
+                    ))
+                    .child(field().child(labelled_input(
+                        "Username",
+                        Input::new(identity).aria_label("Username").disabled(true),
+                    ))),
             )
             .child(section("Switch and checkbox", cx))
             .child(
@@ -440,10 +458,15 @@ impl Library {
             .child(h_flex().child(notifications))
             .when(self.show_errors, |el| {
                 el.child(section("Error banner and unavailable conversation", cx))
-                    .child(
-                        Alert::error("preview-error", "Couldn’t load messages. Try again.")
-                            .banner(),
-                    )
+                    .child(history_error(
+                        "Connection timed out",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.show_errors = false;
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
                     .child(div().mt(space::SM).child(unavailable_notice(cx)))
             })
     }

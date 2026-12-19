@@ -306,11 +306,44 @@ fn inline_field(label: &'static str, input: &Entity<InputState>) -> impl IntoEle
     div().flex_auto().min_w_0().child(field(label, input))
 }
 
-fn labelled_input(label: &'static str, input: impl IntoElement) -> impl IntoElement {
+pub(crate) fn labelled_input(label: &'static str, input: impl IntoElement) -> impl IntoElement {
     v_flex()
         .gap(space::XS)
         .child(div().type_role(Type::Label).child(label))
         .child(input)
+}
+
+pub(crate) fn with_banner_colour(
+    form: gpui::Div,
+    input: &Entity<InputState>,
+    colour: Option<gpui::Hsla>,
+    invalid: bool,
+    cx: &gpui::App,
+) -> gpui::Div {
+    let colors = palette(cx);
+    form.child(labelled_input(
+        "Banner colour",
+        Input::new(input)
+            .aria_label("Banner colour")
+            .when_some(colour, |input, color| {
+                input.suffix(
+                    div()
+                        .size(ui(18.))
+                        .rounded(radius::SM)
+                        .bg(color)
+                        .border_1()
+                        .border_color(colors.rule),
+                )
+            }),
+    ))
+    .when(invalid, |el| {
+        el.child(
+            div()
+                .type_role(Type::Label)
+                .text_color(colors.danger)
+                .child("Use a hex colour like #5865f2."),
+        )
+    })
 }
 
 fn segment(id: &'static str, label: &'static str, selected: bool, cx: &gpui::App) -> Button {
@@ -1812,31 +1845,7 @@ impl SettingsView {
             })
             .when(
                 self.editing_image == Some("banner") || invalid_colour,
-                |el| {
-                    el.child(labelled_input(
-                        "Banner colour",
-                        Input::new(&self.inputs.banner)
-                            .aria_label("Banner colour")
-                            .when_some(colour, |input, color| {
-                                input.suffix(
-                                    div()
-                                        .size(ui(18.))
-                                        .rounded(radius::SM)
-                                        .bg(color)
-                                        .border_1()
-                                        .border_color(colors.rule),
-                                )
-                            }),
-                    ))
-                    .when(invalid_colour, |el| {
-                        el.child(
-                            div()
-                                .type_role(Type::Label)
-                                .text_color(colors.danger)
-                                .child("Use a hex colour like #5865f2."),
-                        )
-                    })
-                },
+                |el| with_banner_colour(el, &self.inputs.banner, colour, invalid_colour, cx),
             )
             .child(field("Display name", &self.inputs.name))
             .child(labelled_input(
