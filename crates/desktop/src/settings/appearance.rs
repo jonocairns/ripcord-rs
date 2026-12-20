@@ -26,11 +26,7 @@ impl Preview {
     fn row(self, cx: &App) -> impl IntoElement {
         let colors = palette(cx);
         let avatar = if self.avatars {
-            img(chat::DUSK.clone())
-                .size(size::AVATAR)
-                .rounded_full()
-                .object_fit(gpui::ObjectFit::Cover)
-                .into_any_element()
+            chat::AvatarImage(img(chat::DUSK.clone()).size(size::AVATAR)).into_any_element()
         } else {
             chat::avatar("Maya", 1, 40.).into_any_element()
         };
@@ -52,6 +48,7 @@ impl Preview {
                     .child(avatar)
                     .into_any_element(),
             ),
+            ends_group: true,
             edited: false,
             mentioned: false,
         };
@@ -64,7 +61,7 @@ impl Preview {
             .border_1()
             .border_color(colors.rule)
             .rounded(radius::PANEL)
-            .py(space::MD)
+            .py(ui(6.))
             .overflow_hidden()
             .child(PreviewRow {
                 rem: zoom_size(self.zoom),

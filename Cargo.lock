@@ -7505,6 +7505,7 @@ dependencies = [
  "cpal",
  "embed-resource",
  "futures-util",
+ "gpui-base",
  "gpui-component",
  "gpui-kit-assets",
  "gpui-pre",

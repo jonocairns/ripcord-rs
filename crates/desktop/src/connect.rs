@@ -432,16 +432,10 @@ pub fn auth_screen(
             include_bytes!("dusk.png").to_vec(),
         ))
     });
-    static MARK: std::sync::LazyLock<Arc<gpui::Image>> = std::sync::LazyLock::new(|| {
-        Arc::new(gpui::Image::from_bytes(
-            gpui::ImageFormat::Png,
-            include_bytes!("mark.png").to_vec(),
-        ))
-    });
     let theme = cx.theme();
     let heading = h_flex()
         .gap(space::MD)
-        .child(img(MARK.clone()).flex_none().w(crate::ui(36.)))
+        .child(crate::app::mark().w(crate::ui(36.)))
         .child(
             v_flex()
                 .min_w_0()

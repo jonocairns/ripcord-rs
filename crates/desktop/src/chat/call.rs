@@ -20,7 +20,7 @@ use ripcord_client::{
 use super::{ChatView, member_avatar};
 use crate::{
     media::capture,
-    theme::{Role, TypeStyle as _, logical, palette, radius, size, space, ui, ui_px},
+    theme::{Role, TypeStyle as _, logical, palette, radius, space, ui, ui_px},
 };
 
 #[derive(Clone, Copy)]
@@ -40,6 +40,7 @@ pub(crate) fn call_control(
 ) -> Button {
     let colors = palette(cx);
     let button = Button::new(id)
+        .cursor_pointer()
         .icon(icon)
         .with_size(ui_px(24., cx))
         .flex_none()
@@ -66,6 +67,16 @@ pub(crate) fn call_control(
         CallTone::Active => button.primary(),
         CallTone::Leave => button.danger(),
     }
+}
+
+pub(super) fn account_control(button: Button, cx: &App) -> Button {
+    button
+        .ghost()
+        .with_size(ui_px(24., cx))
+        .size(ui(28.))
+        .rounded(ui_px(8., cx))
+        .text_color(palette(cx).secondary)
+        .cursor_pointer()
 }
 
 pub(super) struct CallButtons {
@@ -136,6 +147,7 @@ impl ChatView {
         let colors = palette(cx);
         let voice = self.voice.read(cx);
         let buttons = self.call_buttons(false, window, cx);
+        let compact = width < super::CHAT_WIDTH && crate::app::windows_frame(window, cx);
         let channel = self.state.channels.get(&id).map_or("Voice", |c| &c.name);
         let mut seats = self.state.voice_members(id);
         seats.sort_by_cached_key(|seat| self.member_name(seat.user_id).to_lowercase());
@@ -186,15 +198,10 @@ impl ChatView {
             .flex_1()
             .min_w_0()
             .h_full()
-            .rounded_tl(radius::PANEL)
             .bg(colors.stage)
             .child(
-                h_flex()
-                    .flex_none()
-                    .h(size::HEADER)
-                    .px(space::LG)
+                crate::app::main_header(window, cx)
                     .gap(space::SM)
-                    .rounded_tl(radius::PANEL)
                     .bg(colors.chat)
                     .text_color(colors.secondary)
                     .child(Icon::new(IconName::Volume2).size(ui(20.)))
@@ -206,15 +213,20 @@ impl ChatView {
                             .text_color(colors.heading)
                             .child(channel.to_owned()),
                     )
-                    .child(div().flex_none().type_role(Role::Timestamp).child(status))
+                    .when(!compact, |el| {
+                        el.child(div().flex_none().type_role(Role::Timestamp).child(status))
+                    })
                     .child(
                         Button::new("back-to-chat")
+                            .occlude()
+                            .cursor_pointer()
                             .debug_selector(|| "back-to-chat".into())
                             .ml_auto()
                             .ghost()
                             .small()
                             .icon(IconName::MessageSquare)
-                            .label("Chat")
+                            .when(!compact, |b| b.label("Chat"))
+                            .when(compact, |b| b.tooltip("Back to chat"))
                             .accessibility_label("Back to chat")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.stage_open = false;
@@ -361,14 +373,11 @@ impl ChatView {
                     }
                 })
                 .when(compact, |b| {
-                    b.ghost()
-                        .size(ui(28.))
-                        .rounded(ui_px(8., cx))
-                        .text_color(match tone {
-                            Normal => colors.secondary,
-                            Silenced | Leave => colors.silenced,
-                            Active => colors.accent,
-                        })
+                    account_control(b, cx).text_color(match tone {
+                        Normal => colors.secondary,
+                        Silenced | Leave => colors.silenced,
+                        Active => colors.accent,
+                    })
                 })
         };
         let mic = control(
@@ -397,7 +406,7 @@ impl ChatView {
                 Normal
             },
         )
-        .disabled(listen_only)
+        .when(listen_only, |b| b.disabled(true).cursor_default())
         .toggled(muted)
         .on_click(window.listener_for(&self.voice, move |voice, _, _, cx| {
             voice.set_muted(!muted, cx)
@@ -433,7 +442,9 @@ impl ChatView {
         .when(compact, |b| {
             b.flex_1().label(if sharing { "Stop" } else { "Share" })
         })
-        .disabled(!(sharing || allowed.screen && can_start))
+        .when(!(sharing || allowed.screen && can_start), |b| {
+            b.disabled(true).cursor_default()
+        })
         .toggled(sharing)
         .on_click(
             window.listener_for(&self.voice, move |voice, _, window, cx| {
@@ -459,7 +470,9 @@ impl ChatView {
             if camera { Active } else { Silenced },
         )
         .when(compact, |b| b.flex_1().label("Camera"))
-        .disabled(!(camera || allowed.camera && can_start))
+        .when(!(camera || allowed.camera && can_start), |b| {
+            b.disabled(true).cursor_default()
+        })
         .toggled(camera)
         .on_click(window.listener_for(&self.voice, move |voice, _, _, cx| {
             voice.set_camera(!camera, cx)

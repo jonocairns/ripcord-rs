@@ -3,17 +3,17 @@
 
 use std::{
     path::PathBuf,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, OnceLock},
     time::Duration,
 };
 
 use gpui::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Task, Window, WindowControlArea, deferred, div, img, px,
+    Task, Window, WindowControlArea, deferred, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Icon, IconName, Root, Sizable as _, TitleBar, WindowExt as _,
+    ActiveTheme as _, Root, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::{Dialog, DialogId},
     h_flex,
@@ -26,7 +26,7 @@ use crate::{
     chat::{ChatView, SignedOut},
     connect::{self, ConnectView, Connected},
     store,
-    theme::{Role, TypeStyle as _, palette, size, space, ui},
+    theme::{Role, TypeStyle as _, palette, radius, resolve, size, space, ui},
 };
 
 /// Only the main Windows window uses `TitleBar::window_options()`. The voice
@@ -35,13 +35,73 @@ pub struct WindowsFrame(pub Entity<RipcordApp>);
 
 // The reference's 32px also fits the two 16px margins reserved by Dialog.
 pub const CAPTION_HEIGHT: Pixels = px(32.);
+const CAPTION_BUTTON_WIDTH: Pixels = px(46.);
+
+pub(crate) fn mark() -> gpui::Img {
+    static MARK: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
+        Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            include_bytes!("mark.png").to_vec(),
+        ))
+    });
+    img(MARK.clone()).flex_none()
+}
+
+pub(crate) fn brand(name: &str, logo: Option<gpui::Img>, cx: &App) -> gpui::Div {
+    let colors = palette(cx);
+    h_flex()
+        .min_w_0()
+        .gap(space::SM)
+        .child(logo.unwrap_or_else(|| mark().w(ui(21.)).h(ui(16.))))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .type_role(Role::Title)
+                .text_color(colors.heading)
+                .child(name.to_owned()),
+        )
+        .when(cfg!(feature = "preview"), |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .rounded(radius::SM)
+                    .px(ui(6.))
+                    .py(ui(1.))
+                    .bg(colors.accent.opacity(0.09))
+                    .text_color(colors.accent)
+                    .text_size(ui(11.))
+                    .line_height(ui(15.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Preview"),
+            )
+        })
+}
+
+pub(crate) fn windows_frame(window: &Window, cx: &App) -> bool {
+    Root::read(window, cx).view().entity_type() == std::any::TypeId::of::<WindowsFrame>()
+}
 
 pub(crate) fn caption_height(window: &Window, cx: &App) -> Pixels {
-    if Root::read(window, cx).view().entity_type() == std::any::TypeId::of::<WindowsFrame>() {
+    if windows_frame(window, cx) {
         CAPTION_HEIGHT
     } else {
         px(0.)
     }
+}
+
+// Interactive children occlude the drag region so Windows leaves their clicks to GPUI.
+pub(crate) fn main_header(window: &Window, cx: &App) -> gpui::Div {
+    h_flex()
+        .h(size::HEADER)
+        .flex_none()
+        .px(space::LG)
+        .border_b_1()
+        .border_color(palette(cx).rule)
+        .when(windows_frame(window, cx), |el| {
+            el.window_control_area(WindowControlArea::Drag)
+                .pr(CAPTION_BUTTON_WIDTH * 3. + resolve(space::LG, cx))
+        })
 }
 
 /// Dialog positions its surface against the whole viewport. Move it down half
@@ -97,56 +157,69 @@ fn invoke_caption(window: &Window, area: WindowControlArea) {
 
 impl Render for WindowsFrame {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        static MARK: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
-            Arc::new(gpui::Image::from_bytes(
-                gpui::ImageFormat::Png,
-                include_bytes!("mark.png").to_vec(),
-            ))
-        });
+        let integrated = matches!(&self.0.read(cx).screen, Screen::Chat(chat) if !chat.read(cx).state.me.must_change_password);
+        // Sheets and tall dialogs can start immediately below the 32px caption.
+        let height = if integrated && !window.has_active_sheet(cx) && !window.has_active_dialog(cx)
+        {
+            resolve(size::HEADER, cx) - px(1.)
+        } else {
+            size::TITLE_BAR
+        };
         let theme = cx.theme();
         let colors = palette(cx);
-        let caption = TitleBar::new()
-            .window_controls(false)
-            .h(size::TITLE_BAR)
-            .bg(colors.navigation)
-            .border_b_0()
-            .pl_0()
-            // Balance the native controls inside the drag area.
-            .child(div().w(gpui_component::TITLE_BAR_HEIGHT * 3.).flex_none())
-            .child(
-                h_flex()
-                    .mx_auto()
-                    .debug_selector(|| "caption-brand".into())
-                    .gap(space::SM)
-                    .type_role(Role::Section)
-                    .text_color(colors.heading)
-                    .child(img(MARK.clone()).w(ui(19.)).h(ui(15.)))
-                    .child(div().truncate().child(store::APP_NAME)),
-            );
+        let caption = || {
+            TitleBar::new()
+                .window_controls(false)
+                .h(size::TITLE_BAR)
+                .bg(colors.navigation)
+                .border_b_0()
+                .pl_0()
+                .child(
+                    brand("Ripcord", None, cx)
+                        .ml(space::LG)
+                        .debug_selector(|| "caption-brand".into()),
+                )
+        };
+        // Windows 11 and 10 share the caption glyph codes across both fonts.
+        static CAPTION_FONT: OnceLock<&str> = OnceLock::new();
+        let font = CAPTION_FONT.get_or_init(|| {
+            let fonts = cx.text_system().all_font_names();
+            if fonts.iter().any(|name| name == "Segoe Fluent Icons") {
+                "Segoe Fluent Icons"
+            } else {
+                "Segoe MDL2 Assets"
+            }
+        });
         // The stock buttons don't expose UI Automation actions. Keep them
         // outside the drag area: Windows owns pointer clicks, AccessKit only
         // handles explicit Invoke requests. Neither adds stops to the tab order.
         let controls = [
-            (WindowControlArea::Min, "Minimize", IconName::WindowMinimize),
+            (WindowControlArea::Min, "Minimize", "\u{e921}"),
             if window.is_maximized() {
-                (WindowControlArea::Max, "Restore", IconName::WindowRestore)
+                (WindowControlArea::Max, "Restore", "\u{e923}")
             } else {
-                (WindowControlArea::Max, "Maximize", IconName::WindowMaximize)
+                (WindowControlArea::Max, "Maximize", "\u{e922}")
             },
-            (WindowControlArea::Close, "Close", IconName::WindowClose),
+            (WindowControlArea::Close, "Close", "\u{e8bb}"),
         ];
         let bar = h_flex()
             .debug_selector(|| "window-caption".into())
             .flex_none()
-            .bg(colors.navigation)
+            .bg(if integrated {
+                colors.chat
+            } else {
+                colors.navigation
+            })
             .occlude()
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                 gpui_component::GlobalState::suppress_text_selection(cx)
             })
-            .child(div().flex_1().min_w_0().child(caption))
+            .when(!integrated, |el| {
+                el.child(div().flex_1().min_w_0().child(caption()))
+            })
             .children(controls.into_iter().map(|(area, name, icon)| {
                 let close = area == WindowControlArea::Close;
-                h_flex()
+                div()
                     .id(name)
                     .debug_selector(move || format!("caption-{name}"))
                     .role(gpui::Role::Button)
@@ -157,15 +230,18 @@ impl Render for WindowsFrame {
                         invoke_caption(_window, area);
                     })
                     .flex_none()
-                    .w(gpui_component::TITLE_BAR_HEIGHT)
-                    .h(size::TITLE_BAR)
-                    .justify_center()
-                    .text_color(colors.secondary)
+                    .w(CAPTION_BUTTON_WIDTH)
+                    .h(height)
+                    .font_family(*font)
+                    .text_size(px(10.))
+                    .line_height(height)
+                    .text_center()
+                    .text_color(colors.body)
                     .hover(|s| {
                         s.bg(if close {
                             theme.button_danger
                         } else {
-                            colors.hover
+                            colors.selected
                         })
                         .text_color(if close {
                             theme.button_danger_foreground
@@ -177,14 +253,25 @@ impl Render for WindowsFrame {
                         s.bg(if close {
                             theme.button_danger_active
                         } else {
-                            colors.selected
+                            colors.control_highlight
                         })
                     })
-                    .child(Icon::new(icon).small())
+                    .child(icon)
             }));
+        let bar = deferred(bar).with_priority(usize::MAX);
         v_flex()
             .size_full()
-            .child(deferred(bar).with_priority(usize::MAX))
+            .relative()
+            .child(if integrated {
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .child(bar)
+                    .into_any_element()
+            } else {
+                bar.into_any_element()
+            })
             .child(div().flex_1().min_h_0().child(self.0.clone()))
     }
 }

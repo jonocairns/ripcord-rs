@@ -17,6 +17,7 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui-base = "=0.13.0"
 gpui-component = "=0.13.0"
 gpui-kit-assets = "=0.13.0"
 # runtime_shaders: the build-time Metal shader compile breaks under Nix's SDK.

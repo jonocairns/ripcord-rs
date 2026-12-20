@@ -23,6 +23,7 @@ fn main() {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(640.), px(480.))),
                     // Matches the .desktop file, so Wayland shows the icon.
                     app_id: Some(
                         if cfg!(feature = "preview") {

@@ -21,6 +21,7 @@ fn item(
 
 fn more(id: (&'static str, u64), label: &'static str) -> Button {
     Button::new(id)
+        .cursor_pointer()
         .small()
         .ghost()
         .icon(IconName::Ellipsis)
@@ -221,6 +222,7 @@ impl SettingsView {
     fn new_channel_menu(&self, id: i64, cx: &Context<Self>) -> impl IntoElement {
         let view = cx.entity().downgrade();
         Button::new(("new-channel", id as u64))
+            .cursor_pointer()
             .ghost()
             .small()
             .icon(IconName::Plus)
@@ -519,14 +521,8 @@ impl SettingsView {
             .gap(space::MD)
             .when(manage, |el| {
                 el.child(
-                    h_flex()
-                        .id("channel-view")
-                        .role(gpui::Role::Group)
-                        .aria_label("Channel view")
+                    segment_group("channel-view", "Channel view", cx)
                         .self_start()
-                        .rounded(radius::PANEL)
-                        .p_0p5()
-                        .bg(colors.navigation)
                         .child(tab("channel-details", "Details", false))
                         .child(tab("channel-access", "Access", true)),
                 )

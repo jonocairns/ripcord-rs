@@ -9,6 +9,7 @@ use std::{collections::HashMap, sync::Arc};
 
 mod admin;
 mod appearance;
+pub(crate) mod avatar;
 
 use gpui::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
@@ -16,7 +17,7 @@ use gpui::{
     StyledImage as _, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     checkbox::Checkbox,
     dialog::{AlertDialog, DialogFooter},
@@ -53,10 +54,12 @@ use ripcord_client::{
 };
 
 use crate::{
-    chat::{ChatView, call, call_renewing, local_date, profile_card, profile_cover, upload_file},
+    chat::{
+        ChatView, Panel, call, call_renewing, local_date, profile_card, profile_cover, upload_file,
+    },
     media::{audio, capture, ptt},
     net,
-    theme::{Role as Type, TypeStyle as _, palette, radius, size, space, ui},
+    theme::{HoverButton, Role as Type, TypeStyle as _, palette, radius, size, space, ui},
     voice::{Prefs, Voice},
 };
 
@@ -180,10 +183,11 @@ pub struct SettingsView {
     /// Whether Access shows the field for a new server password.
     password_form: bool,
     focus: gpui::FocusHandle,
-    editing_image: Option<&'static str>,
+    editing_banner: bool,
     /// The emoji whose row shows the rename field.
     pub renaming_emoji: Option<i64>,
     pub page: Page,
+    page_changed: Option<std::time::Instant>,
     appearance: Option<appearance::Preview>,
     pub inputs: Inputs,
     /// `Me::totp_enabled` holds until the next `ready`, so enrolment here
@@ -346,16 +350,53 @@ pub(crate) fn with_banner_colour(
     })
 }
 
+fn segment_group(
+    id: &'static str,
+    label: &'static str,
+    cx: &gpui::App,
+) -> gpui::Stateful<gpui::Div> {
+    h_flex()
+        .id(id)
+        .role(gpui::Role::Group)
+        .aria_label(label)
+        .rounded(radius::PANEL)
+        .p(space::XS)
+        .gap(space::XS)
+        .bg(palette(cx).navigation)
+}
+
 fn segment(id: &'static str, label: &'static str, selected: bool, cx: &gpui::App) -> Button {
     let colors = palette(cx);
     Button::new(id)
-        .ghost()
+        .cursor_pointer()
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .foreground(colors.secondary)
+                .hover_foreground(colors.heading)
+                .hover(colors.hover)
+                .active(colors.selected),
+        )
+        .selected(selected)
         .toggled(selected)
         .label(label)
         .debug_selector(move || id.into())
         .when(selected, |b| {
-            b.bg(colors.selected).text_color(colors.heading)
+            b.bg(colors.control_highlight).text_color(colors.heading)
         })
+}
+
+pub(crate) fn status_control<T: 'static>(
+    status: Option<PresenceStatus>,
+    change: fn(&mut T, PresenceStatus, &mut Window, &mut Context<T>),
+    cx: &Context<T>,
+) -> impl IntoElement {
+    let option = |id, label, value| {
+        segment(id, label, status == Some(value), cx)
+            .on_click(cx.listener(move |this, _, window, cx| change(this, value, window, cx)))
+    };
+    segment_group("status", "Status", cx)
+        .child(option("status-online", "Online", PresenceStatus::Online))
+        .child(option("status-away", "Away", PresenceStatus::Away))
 }
 
 impl SettingsView {
@@ -438,7 +479,7 @@ impl SettingsView {
         focus.focus(window, cx);
         Self {
             focus,
-            editing_image: None,
+            editing_banner: false,
             renaming_emoji: None,
             totp_enabled: state.me.totp_enabled,
             client,
@@ -448,6 +489,7 @@ impl SettingsView {
             server_access: false,
             password_form: false,
             page: Page::Account,
+            page_changed: None,
             appearance: None,
             inputs,
             totp_setup: None,
@@ -535,6 +577,9 @@ impl SettingsView {
 
     pub fn open(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
+        if self.page != page {
+            self.page_changed = Some(cx.background_executor().now());
+        }
         self.page = page;
         if page == Page::Invites {
             call::<ListInvites, _>(
@@ -908,13 +953,11 @@ impl SettingsView {
         });
     }
 
-    /// Asks for one image, uploads it as a temporary file, and runs `then`
-    /// with it, such as to make it an avatar or a custom emoji.
-    pub fn pick_and_upload(
+    fn pick_image(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, TempFile, &mut Window, &mut Context<Self>) + 'static,
+        then: impl FnOnce(&mut Self, std::path::PathBuf, &mut Window, &mut Context<Self>) + 'static,
     ) {
         let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
@@ -923,27 +966,36 @@ impl SettingsView {
             prompt: Some("Choose".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let Ok(upload) = this.update(cx, |this, cx| {
-                let client = this.client.clone();
-                let origin = this.origin.clone();
-                net::spawn(cx, async move { upload_file(&client, &origin, path).await })
-            }) else {
-                return;
-            };
-            let result = upload.await;
-            this.update_in(cx, |this, window, cx| match result {
-                Ok(file) => then(this, file, window, cx),
-                Err(message) => window.push_notification(Notification::error(message), cx),
-            })
-            .ok();
+            if let Ok(Ok(Some(paths))) = paths.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                this.update_in(cx, |this, window, cx| then(this, path, window, cx))
+                    .ok();
+            }
         })
         .detach();
+    }
+
+    pub fn pick_and_upload(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, TempFile, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        self.pick_image(window, cx, |this, path, window, cx| {
+            let client = this.client.clone();
+            let origin = this.origin.clone();
+            let upload = net::spawn(cx, async move { upload_file(&client, &origin, path).await });
+            cx.spawn_in(window, async move |this, cx| {
+                let result = upload.await;
+                this.update_in(cx, |this, window, cx| match result {
+                    Ok(file) => then(this, file, window, cx),
+                    Err(message) => window.push_notification(Notification::error(message), cx),
+                })
+                .ok();
+            })
+            .detach();
+        });
     }
 
     fn file_url(&self, file: &FileRef) -> String {
@@ -1733,11 +1785,6 @@ impl SettingsView {
         let colors = palette(cx);
         let me = self.state.my_member();
         let status = me.map(|m| m.status);
-        let status_button = |id: &'static str, label: &'static str, value: PresenceStatus| {
-            segment(id, label, status == Some(value), cx).on_click(
-                cx.listener(move |this, _, window, cx| this.set_status(value, window, cx)),
-            )
-        };
         let totp = if self.totp_enabled {
             v_flex()
                 .gap(space::SM)
@@ -1813,28 +1860,12 @@ impl SettingsView {
             .min_w_0()
             .gap(space::MD)
             .when(!stacked, |el| el.flex_1().gap(space::LG))
-            .when_some(self.editing_image, |el, image| {
+            .when(self.editing_banner, |el| {
+                let has_banner = me.is_some_and(|m| m.banner.is_some());
                 el.child(
                     v_flex()
                         .gap(space::SM)
-                        .when(image == "avatar", |el| {
-                            el.child(self.image_row(
-                                "avatar",
-                                me.and_then(|m| m.avatar.as_ref()),
-                                cx,
-                                Self::upload_image::<SetAvatar>,
-                                |this, window, cx| this.set_image::<SetAvatar>(None, window, cx),
-                            ))
-                        })
-                        .when(image == "banner", |el| {
-                            el.child(self.image_row(
-                                "banner",
-                                me.and_then(|m| m.banner.as_ref()),
-                                cx,
-                                Self::upload_image::<SetBanner>,
-                                |this, window, cx| this.set_image::<SetBanner>(None, window, cx),
-                            ))
-                        })
+                        .child(self.banner_actions(has_banner, cx))
                         .child(
                             div()
                                 .type_role(Type::Caption)
@@ -1843,10 +1874,9 @@ impl SettingsView {
                         ),
                 )
             })
-            .when(
-                self.editing_image == Some("banner") || invalid_colour,
-                |el| with_banner_colour(el, &self.inputs.banner, colour, invalid_colour, cx),
-            )
+            .when(self.editing_banner || invalid_colour, |el| {
+                with_banner_colour(el, &self.inputs.banner, colour, invalid_colour, cx)
+            })
             .child(field("Display name", &self.inputs.name))
             .child(labelled_input(
                 "About me",
@@ -1877,7 +1907,7 @@ impl SettingsView {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.focus.focus(window, cx);
                                 this.inputs.reset_profile(&this.state, window, cx);
-                                this.editing_image = None;
+                                this.editing_banner = false;
                                 cx.notify();
                             })),
                     )
@@ -1908,21 +1938,7 @@ impl SettingsView {
                                 .child("Updates immediately"),
                         ),
                     )
-                    .child(
-                        h_flex()
-                            .id("status")
-                            .role(gpui::Role::Group)
-                            .aria_label("Status")
-                            .rounded(radius::PANEL)
-                            .p_0p5()
-                            .bg(colors.navigation)
-                            .child(status_button(
-                                "status-online",
-                                "Online",
-                                PresenceStatus::Online,
-                            ))
-                            .child(status_button("status-away", "Away", PresenceStatus::Away)),
-                    ),
+                    .child(status_control(status, Self::set_status, cx)),
             );
         let preview = me.map(|member| {
             let mut preview = member.clone();
@@ -1948,39 +1964,97 @@ impl SettingsView {
             } else {
                 profile_card(&preview, &self.state, &self.origin, cx)
             };
-            let edit = |image: &'static str| {
-                Button::new(image)
+            let edit = |id: &'static str| {
+                Button::new(id)
+                    .debug_selector(move || id.into())
+                    .cursor_pointer()
+                    .block_mouse_except_scroll()
                     .absolute()
                     .small()
-                    .ghost()
-                    .bg(colors.navigation.opacity(0.9))
-                    .toggled(self.editing_image == Some(image))
-                    .when(self.editing_image == Some(image), |b| {
-                        b.text_color(colors.accent)
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.focus.focus(window, cx);
-                        this.editing_image = (this.editing_image != Some(image)).then_some(image);
-                        cx.notify();
-                    }))
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .hover(colors.control_highlight)
+                            .active(colors.selected),
+                    )
+                    .bg(colors.navigation)
+            };
+            let avatar_action = if member.avatar.is_some() {
+                "Replace avatar"
+            } else {
+                "Upload avatar"
             };
             card.relative()
+                .when(member.avatar.is_some(), |card| {
+                    card.child(
+                        div()
+                            .id("edit-avatar")
+                            .debug_selector(|| "edit-avatar".into())
+                            .role(gpui::Role::Button)
+                            .aria_label("Edit avatar")
+                            .tab_index(0)
+                            .absolute()
+                            .left(space::LG)
+                            .top(ui(54.))
+                            .size(ui(66.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .bg(colors.media_backdrop.opacity(0.55))
+                            .text_color(colors.media_ink)
+                            .opacity(0.)
+                            .hover(|el| el.opacity(1.))
+                            .focus_visible(|el| el.opacity(1.))
+                            .child(IconName::Pencil)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.edit_avatar(None, window, cx)
+                            })),
+                    )
+                })
                 .child(
-                    edit("avatar")
+                    edit("upload-avatar")
                         .size(ui(28.))
                         .rounded_full()
                         .left(ui(58.))
                         .top(ui(94.))
                         .icon(IconName::Camera)
-                        .accessibility_label("Edit avatar")
-                        .tooltip("Edit avatar"),
+                        .accessibility_label(avatar_action)
+                        .tooltip(avatar_action)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.pick_image(window, cx, |this, path, window, cx| {
+                                this.edit_avatar(Some(path), window, cx)
+                            })
+                        })),
                 )
+                .when(member.avatar.is_some(), |card| {
+                    card.child(
+                        edit("remove-avatar")
+                            .size(ui(28.))
+                            .rounded_full()
+                            .left(space::MD)
+                            .top(ui(94.))
+                            .icon(IconName::Trash)
+                            .accessibility_label("Remove avatar")
+                            .tooltip("Remove avatar")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_remove_avatar(window, cx)
+                            })),
+                    )
+                })
                 .child(
                     edit("banner")
                         .top_2p5()
                         .right_2p5()
                         .icon(IconName::Image)
-                        .label("Banner"),
+                        .label("Banner")
+                        .toggled(self.editing_banner)
+                        .when(self.editing_banner, |b| b.text_color(colors.accent))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.focus.focus(window, cx);
+                            this.editing_banner = !this.editing_banner;
+                            cx.notify();
+                        })),
                 )
         });
         if !self.recovery_codes.is_empty() {
@@ -2036,14 +2110,8 @@ impl SettingsView {
                 },
             ))
         };
-        let tabs = h_flex()
-            .id("account-view")
-            .role(gpui::Role::Group)
-            .aria_label("Account view")
+        let tabs = segment_group("account-view", "Account view", cx)
             .self_start()
-            .rounded(radius::PANEL)
-            .p_0p5()
-            .bg(colors.navigation)
             .child(tab("account-profile", "Profile", false))
             .child(tab("account-security", "Security", true));
         if !self.account_security {
@@ -2290,14 +2358,8 @@ impl SettingsView {
                 },
             ))
         };
-        let tabs = h_flex()
-            .id("overview-view")
-            .role(gpui::Role::Group)
-            .aria_label("Overview view")
+        let tabs = segment_group("overview-view", "Overview view", cx)
             .self_start()
-            .rounded(radius::PANEL)
-            .p_0p5()
-            .bg(colors.navigation)
             .child(tab("overview-details", "Server details", false))
             .child(tab("overview-access", "Access", true));
         let content = if !self.server_access {
@@ -2600,49 +2662,49 @@ impl SettingsView {
 }
 
 impl SettingsView {
-    /// An image setting: its current picture, Upload, and Remove when set.
-    fn image_row(
-        &self,
-        id: &'static str,
-        current: Option<&FileRef>,
-        cx: &Context<Self>,
-        upload: fn(&mut Self, &mut Window, &mut Context<Self>),
-        remove: fn(&mut Self, &mut Window, &mut Context<Self>),
-    ) -> impl IntoElement {
-        let action = if current.is_some() {
-            "Replace"
-        } else {
-            "Upload"
-        };
+    fn confirm_remove_avatar(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.weak_entity();
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
+            let view = view.clone();
+            settings_alert(dialog.confirm(), cx)
+                .title("Remove your avatar?")
+                .description("Your initial will appear in its place.")
+                .ok_text("Remove")
+                .ok_variant(gpui_component::button::ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    view.update(cx, |this, cx| this.set_image::<SetAvatar>(None, window, cx))
+                        .ok();
+                    true
+                })
+        });
+    }
+
+    fn banner_actions(&self, has_banner: bool, cx: &Context<Self>) -> impl IntoElement {
         h_flex()
             .gap(space::XS)
             .flex_wrap()
-            .when_some(
-                current.filter(|_| !matches!(id, "avatar" | "banner")),
-                |row, file| {
-                    row.child(
-                        img(self.file_url(file))
-                            .flex_none()
-                            .size(ui(32.))
-                            .rounded(radius::CONTROL)
-                            .object_fit(gpui::ObjectFit::Cover),
-                    )
-                },
-            )
             .child(
-                Button::new(SharedString::from(format!("upload-{id}")))
+                Button::new("upload-banner")
                     .outline()
-                    .label(format!("{action} {id}"))
-                    .on_click(cx.listener(move |this, _, window, cx| upload(this, window, cx))),
+                    .label(if has_banner {
+                        "Replace banner"
+                    } else {
+                        "Upload banner"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.upload_image::<SetBanner>(window, cx)
+                    })),
             )
-            .when(current.is_some(), |el| {
+            .when(has_banner, |el| {
                 el.child(
-                    Button::new(SharedString::from(format!("remove-{id}")))
+                    Button::new("remove-banner")
                         .ghost()
                         .text_color(palette(cx).danger)
-                        .accessibility_label(format!("Remove {id}"))
+                        .accessibility_label("Remove banner")
                         .label("Remove")
-                        .on_click(cx.listener(move |this, _, window, cx| remove(this, window, cx))),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_image::<SetBanner>(None, window, cx)
+                        })),
                 )
             })
     }
@@ -2875,6 +2937,37 @@ fn device_menu(
 impl SettingsView {
     fn navigation(&self, icons_only: bool, cx: &Context<Self>) -> impl IntoElement {
         let colors = palette(cx);
+        let row = |icon: IconName, label: &'static str, selected: bool| {
+            h_flex()
+                .relative()
+                .w_full()
+                .gap(space::SM)
+                .when(icons_only, |el| el.justify_center())
+                .child(
+                    div()
+                        .text_color(if selected {
+                            colors.accent
+                        } else {
+                            colors.secondary
+                        })
+                        .child(icon),
+                )
+                .when(!icons_only, |row| {
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .type_role(Type::Navigation)
+                            .text_color(if selected {
+                                colors.heading
+                            } else {
+                                colors.body
+                            })
+                            .child(label),
+                    )
+                })
+        };
         let mut nav = v_flex()
             .id("settings-navigation")
             .role(gpui::Role::Navigation)
@@ -2903,75 +2996,43 @@ impl SettingsView {
                 );
             }
             let selected = self.page == page;
-            nav = nav.child(
-                Button::new(SharedString::from(format!("page-{}", page.label())))
-                    .custom(
+            let button = Button::new(SharedString::from(format!("page-{}", page.label())))
+                .cursor_pointer()
+                .px(space::SM)
+                .h(size::CHANNEL_ROW)
+                .debug_selector(move || format!("page-{}", page.label()))
+                .accessibility_label(if draft {
+                    format!("{}, unsaved changes", page.label())
+                } else {
+                    page.label().to_string()
+                })
+                .toggled(selected)
+                .when(selected, |b| b.bg(colors.selected))
+                .child(row(page.icon(), page.label(), selected).when(draft, |row| {
+                    row.child(
+                        div()
+                            .when(icons_only, |dot| dot.absolute().right(ui(-4.)).top(ui(-3.)))
+                            .flex_none()
+                            .size(ui(7.))
+                            .rounded_full()
+                            .bg(colors.accent)
+                            .debug_selector(move || format!("draft-{}", page.label())),
+                    )
+                }))
+                .when(icons_only, |b| b.tooltip(page.label()))
+                .when(!icons_only && draft, |b| b.tooltip("Unsaved changes"))
+                .on_click(cx.listener(move |this, _, window, cx| this.open(page, window, cx)));
+            nav = if selected {
+                nav.child(
+                    button.custom(
                         ButtonCustomVariant::new(cx)
-                            .hover(if selected {
-                                colors.selected
-                            } else {
-                                colors.hover
-                            })
+                            .hover(colors.selected)
                             .active(colors.selected),
-                    )
-                    .px(space::SM)
-                    .h(size::CHANNEL_ROW)
-                    .debug_selector(move || format!("page-{}", page.label()))
-                    .accessibility_label(if draft {
-                        format!("{}, unsaved changes", page.label())
-                    } else {
-                        page.label().to_string()
-                    })
-                    .toggled(selected)
-                    .when(selected, |b| b.bg(colors.selected))
-                    .child(
-                        h_flex()
-                            .relative()
-                            .w_full()
-                            .gap(space::SM)
-                            .when(icons_only, |el| el.justify_center())
-                            .child(
-                                div()
-                                    .text_color(if selected {
-                                        colors.accent
-                                    } else {
-                                        colors.secondary
-                                    })
-                                    .child(page.icon()),
-                            )
-                            .when(!icons_only, |row| {
-                                row.child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .type_role(Type::Navigation)
-                                        .text_color(if selected {
-                                            colors.heading
-                                        } else {
-                                            colors.body
-                                        })
-                                        .child(page.label()),
-                                )
-                            })
-                            .when(draft, |row| {
-                                row.child(
-                                    div()
-                                        .when(icons_only, |dot| {
-                                            dot.absolute().right(ui(-4.)).top(ui(-3.))
-                                        })
-                                        .flex_none()
-                                        .size(ui(7.))
-                                        .rounded_full()
-                                        .bg(colors.accent)
-                                        .debug_selector(move || format!("draft-{}", page.label())),
-                                )
-                            }),
-                    )
-                    .when(icons_only, |b| b.tooltip(page.label()))
-                    .when(!icons_only && draft, |b| b.tooltip("Unsaved changes"))
-                    .on_click(cx.listener(move |this, _, window, cx| this.open(page, window, cx))),
-            );
+                    ),
+                )
+            } else {
+                nav.child(HoverButton(page.label(), button))
+            };
         }
         #[cfg(debug_assertions)]
         let nav = nav
@@ -2986,14 +3047,15 @@ impl SettingsView {
                         .child("Developer"),
                 )
             })
-            .child(
+            .child(HoverButton(
+                "library-entry",
                 crate::library::entry()
+                    .px(space::SM)
                     .h(size::CHANNEL_ROW)
-                    .when(icons_only, |b| {
-                        b.icon(IconName::AppWindow).tooltip("Component library")
-                    })
-                    .when(!icons_only, |b| b.label("Component library")),
-            );
+                    .cursor_pointer()
+                    .child(row(IconName::AppWindow, "Component library", false))
+                    .when(icons_only, |b| b.tooltip("Component library")),
+            ));
         nav
     }
 }
@@ -3002,39 +3064,46 @@ impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = palette(cx);
         let page = self.page;
-        let width =
-            window.viewport_size().width / (cx.theme().font_size / crate::theme::zoom_size(100));
-        let compact = width < px(740.);
+        let progress = crate::theme::entrance(&mut self.page_changed, 120, window, cx);
+        let zoom = cx.theme().font_size / crate::theme::zoom_size(100);
+        let width = window.viewport_size().width / zoom;
         let icons_only = width < px(540.);
         let chat = self.chat.upgrade().unwrap();
         let chat = chat.read(cx);
-        let in_voice = chat.voice.read(cx).channel_id.is_some();
-        let header = || {
-            h_flex()
-                .h(size::HEADER)
-                .flex_none()
-                .type_role(Type::Title)
-                .text_color(colors.heading)
-                .border_b_1()
-                .border_color(colors.rule)
+        let limit = Panel::Settings.limit(width - px(420.));
+        let nav_width = if icons_only {
+            px(56.)
+        } else {
+            chat.settings_width.min(limit)
         };
+        let content_width = width - nav_width;
+        let compact = content_width < px(492.);
+        let in_voice = chat.voice.read(cx).channel_id.is_some();
+        let windows_frame = crate::app::windows_frame(window, cx);
         let sidebar = v_flex()
-            .w(if icons_only {
-                ui(56.)
-            } else if compact && !in_voice {
-                ui(188.)
-            } else {
-                size::CHANNELS
-            })
+            .debug_selector(|| "settings-sidebar".into())
+            .relative()
+            .w(nav_width * zoom)
             .h_full()
             .flex_none()
             .bg(colors.navigation)
             .child(
-                header()
+                h_flex()
+                    .h(size::HEADER)
+                    .flex_none()
+                    .type_role(Type::Title)
+                    .text_color(colors.heading)
+                    .border_b_1()
+                    .border_color(colors.rule)
+                    .when(windows_frame, |el| {
+                        el.window_control_area(gpui::WindowControlArea::Drag)
+                    })
                     .px(space::SM)
                     .gap(space::XS)
-                    .child(
+                    .child(HoverButton(
+                        "settings-back",
                         Button::new("close-settings")
+                            .cursor_pointer()
                             .debug_selector(|| "back-to-chat".into())
                             .ghost()
                             .icon(IconName::ArrowLeft)
@@ -3042,19 +3111,22 @@ impl Render for SettingsView {
                             .accessibility_label("Back to chat")
                             .tooltip("Back to chat (Esc)")
                             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
-                    )
+                    ))
                     .when(!icons_only, |el| el.child("Settings")),
             )
             .child(self.navigation(icons_only, cx))
             .when(!icons_only, |el| {
                 el.child(chat.render_voice_panel(window, cx))
+            })
+            .when(limit > Panel::Settings.min(), |el| {
+                el.child(Panel::Settings.handle(nav_width, limit, self.chat.clone(), cx))
             });
         let content = match page {
-            Page::Account => self.render_account(width < px(990.), cx),
+            Page::Account => self.render_account(content_width < px(742.), cx),
             Page::Appearance => self.render_appearance(cx),
             Page::Voice => self.render_voice(cx),
             Page::Server => self.render_server(cx),
-            Page::Channels => self.render_channels(width < px(840.), cx),
+            Page::Channels => self.render_channels(content_width < px(592.), cx),
             Page::Roles => self.render_roles(cx),
             Page::Invites => self.render_invites(cx),
             Page::Emoji => self.render_emoji(cx),
@@ -3068,27 +3140,32 @@ impl Render for SettingsView {
             .bg(colors.chat)
             .border_l_1()
             .border_color(colors.rule)
-            .rounded_tl(radius::PANEL)
             .overflow_hidden()
             .child(
-                header()
-                    .pl(space::LG)
-                    .pr(space::SM)
+                crate::app::main_header(window, cx)
+                    .type_role(Type::Title)
+                    .text_color(colors.heading)
                     .gap(space::SM)
                     .child(div().flex_1().min_w_0().truncate().child(page.label()))
-                    .child(
-                        Button::new("dismiss-settings")
-                            .ghost()
-                            .icon(gpui_component::IconName::Close)
-                            .accessibility_label("Close settings")
-                            .tooltip("Close settings (Esc)")
-                            .text_color(colors.secondary)
-                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
-                    ),
+                    .when(!windows_frame, |el| {
+                        el.pr(space::SM).child(
+                            Button::new("dismiss-settings")
+                                .ghost()
+                                .cursor_pointer()
+                                .icon(gpui_component::IconName::Close)
+                                .accessibility_label("Close settings")
+                                .tooltip("Close settings (Esc)")
+                                .text_color(colors.secondary)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.close(window, cx)),
+                                ),
+                        )
+                    }),
             )
             .child(
                 div()
                     .id(page.label())
+                    .opacity(0.5 + 0.5 * progress)
                     .role(gpui::Role::Group)
                     .aria_label(page.label())
                     .flex_1()

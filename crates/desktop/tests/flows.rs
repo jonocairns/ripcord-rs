@@ -87,6 +87,8 @@ fn open_app_in(dir: PathBuf) -> Harness {
     dispatcher.allow_parking();
     let cx = Box::leak(Box::new(TestAppContext::build(dispatcher, None)));
     cx.update(ripcord_desktop::init);
+    // Flows act on settled layouts unless they explicitly advance the animation clock.
+    cx.update(|cx| cx.set_reduce_motion(true));
     let session = dir.clone();
     let (root, cx) = cx.add_window_view(move |window, cx| {
         let view = cx.new(|cx| RipcordApp::new(session, window, cx));
@@ -534,7 +536,7 @@ fn sign_in_pick_a_channel_and_see_presence() {
 
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
-fn windows_caption_stays_above_chat_and_receives_presses_with_overlays_open() {
+fn windows_caption_shares_the_chat_header_and_receives_presses_with_overlays_open() {
     use gpui::{MouseButton, point, px, size};
     use gpui_component::GlobalState;
     use ripcord_desktop::app::WindowsFrame;
@@ -551,7 +553,7 @@ fn windows_caption_stays_above_chat_and_receives_presses_with_overlays_open() {
     let bar = h.cx.debug_bounds("window-caption").unwrap();
     assert_eq!(bar.size, size(px(580.), px(32.)));
     let brand = h.cx.debug_bounds("caption-brand").unwrap();
-    assert!((brand.center().x - bar.center().x).abs() <= px(0.5));
+    assert_eq!(brand.left(), bar.left() + px(16.));
     assert_eq!(brand.center().y, bar.center().y);
     let tree: serde_json::Value = h
         .cx
@@ -584,17 +586,50 @@ fn windows_caption_stays_above_chat_and_receives_presses_with_overlays_open() {
     h.sign_in_at(&server.url(), "alice");
     let chat = h.chat_view();
     let pane = h.cx.debug_bounds("conversation").unwrap();
-    assert_eq!((pane.top(), pane.bottom()), (bar.bottom(), px(360.)));
+    let server_header = h.cx.debug_bounds("server-header").unwrap();
+    let controls = h.cx.debug_bounds("window-caption").unwrap();
+    let members = h.cx.debug_bounds("members-button").unwrap();
+    assert!(h.cx.debug_bounds("caption-brand").is_none());
+    assert_eq!((pane.top(), pane.bottom()), (px(0.), px(360.)));
+    assert_eq!(server_header.bottom(), px(48.));
     assert_eq!(
         h.cx.debug_bounds("chat-pane").unwrap().top(),
-        bar.bottom() + px(48.)
+        server_header.bottom()
     );
+    assert_eq!(controls.right(), pane.right());
+    assert!((members.center().y - controls.center().y).abs() <= px(1.));
+    assert!(members.right() < controls.left());
+    let settings = h.cx.debug_bounds("open-settings").unwrap();
+    for id in ["voice-mute", "voice-deafen"] {
+        let button = h.cx.debug_bounds(id).unwrap();
+        assert_eq!(button.size, settings.size);
+        assert_eq!(button.center().y, settings.center().y);
+    }
+    for id in [
+        "voice-mute",
+        "voice-deafen",
+        "open-settings",
+        "members-button",
+        "new-message",
+    ] {
+        let at = h.cx.debug_bounds(id).unwrap().center();
+        h.cx.simulate_mouse_move(at, None, Default::default());
+        h.cx.run_until_parked();
+        h.cx.read(|cx| {
+            assert_eq!(
+                cx.debug_state()["windows"][0]["cursor_style"],
+                serde_json::json!(gpui::CursorStyle::PointingHand),
+                "hovering {id}"
+            );
+        });
+    }
 
     // The test platform has no OS hit tests. The caption suppresses text selection
     // on mouse down, which tells us the press reached it through the overlay.
     let press_caption = |cx: &mut VisualTestContext| {
-        let at = point(px(495.), px(17.));
-        assert!(cx.debug_bounds("caption-Minimize").unwrap().contains(&at));
+        let minimize = cx.debug_bounds("caption-Minimize").unwrap();
+        assert_eq!(minimize.size.width, px(46.));
+        let at = minimize.center();
         cx.update(|_, cx| GlobalState::reset_text_selection_suppression(cx));
         cx.simulate_mouse_down(at, MouseButton::Left, Default::default());
         assert!(cx.update(|_, cx| GlobalState::is_text_selection_suppressed(cx)));
@@ -621,6 +656,11 @@ fn windows_caption_stays_above_chat_and_receives_presses_with_overlays_open() {
     assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
 
     h.cx.update(|window, cx| chat.update(cx, |c, cx| c.message_peer(peer, window, cx)));
+    h.cx.run_until_parked();
+    assert!(
+        h.cx.debug_bounds("direct-details").unwrap().right()
+            <= h.cx.debug_bounds("members-button").unwrap().left()
+    );
     h.click("direct-details");
     h.click("start-new-group");
     h.cx.simulate_keystrokes("enter tab tab");
@@ -667,28 +707,50 @@ fn resizing_navigation_preserves_chat_space_and_survives_relaunch() {
         h.cx.run_until_parked();
         let pane = h.cx.debug_bounds("chat-pane").unwrap();
         assert_eq!((pane.origin.x, pane.size.width), (px(left), px(chat)));
+        let rail = h.cx.debug_bounds("members-rail");
         assert_eq!(
-            h.cx.debug_bounds("members-rail").is_some(),
-            width - left - chat == 224.
+            rail.map(|b| b.size.width).unwrap_or_default(),
+            px(width - left - chat)
         );
+        if let Some(rail) = rail {
+            assert_eq!(rail.left(), pane.right());
+        }
         let account = h.cx.debug_bounds("account-panel").unwrap();
         assert_eq!((account.size.height, account.bottom()), (px(52.), px(548.)));
         assert!(account.contains(&h.cx.debug_bounds("open-settings").unwrap().center()));
     };
-    let drag = |h: &mut Harness, target| {
-        let edge = h.cx.debug_bounds("chat-pane").unwrap().origin.x;
-        let start = point(edge - px(2.), px(100.));
+    let drag = |h: &mut Harness, from, target| {
+        let start = point(px(from), px(100.));
         let end = point(px(target), start.y);
         h.cx.simulate_mouse_move(start, None, Default::default());
         h.cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
-        for at in [point(edge + px(8.), start.y), end] {
+        for at in [point(start.x + px(10.), start.y), end] {
             h.cx.simulate_mouse_move(at, Some(MouseButton::Left), Default::default());
             h.cx.run_until_parked();
         }
         h.cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
         h.cx.run_until_parked();
     };
-    layout(&mut h, 911., 248., 663.);
+    let reset = |h: &mut Harness, x| {
+        let position = point(px(x), px(100.));
+        h.cx.simulate_mouse_move(position, None, Default::default());
+        h.cx.simulate_event(gpui::MouseDownEvent {
+            position,
+            button: MouseButton::Left,
+            click_count: 2,
+            ..Default::default()
+        });
+        h.cx.simulate_event(gpui::MouseUpEvent {
+            position,
+            button: MouseButton::Left,
+            click_count: 2,
+            ..Default::default()
+        });
+        h.cx.run_until_parked();
+    };
+    layout(&mut h, 839., 248., 591.);
+    layout(&mut h, 840., 220., 440.);
+    layout(&mut h, 911., 248., 440.);
     layout(&mut h, 912., 248., 440.);
     assert_eq!(h.cx.debug_bounds("channel-1").unwrap().size.height, px(32.));
     assert_eq!(
@@ -701,6 +763,7 @@ fn resizing_navigation_preserves_chat_space_and_survives_relaunch() {
     h.accessible("Button", "Server members");
     h.accessible("Button", "Hide members");
     h.accessible("Splitter", "Resize channel sidebar");
+    h.accessible("Splitter", "Resize members");
     h.cx.update(|window, cx| window.blur(cx));
     let focused = (0..20).any(|_| {
         h.cx.simulate_keystrokes("tab");
@@ -715,26 +778,91 @@ fn resizing_navigation_preserves_chat_space_and_survives_relaunch() {
     });
     assert!(focused, "Tab did not reach the sidebar splitter");
     h.cx.simulate_keystrokes("right");
-    layout(&mut h, 912., 256., 656.);
+    layout(&mut h, 912., 256., 440.);
     h.cx.simulate_keystrokes("left");
     layout(&mut h, 912., 248., 440.);
     h.click("members-button");
     layout(&mut h, 912., 248., 664.);
+    h.cx.update(|_, cx| cx.set_reduce_motion(false));
+    let advance = |h: &mut Harness, millis| {
+        h.cx.executor().advance_clock(Duration::from_millis(millis));
+        h.cx.update(|window, _| window.refresh());
+        h.cx.run_until_parked();
+    };
     h.click("members-button");
-    drag(&mut h, 190.);
-    layout(&mut h, 904., 240., 440.);
-    drag(&mut h, 500.);
-    layout(&mut h, 1083., 420., 663.);
-    layout(&mut h, 1084., 420., 440.);
-    drag(&mut h, 352.);
+    advance(&mut h, 90);
+    assert_eq!(h.cx.debug_bounds("chat-pane").unwrap().size.width, px(440.));
+    let halfway = h.cx.debug_bounds("members-rail").unwrap().left();
+    assert!(halfway > px(688.) && halfway < px(912.));
+    advance(&mut h, 90);
+    layout(&mut h, 912., 248., 440.);
+    h.click("members-button");
+    advance(&mut h, 90);
+    assert_eq!(h.cx.debug_bounds("chat-pane").unwrap().size.width, px(664.));
+    let closing = h.cx.debug_bounds("members-rail").unwrap().left();
+    assert!(closing > halfway && closing < px(912.));
+    advance(&mut h, 90);
+    layout(&mut h, 912., 248., 664.);
+    h.cx.update(|_, cx| cx.set_reduce_motion(true));
+    h.click("members-button");
+    drag(&mut h, 246., 190.);
+    layout(&mut h, 1200., 220., 756.);
+    drag(&mut h, 218., 500.);
+    layout(&mut h, 1200., 420., 556.);
+    reset(&mut h, 418.);
+    layout(&mut h, 1200., 248., 728.);
+    drag(&mut h, 246., 352.);
+    drag(&mut h, 978., 760.);
+    layout(&mut h, 1200., 352., 488.);
+    drag(&mut h, 842., 1120.);
+    layout(&mut h, 1200., 352., 668.);
+    reset(&mut h, 1022.);
+    layout(&mut h, 1200., 352., 624.);
+    drag(&mut h, 978., 900.);
+    layout(&mut h, 1200., 352., 548.);
+    h.click("open-settings");
+    h.accessible("Splitter", "Resize settings sidebar");
+    let settings_width =
+        |h: &mut Harness| h.cx.debug_bounds("settings-sidebar").unwrap().size.width;
+    assert_eq!(settings_width(&mut h), px(248.));
+    drag(&mut h, 246., 400.);
+    assert_eq!(settings_width(&mut h), px(360.));
+    reset(&mut h, 358.);
+    assert_eq!(settings_width(&mut h), px(248.));
+    drag(&mut h, 246., 280.);
+    h.click("back-to-chat");
     layout(&mut h, 740., 300., 440.);
-    layout(&mut h, 580., 240., 340.);
+    layout(&mut h, 640., 220., 420.);
     h.click("members-button");
     assert!(h.cx.update(|window, cx| window.has_active_sheet(cx)));
     assert!(h.cx.debug_bounds("my-member-row").is_some());
     let mut relaunched = open_app_in(h._dir.0.clone());
     relaunched.chat_view();
     layout(&mut relaunched, 1016., 352., 440.);
+    layout(&mut relaunched, 1200., 352., 548.);
+    relaunched.click("open-settings");
+    assert_eq!(settings_width(&mut relaunched), px(280.));
+    relaunched.click("page-Appearance");
+    relaunched.click("zoom-125");
+    relaunched.click("apply-preview");
+    assert_eq!(settings_width(&mut relaunched), px(350.));
+    relaunched.click("back-to-chat");
+    relaunched.cx.simulate_resize(size(px(1500.), px(760.)));
+    relaunched.cx.run_until_parked();
+    assert_eq!(
+        relaunched.cx.debug_bounds("chat-pane").unwrap().left(),
+        px(440.)
+    );
+    drag(&mut relaunched, 1127., 1160.);
+    assert_eq!(
+        relaunched
+            .cx
+            .debug_bounds("members-rail")
+            .unwrap()
+            .size
+            .width,
+        px(340.)
+    );
 }
 
 #[cfg(debug_assertions)]
@@ -755,6 +883,8 @@ fn component_library_keeps_examples_local_before_and_after_sign_in() {
     h.cx.simulate_accessibility_activation();
     h.accessible("Button", "Unmute");
     h.click("library-Controls");
+    h.click("status-away");
+    h.click("status-online");
     assert!(h.cx.debug_bounds("direct-unavailable").is_some());
     h.click("preview-errors");
     assert!(h.cx.debug_bounds("direct-unavailable").is_none());
@@ -784,6 +914,141 @@ fn component_library_keeps_examples_local_before_and_after_sign_in() {
     h.cx.update(|_, cx| {
         let chat = chat.read(cx);
         assert!(chat.composer.read(cx).wire(cx).is_empty());
+    });
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn profile_camera_opens_the_picker_and_removal_requires_confirmation() {
+    use gpui::{MouseButton, ScrollDelta, ScrollEvent, point};
+
+    let mut h = open_app();
+    h.cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+    h.sign_in(&unique("profile"));
+    let chat = h.chat_view();
+    h.click("open-settings");
+    h.click("status-away");
+    h.wait_until("away status", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.my_member().unwrap().status == PresenceStatus::Away)
+    });
+    let profile = h.cx.debug_bounds("cancel-profile").unwrap();
+    h.click("upload-avatar");
+    assert!(h.cx.did_prompt_for_paths());
+    h.cx.simulate_path_prompt_response(|_| None);
+    h.cx.run_until_parked();
+    assert_eq!(h.cx.debug_bounds("cancel-profile").unwrap(), profile);
+    assert!(h.cx.debug_bounds("remove-avatar").is_none());
+
+    let path = h._dir.0.join("landscape.png");
+    std::fs::write(&path, b"not an image").unwrap();
+    h.click("upload-avatar");
+    h.cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+    h.wait_until("unreadable image", |cx| {
+        cx.debug_bounds("avatar-error").is_some()
+    });
+    h.click("avatar-cancel");
+
+    image::RgbaImage::from_fn(128, 64, |x, y| {
+        image::Rgba([x as u8, y as u8, 170, if x < 50 { 0 } else { 255 }])
+    })
+    .save(&path)
+    .unwrap();
+    h.click("upload-avatar");
+    h.cx.simulate_path_prompt_response(|options| {
+        assert!(options.files && !options.directories && !options.multiple);
+        Some(vec![path.clone()])
+    });
+    h.wait_until("avatar preview", |cx| {
+        cx.debug_bounds("avatar-crop").is_some()
+    });
+    h.click("avatar-cancel");
+    assert!(h.cx.debug_bounds("remove-avatar").is_none());
+    h.click("upload-avatar");
+    h.cx.simulate_path_prompt_response(|_| Some(vec![path]));
+    h.wait_until("avatar preview", |cx| {
+        cx.debug_bounds("avatar-crop").is_some()
+    });
+    h.click("avatar-zoom");
+    assert!(h.cx.debug_bounds("avatar-zoom-100").is_none());
+    h.click("avatar-reset");
+    assert!(h.cx.debug_bounds("avatar-zoom-100").is_some());
+    let bounds = h.cx.debug_bounds("avatar-crop").unwrap();
+    let start = bounds.center();
+    h.cx.simulate_mouse_move(start, None, Default::default());
+    h.cx.simulate_event(ScrollEvent {
+        position: start,
+        delta: ScrollDelta::Lines(point(0., 20.)),
+        ..Default::default()
+    });
+    assert!(h.cx.debug_bounds("avatar-zoom-200").is_some());
+    // At 200% the visible square is 32px wide. Drag its origin from (48,16) to (38,8).
+    let end = start + point(bounds.size.width * (10. / 32.), bounds.size.height / 4.);
+    h.cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+    for at in [start + point(gpui::px(10.), gpui::px(4.)), end] {
+        h.cx.simulate_mouse_move(at, Some(MouseButton::Left), Default::default());
+        h.cx.run_until_parked();
+    }
+    h.cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+    h.click("avatar-apply");
+    h.wait_until("avatar uploaded", |cx| {
+        cx.debug_bounds("remove-avatar").is_some() && cx.debug_bounds("avatar-crop").is_none()
+    });
+    let avatar = h.cx.update(|_, cx| {
+        chat.read(cx)
+            .state
+            .my_member()
+            .unwrap()
+            .avatar
+            .clone()
+            .unwrap()
+    });
+    let bytes = tokio().block_on(async {
+        reqwest::get(Auth::new(&url()).file_url(&avatar))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+    });
+    let output = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+        .unwrap()
+        .into_rgba8();
+    assert_eq!(output.dimensions(), (512, 512));
+    assert_eq!(output.get_pixel(100, 256)[3], 0);
+    assert_eq!(output.get_pixel(392, 104).0, [62, 14, 170, 255]);
+    h.click("edit-avatar");
+    h.wait_until("original framing", |cx| {
+        cx.debug_bounds("avatar-zoom-200").is_some()
+    });
+    h.click("avatar-reset");
+    h.cx.simulate_keystrokes("escape");
+    assert!(
+        !h.cx.update(|w, cx| w.has_active_dialog(cx)),
+        "editor stayed open"
+    );
+    assert_eq!(
+        h.cx.update(|_, cx| chat.read(cx).state.my_member().unwrap().avatar.clone()),
+        Some(avatar)
+    );
+    h.click("upload-avatar");
+    assert!(h.cx.did_prompt_for_paths());
+    h.cx.simulate_path_prompt_response(|_| None);
+    assert!(
+        !h.cx.update(|w, cx| w.has_active_dialog(cx)),
+        "camera also opened editor"
+    );
+    h.click("remove-avatar");
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    assert!(
+        !h.cx.update(|w, cx| w.has_active_dialog(cx)),
+        "remove also opened editor"
+    );
+    assert!(h.cx.debug_bounds("remove-avatar").is_some());
+    h.click("remove-avatar");
+    h.cx.simulate_keystrokes("tab enter");
+    h.wait_until("avatar removed", |cx| {
+        cx.debug_bounds("remove-avatar").is_none()
     });
 }
 
@@ -879,6 +1144,11 @@ fn zoom_scales_settings_and_chat_and_survives_relaunch() {
     reopened.cx.simulate_resize(size(px(580.), px(820.)));
     reopened.cx.run_until_parked();
     reopened.click("open-settings");
+    reopened.click("edit-avatar");
+    reopened.wait_until("published avatar after relaunch", |cx| {
+        cx.debug_bounds("avatar-crop").is_some()
+    });
+    reopened.click("avatar-cancel");
     reopened.click("page-Appearance");
     assert!(reopened.cx.debug_bounds("preview-initial").is_some());
     reopened.click("restore-defaults");
@@ -2055,8 +2325,9 @@ fn attach_edit_react_delete_page_back_and_read() {
     let chip = format!("react-{id}-0").leak();
     draw(&mut h);
     let tail = h.cx.debug_bounds(chip).unwrap().origin.y;
-    // At 580px the image has 252px after the sidebar, avatar, gap and gutters.
-    for (width, height) in [(580., 63.), (760., 90.)] {
+    // At the 640px minimum the 4:1 image gets 332px after the 220px sidebar,
+    // avatar, gap and gutters.
+    for (width, height) in [(640., 83.), (760., 90.)] {
         h.cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(660.)));
         draw(&mut h);
         let wide = h.cx.debug_bounds(landscape).unwrap();

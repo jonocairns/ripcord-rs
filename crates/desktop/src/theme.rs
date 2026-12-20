@@ -2,10 +2,19 @@
 //! uses `palette(cx).selected` for the row and `palette(cx).accent` for the icon.
 //! Pass rems directly to GPUI. Only pixel-only APIs need [`resolve`].
 
-use std::sync::LazyLock;
+use std::{
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
 
-use gpui::{App, FontWeight, Hsla, Pixels, Rems, Styled, px, rems, rgb, rgba};
-use gpui_component::{Colorize as _, Theme, ThemeMode};
+use gpui::{
+    App, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Rems,
+    StatefulInteractiveElement as _, Styled, Window, div, px, rems, rgb, rgba,
+};
+use gpui_component::{
+    Colorize as _, Theme, ThemeMode,
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
+};
 
 const BASE: f32 = 16.;
 
@@ -25,6 +34,62 @@ pub fn resolve(value: Rems, cx: &App) -> Pixels {
 
 pub(crate) fn ui_px(value: f32, cx: &App) -> Pixels {
     resolve(ui(value), cx)
+}
+
+/// Start only on navigation, never on first paint or a data refresh.
+pub(crate) fn entrance(start: &mut Option<Instant>, ms: u64, window: &Window, cx: &App) -> f32 {
+    let Some(at) = *start else { return 1. };
+    let progress = cx
+        .background_executor()
+        .now()
+        .duration_since(at)
+        .as_secs_f32()
+        / Duration::from_millis(ms).as_secs_f32();
+    if cx.reduce_motion() || progress >= 1. {
+        *start = None;
+        return 1.;
+    }
+    window.request_animation_frame();
+    gpui_component::animation::ease_out_cubic(progress)
+}
+
+/// Keep the button's native focus, tooltip and click handling. Only its fill fades.
+#[derive(IntoElement)]
+pub(crate) struct HoverButton(pub &'static str, pub Button);
+
+impl gpui::RenderOnce for HoverButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let hovered = window.use_keyed_state(self.0, cx, |_, _| false);
+        let amount = gpui_base::transition(
+            self.0,
+            if *hovered.read(cx) { 1_f32 } else { 0. },
+            gpui_base::Transition::new(Duration::from_millis(80)),
+            window,
+            cx,
+        );
+        let colors = palette(cx);
+        let fill = colors.hover.opacity(amount);
+        let button = self
+            .1
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .hover(fill)
+                    .active(colors.selected),
+            )
+            .bg(fill);
+        // Managed tooltips own the button's single hover listener.
+        div()
+            .id(self.0)
+            .flex_none()
+            .occlude()
+            .child(button)
+            .on_hover(move |over, _, cx| {
+                hovered.update(cx, |value, cx| {
+                    *value = *over;
+                    cx.notify();
+                })
+            })
+    }
 }
 
 pub mod size {
@@ -51,7 +116,7 @@ pub mod space {
     pub const XL: Rems = ui(24.);
     pub const MESSAGE_INSET: Rems = LG;
     pub const AVATAR_GAP: Rems = LG;
-    pub const GROUP_GAP: Rems = LG;
+    pub const GROUP_GAP: Rems = XS;
 }
 
 pub mod radius {

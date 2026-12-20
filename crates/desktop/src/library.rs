@@ -20,7 +20,10 @@ use gpui_component::{
     v_flex,
 };
 use gpui_kit_assets::IconName;
-use ripcord_client::{State, protocol::voice::VoiceState};
+use ripcord_client::{
+    State,
+    protocol::{PresenceStatus, voice::VoiceState},
+};
 
 use crate::{
     chat::{
@@ -30,7 +33,7 @@ use crate::{
     },
     composer::{Composer, ComposerBar, Submit},
     messages::{MessageRow, history_error, mention_tag, reaction_chip, unavailable_notice},
-    settings::{labelled_input, with_banner_colour},
+    settings::{labelled_input, status_control, with_banner_colour},
     theme::{Role, TypeStyle as _, palette, radius, size, space},
     ui, ui_px,
 };
@@ -60,6 +63,7 @@ struct Library {
     selected: i64,
     reacted: [bool; 2],
     voice: VoiceState,
+    status: PresenceStatus,
     show_avatar: bool,
     show_errors: bool,
     inputs: [Entity<InputState>; 3],
@@ -118,6 +122,7 @@ impl Library {
             selected: 1,
             reacted: [true, false],
             voice: VoiceState::default(),
+            status: PresenceStatus::Online,
             show_avatar: true,
             show_errors: true,
             inputs: [
@@ -139,6 +144,7 @@ impl Library {
             MessageRow {
                 id,
                 avatar: (id != 2).then(|| avatar(&author, person, 40.).into_any_element()),
+                ends_group: id != 1,
                 author,
                 time: time.into(),
                 edited: false,
@@ -214,7 +220,7 @@ impl Library {
                     row(5, 1, "Now")
                         .render(text, colors)
                         .debug_selector(|| "library-sent".into())
-                        .mt(space::GROUP_GAP),
+                        .mt(ui(10.)),
                 )
             })
             .child(section("Markdown · link, code and table", cx))
@@ -427,11 +433,19 @@ impl Library {
                         Input::new(identity).aria_label("Username").disabled(true),
                     ))),
             )
-            .child(section("Switch and checkbox", cx))
+            .child(section("Segmented control, switch and checkbox", cx))
             .child(
                 h_flex()
                     .flex_wrap()
                     .gap(space::MD)
+                    .child(status_control(
+                        Some(self.status),
+                        |this, status, _, cx| {
+                            this.status = status;
+                            cx.notify();
+                        },
+                        cx,
+                    ))
                     .child(
                         Switch::new("preview-avatar")
                             .checked(self.show_avatar)

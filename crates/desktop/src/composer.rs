@@ -422,6 +422,7 @@ impl ComposerBar {
                 el.child(
                     Button::new("attach")
                         .ghost()
+                        .when(editable, |b| b.cursor_pointer())
                         .size(ui(32.))
                         .p_0()
                         .child(
@@ -448,6 +449,7 @@ impl ComposerBar {
                     Button::new("send-message")
                         .debug_selector(|| "send-message".into())
                         .ghost()
+                        .when(self.ready && editable, |b| b.cursor_pointer())
                         .size(ui(32.))
                         .icon(IconName::SendHorizontal)
                         .accessibility_label("Send message")
@@ -477,6 +479,7 @@ fn quick_emoji(composer: Entity<Composer>, editable: bool, cx: &gpui::App) -> Po
         .trigger(
             Button::new("emoji")
                 .ghost()
+                .when(editable, |b| b.cursor_pointer())
                 .size(ui(32.))
                 .text_color(palette(cx).secondary)
                 .icon(IconName::FaceSlightlySmiling)

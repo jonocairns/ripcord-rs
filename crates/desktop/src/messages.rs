@@ -95,6 +95,7 @@ pub(crate) struct MessageRow {
     pub author: String,
     pub time: String,
     pub avatar: Option<gpui::AnyElement>,
+    pub ends_group: bool,
     pub edited: bool,
     pub mentioned: bool,
 }
@@ -139,7 +140,14 @@ impl MessageRow {
             .items_start()
             .gap(space::AVATAR_GAP)
             .px(space::MESSAGE_INSET)
-            .py(ui(2.))
+            .pt(if continued { ui(2.) } else { space::SM })
+            .pb(if !continued && self.ends_group {
+                space::SM
+            } else {
+                ui(2.)
+            })
+            // Keep the group gap outside the compact follow-up's highlight.
+            .when(continued && self.ends_group, |el| el.mb(ui(6.)))
             .type_role(Role::Message)
             .text_color(colors.body)
             .when(self.mentioned, |el| {
@@ -882,6 +890,9 @@ impl MessageList {
         let day = local_day(message.created_at, &zone);
         let new_day = prev.is_none_or(|prev| local_day(prev.created_at, &zone) != day);
         let continued = !new_day && prev.is_some_and(|prev| continues(prev, message));
+        let ends_group = self.messages.get(ix + 1).is_none_or(|next| {
+            !continues(message, next) || local_day(next.created_at, &zone) != day
+        });
         let edited = message.updated_at.is_some();
         let mine = message.user_id == state.me.id;
         let direct = message.channel_id < 0;
@@ -1005,6 +1016,7 @@ impl MessageList {
             Button::new(SharedString::from(format!("{key}-{id}")))
                 .debug_selector(move || format!("{key}-{id}"))
                 .ghost()
+                .cursor_pointer()
                 .small()
                 .icon(icon)
                 .accessibility_label(label)
@@ -1012,7 +1024,6 @@ impl MessageList {
         };
         let toolbar = h_flex()
             .absolute()
-            .top_0()
             .right(if mentioned {
                 space::XS
             } else {
@@ -1020,6 +1031,9 @@ impl MessageList {
             })
             .gap(ui(2.))
             .p(ui(2.))
+            .top(space::XS)
+            // A one-line follow-up has no author header to make room for actions.
+            .when(continued, |el| el.py_0().top_0())
             .rounded(radius::CONTROL)
             .border_1()
             .border_color(colors.rule)
@@ -1068,6 +1082,7 @@ impl MessageList {
             author: name,
             time,
             avatar,
+            ends_group,
             edited,
             mentioned,
         }
@@ -1102,7 +1117,7 @@ impl MessageList {
             let line = || div().flex_1().h(px(1.)).bg(colors.rule);
             h_flex()
                 .px(space::MESSAGE_INSET)
-                .pb(ui(10.))
+                .pb(space::XS)
                 .gap(space::SM)
                 .child(line())
                 .child(
@@ -1115,10 +1130,17 @@ impl MessageList {
                 .child(line())
         });
         if continued {
-            return row.into_any_element();
+            return v_flex().child(row).into_any_element();
         }
+        // Each group contributes 8px at either end, plus 4px between groups.
         v_flex()
-            .pt(space::GROUP_GAP)
+            .pt(if ix == 0 {
+                space::LG
+            } else if new_day {
+                ui(10.)
+            } else {
+                space::GROUP_GAP
+            })
             .when(ix == 0 && self.loaded && self.next_cursor.is_none(), |el| {
                 el.children(self.pair_start(colors))
             })
@@ -1802,14 +1824,18 @@ async fn fetch_thumbnail(http: reqwest::Client, url: String) -> anyhow::Result<R
         } else {
             image
         };
-        let mut data = image.into_rgba8();
-        // GPUI draws BGRA.
-        for pixel in data.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
-        Ok(RenderImage::new(vec![image::Frame::new(data)]))
+        Ok(render_image(image))
     })
     .await?
+}
+
+pub(crate) fn render_image(image: image::DynamicImage) -> RenderImage {
+    let mut data = image.into_rgba8();
+    // GPUI draws BGRA.
+    for pixel in data.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    RenderImage::new([image::Frame::new(data)])
 }
 
 impl ImageCache for Thumbnails {

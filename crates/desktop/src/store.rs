@@ -82,17 +82,17 @@ pub(crate) fn save_appearance(dir: &Path, percent: u16, show_avatars: bool) {
     }
 }
 
-pub(crate) fn sidebar_width(dir: &Path) -> Option<u32> {
-    std::fs::read_to_string(dir.join("sidebar-width"))
+pub(crate) fn panel_width(dir: &Path, file: &str) -> Option<u32> {
+    std::fs::read_to_string(dir.join(file))
         .ok()?
         .trim()
         .parse()
         .ok()
 }
 
-pub(crate) fn save_sidebar_width(dir: &Path, width: u32) {
-    if let Err(error) = std::fs::write(dir.join("sidebar-width"), width.to_string()) {
-        tracing::warn!(%error, "saving the sidebar width");
+pub(crate) fn save_panel_width(dir: &Path, file: &str, width: u32) {
+    if let Err(error) = std::fs::write(dir.join(file), width.to_string()) {
+        tracing::warn!(%error, file, "saving the panel width");
     }
 }
 

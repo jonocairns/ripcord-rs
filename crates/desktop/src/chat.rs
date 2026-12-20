@@ -54,7 +54,7 @@ use crate::{
     net, parse_color,
     settings::SettingsView,
     store,
-    theme::{Role, TypeStyle as _, logical, palette, radius, size, space, ui},
+    theme::{HoverButton, Role, TypeStyle as _, logical, palette, radius, size, space, ui},
     voice::{Problem, Voice},
 };
 
@@ -62,11 +62,14 @@ use crate::{
 /// signed out.
 pub struct SignedOut(pub Option<String>);
 
-const MIN_SIDEBAR: u32 = 240;
-const MAX_SIDEBAR: u32 = 420;
 const CHAT_WIDTH: gpui::Pixels = px(440.);
 
-struct ResizeSidebar;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Panel {
+    Channels,
+    Members,
+    Settings,
+}
 
 /// A pair keeps the same key before and after either person first sends.
 /// A group always has its own key, even with just two members left.
@@ -128,9 +131,13 @@ pub struct ChatView {
     /// When `messages.typing` last went out for the open channel.
     typed_at: Option<std::time::Instant>,
     pub settings: Option<Entity<SettingsView>>,
+    pub(crate) avatar_source: Option<crate::settings::avatar::Original>,
     inbox_open: bool,
     show_all_directs: bool,
-    sidebar_width: u32,
+    sidebar_width: gpui::Pixels,
+    members_width: gpui::Pixels,
+    pub(crate) settings_width: gpui::Pixels,
+    screen_changed: Option<std::time::Instant>,
     /// Whether wide channels and groups show the member rail.
     pub members_open: bool,
     /// Whether the member list shows its offline rows.
@@ -259,8 +266,7 @@ fn presence_avatar(
         })
 }
 
-/// Reads `path` and uploads it as a temporary file. An access token the
-/// server refuses as expired is refreshed once and the upload retried.
+/// Reads `path` and uploads it as a temporary file.
 pub async fn upload_file(client: &Client, origin: &str, path: PathBuf) -> Result<TempFile, String> {
     let name = path
         .file_name()
@@ -268,14 +274,24 @@ pub async fn upload_file(client: &Client, origin: &str, path: PathBuf) -> Result
     let bytes = tokio::fs::read(&path)
         .await
         .map_err(|error| format!("Could not read {name}: {error}"))?;
+    upload_bytes(client, origin, &name, bytes).await
+}
+
+/// Refresh an expired access token once and retry the upload.
+pub(crate) async fn upload_bytes(
+    client: &Client,
+    origin: &str,
+    name: &str,
+    bytes: Vec<u8>,
+) -> Result<TempFile, String> {
     let auth = Auth::new(origin);
     let result = match auth
-        .upload(&client.tokens().token, &name, bytes.clone())
+        .upload(&client.tokens().token, name, bytes.clone())
         .await
     {
         Err(ripcord_client::Error::Api(body)) if body.code == ErrorCode::Unauthorized => {
             client.refresh_tokens().await.map_err(|e| describe(&e))?;
-            auth.upload(&client.tokens().token, &name, bytes).await
+            auth.upload(&client.tokens().token, name, bytes).await
         }
         other => other,
     };
@@ -291,13 +307,26 @@ pub fn member_avatar(
     size: f32,
 ) -> gpui::AnyElement {
     match member.and_then(|m| m.avatar.as_ref()) {
-        Some(file) => gpui::img(format!("{origin}{}", file.path()))
+        Some(file) => {
+            AvatarImage(img(format!("{origin}{}", file.path())).size(ui(size))).into_any_element()
+        }
+        None => avatar(name, id, size).into_any_element(),
+    }
+}
+
+#[derive(IntoElement)]
+pub(crate) struct AvatarImage(pub gpui::Img);
+
+impl gpui::RenderOnce for AvatarImage {
+    fn render(self, _: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        let colors = palette(cx);
+        self.0
             .flex_none()
-            .size(crate::ui(size))
             .rounded_full()
             .object_fit(gpui::ObjectFit::Cover)
-            .into_any_element(),
-        None => avatar(name, id, size).into_any_element(),
+            .bg(colors.raised)
+            .border_1()
+            .border_color(colors.media_ink.opacity(0.1))
     }
 }
 
@@ -514,9 +543,8 @@ impl gpui::RenderOnce for Initial {
             .size(crate::ui(size))
             .rounded_full()
             .bg(colors.avatars[self.id.unsigned_abs() as usize % colors.avatars.len()])
-            .flex()
-            .items_center()
-            .justify_center()
+            .text_center()
+            .whitespace_nowrap()
             .type_role(Role::Title)
             .text_size(ui((size * 0.48).round().max(10.)))
             .line_height(ui(size))
@@ -800,9 +828,10 @@ impl ChatView {
             generation: client.generation(),
             client,
             server_url,
-            sidebar_width: store::sidebar_width(&dir)
-                .unwrap_or_else(|| f32::from(logical(size::CHANNELS)) as u32)
-                .clamp(MIN_SIDEBAR, MAX_SIDEBAR),
+            sidebar_width: Panel::Channels.load(&dir),
+            members_width: Panel::Members.load(&dir),
+            settings_width: Panel::Settings.load(&dir),
+            screen_changed: None,
             dir,
             direct_names: DirectNames::new(&state),
             state,
@@ -819,6 +848,7 @@ impl ChatView {
             last_direct_mark: None,
             typed_at: None,
             settings: None,
+            avatar_source: None,
             inbox_open: true,
             show_all_directs: false,
             members_open: true,
@@ -855,6 +885,11 @@ impl ChatView {
             .ne(self.state.members.values().map(identity))
         {
             self.direct_names = DirectNames::new(&state);
+        }
+        if let Some(original) = &self.avatar_source
+            && !original.matches(&state)
+        {
+            self.avatar_source = None;
         }
         self.state = state;
         self.status = self.client.status();
@@ -1316,11 +1351,13 @@ impl ChatView {
         let chat = cx.entity().downgrade();
         self.settings =
             Some(cx.new(|cx| SettingsView::new(client, origin, state, chat, window, cx)));
+        self.screen_changed = Some(cx.background_executor().now());
         cx.notify();
     }
 
     pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings = None;
+        self.screen_changed = Some(cx.background_executor().now());
         self.mark_read(window, cx);
         cx.notify();
     }
@@ -1393,6 +1430,7 @@ impl ChatView {
                             .bg(palette(cx).navigation.opacity(0.8))
                             .text_color(palette(cx).heading)
                             .icon(gpui_component::IconName::Close)
+                            .cursor_pointer()
                             .debug_selector(|| "close-profile".into())
                             .accessibility_label("Close profile")
                             .on_click(
@@ -2198,14 +2236,14 @@ impl ChatView {
                                                 .child(channel.to_owned()),
                                         ),
                                 )
-                                .child(buttons.leave),
+                                .child(HoverButton("leave", buttons.leave)),
                         )
                         .when(!self.stage_open || settings.is_none(), |panel| {
                             panel.child(
                                 h_flex()
                                     .gap(space::XS)
-                                    .child(buttons.share)
-                                    .child(buttons.camera),
+                                    .child(HoverButton("share", buttons.share))
+                                    .child(HoverButton("camera", buttons.camera)),
                             )
                         }),
                 )
@@ -2243,9 +2281,9 @@ impl ChatView {
                                     .child(status),
                             ),
                     )
-                    .child(buttons.mic)
-                    .child(buttons.sound)
-                    .children(settings),
+                    .child(HoverButton("mic", buttons.mic))
+                    .child(HoverButton("sound", buttons.sound))
+                    .children(settings.map(|b| HoverButton("settings", b))),
             )
     }
 
@@ -2385,6 +2423,7 @@ impl ChatView {
                         )
                         .child(
                             Button::new("stage-fps")
+                                .cursor_pointer()
                                 .debug_selector(|| "stage-fps".into())
                                 .small()
                                 .icon(IconName::Gauge)
@@ -2538,7 +2577,24 @@ impl ChatView {
         (title, list)
     }
 
-    fn render_main(&self, use_rail: bool, window: &Window, cx: &Context<Self>) -> gpui::AnyElement {
+    fn render_main(
+        &self,
+        width: gpui::Pixels,
+        use_rail: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let limit = Panel::Members.limit(width - CHAT_WIDTH);
+        let members_width = self.members_width.min(limit);
+        let rail_width = members_width * (cx.theme().font_size / px(16.));
+        let slide = gpui_base::transition(
+            "members-slide",
+            if self.members_open { 1_f32 } else { 0. },
+            gpui_base::Transition::new(std::time::Duration::from_millis(180)),
+            window,
+            cx,
+        );
+        let compact = width < CHAT_WIDTH && crate::app::windows_frame(window, cx);
         let colors = palette(cx);
         let channel = self.selected.and_then(|id| self.state.channels.get(&id));
         let topic = channel.and_then(|c| {
@@ -2553,15 +2609,9 @@ impl ChatView {
             .h_full()
             .min_w_0()
             .bg(colors.chat)
-            .rounded_tl(radius::PANEL)
             .child(
-                h_flex()
-                    .h(size::HEADER)
-                    .flex_none()
-                    .px(space::LG)
+                crate::app::main_header(window, cx)
                     .gap(space::MD)
-                    .border_b_1()
-                    .border_color(colors.rule)
                     .when_some(self.destination, |el, target| {
                         if let Some(channel) = channel {
                             el.child(
@@ -2578,10 +2628,10 @@ impl ChatView {
                                     .child(channel.name.clone()),
                             )
                         } else {
-                            el.child(self.direct_header(target, cx))
+                            el.child(self.direct_header(target, compact, cx).occlude())
                         }
                     })
-                    .when_some(topic, |el, topic| {
+                    .when_some(topic.filter(|_| !compact), |el, topic| {
                         el.child(
                             div()
                                 .flex_1()
@@ -2601,71 +2651,96 @@ impl ChatView {
                                 .child("Reconnecting…"),
                         )
                     })
-                    .child({
-                        let button = Button::new("show-members")
+                    .child(
+                        div()
                             .ml_auto()
                             .flex_none()
-                            .ghost()
-                            .icon(IconName::Users)
-                            .debug_selector(|| "members-button".into())
-                            .text_color(colors.secondary);
-                        if use_rail {
-                            let open = self.members_open;
-                            let label = if open { "Hide members" } else { "Show members" };
-                            button
-                                .accessibility_label(label)
-                                .toggled(open)
-                                .when(open, |b| b.text_color(colors.heading))
-                                .tooltip(label)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.members_open = !this.members_open;
-                                    cx.notify();
-                                }))
-                        } else {
-                            button
-                                .accessibility_label("Show members")
-                                .tooltip("Show members")
-                                .on_click(cx.listener(|_, _, window, cx| {
-                                    let chat = cx.entity().downgrade();
-                                    window.open_sheet(cx, move |sheet, window, cx| {
-                                        let Some(view) = chat.upgrade() else {
-                                            return sheet;
-                                        };
-                                        view.update(cx, |chat, cx| {
-                                            let (title, list) = chat.render_members(window, cx);
-                                            sheet
-                                                .title(title)
-                                                .size(size::MEMBERS)
-                                                .p_0()
-                                                .bg(palette(cx).chat)
-                                                .child(
-                                                    v_flex()
-                                                        .h_full()
-                                                        .image_cache(chat.thumbnails.clone())
-                                                        .child(list),
-                                                )
-                                        })
-                                    });
-                                }))
-                        }
-                    }),
+                            .child(HoverButton("members-toggle", {
+                                let button = Button::new("show-members")
+                                    .cursor_pointer()
+                                    .flex_none()
+                                    .ghost()
+                                    .icon(IconName::Users)
+                                    .debug_selector(|| "members-button".into())
+                                    .text_color(colors.secondary);
+                                if use_rail {
+                                    let open = self.members_open;
+                                    let label = if open { "Hide members" } else { "Show members" };
+                                    button
+                                        .accessibility_label(label)
+                                        .toggled(open)
+                                        .when(open, |b| b.text_color(colors.heading))
+                                        .tooltip(label)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.members_open = !this.members_open;
+                                            cx.notify();
+                                        }))
+                                } else {
+                                    button
+                                        .accessibility_label("Show members")
+                                        .tooltip("Show members")
+                                        .on_click(cx.listener(|_, _, window, cx| {
+                                            let chat = cx.entity().downgrade();
+                                            window.open_sheet(cx, move |sheet, window, cx| {
+                                                let Some(view) = chat.upgrade() else {
+                                                    return sheet;
+                                                };
+                                                view.update(cx, |chat, cx| {
+                                                    let (title, list) =
+                                                        chat.render_members(window, cx);
+                                                    sheet
+                                                        .title(title)
+                                                        .size(ui(f32::from(chat.members_width)))
+                                                        .p_0()
+                                                        .bg(palette(cx).chat)
+                                                        .child(
+                                                            v_flex()
+                                                                .h_full()
+                                                                .image_cache(
+                                                                    chat.thumbnails.clone(),
+                                                                )
+                                                                .child(list),
+                                                        )
+                                                })
+                                            });
+                                        }))
+                                }
+                            })),
+                    ),
             )
             .child(
                 h_flex()
+                    .relative()
+                    .overflow_hidden()
                     .flex_1()
                     .min_h_0()
+                    // Reserve the final space once. Only the rail moves, so long
+                    // messages and previews don't re-wrap on every frame.
+                    .when(use_rail && self.members_open, |el| el.pr(rail_width))
                     .child(self.render_conversation(window, cx))
-                    .when(use_rail && self.members_open, |el| {
+                    .when(use_rail && (self.members_open || slide > 0.), |el| {
                         let (_, list) = self.render_members(window, cx);
                         el.child(
                             v_flex()
+                                .absolute()
+                                .top_0()
+                                .right(rail_width * (slide - 1.))
+                                .occlude()
+                                .bg(colors.chat)
                                 .debug_selector(|| "members-rail".into())
-                                .w(size::MEMBERS)
-                                .flex_none()
+                                .w(rail_width)
                                 .h_full()
                                 .border_l_1()
                                 .border_color(colors.rule)
-                                .child(list),
+                                .child(list)
+                                .when(self.members_open && limit > Panel::Members.min(), |el| {
+                                    el.child(Panel::Members.handle(
+                                        members_width,
+                                        limit,
+                                        cx.weak_entity(),
+                                        cx,
+                                    ))
+                                }),
                         )
                     }),
             )
@@ -2795,6 +2870,7 @@ impl ChatView {
                     )
                     .child(
                         Button::new(("dismiss-upload", ix))
+                            .cursor_pointer()
                             .debug_selector(move || format!("dismiss-upload-{ix}"))
                             .ghost()
                             .small()
@@ -2903,6 +2979,7 @@ impl ChatView {
                 )
                 .child(
                     Button::new(("remove-pending", ix))
+                        .cursor_pointer()
                         .debug_selector(move || format!("remove-pending-{ix}"))
                         .ghost()
                         .size(ui(32.))
@@ -2998,73 +3075,163 @@ pub fn can_grant(state: &ripcord_client::State, role: &ripcord_client::protocol:
         && role.permissions.iter().all(|p| state.has_permission(*p))
 }
 
-impl ChatView {
-    fn sidebar_handle(
-        sidebar_width: gpui::Pixels,
+impl Panel {
+    pub(crate) fn min(self) -> gpui::Pixels {
+        match self {
+            Self::Channels | Self::Settings => px(220.),
+            Self::Members => px(180.),
+        }
+    }
+
+    pub(crate) fn limit(self, available: gpui::Pixels) -> gpui::Pixels {
+        let max = match self {
+            Self::Channels => px(420.),
+            Self::Members | Self::Settings => px(360.),
+        };
+        available.floor().clamp(self.min(), max)
+    }
+
+    fn default_width(self) -> gpui::Pixels {
+        logical(match self {
+            Self::Channels | Self::Settings => size::CHANNELS,
+            Self::Members => size::MEMBERS,
+        })
+    }
+
+    fn file(self) -> &'static str {
+        match self {
+            Self::Channels => "sidebar-width",
+            Self::Members => "members-width",
+            Self::Settings => "settings-width",
+        }
+    }
+
+    fn load(self, dir: &std::path::Path) -> gpui::Pixels {
+        store::panel_width(dir, self.file())
+            .map(|w| self.limit(px(w as f32)))
+            .unwrap_or_else(|| self.default_width())
+    }
+
+    fn width(self, chat: &mut ChatView) -> &mut gpui::Pixels {
+        match self {
+            Self::Channels => &mut chat.sidebar_width,
+            Self::Members => &mut chat.members_width,
+            Self::Settings => &mut chat.settings_width,
+        }
+    }
+
+    pub(crate) fn handle(
+        self,
+        width: gpui::Pixels,
         limit: gpui::Pixels,
-        cx: &Context<Self>,
+        chat: WeakEntity<ChatView>,
+        cx: &gpui::App,
     ) -> impl IntoElement {
+        let label = match self {
+            Self::Channels => "Resize channel sidebar",
+            Self::Members => "Resize members",
+            Self::Settings => "Resize settings sidebar",
+        };
+        let right = self == Self::Members;
         let zoom = cx.theme().font_size / px(16.);
         let step = logical(space::SM);
-        let clamp = move |x: gpui::Pixels| x.clamp(px(MIN_SIDEBAR as f32), limit).round();
-        let adjust = cx.listener(move |this, delta: &gpui::Pixels, _, cx| {
-            let x = clamp(sidebar_width + *delta);
-            if x != sidebar_width {
-                this.sidebar_width = f32::from(x) as u32;
-                store::save_sidebar_width(&this.dir, this.sidebar_width);
-                cx.notify();
+        let clamp = move |x: gpui::Pixels| x.clamp(self.min(), limit).round();
+        let view = chat.clone();
+        let adjust = move |delta: Option<gpui::Pixels>, cx: &mut gpui::App| {
+            let x = delta.map_or_else(|| self.default_width(), |d| clamp(width + d));
+            if delta.is_some() && x == width {
+                return;
             }
-        });
+            _ = view.update(cx, |this, cx| {
+                *self.width(this) = x;
+                store::save_panel_width(&this.dir, self.file(), f32::from(x) as u32);
+                cx.notify();
+            });
+        };
         let adjust = std::rc::Rc::new(adjust);
-        let chat = cx.weak_entity();
-        resize_handle("resize-sidebar", gpui::Axis::Horizontal)
-            .inside(HandleEdge::Trailing)
+        let drag_view = chat.clone();
+        resize_handle(self.file(), gpui::Axis::Horizontal)
+            .inside(if right {
+                HandleEdge::Leading
+            } else {
+                HandleEdge::Trailing
+            })
+            .with_appearance(std::rc::Rc::new(|handle, _, cx| {
+                let active = handle.state() != gpui_base::ResizeHandleState::Idle;
+                Some(
+                    div()
+                        .flex_none()
+                        .h_full()
+                        .w(px(1.))
+                        .when(active, |el| el.bg(palette(cx).accent))
+                        .into_any_element(),
+                )
+            }))
             .role(gpui::Role::Splitter)
-            .aria_label("Resize channel sidebar")
-            .aria_description("Use the left and right arrow keys to adjust the width")
+            .aria_label(label)
+            .aria_description(
+                "Use the left and right arrow keys to adjust the width, or double-click to reset",
+            )
             .aria_orientation(gpui::Orientation::Vertical)
-            .aria_numeric_value(f32::from(sidebar_width) as f64)
-            .aria_min_numeric_value(MIN_SIDEBAR as f64)
+            .aria_numeric_value(f32::from(width) as f64)
+            .aria_min_numeric_value(f32::from(self.min()) as f64)
             .aria_max_numeric_value(f32::from(limit) as f64)
             .aria_numeric_value_step(f32::from(step) as f64)
             .tab_index(0)
             .focus_visible(|el| el.bg(palette(cx).focus))
             .on_a11y_action(gpui::AccessibleAction::Increment, {
                 let adjust = adjust.clone();
-                move |_, window, cx| adjust(&step, window, cx)
+                move |_, _, cx| adjust(Some(step), cx)
             })
             .on_a11y_action(gpui::AccessibleAction::Decrement, {
                 let adjust = adjust.clone();
-                move |_, window, cx| adjust(&-step, window, cx)
+                move |_, _, cx| adjust(Some(-step), cx)
             })
-            .on_key_down(move |event, window, cx| {
+            .on_click({
+                let adjust = adjust.clone();
+                move |event, _, cx| {
+                    if event.click_count() == 2 {
+                        adjust(None, cx);
+                    }
+                }
+            })
+            .on_key_down(move |event, _, cx| {
                 let delta = match event.keystroke.key.as_str() {
                     "left" => -step,
                     "right" => step,
                     _ => return,
                 };
-                adjust(&delta, window, cx);
+                adjust(Some(if right { -delta } else { delta }), cx);
                 cx.stop_propagation();
             })
-            .on_drag(ResizeSidebar, move |_, _, _, cx| {
+            .on_drag(self, move |_, _, _, cx| {
                 let drag = cx.new(|_| gpui::Empty);
                 let chat = chat.clone();
                 // Save once on release, including drops outside the handle.
                 cx.observe_release(&drag, move |_, cx| {
-                    if let Some(view) = chat.upgrade() {
-                        let chat = view.read(cx);
-                        store::save_sidebar_width(&chat.dir, chat.sidebar_width);
-                    }
+                    _ = chat.update(cx, |this, _| {
+                        let width = *self.width(this);
+                        store::save_panel_width(&this.dir, self.file(), f32::from(width) as u32);
+                    });
                 })
                 .detach();
                 drag
             })
-            .on_drag_move(cx.listener(
-                move |this, event: &gpui::DragMoveEvent<ResizeSidebar>, _, cx| {
-                    this.sidebar_width = f32::from(clamp(event.event.position.x / zoom)) as u32;
+            .on_drag_move(move |event: &gpui::DragMoveEvent<Self>, window, cx| {
+                if *event.drag(cx) != self {
+                    return;
+                }
+                let x = event.event.position.x;
+                let distance = if right {
+                    window.viewport_size().width - x
+                } else {
+                    x
+                };
+                _ = drag_view.update(cx, |this, cx| {
+                    *self.width(this) = clamp(distance / zoom);
                     cx.notify();
-                },
-            ))
+                });
+            })
     }
 }
 
@@ -3073,9 +3240,14 @@ impl Render for ChatView {
         if self.state.me.must_change_password {
             return self.render_must_change_password(cx).into_any_element();
         }
+        let progress = crate::theme::entrance(&mut self.screen_changed, 150, window, cx);
+        let direction = if self.settings.is_some() { 1. } else { -1. };
         let theme = cx.theme();
         let layout = h_flex()
             .size_full()
+            .relative()
+            .left(ui(6. * direction * (1. - progress)))
+            .opacity(0.5 + 0.5 * progress)
             .bg(theme.background)
             .text_color(theme.foreground)
             .image_cache(self.thumbnails.clone());
@@ -3087,17 +3259,28 @@ impl Render for ChatView {
         // Compare and save widths in 100% units, including while dragging.
         let zoom = theme.font_size / px(16.);
         let width = window.viewport_size().width / zoom;
-        let limit = (width - CHAT_WIDTH).clamp(px(MIN_SIDEBAR as f32), px(MAX_SIDEBAR as f32));
-        let sidebar_width = px(self.sidebar_width as f32).min(limit).min(width * 0.48);
-        let use_rail = self.pair_peer().is_none()
-            && width >= sidebar_width + logical(size::MEMBERS) + CHAT_WIDTH;
+        let stage = self.voice.read(cx).channel_id.filter(|_| self.stage_open);
+        let use_rail = stage.is_none()
+            && self.pair_peer().is_none()
+            && width >= Panel::Channels.min() + CHAT_WIDTH + Panel::Members.min();
+        let reserve = if use_rail && self.members_open {
+            Panel::Members.min()
+        } else {
+            px(0.)
+        };
+        let limit = Panel::Channels.limit(width - CHAT_WIDTH - reserve);
+        let sidebar_width = self.sidebar_width.min(limit);
         let server = &self.state.server;
+        let logo = server.logo.as_ref().map(|logo| {
+            img(format!("{}{}", self.server_url, logo.path()))
+                .size(ui(28.))
+                .flex_none()
+                .rounded(radius::CONTROL)
+                .object_fit(gpui::ObjectFit::Cover)
+        });
         let colors = palette(cx);
-        let settings = Button::new("open-settings")
+        let settings = call::account_control(Button::new("open-settings"), cx)
             .debug_selector(|| "open-settings".into())
-            .ghost()
-            .small()
-            .text_color(colors.secondary)
             .icon(IconName::Settings)
             .accessibility_label("Settings")
             .tooltip("Settings")
@@ -3112,30 +3295,16 @@ impl Render for ChatView {
             .border_color(colors.rule)
             .child(
                 h_flex()
+                    .debug_selector(|| "server-header".into())
+                    .when(crate::app::windows_frame(window, cx), |el| {
+                        el.window_control_area(gpui::WindowControlArea::Drag)
+                    })
                     .h(size::HEADER)
                     .flex_none()
                     .px(space::LG)
                     .border_b_1()
                     .border_color(colors.rule)
-                    .gap(space::SM)
-                    .when_some(server.logo.as_ref(), |el, logo| {
-                        el.child(
-                            img(format!("{}{}", self.server_url, logo.path()))
-                                .size(ui(28.))
-                                .flex_none()
-                                .rounded(radius::CONTROL)
-                                .object_fit(gpui::ObjectFit::Cover),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .type_role(Role::Title)
-                            .text_color(colors.heading)
-                            .child(server.name.clone()),
-                    ),
+                    .child(crate::app::brand(&server.name, logo, cx)),
             )
             .child(
                 div()
@@ -3145,23 +3314,19 @@ impl Render for ChatView {
                     .child(self.render_channels(cx)),
             )
             .child(self.account_panel(Some(settings), window, cx))
-            .when(limit > px(MIN_SIDEBAR as f32), |el| {
-                el.child(Self::sidebar_handle(sidebar_width, limit, cx))
+            .when(limit > Panel::Channels.min(), |el| {
+                el.child(Panel::Channels.handle(sidebar_width, limit, cx.weak_entity(), cx))
             });
 
         layout
             .bg(colors.navigation)
             .child(sidebar)
-            .child(
-                if self.stage_open
-                    && let Some(id) = self.voice.read(cx).channel_id
-                {
-                    self.render_call(id, width - sidebar_width, window, cx)
-                        .into_any_element()
-                } else {
-                    self.render_main(use_rail, window, cx)
-                },
-            )
+            .child(if let Some(id) = stage {
+                self.render_call(id, width - sidebar_width, window, cx)
+                    .into_any_element()
+            } else {
+                self.render_main(width - sidebar_width, use_rail, window, cx)
+            })
             .into_any_element()
     }
 }

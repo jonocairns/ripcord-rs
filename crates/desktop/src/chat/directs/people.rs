@@ -285,6 +285,7 @@ impl People {
                     })
                     .when(!blocked, |el| {
                         el.icon(IconName::Ban)
+                            .cursor_pointer()
                             .text_color(palette(cx).secondary)
                             .tooltip(format!("Block {name}"))
                             .accessibility_label(format!("Block {name}"))

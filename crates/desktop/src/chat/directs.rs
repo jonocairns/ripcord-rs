@@ -29,7 +29,7 @@ use super::{
     ChatView, Destination, call, member_avatar, navigation_heading, presence_avatar,
     presence_label, sidebar_row, unread_badge,
 };
-use crate::theme::{Role, TypeStyle as _, palette, size, space};
+use crate::theme::{HoverButton, Role, TypeStyle as _, palette, size, space};
 use people::Purpose;
 
 const RECENT: usize = 6;
@@ -296,6 +296,7 @@ impl ChatView {
                 .when(back, |el| {
                     el.child(
                         Button::new("back-to-server")
+                            .cursor_pointer()
                             .ghost()
                             .small()
                             .icon(IconName::ArrowLeft)
@@ -308,6 +309,7 @@ impl ChatView {
                 })
                 .child(
                     Button::new("inbox-toggle")
+                        .cursor_pointer()
                         .ghost()
                         .small()
                         .text_color(colors.secondary)
@@ -337,16 +339,26 @@ impl ChatView {
                             cx.notify();
                         })),
                 )
-                .child(
-                    self.new_message_button("new-message", cx)
+                .child({
+                    let new_message = self
+                        .new_message_button("new-message", cx)
                         .ghost()
                         .small()
                         .tooltip("New message")
-                        .when(can_send, |button| button.text_color(colors.secondary))
-                        .icon(IconName::Plus),
-                )
-                .child(
+                        .when(can_send, |button| {
+                            button.cursor_pointer().text_color(colors.secondary)
+                        })
+                        .icon(IconName::Plus);
+                    if can_send {
+                        HoverButton("compose-direct", new_message).into_any_element()
+                    } else {
+                        new_message.into_any_element()
+                    }
+                })
+                .child(HoverButton(
+                    "people",
                     Button::new("server-members")
+                        .cursor_pointer()
                         .ghost()
                         .small()
                         .text_color(colors.secondary)
@@ -357,7 +369,7 @@ impl ChatView {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_people(Purpose::Members, window, cx)
                         })),
-                )
+                ))
                 .into_any_element(),
         ];
         if open && self.state.directs.is_empty() {
@@ -501,11 +513,17 @@ impl ChatView {
             )
     }
 
-    pub(super) fn direct_header(&self, target: Destination, cx: &Context<Self>) -> Button {
+    pub(super) fn direct_header(
+        &self,
+        target: Destination,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> Button {
         let name = self.direct_title(target);
         let colors = palette(cx);
         let (face, detail, _) = self.direct_identity(target, false, colors.chat, cx);
         Button::new("direct-details")
+            .cursor_pointer()
             .ghost()
             .flex_shrink_1()
             .min_w_0()
@@ -520,13 +538,15 @@ impl ChatView {
                     .type_role(Role::Title)
                     .text_color(colors.heading),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .type_role(Role::Caption)
-                    .text_color(colors.secondary)
-                    .child(detail),
-            )
+            .when(!compact, |button| {
+                button.child(
+                    div()
+                        .flex_none()
+                        .type_role(Role::Caption)
+                        .text_color(colors.secondary)
+                        .child(detail),
+                )
+            })
             .child(IconName::ChevronDown)
             .on_click(cx.listener(move |this, _, window, cx| this.open_details(target, window, cx)))
     }
