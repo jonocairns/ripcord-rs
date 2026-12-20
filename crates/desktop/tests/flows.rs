@@ -1380,6 +1380,18 @@ fn an_owner_opens_every_admin_page() {
             Page::Emoji
         ]
     );
+    // In a short window the wheel must reach the sidebar over unselected rows.
+    h.cx.simulate_resize(gpui::size(gpui::px(960.), gpui::px(320.)));
+    h.cx.run_until_parked();
+    let row = h.cx.debug_bounds("page-Appearance").unwrap();
+    h.cx.simulate_mouse_move(row.center(), None, Default::default());
+    h.cx.simulate_event(gpui::ScrollEvent {
+        position: row.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-48.))),
+        ..Default::default()
+    });
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("page-Appearance").unwrap().top() < row.top());
     h.cx.simulate_resize(gpui::size(gpui::px(580.), gpui::px(660.)));
     let name = h.cx.update(|_, cx| settings.read(cx).inputs.name.clone());
     let saved_name =
@@ -2779,6 +2791,14 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     h.wait_until("the desktop's seat", |cx| {
         cx.update(|_, cx| chat.read(cx).state.my_voice().map(|v| v.channel_id)) == Some(channel_id)
     });
+    let panel = h.cx.debug_bounds("voice-panel").unwrap();
+    for id in ["voice-share", "voice-camera"] {
+        let width = h.cx.debug_bounds(id).unwrap().size.width;
+        assert!(
+            width > panel.size.width * 0.4,
+            "{id}: {width:?} in {panel:?}"
+        );
+    }
 
     // Another participant hears the desktop, and the desktop sees them speak.
     let rt = tokio();

@@ -2242,8 +2242,8 @@ impl ChatView {
                             panel.child(
                                 h_flex()
                                     .gap(space::XS)
-                                    .child(HoverButton("share", buttons.share))
-                                    .child(HoverButton("camera", buttons.camera)),
+                                    .child(buttons.share)
+                                    .child(buttons.camera),
                             )
                         }),
                 )
@@ -2651,62 +2651,57 @@ impl ChatView {
                                 .child("Reconnecting…"),
                         )
                     })
-                    .child(
-                        div()
-                            .ml_auto()
-                            .flex_none()
-                            .child(HoverButton("members-toggle", {
-                                let button = Button::new("show-members")
-                                    .cursor_pointer()
-                                    .flex_none()
-                                    .ghost()
-                                    .icon(IconName::Users)
-                                    .debug_selector(|| "members-button".into())
-                                    .text_color(colors.secondary);
-                                if use_rail {
-                                    let open = self.members_open;
-                                    let label = if open { "Hide members" } else { "Show members" };
-                                    button
-                                        .accessibility_label(label)
-                                        .toggled(open)
-                                        .when(open, |b| b.text_color(colors.heading))
-                                        .tooltip(label)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.members_open = !this.members_open;
-                                            cx.notify();
-                                        }))
-                                } else {
-                                    button
-                                        .accessibility_label("Show members")
-                                        .tooltip("Show members")
-                                        .on_click(cx.listener(|_, _, window, cx| {
-                                            let chat = cx.entity().downgrade();
-                                            window.open_sheet(cx, move |sheet, window, cx| {
-                                                let Some(view) = chat.upgrade() else {
-                                                    return sheet;
-                                                };
-                                                view.update(cx, |chat, cx| {
-                                                    let (title, list) =
-                                                        chat.render_members(window, cx);
-                                                    sheet
-                                                        .title(title)
-                                                        .size(ui(f32::from(chat.members_width)))
-                                                        .p_0()
-                                                        .bg(palette(cx).chat)
-                                                        .child(
-                                                            v_flex()
-                                                                .h_full()
-                                                                .image_cache(
-                                                                    chat.thumbnails.clone(),
-                                                                )
-                                                                .child(list),
-                                                        )
-                                                })
-                                            });
-                                        }))
-                                }
-                            })),
-                    ),
+                    .child(div().ml_auto().flex_none().occlude().child(HoverButton(
+                        "members-toggle",
+                        {
+                            let button = Button::new("show-members")
+                                .cursor_pointer()
+                                .flex_none()
+                                .ghost()
+                                .icon(IconName::Users)
+                                .debug_selector(|| "members-button".into())
+                                .text_color(colors.secondary);
+                            if use_rail {
+                                let open = self.members_open;
+                                let label = if open { "Hide members" } else { "Show members" };
+                                button
+                                    .accessibility_label(label)
+                                    .toggled(open)
+                                    .when(open, |b| b.text_color(colors.heading))
+                                    .tooltip(label)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.members_open = !this.members_open;
+                                        cx.notify();
+                                    }))
+                            } else {
+                                button
+                                    .accessibility_label("Show members")
+                                    .tooltip("Show members")
+                                    .on_click(cx.listener(|_, _, window, cx| {
+                                        let chat = cx.entity().downgrade();
+                                        window.open_sheet(cx, move |sheet, window, cx| {
+                                            let Some(view) = chat.upgrade() else {
+                                                return sheet;
+                                            };
+                                            view.update(cx, |chat, cx| {
+                                                let (title, list) = chat.render_members(window, cx);
+                                                sheet
+                                                    .title(title)
+                                                    .size(ui(f32::from(chat.members_width)))
+                                                    .p_0()
+                                                    .bg(palette(cx).chat)
+                                                    .child(
+                                                        v_flex()
+                                                            .h_full()
+                                                            .image_cache(chat.thumbnails.clone())
+                                                            .child(list),
+                                                    )
+                                            })
+                                        });
+                                    }))
+                            }
+                        },
+                    ))),
             )
             .child(
                 h_flex()

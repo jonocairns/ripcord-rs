@@ -3100,18 +3100,22 @@ impl Render for SettingsView {
                     })
                     .px(space::SM)
                     .gap(space::XS)
-                    .child(HoverButton(
-                        "settings-back",
-                        Button::new("close-settings")
-                            .cursor_pointer()
-                            .debug_selector(|| "back-to-chat".into())
-                            .ghost()
-                            .icon(IconName::ArrowLeft)
-                            .text_color(colors.secondary)
-                            .accessibility_label("Back to chat")
-                            .tooltip("Back to chat (Esc)")
-                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
-                    ))
+                    .child(
+                        div().occlude().child(HoverButton(
+                            "settings-back",
+                            Button::new("close-settings")
+                                .cursor_pointer()
+                                .debug_selector(|| "back-to-chat".into())
+                                .ghost()
+                                .icon(IconName::ArrowLeft)
+                                .text_color(colors.secondary)
+                                .accessibility_label("Back to chat")
+                                .tooltip("Back to chat (Esc)")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.close(window, cx)),
+                                ),
+                        )),
+                    )
                     .when(!icons_only, |el| el.child("Settings")),
             )
             .child(self.navigation(icons_only, cx))

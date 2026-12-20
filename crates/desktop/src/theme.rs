@@ -81,7 +81,7 @@ impl gpui::RenderOnce for HoverButton {
         div()
             .id(self.0)
             .flex_none()
-            .occlude()
+            .block_mouse_except_scroll()
             .child(button)
             .on_hover(move |over, _, cx| {
                 hovered.update(cx, |value, cx| {

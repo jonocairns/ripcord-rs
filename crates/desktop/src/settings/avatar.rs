@@ -278,13 +278,17 @@ impl Editor {
                 .await
                 .map_err(|_| "Could not prepare the image.")?
                 .map_err(|e| e.to_string())?;
-            let file = upload_bytes(&client, &origin, "avatar.png", png).await?;
-            client
-                .request::<SetAvatar>(SetImageParams {
-                    file_id: Some(file.id),
-                })
-                .await
-                .map_err(|e| describe(&e))
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                let file = upload_bytes(&client, &origin, "avatar.png", png).await?;
+                client
+                    .request::<SetAvatar>(SetImageParams {
+                        file_id: Some(file.id),
+                    })
+                    .await
+                    .map_err(|e| describe(&e))
+            })
+            .await
+            .map_err(|_| "Saving your avatar timed out. Please try again.")?
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = save.await;
