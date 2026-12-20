@@ -38,8 +38,16 @@ class RipcordUITestCase: XCTestCase {
     func signIn(_ identity: String? = nil, password: String? = nil) {
         let identity = identity ?? "ios-ui-\(UUID().uuidString.prefix(8).lowercased())"
         let identityField = app.textFields["identity"]
-        XCTAssertTrue(identityField.waitForExistence(timeout: 15))
+        XCTAssertTrue(
+            identityField.wait(for: \.isHittable, toEqual: true, timeout: 15), app.debugDescription)
         identityField.tap()
+        // On a cold simulator the first tap can leave the field without
+        // keyboard focus. Retry only the tap, before typing any credentials.
+        let keyboard = app.keyboards.firstMatch
+        if !keyboard.waitForExistence(timeout: 3) {
+            identityField.tap()
+            XCTAssertTrue(keyboard.waitForExistence(timeout: 5), app.debugDescription)
+        }
         identityField.typeText(identity)
         let passwordField = app.secureTextFields["password"]
         passwordField.tap()

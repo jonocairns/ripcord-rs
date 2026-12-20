@@ -184,16 +184,24 @@ jobs:
       - run: scripts/e2e-ios.sh
         env:
           RIPCORD_IOS_SHARD: ${{ matrix.shard }}
-      # xcodebuild -quiet only names the test. Keep the failing assertion
-      # without dumping the simulator's UI hierarchy or uploading screenshots.
+      # Keep the log short. The result bundle has the full UI tree and screenshots.
       - name: Show iOS test failures
         if: failure()
         run: |
           for result in ios/build/DerivedData/Logs/Test/*.xcresult; do
             [ -d "$result" ] || continue
             xcrun xcresulttool get test-results tests --path "$result" |
-              jq -r '.. | objects | select(.nodeType == "Failure Message") | .name | split("\n")[0][:300]'
+              jq -r '.. | objects | select(.nodeType == "Failure Message") |
+                (if .sourceLocation then "\(.sourceLocation.filePath):\(.sourceLocation.lineNumber): " else "" end)
+                + (.name | split("\n")[0][:300])'
           done
+      # Public artifact: only test results from the local, synthetic fixture.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: ios-${{ matrix.shard }}-results-${{ github.run_attempt }}
+          path: ios/build/DerivedData/Logs/Test/*.xcresult
+          retention-days: 3
       - name: Disk left
         if: always()
         run: df -h /
