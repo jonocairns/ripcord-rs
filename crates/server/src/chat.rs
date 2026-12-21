@@ -141,23 +141,13 @@ pub fn reactions_table(id: i64) -> &'static str {
     }
 }
 
-/// Messages with their attachments, signed for their channel, and
-/// reactions, in the order given.
+/// Messages with their attachments and reactions, in the order given.
 pub async fn messages(state: &AppState, rows: Vec<MessageRow>) -> sqlx::Result<Vec<Message>> {
     if rows.is_empty() {
         return Ok(Vec::new());
     }
     let pool = &state.db.read;
     let ids = ids_json(rows.iter().map(|r| r.id));
-    let channel_tokens: HashMap<i64, String> = sqlx::query_as(
-        "SELECT id, file_access_token FROM channels WHERE id IN
-           (SELECT channel_id FROM messages WHERE id IN (SELECT value FROM json_each(?)))",
-    )
-    .bind(&ids)
-    .fetch_all(pool)
-    .await?
-    .into_iter()
-    .collect();
     let attachments: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT message_id, file_id FROM message_files WHERE message_id IN (SELECT value FROM json_each(?))
          ORDER BY created_at, file_id",
@@ -178,18 +168,10 @@ pub async fn messages(state: &AppState, rows: Vec<MessageRow>) -> sqlx::Result<V
     let emoji = EmojiIndex::load(pool).await?;
 
     let mut files_of: HashMap<i64, Vec<FileRef>> = HashMap::new();
-    let token_of: HashMap<i64, i64> = rows.iter().map(|r| (r.id, r.channel_id)).collect();
     for (message_id, file_id) in attachments {
-        let Some(mut file) = refs.get(&file_id).cloned() else {
-            continue;
-        };
-        if let Some(token) = token_of
-            .get(&message_id)
-            .and_then(|c| channel_tokens.get(c))
-        {
-            file.access_token = Some(files::access_token(&state.auth_secret, file_id, token));
+        if let Some(file) = refs.get(&file_id) {
+            files_of.entry(message_id).or_default().push(file.clone());
         }
-        files_of.entry(message_id).or_default().push(file);
     }
     let mut reactions_of: HashMap<i64, Vec<Reaction>> = HashMap::new();
     for (message_id, user_id, stored, file_id, created_at) in reactions {

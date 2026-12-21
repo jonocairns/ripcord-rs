@@ -1,5 +1,6 @@
 #if DEBUG && targetEnvironment(simulator)
     import AVFoundation
+    import Foundation
     import LiveKit
     import os
 
@@ -19,7 +20,7 @@
                 try AudioManager.shared.setManualRenderingMode(true)
             } catch {
                 Logger(subsystem: "nz.ripcord", category: "voice")
-                    .error("manual rendering mode failed: \(String(describing: error))")
+                    .error("manual rendering mode failed: \((error as NSError).code)")
                 return false
             }
             AudioManager.shared.set(engineObservers: [ToneInput()])

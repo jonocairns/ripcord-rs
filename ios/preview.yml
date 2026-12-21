@@ -14,8 +14,6 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         NSCameraUsageDescription: Ripcord Preview uses the camera to share your video with other people in a call when you turn on video.
         NSLocalNetworkUsageDescription: Ripcord Preview connects to your local chat and voice server.
-        NSAppTransportSecurity:
-          NSAllowsLocalNetworking: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.jonocairns.ripcord.preview

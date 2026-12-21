@@ -17,7 +17,9 @@ trap cleanup EXIT
 mkdir "$work/data"
 echo keep >"$work/data/upload"
 # Keep the production script's destinations fixed. Only the test copy uses a sandbox.
+# This container test has no proxy or private DNS; check its loopback upstream.
 sed -e "s|^data=.*|data=$work/data|" -e "s|^name=.*|name=$name|" -e "s|^tag=.*|tag=$tag|" \
+    -e '/^  curl --noproxy/d' -e 's@^    -fs .*healthz"@  curl --noproxy "*" -fsS --max-time 3 http://127.0.0.1:4992/healthz@' \
     -e "s|^exec 9>.*|exec 9>$work/lock|" -e 's/{1\.\.30}/{1..4}/' \
     "$(dirname "$0")/tycho.sh" >"$work/swap.sh"
 if ! command -v flock >/dev/null; then
@@ -39,6 +41,9 @@ test "$(docker inspect -f '{{.State.Running}}' "$name")" = true
 bash "$work/swap.sh" "$ip" "$revision" "$image"
 current=$(docker inspect -f '{{.Id}}' "$name")
 test "$(docker inspect -f '{{.Image}}' "$name")" = "$image"
+docker inspect "$current" | jq -e '
+  .[0] | .NetworkSettings.Networks.bridge.Gateway as $gateway |
+  ($gateway | length > 0) and (.Config.Env | index("RIPCORD_TRUSTED_PROXIES="+$gateway) != null)' >/dev/null
 docker exec "$current" cat /proc/1/status | awk '
   /^CapBnd:/ { empty = $2 ~ /^0+$/ }
   /^NoNewPrivs:/ { restricted = $2 == 1 }

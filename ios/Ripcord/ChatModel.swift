@@ -105,8 +105,7 @@ final class ChatModel {
     @ObservationIgnored private var renderedNames: [Int64: String] = [:]
     @ObservationIgnored private var renderedEmojis: [Int64: String] = [:]
     @ObservationIgnored private let log = Logger(subsystem: "nz.ripcord", category: "chat")
-    /// Previews use the full proxy URL. Attachments keep their file id as
-    /// the key so signing a new link doesn't invalidate the thumbnail.
+    /// Previews use the full proxy URL. Attachments use their file id.
     @ObservationIgnored private let thumbnails: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
         cache.totalCostLimit = 64 << 20
@@ -148,7 +147,7 @@ final class ChatModel {
             list.reloadFailed()
             let failure = MessageFailure(error, in: destination)
             if list.loaded && failure != .unavailable {
-                log.error("reloading messages failed: \(String(describing: error))")
+                log.error("reloading messages failed: \((error as NSError).code)")
             } else {
                 loadError = failure
             }
@@ -244,7 +243,7 @@ final class ChatModel {
             do {
                 try await client.signalTyping(channelId: channelId)
             } catch {
-                log.debug("signalling typing failed: \(String(describing: error))")
+                log.debug("signalling typing failed: \((error as NSError).code)")
             }
         }
     }
@@ -257,8 +256,8 @@ final class ChatModel {
     func thumbnail(of file: FileRef? = nil, url: URL) async -> UIImage? {
         let key = thumbnailKey(file: file, url: url)
         if let cached = thumbnails.object(forKey: key) { return cached }
-        let loaded = await Task.detached(priority: .utility) {
-            await Images.thumbnail(from: url)
+        let loaded = await Task.detached(priority: .utility) { [client] in
+            await Images.thumbnail(from: url, attachment: file.map { (client, $0) })
         }.value
         guard let image = loaded else { return nil }
         let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
@@ -307,7 +306,7 @@ final class ChatModel {
             do {
                 try await client.deleteTempFile(fileId: id)
             } catch {
-                log.error("deleting a temporary file failed: \(String(describing: error))")
+                log.error("deleting a temporary file failed: \((error as NSError).code)")
             }
         }
     }
@@ -406,7 +405,7 @@ final class ChatModel {
                 _ = try await client.markRead(channelId: channelId)
             }
         } catch {
-            log.error("marking the channel read failed: \(String(describing: error))")
+            log.error("marking the channel read failed: \((error as NSError).code)")
         }
     }
 }

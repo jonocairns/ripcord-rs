@@ -1,6 +1,4 @@
-//! The Ripcord server. Configuration is in [`config::Config`]; logs are JSON
-//! lines on stderr, and one-time operator notices (the ownership secret
-//! token, rotated seed credentials) go to stdout only, never to the logs.
+//! The Ripcord server. Only the separate `owner-code` command prints a secret.
 
 mod access;
 mod auth;
@@ -22,13 +20,12 @@ mod state;
 mod store;
 mod voice;
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Duration};
 
-use anyhow::{Context, Result};
 use ripcord_protocol::close;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{EnvFilter, filter::Targets, prelude::*};
 
-fn main() -> Result<()> {
+fn main() -> Result<(), &'static str> {
     // Each password hash or check allocates argon2's 19 MiB on a blocking
     // thread. glibc raises its mmap threshold after the first such free, so
     // later ones come from that thread's arena and stay resident: eight
@@ -41,57 +38,96 @@ fn main() -> Result<()> {
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
     }
-    tokio::runtime::Runtime::new()?.block_on(run())
+    std::panic::set_hook(Box::new(|info| {
+        if let Some(at) = info.location() {
+            let file = at.file().rsplit(['/', '\\']).next().unwrap_or_default();
+            eprintln!("server: panic at {file}:{}", at.line());
+        } else {
+            eprintln!("server: panic");
+        }
+    }));
+    tokio::runtime::Runtime::new()
+        .map_err(|_| "startup: runtime_failed")?
+        .block_on(run())
 }
 
-async fn run() -> Result<()> {
-    tracing_subscriber::fmt()
-        .json()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .with_writer(std::io::stderr)
+async fn run() -> Result<(), &'static str> {
+    // Dependency traces can contain headers, URLs and peer addresses, even
+    // when the app logs only codes. RUST_LOG may narrow this set, never widen it.
+    tracing_subscriber::registry()
+        .with(Targets::new().with_target("ripcord_server", tracing::Level::TRACE))
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .json()
+                .with_writer(std::io::stderr),
+        )
         .init();
 
-    let config = config::Config::from_env()?;
-    let db = db::Db::open(&config.db_path()).await?;
-    if let Some(secret_token) = seed::seed_if_empty(&db).await? {
-        print_notice(&[
-            "This server has been started for the first time.",
-            "Save the secret token below. It is shown once and cannot be recovered.",
-            "Anyone with it can claim the Owner role: sign in with your own account and",
-            "send the server.claimOwnership request with this token.",
-            &format!("Secret token: {secret_token}"),
-        ]);
+    let config = config::Config::from_env()
+        .map_err(|e| error::report("startup: loading configuration", e))?;
+    let mut args = std::env::args_os().skip(1);
+    if let Some(command) = args.next() {
+        if command != "owner-code" || args.next().is_some() {
+            return Err("usage: ripcord-server [owner-code]");
+        }
+        let code = seed::issue_owner_code(&config.db_path())
+            .await
+            .map_err(|e| {
+                error::report(
+                    "owner-code: start the server first and check RIPCORD_DATA_DIR",
+                    e,
+                )
+            })?;
+        println!("{code}");
+        return Ok(());
     }
-    if let Some(owner) = seed::rotate_default_owner_password(&db).await? {
-        print_notice(&[
-            "The seed owner account (user 1) had the default password and has sign-in history.",
-            "Review this account and its activity. You must change this password after signing in.",
-            &format!("Identity: {}", owner.identity),
-            &format!("New password: {}", owner.password),
-        ]);
-    }
+    let db = db::Db::open(&config.db_path())
+        .await
+        .map_err(|e| error::report("startup: opening database in RIPCORD_DATA_DIR", e))?;
+    seed::seed_if_empty(&db)
+        .await
+        .map_err(|e| error::report("startup: seeding database", e))?;
+    seed::rotate_default_owner_password(&db)
+        .await
+        .map_err(|e| error::report("startup: rotating seed password", e))?;
 
-    let state = state::AppState::new(&config, db.clone()).await?;
+    let state = state::AppState::new(&config, db.clone())
+        .await
+        .map_err(|e| error::report("startup: initialising storage and voice", e))?;
     tokio::spawn(files::cleanup_loop(state.clone()));
+    db::expire_logs(&db.write, db::now_ms())
+        .await
+        .map_err(|e| error::report("startup: expiring logs", e))?;
+    let pool = db.write.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            if let Err(e) = db::expire_logs(&pool, db::now_ms()).await {
+                error::report("expiring logs", e);
+            }
+        }
+    });
     db::activity(
-        &mut *db.write.acquire().await?,
+        &mut *db
+            .write
+            .acquire()
+            .await
+            .map_err(|e| error::report("startup: acquiring database connection", e))?,
         "SERVER_STARTED",
         None,
         None,
-        None,
     )
-    .await?;
+    .await
+    .map_err(|e| error::report("startup: writing activity", e))?;
 
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
-        .with_context(|| format!("binding {}", config.listen))?;
-    let addr = listener.local_addr()?;
-    tracing::info!(
-        %addr,
-        data_dir = %config.data_dir.display(),
-        trusted_proxies = ?config.trusted_proxies,
-        "listening"
-    );
+        .map_err(|e| error::report("startup: binding RIPCORD_HOST and RIPCORD_PORT", e))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| error::report("startup: reading listener port", e))?;
+    tracing::info!(port = addr.port(), "listening");
 
     let (stop_voice, voice_stopped) = tokio::sync::watch::channel(false);
     let supervisor = tokio::spawn(voice::livekit::supervise(
@@ -117,7 +153,8 @@ async fn run() -> Result<()> {
             .hub
             .close_all(close::SERVER_SHUTDOWN, "Server shutting down");
     })
-    .await?;
+    .await
+    .map_err(|e| error::report("serving HTTP", e))?;
     // Take the LiveKit child down with us instead of orphaning it.
     stop_voice.send(true).ok();
     supervisor.await.ok();
@@ -137,13 +174,4 @@ async fn shutdown_signal() {
     }
     #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
-}
-
-fn print_notice(lines: &[&str]) {
-    let rule = "-".repeat(72);
-    println!("\n{rule}");
-    for line in lines {
-        println!("{line}");
-    }
-    println!("{rule}\n");
 }

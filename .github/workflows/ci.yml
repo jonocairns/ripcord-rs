@@ -93,7 +93,7 @@ jobs:
           $dest = Join-Path $env:RUNNER_TEMP livekit
           Expand-Archive $zip $dest
           $env:RIPCORD_LIVEKIT_BIN = (Resolve-Path "$dest/livekit-server.exe").Path
-          cargo test --locked -p ripcord-desktop --test media -- --ignored --test-threads 1 --nocapture
+          cargo test --locked -p ripcord-desktop --features ripcord-client/test-loopback --test media -- --ignored --test-threads 1 --nocapture
 
   linux:
     needs: select

@@ -11,8 +11,10 @@ preview = []
 [dependencies]
 ripcord-client.workspace = true
 anyhow.workspace = true
+tempfile = "3"
 serde.workspace = true
 serde_json.workspace = true
+uuid = { version = "1", features = ["v4", "serde"] }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -31,15 +33,17 @@ livekit = { version = "0.13.0", features = ["rustls-tls-native-roots"] }
 cpal = "0.16"
 # Static CPU builds include ONNX Runtime and use /MT on Windows like libwebrtc.
 sherpa-onnx = "=2.0.4"
-tempfile = "3"
 futures-util.workspace = true
 rodio = { version = "0.21.1", default-features = false, features = ["playback", "mp3"] }
 
 # gpui-pre-platform turns on no Linux window system by default.
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["wayland", "x11"] }
+oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
+async-io = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
 libc = "0.2"
 objc2 = "0.6"
 objc2-core-foundation = "0.3.2"
@@ -53,6 +57,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi",
     "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_System_Com",
+    "Win32_Security_Credentials",
     "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading", "Win32_System_Variant",
     "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture",

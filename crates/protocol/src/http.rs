@@ -18,8 +18,8 @@
 //! limit (413 otherwise); a user may upload 60 files a minute, 4 at a time.
 //!
 //! `GET /public/<name>` serves a [`FileRef`](crate::FileRef) with `ETag`,
-//! `If-None-Match`, and single `Range` requests. Attachments in private
-//! channels need the `accessToken` query parameter, or get 403.
+//! `If-None-Match`, and single `Range` requests. Every attachment request,
+//! including HEAD, needs `x-token` and current `VIEW_CHANNEL` access.
 
 use serde::{Deserialize, Serialize};
 
@@ -32,9 +32,10 @@ use crate::Tokens;
 pub struct LoginRequest {
     pub identity: String,
     pub password: String,
+    /// A member invite or, only with `Register`, an operator-issued Owner code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invite: Option<String>,
-    /// The join password, required when `ServerInfo::has_password` is set.
+    /// Required when `ServerInfo::has_password` is set, except with an Owner code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_password: Option<String>,
     /// Only signs in or only registers. Send it only to servers that set

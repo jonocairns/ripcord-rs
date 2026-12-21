@@ -491,7 +491,7 @@ mod tests {
             apply_zoom(125, cx);
         });
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| ConnectView::new(Default::default(), None, None, window, cx));
+            let view = cx.new(|cx| ConnectView::new(None, None, window, cx));
             let cached = cx.new(|_| CachedSignIn(view));
             gpui_component::Root::new(cached, window, cx)
         });

@@ -1,10 +1,7 @@
 //! Scenarios for s2: messages, reactions with custom emoji, read state,
-//! uploads and `/public`, private channel attachment tokens and event
-//! isolation, stored images, and v2.8 HTML served as Markdown. Their Owner
-//! is `moss`, who claims ownership with the secret token, and each account
-//! signs in once and reuses its tokens, since earlier scenarios use most of
-//! `olive`'s login attempts. Each scenario makes its own channels, so their
-//! histories do not mix.
+//! uploads and `/public`, private channel attachments and event
+//! isolation, stored images, and v2.8 HTML served as Markdown. Each scenario
+//! makes its own channels, so their histories do not mix.
 
 use std::{
     collections::HashMap,
@@ -32,17 +29,16 @@ struct User {
     events: Events,
 }
 
-const OWNER: &str = "moss";
+const OWNER: &str = "olive";
 
-/// Signs `identity` in on first use, making `moss` an Owner, then connects
-/// with the same tokens every time. Accounts are named `msg-<identity>`, so
-/// they never collide with other scenarios' accounts.
-async fn user(auth: &Auth, identity: &str, secret_token: &str) -> Result<User> {
+/// Reuse the fixture Owner's session and sign each other account in once.
+async fn user(auth: &Auth, identity: &str, owner: &Tokens) -> Result<User> {
     static TOKENS: OnceLock<Mutex<HashMap<String, Tokens>>> = OnceLock::new();
     let cache = TOKENS.get_or_init(Mutex::default);
     let cached = cache.lock().expect("tokens lock").get(identity).cloned();
     let tokens = match cached {
         Some(tokens) => tokens,
+        None if identity == OWNER => owner.clone(),
         None => {
             let tokens = login(
                 auth,
@@ -50,13 +46,6 @@ async fn user(auth: &Auth, identity: &str, secret_token: &str) -> Result<User> {
                 &format!("{identity}-password"),
             )
             .await?;
-            if identity == OWNER {
-                let (conn, _, _) = auth.connect(&tokens.token).await?;
-                conn.request::<ClaimOwnership>(ClaimOwnershipParams {
-                    token: secret_token.into(),
-                })
-                .await?;
-            }
             cache
                 .lock()
                 .expect("tokens lock")
@@ -165,9 +154,22 @@ fn sample(len: usize) -> Vec<u8> {
 
 pub async fn direct_chat(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
-    let mut owner = user(&auth, OWNER, &env.secret_token).await?;
-    let mut a = user(&auth, "dm-author", &env.secret_token).await?;
-    let other = user(&auth, "dm-outside", &env.secret_token).await?;
+    let mut owner = user(&auth, OWNER, &env.owner).await?;
+    let mut a = user(&auth, "dm-author", &env.owner).await?;
+    let other = user(&auth, "dm-outside", &env.owner).await?;
+    let upload = auth
+        .upload(&a.tokens.token, "private.txt", sample(12))
+        .await?;
+    expect_err(
+        a.conn
+            .request::<SendDirect>(SendDirectParams {
+                peer_id: owner.ready.me.id,
+                content: "file".into(),
+                files: vec![upload.id],
+            })
+            .await,
+        ErrorCode::Forbidden,
+    )?;
     let message = a
         .conn
         .request::<SendDirect>(SendDirectParams {
@@ -306,10 +308,10 @@ pub async fn direct_chat(env: &Env) -> Result<()> {
 
 pub async fn direct_groups(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
-    let mut owner = user(&auth, OWNER, &env.secret_token).await?;
-    let mut a = user(&auth, "group-a", &env.secret_token).await?;
-    let b = user(&auth, "group-b", &env.secret_token).await?;
-    let mut c = user(&auth, "group-c", &env.secret_token).await?;
+    let mut owner = user(&auth, OWNER, &env.owner).await?;
+    let mut a = user(&auth, "group-a", &env.owner).await?;
+    let b = user(&auth, "group-b", &env.owner).await?;
+    let mut c = user(&auth, "group-c", &env.owner).await?;
     let (alice, bob, charlie) = (a.ready.me.id, b.ready.me.id, c.ready.me.id);
     let pair = a
         .conn
@@ -434,6 +436,9 @@ pub async fn direct_groups(env: &Env) -> Result<()> {
 
     // Bob still belongs to the fresh group, but his last post in the
     // original group outlives his membership there, not his account.
+    let public = channel(&owner, "account-removal", false).await?;
+    let retained = send(&a.conn, public, "keep this post").await?;
+    send(&b.conn, public, "remove this post").await?;
     send(&b.conn, original.id, "before leaving").await?;
     b.conn
         .request::<LeaveGroup>(LeaveGroupParams {
@@ -479,6 +484,10 @@ pub async fn direct_groups(env: &Env) -> Result<()> {
         history.messages.contains(&last) && !history.messages.contains(&shared),
         "wrong retention after account deletion",
     )?;
+    ensure(
+        a.conn.request::<ListMessages>(list(public)).await?.messages == [retained],
+        "channel history should keep only the other member's post",
+    )?;
     expect_err(
         send(&a.conn, channel_id, "alone").await,
         ErrorCode::Forbidden,
@@ -493,9 +502,9 @@ pub async fn direct_groups(env: &Env) -> Result<()> {
 
 pub async fn direct_messages(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
-    let mut owner = user(&auth, OWNER, &env.secret_token).await?;
-    let a = user(&auth, "pair-a", &env.secret_token).await?;
-    let mut b = user(&auth, "pair-b", &env.secret_token).await?;
+    let mut owner = user(&auth, OWNER, &env.owner).await?;
+    let a = user(&auth, "pair-a", &env.owner).await?;
+    let mut b = user(&auth, "pair-b", &env.owner).await?;
     let first = |peer_id, text: &str| SendDirectParams {
         peer_id,
         content: text.into(),
@@ -666,9 +675,9 @@ pub async fn direct_messages(env: &Env) -> Result<()> {
 
 pub async fn live_messages(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
-    let olive = user(&auth, OWNER, &env.secret_token).await?;
-    let mut mia = user(&auth, "mia", &env.secret_token).await?;
-    let mut max = user(&auth, "max", &env.secret_token).await?;
+    let olive = user(&auth, OWNER, &env.owner).await?;
+    let mut mia = user(&auth, "mia", &env.owner).await?;
+    let mut max = user(&auth, "max", &env.owner).await?;
     let channel_id = channel(&olive, "live", false).await?;
 
     let content = format!("hello **world** <@{}>", max.ready.me.id);
@@ -818,6 +827,13 @@ pub async fn link_previews(env: &Env) -> Result<()> {
     .await?;
     let origin = format!("http://127.0.0.1:{port}");
     let auth = Auth::new(&origin);
+    ripcord_e2e::setup::local(
+        &auth,
+        &env.work_dir.join("previews"),
+        OWNER,
+        "preview-password",
+    )
+    .await?;
     let (_, author, ready, _) = connect(&auth, "author", "author-password").await?;
     let (_, viewer, peer, mut events) = connect(&auth, "viewer", "viewer-password").await?;
     let (_, _, third, _) = connect(&auth, "third", "third-password").await?;
@@ -974,8 +990,8 @@ pub async fn link_previews(env: &Env) -> Result<()> {
 
 pub async fn history_paging(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
-    let olive = user(&auth, OWNER, &env.secret_token).await?;
-    let pat = user(&auth, "pat", &env.secret_token).await?;
+    let olive = user(&auth, OWNER, &env.owner).await?;
+    let pat = user(&auth, "pat", &env.owner).await?;
     let channel_id = channel(&olive, "history", false).await?;
     let mut sent = Vec::new();
     for i in 0..25 {
@@ -1049,8 +1065,8 @@ pub async fn history_paging(env: &Env) -> Result<()> {
 
 pub async fn reactions_with_custom_emoji(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
-    let mut olive = user(&auth, OWNER, &env.secret_token).await?;
-    let mut rex = user(&auth, "rex", &env.secret_token).await?;
+    let mut olive = user(&auth, OWNER, &env.owner).await?;
+    let mut rex = user(&auth, "rex", &env.owner).await?;
     let channel_id = channel(&olive, "reactions", false).await?;
 
     let image = auth
@@ -1089,7 +1105,7 @@ pub async fn reactions_with_custom_emoji(env: &Env) -> Result<()> {
             .await,
         ErrorCode::Conflict,
     )?;
-    let fresh = user(&auth, "rex", &env.secret_token).await?;
+    let fresh = user(&auth, "rex", &env.owner).await?;
     ensure(
         fresh.ready.emojis.iter().any(|e| e.id == emoji.id),
         "ready lists the emoji",
@@ -1224,8 +1240,8 @@ pub async fn reactions_with_custom_emoji(env: &Env) -> Result<()> {
 
 pub async fn read_state(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
-    let olive = user(&auth, OWNER, &env.secret_token).await?;
-    let mut rita = user(&auth, "rita", &env.secret_token).await?;
+    let olive = user(&auth, OWNER, &env.owner).await?;
+    let mut rita = user(&auth, "rita", &env.owner).await?;
     let rita_id = rita.ready.me.id;
 
     // A new channel arrives with its read state.
@@ -1287,7 +1303,7 @@ pub async fn read_state(env: &Env) -> Result<()> {
             .is_some_and(|r| r.unread_count == 3)
     })
     .await?;
-    let fresh = user(&auth, "rita", &env.secret_token).await?;
+    let fresh = user(&auth, "rita", &env.owner).await?;
     let count = |ready: &Ready| {
         ready
             .read_states
@@ -1312,7 +1328,7 @@ pub async fn read_state(env: &Env) -> Result<()> {
     })
     .await?;
     send(&rita.conn, channel_id, "my own message").await?;
-    let fresh = user(&auth, "rita", &env.secret_token).await?;
+    let fresh = user(&auth, "rita", &env.owner).await?;
     ensure(
         count(&fresh.ready) == Some(0),
         "the reader's own messages are not unread",
@@ -1338,9 +1354,9 @@ pub async fn read_state(env: &Env) -> Result<()> {
 
 pub async fn uploads_and_range(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
-    let olive = user(&auth, OWNER, &env.secret_token).await?;
-    let uma = user(&auth, "uma", &env.secret_token).await?;
-    let mut ulf = user(&auth, "ulf", &env.secret_token).await?;
+    let olive = user(&auth, OWNER, &env.owner).await?;
+    let uma = user(&auth, "uma", &env.owner).await?;
+    let mut ulf = user(&auth, "ulf", &env.owner).await?;
     let channel_id = channel(&olive, "uploads", false).await?;
     let bytes = sample(1000);
 
@@ -1362,8 +1378,8 @@ pub async fn uploads_and_range(env: &Env) -> Result<()> {
     let seen = created(&mut ulf.events, message.id).await?;
     let file = seen.files.first().context("the attachment")?.clone();
     ensure(
-        file.access_token.is_some() && file.mime_type == "text/plain",
-        format!("attachments are signed: {file:?}"),
+        file.access_token.is_none() && file.mime_type == "text/plain",
+        "no attachment credentials in events",
     )?;
     // A temporary file is used once.
     expect_err(
@@ -1378,12 +1394,17 @@ pub async fn uploads_and_range(env: &Env) -> Result<()> {
     )?;
 
     let url = auth.file_url(&file);
-    let full = http().get(&url).send().await?;
+    ensure(
+        http().get(&url).send().await?.status() == 401,
+        "even public channels need a signed-in reader",
+    )?;
+    let get = || http().get(&url).header("x-token", &ulf.tokens.token);
+    let full = get().send().await?;
     ensure(full.status() == 200, format!("GET: {}", full.status()))?;
     let etag = full.headers()["etag"].to_str()?.to_string();
     ensure(
         full.headers()["accept-ranges"] == "bytes"
-            && full.headers()["cache-control"] == "private, max-age=172800, immutable"
+            && full.headers()["cache-control"] == "private, no-store"
             && full.headers()["content-disposition"]
                 .to_str()?
                 .contains("filename*=UTF-8''notes%20%C3%BC.txt"),
@@ -1391,7 +1412,7 @@ pub async fn uploads_and_range(env: &Env) -> Result<()> {
     )?;
     ensure(full.bytes().await? == bytes, "the full download matches")?;
 
-    let range = |value: &'static str| http().get(&url).header("range", value).send();
+    let range = |value: &'static str| get().header("range", value).send();
     let part = range("bytes=100-199").await?;
     ensure(
         part.status() == 206 && part.headers()["content-range"] == "bytes 100-199/1000",
@@ -1411,13 +1432,13 @@ pub async fn uploads_and_range(env: &Env) -> Result<()> {
         past.status() == 416 && past.headers()["content-range"] == "bytes */1000",
         format!("an unsatisfiable range: {}", past.status()),
     )?;
-    let cached = http()
-        .get(&url)
-        .header("if-none-match", &etag)
+    let cached = get().header("if-none-match", &etag).send().await?;
+    ensure(cached.status() == 304, "a matching ETag gets 304")?;
+    let head = http()
+        .head(&url)
+        .header("x-token", &ulf.tokens.token)
         .send()
         .await?;
-    ensure(cached.status() == 304, "a matching ETag gets 304")?;
-    let head = http().head(&url).send().await?;
     ensure(
         head.status() == 200 && head.headers()["content-length"] == "1000",
         "HEAD reports the size",
@@ -1573,7 +1594,12 @@ pub async fn uploads_and_range(env: &Env) -> Result<()> {
         let first = attach_sized(&auth, &uma, channel_id, "first.bin", size).await?;
         let second = attach_sized(&auth, &uma, channel_id, "second.bin", size).await?;
         attach_sized(&auth, &uma, channel_id, "third.bin", size).await?;
-        let status = |file: &FileRef| http().get(auth.file_url(file)).send();
+        let status = |file: &FileRef| {
+            http()
+                .get(auth.file_url(file))
+                .header("x-token", &ulf.tokens.token)
+                .send()
+        };
         ensure(
             status(&first).await?.status() == 404,
             "the oldest attachment was deleted to make room",
@@ -1625,82 +1651,246 @@ async fn attach_sized(
     message.files.into_iter().next().context("no attachment")
 }
 
-pub async fn private_attachment_tokens(env: &Env) -> Result<()> {
+pub async fn attachment_access(env: &Env) -> Result<()> {
+    use ripcord_client::protocol::http::{LoginMode, LoginResponse};
+
     let auth = Auth::new(&env.url);
-    let olive = user(&auth, OWNER, &env.secret_token).await?;
-    let mut pia = user(&auth, "pia", &env.secret_token).await?;
-    let oscar = user(&auth, "oscar", &env.secret_token).await?;
-    let secret = channel(&olive, "token-secret", true).await?;
-    grant(&olive, secret, pia.ready.me.id).await?;
-    let file = attach(&auth, &pia, secret, "secret.bin").await?;
-    let signed = auth.file_url(&file);
-    let unsigned = auth.file_url(&FileRef {
-        access_token: None,
-        ..file.clone()
-    });
-
-    let status = |url: String| async move { anyhow::Ok(http().get(url).send().await?.status()) };
-    ensure(status(signed.clone()).await? == 200, "a signed link works")?;
-    ensure(
-        status(unsigned.clone()).await? == 403,
-        "no token is refused",
-    )?;
-    ensure(
-        status(format!("{unsigned}?accessToken={}", "0".repeat(64))).await? == 403,
-        "a wrong token is refused",
-    )?;
-
-    let refreshed = pia
+    let olive = user(&auth, OWNER, &env.owner).await?;
+    let invite = olive
         .conn
-        .request::<RefreshFileAccessTokens>(RefreshAccessTokensParams {
-            file_ids: vec![file.id, 999_999],
+        .request::<CreateInvite>(CreateInviteParams::default())
+        .await?;
+    olive
+        .conn
+        .request::<UpdateServerSettings>(UpdateServerSettingsParams {
+            allow_new_users: Some(false),
+            ..Default::default()
         })
         .await?;
+    let mut register = crate::support::login_request("msg-reader", "reader-password");
+    register.mode = Some(LoginMode::Register);
+    register.invite = Some(invite.code);
+    let registration = auth.login(&register).await;
+    ripcord_e2e::setup::open(&auth, &env.owner).await?;
+    let LoginResponse::Ok(mut first) = registration? else {
+        bail!("unexpected challenge registering the invited reader");
+    };
+    let phone = Client::connect(auth.clone(), &mut first).await?;
+    let mut pia = user(&auth, "reader", &env.owner).await?;
+    let mut sam = user(&auth, "listener", &env.owner).await?;
+    let secret = channel(&olive, "recordings", true).await?;
+    grant(&olive, secret, pia.ready.me.id).await?;
+    let audio = include_bytes!("../../../assets/sounds/message1.mp3");
+    let temp = auth
+        .upload(&pia.tokens.token, "sound.mp3", audio.to_vec())
+        .await?;
+    let post = pia
+        .conn
+        .request::<SendMessage>(SendMessageParams {
+            channel_id: secret,
+            content: String::new(),
+            files: vec![temp.id],
+        })
+        .await?;
+    let file = post.files.first().context("audio attachment")?;
+    let image = attach(&auth, &pia, secret, "thumbnail.png").await?;
+    let url = auth.file_url(file);
     ensure(
-        refreshed.len() == 1 && Some(&refreshed[0].access_token) == file.access_token.as_ref(),
-        format!("refresh re-signs the same link: {refreshed:?}"),
+        !url.contains('?') && file.access_token.is_none(),
+        "no bearer link",
     )?;
-    let outsider = oscar
+    let legacy = pia
         .conn
         .request::<RefreshFileAccessTokens>(RefreshAccessTokensParams {
             file_ids: vec![file.id],
         })
         .await?;
-    ensure(outsider.is_empty(), "a non-viewer gets no tokens")?;
-    expect_err(
-        oscar
-            .conn
-            .request::<RotateFileAccessToken>(RotateFileAccessParams { channel_id: secret })
-            .await,
-        ErrorCode::Forbidden,
+    ensure(legacy.is_empty(), "legacy refresh issues no credentials")?;
+    for request in [
+        http().get(&url),
+        http().head(&url),
+        http().get(&url).header("range", "bytes=1-2"),
+        http().get(format!("{url}?accessToken=obsolete")),
+    ] {
+        ensure(
+            request.send().await?.status() == 401,
+            "copied link alone was accepted",
+        )?;
+    }
+    let other = Client::connect(auth.clone(), &mut sam.tokens).await?;
+    ensure(
+        other.download(&url).await.is_err(),
+        "outsider read the file",
+    )?;
+    grant(&olive, secret, sam.ready.me.id).await?;
+    let reader = Client::connect(auth.clone(), &mut pia.tokens).await?;
+    reader.set_tokens(Tokens {
+        token: "expired".into(),
+        ..reader.tokens()
+    });
+    // A gallery can start several reads with the same expired credentials.
+    // The first replacement seen by the session store must also be the last.
+    let mut changes = reader.subscribe();
+    let first_refresh = async {
+        while reader.tokens().refresh_token == pia.tokens.refresh_token {
+            changes.changed().await?;
+        }
+        anyhow::Ok(reader.tokens())
+    };
+    let image_url = auth.file_url(&image);
+    let (refreshed, start, middle, thumbnail) = tokio::try_join!(
+        first_refresh,
+        async { anyhow::Ok(reader.read_attachment_range(file, 0, 512).await?) },
+        async { anyhow::Ok(reader.read_attachment_range(file, 1024, 128).await?) },
+        async { anyhow::Ok(reader.download(&image_url).await?.bytes().await?) },
+    )?;
+    ensure(
+        start == audio[..512] && middle == audio[1024..1152] && thumbnail == sample(300),
+        "concurrent playback and image reads after refresh",
+    )?;
+    let current = reader.tokens();
+    ensure(
+        current == refreshed,
+        "concurrent attachment reads rotated the same session more than once",
+    )?;
+    let head = http()
+        .head(&url)
+        .header("x-token", &current.token)
+        .send()
+        .await?;
+    ensure(head.status() == 200, "authorized HEAD")?;
+    let etag = head.headers()["etag"].clone();
+    ensure(
+        other.read_attachment_range(file, 0, 100).await? == audio[..100],
+        "second listener started",
     )?;
 
     olive
         .conn
-        .request::<RotateFileAccessToken>(RotateFileAccessParams { channel_id: secret })
-        .await?;
-    wait_for(&mut pia.events, |e| {
-        matches!(e, Event::ChannelFileAccess(c) if c.channel_id == secret).then_some(())
-    })
-    .await?;
-    ensure(
-        status(signed).await? == 403,
-        "the old link fails after rotation",
-    )?;
-    let renewed = pia
-        .conn
-        .request::<RefreshFileAccessTokens>(RefreshAccessTokensParams {
-            file_ids: vec![file.id],
+        .request::<DeleteChannelOverride>(ChannelOverrideSubject {
+            channel_id: secret,
+            role_id: None,
+            user_id: Some(pia.ready.me.id),
         })
         .await?;
-    let fresh = FileRef {
-        access_token: renewed.first().map(|t| t.access_token.clone()),
-        ..file
-    };
+    for request in [
+        http().get(&url),
+        http().head(&url),
+        http().get(&url).header("if-none-match", etag),
+        http().get(&url).header("range", "bytes=3000-"),
+        http().get(&url).header("range", "bytes=9999999-"),
+        http().get(auth.file_url(&image)),
+    ] {
+        ensure(
+            request
+                .header("x-token", &current.token)
+                .send()
+                .await?
+                .status()
+                == 403,
+            "lost visibility must beat ranges, metadata and cache validation",
+        )?;
+    }
+    let mut saved = current.clone();
+    let reconnected = Client::connect(auth.clone(), &mut saved).await?;
+    for device in [&reader, &reconnected, &phone] {
+        expect_err(
+            device
+                .request::<ListMessages>(ListMessagesParams {
+                    channel_id: secret,
+                    before: None,
+                    limit: None,
+                })
+                .await,
+            ErrorCode::Forbidden,
+        )?;
+        ensure(
+            device.download(&url).await.is_err()
+                && device.read_attachment_range(file, 3000, 512).await.is_err(),
+            "saved link or seek succeeded after removal",
+        )?;
+    }
     ensure(
-        fresh.access_token != refreshed.first().map(|t| t.access_token.clone())
-            && status(auth.file_url(&fresh)).await? == 200,
-        "the re-signed link works",
+        reader.tokens() == current && reconnected.tokens() == current && phone.tokens() == first,
+        "403 spent a refresh token",
+    )?;
+    ensure(
+        other.read_attachment_range(file, 3000, 512).await? == audio[3000..3512],
+        "unaffected listener seeks",
+    )?;
+    ensure(
+        other.download(&url).await?.bytes().await? == audio.as_slice(),
+        "unaffected listener downloads",
+    )?;
+
+    let denied = |token: &str| {
+        let read = http().get(&url).header("x-token", token);
+        let write = http()
+            .post(format!("{}/upload", env.url))
+            .header("x-token", token)
+            .header("x-file-name", "note.txt")
+            .body("no");
+        async move {
+            anyhow::Ok((
+                read.send().await?.status().as_u16(),
+                write.send().await?.status().as_u16(),
+            ))
+        }
+    };
+    // Restore channel access so only session revocation can stop these reads.
+    grant(&olive, secret, pia.ready.me.id).await?;
+    for device in [&reader, &phone] {
+        ensure(
+            device.read_attachment_range(file, 0, 512).await? == audio[..512],
+            "restored access on both devices",
+        )?;
+    }
+    phone.request::<SignOutEverywhere>(Empty {}).await?;
+    for tokens in [&first, &current] {
+        ensure(
+            denied(&tokens.token).await? == (401, 401),
+            "global sign-out left file access active",
+        )?;
+        expect_err(
+            auth.refresh(&tokens.refresh_token).await,
+            ErrorCode::Unauthorized,
+        )?;
+    }
+    ensure(
+        other.read_attachment_range(file, 3000, 512).await? == audio[3000..3512],
+        "global sign-out affected another listener",
+    )?;
+    olive
+        .conn
+        .request::<ResetUserPassword>(ResetPasswordParams {
+            target: OwnerResetParams {
+                user_id: sam.ready.me.id,
+                owner_password: "olive-password".into(),
+                owner_code: String::new(),
+            },
+            new_password: "temporary-password".into(),
+        })
+        .await?;
+    ensure(
+        denied(&sam.tokens.token).await? == (401, 401),
+        "old token version still works",
+    )?;
+    let locked = login(&auth, "msg-listener", "temporary-password").await?;
+    ensure(
+        denied(&locked.token).await? == (403, 403),
+        "forced password change bypass",
+    )?;
+    let fresh = login(&auth, "msg-reader", "reader-password").await?;
+    olive
+        .conn
+        .request::<BanUser>(ModerateUserParams {
+            user_id: pia.ready.me.id,
+            reason: None,
+        })
+        .await?;
+    ensure(
+        matches!(denied(&fresh.token).await?, (401, 401) | (403, 403)),
+        "banned account retained file access",
     )?;
     Ok(())
 }
@@ -1723,9 +1913,9 @@ fn about(event: &Event, channel_id: i64) -> bool {
 
 pub async fn private_channel_isolation(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
-    let olive = user(&auth, OWNER, &env.secret_token).await?;
-    let pia = user(&auth, "pia", &env.secret_token).await?;
-    let mut oscar = user(&auth, "oscar", &env.secret_token).await?;
+    let olive = user(&auth, OWNER, &env.owner).await?;
+    let pia = user(&auth, "pia", &env.owner).await?;
+    let mut oscar = user(&auth, "oscar", &env.owner).await?;
     let public = channel(&olive, "isolation-public", false).await?;
     let secret = channel(&olive, "isolation-secret", true).await?;
     hidden(&mut oscar.events, secret).await?;
@@ -1783,7 +1973,7 @@ pub async fn private_channel_isolation(env: &Env) -> Result<()> {
         send(&oscar.conn, secret, "let me in").await,
         ErrorCode::Forbidden,
     )?;
-    let fresh = user(&auth, "oscar", &env.secret_token).await?;
+    let fresh = user(&auth, "oscar", &env.owner).await?;
     ensure(
         !fresh
             .ready
@@ -1797,9 +1987,9 @@ pub async fn private_channel_isolation(env: &Env) -> Result<()> {
 
 pub async fn stored_images(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
-    let olive = user(&auth, OWNER, &env.secret_token).await?;
-    let ida = user(&auth, "ida", &env.secret_token).await?;
-    let mut ivo = user(&auth, "ivo", &env.secret_token).await?;
+    let olive = user(&auth, OWNER, &env.owner).await?;
+    let ida = user(&auth, "ida", &env.owner).await?;
+    let mut ivo = user(&auth, "ivo", &env.owner).await?;
     let ida_id = ida.ready.me.id;
 
     let upload = auth

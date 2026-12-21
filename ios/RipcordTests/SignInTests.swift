@@ -101,12 +101,114 @@ final class SignInTests: XCTestCase {
 
         try await client.changePassword(current: "\(identity)-password", new: "a-new-password")
         try await changes.wait(timeout: .seconds(5)) {
-            client.tokens().refreshToken != tokens.refreshToken
+            client.tokens().refreshToken != tokens.refreshToken && client.generation() > 1 && client.status() == .connected
         }
         XCTAssertEqual(client.status(), .connected)
-        guard case .ok = try await auth.login(
+        guard case .ok(let renewed) = try await auth.login(
             request: LoginRequest(identity: identity, password: "a-new-password"))
         else { return XCTFail("the new password did not sign in") }
+        guard case .connected(let second) = await auth.connect(tokens: renewed, listener: Changes())
+        else { return XCTFail("second device did not connect") }
+        defer { second.close() }
+        try await second.signOutEverywhere()
+        try await changes.wait(timeout: .seconds(5)) {
+            if case .stopped = client.status() { return true }
+            return false
+        }
+        guard case .failed(.Closed(4003?, _), _) = await auth.connect(tokens: renewed, listener: Changes())
+        else { return XCTFail("revoked device reconnected") }
+    }
+
+    func testOwnerResetRequiresANewPasswordAndNamesThePublicOwner() async throws {
+        let env = ProcessInfo.processInfo.environment
+        let auth = Auth(baseUrl: try XCTUnwrap(env["RIPCORD_SERVER_URL"]))
+        let login = try XCTUnwrap(env["RIPCORD_OWNER_IDENTITY"])
+        let password = try XCTUnwrap(env["RIPCORD_OWNER_PASSWORD"])
+        guard case .ok(let tokens) = try await auth.login(request: LoginRequest(identity: login, password: password)),
+            case .connected(let owner) = await auth.connect(tokens: tokens, listener: Changes())
+        else { return XCTFail("fixture Owner did not connect") }
+        defer { owner.close() }
+
+        let identity = "ios-reset-\(UUID().uuidString.prefix(8).lowercased())"
+        let old = try await signIn(auth, identity)
+        guard case .connected(let member) = await auth.connect(tokens: old, listener: Changes())
+        else { return XCTFail("member did not connect") }
+        defer { member.close() }
+        let ownerID = owner.state().me.id
+        let name = try XCTUnwrap(member.state().members.first { $0.id == ownerID }?.name)
+        XCTAssertNotEqual(name, login)
+        let temporary = "temporary-\(identity)"
+        try await owner.resetUserPassword(
+            userId: member.state().me.id, ownerPassword: password, ownerCode: "", newPassword: temporary)
+        guard case .failed(.Closed(4003?, _), _) = await auth.connect(tokens: old, listener: Changes())
+        else { return XCTFail("reset did not revoke the old session") }
+        guard case .ok(let fresh) = try await auth.login(request: LoginRequest(identity: identity, password: temporary)),
+            case .connected(let restricted) = await auth.connect(tokens: fresh, listener: Changes())
+        else { return XCTFail("temporary password did not sign in") }
+        defer { restricted.close() }
+        let state = restricted.state()
+        XCTAssertTrue(state.me.mustChangePassword)
+        XCTAssertTrue(state.channels.isEmpty)
+        let notice = try XCTUnwrap(state.me.resetNotices.first)
+        XCTAssertTrue(notice.hasPrefix("Owner \(name) (#\(ownerID)) reset your password at "))
+        XCTAssertFalse(notice.contains(login))
+    }
+
+    @MainActor
+    func testPlayAndSeekAttachmentAfterTokenExpiry() async throws {
+        let url = try XCTUnwrap(ProcessInfo.processInfo.environment["RIPCORD_SERVER_URL"])
+        let auth = Auth(baseUrl: url)
+        let identity = "ios-media-\(UUID().uuidString.prefix(8).lowercased())"
+        guard case .ok(let tokens) = try await auth.login(
+            request: LoginRequest(identity: identity, password: "\(identity)-password"))
+        else { return XCTFail("login failed") }
+        guard case .connected(let client) = await auth.connect(tokens: tokens, listener: Changes())
+        else { return XCTFail("connect failed") }
+        defer { client.close() }
+        let gallery = try XCTUnwrap(client.state().channels.first { $0.name == "gallery" })
+        let page = try await client.listMessages(channelId: gallery.id, before: nil, limit: 10)
+        let file = try XCTUnwrap(page.messages.flatMap(\.files).first { $0.originalName == "recording.wav" })
+        try await playAndSeek(client, file, to: 45)
+
+        // A generated 12s H.264 clip with a moving stripe switches from blue to red at 6s.
+        let clip = try XCTUnwrap(Bundle(for: SignInTests.self).url(forResource: "seek", withExtension: "mp4"))
+        let upload = try await client.upload(fileName: "seek.mp4", bytes: Data(contentsOf: clip))
+        let message = try await client.sendMessage(channelId: gallery.id, content: "", files: [upload.id])
+        let video = try XCTUnwrap(message.files.first)
+        XCTAssertEqual(video.mimeType, "video/mp4")
+        try await playAndSeek(client, video, to: 9)
+        try await client.deleteMessage(messageId: message.id)
+    }
+
+    @MainActor
+    private func playAndSeek(_ client: Client, _ file: FileRef, to seconds: Double) async throws {
+        let tokens = client.tokens()
+        client.expireAccessTokenForTesting()
+        let loader = AttachmentLoader(client: client, file: file)
+        defer { loader.stop() }
+        let player = loader.player
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        if file.mimeType == "video/mp4" { player.currentItem?.add(output) }
+        player.play()
+        for _ in 0..<100 where !(player.currentTime().seconds > 0.1) {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertGreaterThan(player.currentTime().seconds, 0.1, String(describing: player.currentItem?.error))
+        XCTAssertNotEqual(client.tokens().refreshToken, tokens.refreshToken)
+        let sought = await player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        XCTAssertTrue(sought)
+        XCTAssertEqual(player.currentTime().seconds, seconds, accuracy: 1)
+        guard file.mimeType == "video/mp4" else { return }
+        for _ in 0..<40 where !output.hasNewPixelBuffer(forItemTime: player.currentTime()) {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let frame = try XCTUnwrap(output.copyPixelBuffer(forItemTime: player.currentTime(), itemTimeForDisplay: nil))
+        CVPixelBufferLockBaseAddress(frame, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
+        let pixel = try XCTUnwrap(CVPixelBufferGetBaseAddress(frame)).assumingMemoryBound(to: UInt8.self)
+        XCTAssertGreaterThan(pixel[2], pixel[0], "expected a red frame from the second half after seeking")
     }
 
     private func signIn(_ auth: Auth, _ identity: String) async throws -> Tokens {

@@ -16,6 +16,8 @@
 //! `ios/build-xcframework.sh` builds this crate as a static library and
 //! generates the Swift bindings.
 
+mod files;
+
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ripcord_client::protocol::{
@@ -28,9 +30,12 @@ use ripcord_client::protocol::{
         ChangePassword, ChangePasswordParams, CreateGroup, CreateGroupParams, DeleteMessage,
         DeleteTempFile, EditMessage, EditMessageParams, LeaveGroup, LeaveGroupParams, ListMessages,
         ListMessagesParams, MarkChannelRead, MarkDirectRead, MarkDirectReadParams, MarkReadParams,
-        MessageIdParams, RemovePreview, RemoveReaction, RenameGroup, RenameGroupParams, SendDirect,
-        SendDirectParams, SendMessage, SendMessageParams, SetDirectBlock, SetDirectBlockParams,
-        SignalTyping, TempFileIdParams, ToggleReaction, ToggleReactionParams, TypingParams,
+        MessageIdParams, OwnerResetParams, PasswordAndCodeParams, PasswordParams, RemovePreview,
+        RemoveReaction, RenameGroup, RenameGroupParams, ResetPasswordParams, ResetUserPassword,
+        ResetUserTotp, SendDirect, SendDirectParams, SendMessage, SendMessageParams,
+        SetDirectBlock, SetDirectBlockParams, SignOutEverywhere, SignalTyping, TempFileIdParams,
+        ToggleReaction, ToggleReactionParams, TotpConfirm, TotpConfirmParams, TotpDisable,
+        TotpRegenerateRecoveryCodes, TotpSetup, TotpSetupOutput, TypingParams,
     },
     voice::{
         VoiceJoin, VoiceJoinOutput, VoiceJoinParams, VoiceLeave, VoiceRestoreOrJoin,
@@ -87,6 +92,21 @@ impl From<ripcord_client::Error> for RipcordError {
             Error::Protocol(message) => RipcordError::Protocol { message },
         }
     }
+}
+
+#[uniffi::export]
+pub fn server_origin(address: String) -> Option<String> {
+    ripcord_client::server_origin(&address)
+}
+
+#[uniffi::export]
+pub fn signal_origin(address: String) -> Option<String> {
+    ripcord_client::signal_origin(&address)
+}
+
+#[uniffi::export]
+pub fn trust_notice() -> String {
+    ripcord_client::TRUST_NOTICE.to_owned()
 }
 
 /// The HTTP side of a server: server info, login, 2FA, and logout.
@@ -457,17 +477,84 @@ impl Client {
     /// after any change. After a forced change the client reconnects, and
     /// the next state is the full one.
     pub async fn change_password(&self, current: String, new: String) -> Result<(), RipcordError> {
-        let tokens = self
-            .request::<ChangePassword>(ChangePasswordParams {
+        self.open()?
+            .request_renewing::<ChangePassword>(ChangePasswordParams {
                 current_password: current,
                 new_password: new,
             })
             .await?;
-        // The connection that renewed the tokens is the one to give them to;
-        // a closed client keeps the tokens it closed with.
-        if let Session::Open(client) = &*self.session() {
-            client.set_tokens(tokens);
-        }
+        Ok(())
+    }
+
+    pub async fn sign_out_everywhere(&self) -> Result<(), RipcordError> {
+        self.request::<SignOutEverywhere>(Empty {}).await?;
+        Ok(())
+    }
+
+    pub async fn reset_user_password(
+        &self,
+        user_id: i64,
+        owner_password: String,
+        owner_code: String,
+        new_password: String,
+    ) -> Result<(), RipcordError> {
+        self.request::<ResetUserPassword>(ResetPasswordParams {
+            target: OwnerResetParams {
+                user_id,
+                owner_password,
+                owner_code,
+            },
+            new_password,
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn reset_user_totp(
+        &self,
+        user_id: i64,
+        owner_password: String,
+        owner_code: String,
+    ) -> Result<(), RipcordError> {
+        self.request::<ResetUserTotp>(OwnerResetParams {
+            user_id,
+            owner_password,
+            owner_code,
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn setup_totp(&self, password: String) -> Result<TotpSetupOutput, RipcordError> {
+        self.request::<TotpSetup>(PasswordParams { password }).await
+    }
+
+    pub async fn confirm_totp(
+        &self,
+        setup_token: String,
+        code: String,
+    ) -> Result<(), RipcordError> {
+        self.open()?
+            .request_renewing::<TotpConfirm>(TotpConfirmParams { setup_token, code })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn regenerate_recovery_codes(
+        &self,
+        password: String,
+        code: String,
+    ) -> Result<Vec<String>, RipcordError> {
+        Ok(self
+            .request::<TotpRegenerateRecoveryCodes>(PasswordAndCodeParams { password, code })
+            .await?
+            .recovery_codes)
+    }
+
+    pub async fn disable_totp(&self, password: String, code: String) -> Result<(), RipcordError> {
+        self.open()?
+            .request_renewing::<TotpDisable>(PasswordAndCodeParams { password, code })
+            .await?;
         Ok(())
     }
 
@@ -604,21 +691,14 @@ impl Client {
         bytes: Vec<u8>,
     ) -> Result<TempFile, RipcordError> {
         let client = self.open()?;
-        let token = client.tokens().token;
+        let used = client.tokens();
         // Each attempt gets its own connection. The server answers a refused
         // upload without reading the body, and the connection that leaves
         // made the token refresh after it fail when they shared a pool.
         let auth = || ripcord_client::Auth::new(&self.base_url);
-        match auth().upload(&token, &file_name, bytes.clone()).await {
+        match auth().upload(&used.token, &file_name, bytes.clone()).await {
             Err(ripcord_client::Error::Api(body)) if body.code == ErrorCode::Unauthorized => {
-                // A reconnect may have refreshed them meanwhile; refresh
-                // tokens work once, so spend one only if not.
-                let current = client.tokens();
-                let fresh = if current.token == token {
-                    client.refresh_tokens().await?
-                } else {
-                    current
-                };
+                let fresh = client.refresh_if_current(&used).await?;
                 Ok(auth().upload(&fresh.token, &file_name, bytes).await?)
             }
             result => Ok(result?),
@@ -815,6 +895,16 @@ pub struct Me {
     pub identity: String,
     pub must_change_password: bool,
     pub totp_enabled: bool,
+    #[uniffi(default = [])]
+    pub reset_notices: Vec<String>,
+}
+
+#[uniffi::remote(Record)]
+pub struct TotpSetupOutput {
+    pub setup_token: String,
+    pub secret: String,
+    pub uri: String,
+    pub recovery_codes: Vec<String>,
 }
 
 #[uniffi::remote(Record)]

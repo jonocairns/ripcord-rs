@@ -17,7 +17,6 @@ use ripcord_client::{
 
 use crate::{
     Env,
-    scenarios::{OWNER, OWNER_PASSWORD},
     support::{connect, ensure, login, start_server, stop_server, wait_until},
 };
 
@@ -29,14 +28,9 @@ fn with_expired_access(tokens: Tokens) -> Tokens {
     }
 }
 
-/// Runs after the owner claim, so `OWNER` is an Owner.
 pub async fn two_clients(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
-    let owner = Client::connect(
-        auth.clone(),
-        &mut login(&auth, OWNER, OWNER_PASSWORD).await?,
-    )
-    .await?;
+    let owner = Client::connect(auth.clone(), &mut env.owner.clone()).await?;
 
     // An expired access token is refreshed over HTTP.
     let tokens = login(&auth, "stu", "stu-password").await?;
@@ -130,6 +124,7 @@ pub async fn reconnect(env: &Env) -> Result<()> {
         .port();
     let mut server = start_server(&env.server_bin, &data_dir, port, &log, &[]).await?;
     let auth = Auth::new(&format!("http://127.0.0.1:{port}"));
+    ripcord_e2e::setup::local(&auth, &data_dir, "owner", "reconnect-password").await?;
 
     let ray = Client::connect(
         auth.clone(),

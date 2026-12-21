@@ -1,0 +1,54 @@
+"""Check disposable native or Docker output before printing any failure logs."""
+
+import json
+import re
+import sqlite3
+import sys
+from pathlib import Path
+
+work = Path(sys.argv[1]).resolve()
+private = re.compile(
+    r"rc-owner-|rc-canary|Secret token:|New password:|forgotten-join-password|"
+    r"e2e-expired|eyJ[\w-]+\.|accessToken=|otpauth://|\b(?:\d{1,3}\.){3}\d{1,3}\b|::1\b"
+)
+for output in work.glob("*.out"):
+    if output.stat().st_size:
+        sys.exit(f"unexpected server stdout: {output.name}")
+for log in work.glob("*.log"):
+    for number, line in enumerate(log.read_text().splitlines(), 1):
+        if private.search(line):
+            sys.exit(f"private data in {log.name}:{number}")
+
+# The EXIT traps pass their status. Don't hide a startup failure behind
+# missing events from later in the suite when checking a failed run.
+if len(sys.argv) > 2 and sys.argv[2] != "0":
+    sys.exit(0)
+
+# Owner setup always rejects a bad invite, even in a filtered run.
+fresh = next(work.glob("rc-e2e-fresh-*.log"), work / "fresh.log")
+events = []
+for number, line in enumerate(fresh.read_text().splitlines(), 1):
+    try:
+        events.append(json.loads(line)["fields"])
+    except (json.JSONDecodeError, KeyError, TypeError):
+        sys.exit(f"unexpected server output in {fresh.name}:{number} (check for panic or startup failure)")
+if not any(e.get("operation") == "/login" and e.get("code") == 403 for e in events):
+    sys.exit("missing login failure diagnostic")
+if not any(e.get("message") == "livekit-server ready" for e in events):
+    sys.exit("missing LiveKit readiness diagnostic")
+
+# The Rust server doesn't write the legacy logins table. Check fresh
+# databases only: the v2.8 fixture can contain pre-existing records.
+for path in work.glob("*/db.sqlite"):
+    if path.parent.name == "fixture":
+        continue
+    db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    if db.execute("SELECT 1 FROM logins LIMIT 1").fetchone():
+        sys.exit("unexpected legacy login record")
+    for kind, ip, details in db.execute("SELECT type, ip, details FROM activity_log"):
+        if ip is not None or private.search(kind) or (details and private.search(details)):
+            sys.exit("private data in activity log")
+        if details and db.execute("SELECT 1 FROM json_tree(?) WHERE type = 'text'", (details,)).fetchone():
+            sys.exit("unexpected text or fingerprint in activity details")
+    db.close()
+print("PASS  private diagnostics and credential-free output")

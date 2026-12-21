@@ -470,15 +470,26 @@ fn room_options() -> RoomOptions {
 
 /// The LiveKit URL for a Ripcord server's origin, which proxies signalling.
 pub fn livekit_url(origin: &str) -> String {
-    origin
-        .replacen("https://", "wss://", 1)
-        .replacen("http://", "ws://", 1)
+    ripcord_client::signal_origin(origin).unwrap_or_default()
+}
+
+fn check_signalling(url: &str) -> Result<()> {
+    let origin = url
+        .strip_prefix("ws")
+        .context("Expected a WebSocket address")?;
+    anyhow::ensure!(
+        livekit_url(&format!("http{origin}")) == url,
+        "Invalid call signalling address"
+    );
+    Ok(())
 }
 
 impl Session {
     /// Joins the room and opens the audio devices. Call inside the tokio
     /// runtime.
     pub async fn connect(url: &str, token: &str, join: Join) -> Result<Session> {
+        check_signalling(url)?;
+        ripcord_client::init_tls();
         let (room, events) = Room::connect(url, token, room_options())
             .await
             .context("connecting to the voice server")?;
@@ -568,6 +579,10 @@ impl Session {
         restored: bool,
     ) -> oneshot::Receiver<Result<()>> {
         let (done, rx) = oneshot::channel();
+        if let Err(error) = check_signalling(&url) {
+            let _ = done.send(Err(error));
+            return rx;
+        }
         let _ = self.cmds.send(Request::Restore {
             url,
             token,
@@ -945,7 +960,7 @@ impl Worker {
     }
 
     fn problem(&self, message: String) {
-        tracing::warn!(%message, "voice");
+        tracing::warn!(code = "media_error", "voice");
         self.shared.update(|s| s.problem = Some(message));
     }
 

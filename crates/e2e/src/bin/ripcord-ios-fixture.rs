@@ -1,13 +1,13 @@
 //! Prepares a fresh server for the iOS UI tests, then proxies to it.
 //!
-//! `ripcord-ios-fixture <server-url> <secret-token> <control-dir>` registers
-//! an Owner (claiming ownership with the server's secret token), a second
+//! `ripcord-ios-fixture <server-url> <data-dir> <control-dir>` registers
+//! an Owner with the operator command, a second
 //! member, and a member named Tone for `ripcord-voice-peer` to sign in as. It adds a `Staff` category with a private `moderators` channel
 //! and an `announcements` channel that members can read but not post in, and
 //! a `history` text channel with 120 messages, so the history takes three
 //! pages, and a `stage` voice channel where members may listen but not
 //! speak. The Owner adds a `cat` custom emoji, and in a `gallery` text
-//! channel the second member posts a message with an image and a text file
+//! channel the second member posts a message with an image, text and audio
 //! attached, which others react to with 👍, 🎉, and `cat`. Tone is set away,
 //! so the member list shows each presence. It prints the credentials and the proxy's URL as `NAME=value`
 //! lines for
@@ -26,12 +26,12 @@ use ripcord_client::{
         ChannelKind, ChannelPermission, PresenceStatus, Ready, Tokens,
         http::{LoginRequest, LoginResponse},
         methods::{
-            ChannelOverrideSubject, ClaimOwnership, ClaimOwnershipParams, CreateCategory,
-            CreateCategoryParams, CreateChannel, CreateChannelParams, CreateEmoji,
-            CreateEmojiParams, MarkChannelRead, MarkReadParams, RemoveUserRole, SendMessage,
-            SendMessageParams, SetChannelOverride, SetChannelOverrideParams, SetStatus,
-            SetStatusParams, ToggleReaction, ToggleReactionParams, UpdateChannel,
-            UpdateChannelParams, UpdateProfile, UpdateProfileParams, UserRoleParams,
+            ChannelOverrideSubject, CreateCategory, CreateCategoryParams, CreateChannel,
+            CreateChannelParams, CreateEmoji, CreateEmojiParams, MarkChannelRead, MarkReadParams,
+            RemoveUserRole, SendMessage, SendMessageParams, SetChannelOverride,
+            SetChannelOverrideParams, SetStatus, SetStatusParams, ToggleReaction,
+            ToggleReactionParams, UpdateChannel, UpdateChannelParams, UpdateProfile,
+            UpdateProfileParams, UserRoleParams,
         },
     },
 };
@@ -65,23 +65,38 @@ const LOGO_PNG: &[u8] =
     include_bytes!("../../../../ios/Ripcord/Assets.xcassets/RipcordLogo.imageset/RipcordLogo.png");
 const NOTES_TXT: &str = "Ripcord release notes\n\n- Reactions, attachments and typing on iOS\n";
 
+/// A minute of silent 8 kHz mono PCM, longer than the player's read buffer.
+fn recording() -> Vec<u8> {
+    let size = 60u32 * 8000 * 2;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((size + 36).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend(1u16.to_le_bytes()); // PCM
+    wav.extend(1u16.to_le_bytes()); // mono
+    wav.extend(8000u32.to_le_bytes());
+    wav.extend(16000u32.to_le_bytes());
+    wav.extend(2u16.to_le_bytes());
+    wav.extend(16u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend(size.to_le_bytes());
+    wav.resize(44 + size as usize, 0);
+    wav
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let [url, secret_token, control_dir] = std::env::args()
+    let [url, data_dir, control_dir] = std::env::args()
         .skip(1)
         .collect::<Vec<_>>()
         .try_into()
         .map_err(|_| {
-            anyhow::anyhow!("usage: ripcord-ios-fixture <server-url> <secret-token> <control-dir>")
+            anyhow::anyhow!("usage: ripcord-ios-fixture <server-url> <data-dir> <control-dir>")
         })?;
     let auth = Auth::new(&url);
 
+    ripcord_e2e::setup::local(&auth, data_dir.as_ref(), OWNER.0, OWNER.1).await?;
     let (owner, ready, owner_tokens) = connect(&auth, OWNER).await?;
-    owner
-        .request::<ClaimOwnership>(ClaimOwnershipParams {
-            token: secret_token,
-        })
-        .await?;
     let category = owner
         .request::<CreateCategory>(CreateCategoryParams {
             name: "Staff".into(),
@@ -221,6 +236,7 @@ async fn main() -> Result<()> {
     for (name, bytes) in [
         ("ripcord-logo.png", LOGO_PNG.to_vec()),
         ("release-notes.txt", NOTES_TXT.as_bytes().to_vec()),
+        ("recording.wav", recording()),
     ] {
         files.push(auth.upload(&peer_tokens.token, name, bytes).await?.id);
     }

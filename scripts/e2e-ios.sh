@@ -64,7 +64,7 @@ shut_down_simulator=true
 [ -n "${RIPCORD_IOS_SIMULATOR_ID:-}" ] && shut_down_simulator=false
 
 stage 'build server, fixture and peer'
-cargo build --locked --bin ripcord-server --bin ripcord-ios-fixture --bin ripcord-voice-peer
+cargo build --locked --features ripcord-client/test-loopback --bin ripcord-server --bin ripcord-ios-fixture --bin ripcord-voice-peer
 
 # The server supervises the pinned livekit-server on free media ports, as in
 # e2e.sh.
@@ -139,7 +139,7 @@ if $shut_down_simulator; then
   xcode xcrun simctl boot "$simulator"
 fi
 stage 'build XCFramework'
-ios/build-xcframework.sh
+ios/build-xcframework.sh --e2e
 stage 'generate project and build for testing'
 xcode "$xcodegen" generate --quiet --spec "$ios/project.yml"
 args=(-project "$ios/Ripcord.xcodeproj" -scheme Ripcord -destination "id=$simulator"
@@ -157,19 +157,18 @@ RIPCORD_DATA_DIR="$work/data" RIPCORD_HOST=127.0.0.1 RIPCORD_PORT=0 \
 server_pid=$!
 url=
 for _ in $(seq 200); do
-  port=$(sed -n 's/.*"addr":"127\.0\.0\.1:\([0-9]*\)".*/\1/p' "$work/server.log" | head -n 1)
+  port=$(sed -n 's/.*"port":\([0-9][0-9]*\).*/\1/p' "$work/server.log" | head -n 1)
   [ -n "$port" ] && { url="http://127.0.0.1:$port"; break; }
   kill -0 "$server_pid" 2>/dev/null || { echo "the server exited during start" >&2; exit 1; }
   sleep 0.1
 done
 [ -n "$url" ] || { echo "the server did not start listening" >&2; exit 1; }
-secret_token=$(sed -n 's/^Secret token: //p' "$work/server.out")
-[ -n "$secret_token" ] || { echo "the server printed no secret token" >&2; exit 1; }
 
 # The fixture seeds the server, prints NAME=value lines for the tests, then
 # keeps running as the proxy.
 mkdir -p "$work/control"
-"$CARGO_TARGET_DIR/debug/ripcord-ios-fixture" "$url" "$secret_token" "$work/control" \
+RIPCORD_E2E_SERVER_BIN="$CARGO_TARGET_DIR/debug/ripcord-server" \
+  "$CARGO_TARGET_DIR/debug/ripcord-ios-fixture" "$url" "$work/data" "$work/control" \
   >"$work/fixture.out" 2>"$work/fixture.log" &
 fixture_pid=$!
 for _ in $(seq 300); do

@@ -83,6 +83,7 @@ struct MembersView: View {
     @State private var renaming = false
     @State private var name = ""
     @State private var leaving = false
+    @State private var resetTarget: Int64?
     @State private var failure: String?
 
     var body: some View {
@@ -149,6 +150,13 @@ struct MembersView: View {
                     }
                 }
                 .memberListStyle()
+                .navigationDestination(item: $resetTarget) { id in
+                    if let member = session.directory.byId[id] {
+                        OwnerResetView(session: session, member: member)
+                    } else {
+                        Text("This member is no longer on the server.")
+                    }
+                }
                 .safeAreaInset(edge: .top, spacing: 0) {
                     if destination == nil && !blockedOnly { MemberSearch(text: $search) }
                 }
@@ -239,6 +247,15 @@ struct MembersView: View {
                     }
                     BlockButton(session: session, member: member, blocked: blocked)
                 }
+            }
+            if member.id != state.me.id, session.client?.isOwner() == true {
+                Button {
+                    resetTarget = member.id
+                } label: {
+                    Image(systemName: "key")
+                        .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
+                }
+                .accessibilityLabel("Account access for \(member.name)")
             }
         }.buttonStyle(.borderless)
     }

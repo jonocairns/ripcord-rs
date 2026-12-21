@@ -6,13 +6,14 @@ use std::net::IpAddr;
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, MatchedPath, Request, State, rejection::JsonRejection},
     http::StatusCode,
-    response::IntoResponse,
+    middleware::{Next, from_fn},
+    response::{IntoResponse, Response},
     routing::{any, get, post},
 };
 use ripcord_protocol::{
-    Empty, ErrorCode, Event, ServerInfo, Tokens,
+    Empty, ErrorCode, Event, OWNER_ROLE_ID, ServerInfo, Tokens,
     http::{LoginMode, LoginRequest, LoginResponse, RefreshRequest, Verify2faRequest},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -46,7 +47,22 @@ pub fn router(state: SharedState) -> Router {
         .route("/rtc", any(voice::livekit::proxy))
         .route("/rtc/{*rest}", any(voice::livekit::proxy))
         .route("/livekit/webhook", post(voice::webhook))
+        .route_layer(from_fn(log_failure))
         .with_state(state)
+}
+
+// MatchedPath is the route template, never a filename or query string.
+async fn log_failure(path: MatchedPath, request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    let status = response.status();
+    let operation = path.as_str();
+    let code = status.as_u16();
+    if status.is_server_error() {
+        tracing::error!(operation, code, "HTTP request failed");
+    } else if status.is_client_error() {
+        tracing::warn!(operation, code, "HTTP request failed");
+    }
+    response
 }
 
 /// JSON bodies whose rejections become protocol errors.
@@ -183,20 +199,28 @@ async fn consume_invite(conn: &mut sqlx::SqliteConnection, code: Option<&str>) -
     })
 }
 
-/// Registers `identity` with the default role, spending an invite when the
-/// server does not allow open registration.
-async fn register(state: &AppState, req: &LoginRequest, ip: &str) -> ApiResult<()> {
+/// Consume the credential, create the account and grant roles in one transaction.
+async fn register(state: &AppState, req: &LoginRequest, owner_code: Option<&str>) -> ApiResult<()> {
     let hash = password::hash(req.password.clone()).await?;
+    let mut tx = state.db.write.begin_with("BEGIN IMMEDIATE").await?;
     let now = now_ms();
-    let mut tx = state.db.write.begin().await?;
-    let allow_new_users: bool = sqlx::query_scalar("SELECT allow_new_users FROM settings LIMIT 1")
-        .fetch_one(&mut *tx)
-        .await?;
-    let used_invite = if allow_new_users {
-        None
+    let used_invite = if let Some(code) = owner_code {
+        if !crate::seed::consume_owner_code(&mut tx, code, now).await? {
+            return Err(ApiError::field(
+                ErrorCode::Forbidden,
+                "invite",
+                "Invalid or expired Owner code",
+            ));
+        }
+        false
     } else {
-        consume_invite(&mut tx, req.invite.as_deref()).await?;
-        req.invite.clone()
+        let open: bool = sqlx::query_scalar("SELECT allow_new_users FROM settings LIMIT 1")
+            .fetch_one(&mut *tx)
+            .await?;
+        if !open {
+            consume_invite(&mut tx, req.invite.as_deref()).await?;
+        }
+        !open
     };
     let user_id: Option<i64> = sqlx::query_scalar(
         "INSERT OR IGNORE INTO users (identity, name, password, last_login_at, created_at)
@@ -208,33 +232,34 @@ async fn register(state: &AppState, req: &LoginRequest, ip: &str) -> ApiResult<(
     .bind(now)
     .fetch_optional(&mut *tx)
     .await?;
-    // Another login registered this identity first; sign in against it.
+    // Another login registered this identity first. Only legacy combined
+    // login may fall through to checking that account's password.
     let Some(user_id) = user_id else {
+        if req.mode == Some(LoginMode::Register) {
+            return Err(username_taken());
+        }
         return Ok(());
     };
     sqlx::query(
         "INSERT INTO user_roles (user_id, role_id, created_at)
-         SELECT ?, id, ? FROM roles WHERE is_default = 1",
+         SELECT ?, id, ? FROM roles WHERE is_default = 1 OR id = ?",
     )
     .bind(user_id)
     .bind(now)
+    .bind(owner_code.map(|_| OWNER_ROLE_ID))
     .execute(&mut *tx)
     .await?;
-    activity(
-        &mut tx,
-        "USER_CREATED",
-        Some(user_id),
-        Some(json!({ "inviteCode": used_invite, "username": req.identity })),
-        Some(ip),
-    )
-    .await?;
-    if let Some(code) = &used_invite {
+    activity(&mut tx, "USER_CREATED", Some(user_id), None).await?;
+    if used_invite || owner_code.is_some() {
         activity(
             &mut tx,
-            "USED_INVITE",
+            if used_invite {
+                "USED_INVITE"
+            } else {
+                "USER_USED_SECRET_TOKEN"
+            },
             Some(user_id),
-            Some(json!({ "code": code })),
-            Some(ip),
+            None,
         )
         .await?;
     }
@@ -243,6 +268,14 @@ async fn register(state: &AppState, req: &LoginRequest, ip: &str) -> ApiResult<(
         state.hub.broadcast(Event::UserCreated(member));
     }
     Ok(())
+}
+
+fn username_taken() -> ApiError {
+    ApiError::field(
+        ErrorCode::Conflict,
+        "identity",
+        "That username is taken. Sign in if it's yours, or choose another.",
+    )
 }
 
 async fn login(
@@ -269,17 +302,21 @@ async fn login(
             "Password is required",
         ));
     }
-    check_join_password(&state, req.server_password.as_deref()).await?;
+    // Only explicit account creation can use the operator credential. It
+    // also works if the locked-out Owner forgot the server password.
+    let owner_code = req.invite.as_deref().filter(|code| {
+        req.mode == Some(LoginMode::Register) && code.starts_with(crate::seed::OWNER_PREFIX)
+    });
+    let existing = if owner_code.is_some() {
+        // Check the code before revealing whether this name is taken.
+        None
+    } else {
+        check_join_password(&state, req.server_password.as_deref()).await?;
+        user_by_identity(&state, &req.identity).await?
+    };
 
-    let ip = ip.to_string();
-    let user = match (user_by_identity(&state, &req.identity).await?, req.mode) {
-        (Some(_), Some(LoginMode::Register)) => {
-            return Err(ApiError::field(
-                ErrorCode::Conflict,
-                "identity",
-                "That username is taken. Sign in if it's yours, or choose another.",
-            ));
-        }
+    let user = match (existing, req.mode) {
+        (Some(_), Some(LoginMode::Register)) => return Err(username_taken()),
         (None, Some(LoginMode::SignIn)) => {
             return Err(ApiError::field(
                 ErrorCode::NotFound,
@@ -289,7 +326,7 @@ async fn login(
         }
         (Some(user), _) => user,
         (None, _) => {
-            register(&state, &req, &ip).await?;
+            register(&state, &req, owner_code).await?;
             user_by_identity(&state, &req.identity)
                 .await?
                 .ok_or_else(|| ApiError::internal("registered user vanished"))?
@@ -325,6 +362,7 @@ async fn login(
             &state,
             &ChallengeClaims {
                 user_id: user.id,
+                version: user.token_version,
                 purpose: CHALLENGE_PURPOSE.into(),
                 exp: tokens::expires_in(CHALLENGE_TTL_SECS),
             },
@@ -338,11 +376,12 @@ async fn login(
 
 const CHALLENGE_PURPOSE: &str = "2fa-challenge";
 
-/// The v2.8 challenge token payload.
+/// Keep `version` distinct from an access token's `tokenVersion` claim.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ChallengeClaims {
     user_id: i64,
+    version: i64,
     purpose: String,
     exp: i64,
 }
@@ -401,6 +440,9 @@ async fn verify_2fa(
     if is_banned {
         return Err(banned(ban_reason));
     }
+    if challenge.version != token_version {
+        return Err(tokens::session_invalid());
+    }
     let Some(secret) = secret else {
         return Err(ApiError::field(
             ErrorCode::BadRequest,
@@ -421,12 +463,13 @@ async fn verify_2fa(
         let mut tx = state.db.write.begin().await?;
         // Compare-and-set, so two logins cannot spend the same code.
         let spent = sqlx::query(
-            "UPDATE users SET totp_recovery_codes = ?, updated_at = ? WHERE id = ? AND totp_recovery_codes = ?",
+            "UPDATE users SET totp_recovery_codes = ?, updated_at = ? WHERE id = ? AND totp_recovery_codes = ? AND token_version = ?",
         )
         .bind(&remaining)
         .bind(now_ms())
         .bind(challenge.user_id)
         .bind(recovery_codes)
+        .bind(token_version)
         .execute(&mut *tx)
         .await?;
         if spent.rows_affected() == 0 {
@@ -441,7 +484,6 @@ async fn verify_2fa(
             "USER_USED_RECOVERY_CODE",
             Some(challenge.user_id),
             Some(json!({ "remainingCodes": remaining_count })),
-            Some(&ip.to_string()),
         )
         .await?;
         tx.commit().await?;

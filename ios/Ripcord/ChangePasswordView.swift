@@ -4,6 +4,8 @@ import SwiftUI
 /// nothing but a password change.
 struct ChangePasswordView: View {
     let session: SessionModel
+    @Environment(\.dismiss) private var dismiss
+    private var required: Bool { session.state?.me.mustChangePassword == true }
     @State private var current = ""
     @State private var new = ""
     @State private var confirmation = ""
@@ -18,7 +20,10 @@ struct ChangePasswordView: View {
             VStack(alignment: .leading, spacing: RipcordTheme.Space.lg) {
                 Text("Choose a new password").font(RipcordTheme.Typography.heading)
                     .foregroundStyle(RipcordTheme.palette.heading)
-                Text("A server owner reset your password. Choose your own to continue.")
+                if required {
+                    ForEach(session.state?.me.resetNotices ?? [], id: \.self) { Text($0) }
+                }
+                Text(required ? "Replace your temporary password to continue." : "This ends calls and signs out your other devices.")
                     .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.secondary)
                 secure("Current password", $current, id: "currentPassword")
                 secure("New password", $new, id: "newPassword")
@@ -33,11 +38,13 @@ struct ChangePasswordView: View {
                         .accessibilityIdentifier("changePasswordError")
                 }
                 Button {
+                    let forced = required
                     Task {
                         if await session.changePassword(current: current, new: new) {
                             current = ""
                             new = ""
                             confirmation = ""
+                            if !forced { dismiss() }
                         }
                     }
                 } label: {
@@ -49,17 +56,20 @@ struct ChangePasswordView: View {
                 .buttonStyle(PrimaryButtonStyle())
                 .disabled(!canSubmit)
                 .accessibilityIdentifier("changePassword")
-                Button(role: .destructive) { Task { await session.signOut() } } label: {
-                    Text("Sign out").frame(minHeight: RipcordTheme.Size.touch)
-                        .foregroundStyle(session.busy ? RipcordTheme.palette.secondary : RipcordTheme.palette.danger)
+                if required {
+                    Button(role: .destructive) { Task { await session.signOut() } } label: {
+                        Text("Sign out").frame(minHeight: RipcordTheme.Size.touch)
+                            .foregroundStyle(session.busy ? RipcordTheme.palette.secondary : RipcordTheme.palette.danger)
+                    }
+                    .disabled(session.busy)
                 }
-                .disabled(session.busy)
             }
             .padding(RipcordTheme.Space.xl)
             .frame(maxWidth: 480)
             .frame(maxWidth: .infinity)
         }
         .scrollDismissesKeyboard(.interactively)
+        .onDisappear { if session.phase == .signedIn { session.errorMessage = nil } }
         .background(RipcordTheme.palette.navigation)
     }
 

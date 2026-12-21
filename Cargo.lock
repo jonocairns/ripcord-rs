@@ -7566,6 +7566,7 @@ dependencies = [
  "futures-util",
  "reqwest 0.13.5",
  "ripcord-protocol",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -7579,6 +7580,7 @@ name = "ripcord-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-io",
  "cpal",
  "embed-resource",
  "futures-util",
@@ -7596,11 +7598,13 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-core-video",
+ "oo7",
  "raw-window-handle",
  "reqwest 0.13.5",
  "ripcord-client",
  "ripcord-e2e",
  "rodio",
+ "security-framework",
  "serde",
  "serde_json",
  "sherpa-onnx",
@@ -7609,6 +7613,7 @@ dependencies = [
  "totp-rs",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "windows 0.62.2",
  "windows-core 0.62.2",
 ]
@@ -7630,6 +7635,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.30.0",
  "totp-rs",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -188,6 +188,7 @@ pub fn allowed_sources(
 
 /// Joins or restores, as seen by the caller.
 pub struct Taken {
+    pub incarnation: u64,
     pub sources: Vec<VoiceSource>,
     pub members: Vec<VoiceMember>,
     pub restored: bool,
@@ -335,6 +336,7 @@ impl Voice {
             .map(|(&id, s)| member(id, s))
             .collect();
         Ok(Taken {
+            incarnation: seats[&user_id].incarnation,
             sources,
             members,
             restored,
@@ -375,8 +377,8 @@ fn member(user_id: i64, seat: &Seat) -> VoiceMember {
 async fn send(state: &AppState, channel_id: i64, subject: i64, event: Event) {
     let viewers = match access::channel_viewers(&state.db.read, channel_id).await {
         Ok(viewers) => viewers.unwrap_or(Viewers::Only(Default::default())),
-        Err(error) => {
-            tracing::error!(%error, "reading voice channel viewers");
+        Err(e) => {
+            crate::error::report("reading voice channel viewers", e);
             Viewers::Only(Default::default())
         }
     };
@@ -400,7 +402,7 @@ async fn send_left(state: &AppState, channel_id: i64, user_id: i64) {
 }
 
 /// `voice.join` and `voice.restoreOrJoin`. Checks access with fresh grants;
-/// `Ok(None)` means the user may not join this channel.
+/// `Ok(None)` means the user may not join this channel. Caller holds visibility.
 #[allow(clippy::too_many_arguments)]
 pub async fn take_seat(
     state: &AppState,
@@ -412,7 +414,6 @@ pub async fn take_seat(
     sound_muted: bool,
     restore: bool,
 ) -> anyhow::Result<Option<Result<Taken, TakeError>>> {
-    let _lock = state.visibility.read().await;
     let pool = &state.db.read;
     let (Some(grants), Some(channel)) = (
         access::user_grants(pool, user_id).await?,
@@ -607,6 +608,18 @@ pub async fn evict(state: &AppState, user_id: i64, block_restore: bool) -> bool 
         state.voice.block_restore(user_id);
     }
     let _lock = state.visibility.read().await;
+    remove_seat(state, user_id).await
+}
+
+/// Rotation holds visibility for writing until the old seat is gone.
+pub async fn evict_locked(state: &AppState, user_id: i64) {
+    if remove_seat(state, user_id).await {
+        // An automatic reconnect after changing a password must not reopen the call.
+        state.voice.block_restore(user_id);
+    }
+}
+
+async fn remove_seat(state: &AppState, user_id: i64) -> bool {
     let Some(channel_id) = state.voice.remove_if(user_id, |_| true) else {
         return false;
     };

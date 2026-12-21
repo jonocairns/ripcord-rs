@@ -53,7 +53,9 @@ What users see with this build:
 
 - **Every build asks for permissions again.** An ad hoc signature's designated requirement is the code hash, so macOS treats each build as a new app. The rebuilt bundle (a new CDHash) raised the microphone prompt again (`c4-prompt-microphone-rebuilt.png`) and the Screen Recording prompt again, though both had been answered for the previous build. Screen Recording is the costly one: it cannot be granted from the prompt, only by switching Ripcord on in System Settings, and macOS keeps the old, now useless entry in the list. So every update means a trip to System Settings before sharing works, and a growing list of stale Ripcord entries.
 
-A Developer ID and notarization fix both. The signature's designated requirement becomes the team id and bundle id, so grants survive updates, and a notarized, stapled dmg opens without a warning. The release steps would be:
+- macOS may ask for Keychain access again after an ad hoc update. In a two-build check with Keychain prompts suppressed, macOS denied the second build silent access to the saved session. The original build could still read it. Allow access in the macOS prompt if you trust the new build, then retry in Ripcord. Ripcord cannot bypass the prompt or save tokens to a file instead.
+
+A Developer ID and notarization address Gatekeeper and repeated device permission prompts. The signature's designated requirement becomes the team id and bundle id, so grants survive updates, and a notarized, stapled dmg opens without a warning. Verify Keychain access across two signed builds separately. The release steps would be:
 
 ```sh
 codesign --force --timestamp --options runtime --sign "Developer ID Application: …" \

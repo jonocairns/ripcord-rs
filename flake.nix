@@ -35,6 +35,7 @@
             with pkgs;
             [
               gh
+              python3
               rustup
               ripgrep
             ]

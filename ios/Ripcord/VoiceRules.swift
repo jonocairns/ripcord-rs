@@ -61,16 +61,9 @@ enum VoiceRules {
     }
 
     /// The LiveKit URL for a Ripcord server: its own origin, where it
-    /// proxies LiveKit's signalling, with `ws` or `wss`.
+    /// proxies LiveKit's signalling over WSS.
     static func livekitURL(_ serverURL: String) -> String? {
-        guard var components = URLComponents(string: serverURL) else { return nil }
-        switch components.scheme {
-        case "http": components.scheme = "ws"
-        case "https": components.scheme = "wss"
-        default: return nil
-        }
-        components.path = ""
-        return components.string
+        signalOrigin(address: serverURL)
     }
 
     /// The Ripcord user behind a LiveKit identity, `user-<id>`.

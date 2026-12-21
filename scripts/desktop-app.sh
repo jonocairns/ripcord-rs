@@ -47,6 +47,10 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+if [ "$icon" = preview ] && [ -n "${RIPCORD_PREVIEW_URL:-}" ]; then
+  bash scripts/preview/check-url.sh
+fi
+
 if [ "$prebuilt" = 0 ]; then
   flags=()
   [ "$profile" = release ] && flags=(--release)

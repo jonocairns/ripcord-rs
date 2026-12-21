@@ -153,6 +153,9 @@ async fn run_drizzle_migrations(conn: &mut SqliteConnection) -> Result<()> {
                     sqlx::raw_sql(statement)
                         .execute(&mut *conn)
                         .await
+                        .inspect_err(|_| {
+                            tracing::error!(migration = *when, "drizzle migration failed")
+                        })
                         .with_context(|| format!("drizzle migration {when}"))?;
                 }
             }
@@ -189,6 +192,19 @@ async fn run_drizzle_migrations(conn: &mut SqliteConnection) -> Result<()> {
 /// - `messages.preview_removed`: explicit removal survives edits. Neither
 ///   NULL nor an empty metadata array implied removal in v2.8.
 async fn run_rust_migrations(conn: &mut SqliteConnection) -> Result<()> {
+    sqlx::raw_sql(
+        "CREATE TABLE IF NOT EXISTS owner_setup (
+            id INTEGER PRIMARY KEY CHECK (id = 1), code_hash TEXT NOT NULL, expires_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS reset_notices (
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL, notice TEXT NOT NULL, created_at INTEGER NOT NULL,
+            PRIMARY KEY (user_id, kind)
+        );
+        UPDATE settings SET secret_token = NULL WHERE secret_token IS NOT NULL;",
+    )
+    .execute(&mut *conn)
+    .await?;
     let has_format: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'content_format')",
     )
@@ -229,31 +245,99 @@ pub fn sha256_hex(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
 }
 
-/// Writes an `activity_log` row. `kind` is a v2.8 `ActivityLogType` value.
+/// Only record event types, internal IDs and counts. Never copy request
+/// bodies, free text or connection metadata into the activity log.
 pub async fn activity(
     conn: &mut SqliteConnection,
     kind: &str,
     user_id: Option<i64>,
     details: Option<serde_json::Value>,
-    ip: Option<&str>,
 ) -> sqlx::Result<()> {
     sqlx::query(
-        "INSERT INTO activity_log (user_id, type, details, ip, created_at) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO activity_log (user_id, type, details, created_at) VALUES (?, ?, ?, ?)",
     )
     .bind(user_id)
     .bind(kind)
     .bind(details.map(|d| d.to_string()))
-    .bind(ip)
     .bind(now_ms())
     .execute(conn)
     .await?;
     Ok(())
 }
 
+/// Default to the shorter lifetime, including for unfamiliar legacy events.
+/// Rust doesn't write the legacy logins table. It can still contain old rows.
+pub async fn expire_logs(pool: &SqlitePool, now: i64) -> sqlx::Result<()> {
+    const DAY: i64 = 86_400_000;
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "DELETE FROM activity_log WHERE created_at <= ? AND (created_at <= ? OR type NOT IN (
+            'USER_CREATED', 'USER_DELETED', 'USER_USED_SECRET_TOKEN', 'USED_INVITE',
+            'CREATED_INVITE', 'DELETED_INVITE', 'USER_UPDATED_PASSWORD', 'USER_RESET_PASSWORD',
+            'USER_ENABLED_2FA', 'USER_DISABLED_2FA', 'USER_RESET_2FA',
+            'USER_REGENERATED_RECOVERY_CODES', 'USER_USED_RECOVERY_CODE',
+            'USER_KICKED', 'USER_BANNED', 'USER_UNBANNED', 'EDIT_SERVER_SETTINGS',
+            'USER_ROLE_ADDED', 'USER_ROLE_REMOVED', 'UPDATED_DEFAULT_ROLE',
+            'CREATED_ROLE', 'UPDATED_ROLE', 'DELETED_ROLE', 'UPDATED_CHANNEL_PERMISSIONS',
+            'DELETED_CHANNEL_PERMISSIONS', 'ROTATE_CHANNEL_FILE_ACCESS_TOKEN'
+        ))",
+    )
+    .bind(now - 7 * DAY)
+    .bind(now - 30 * DAY)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM logins WHERE created_at <= ?")
+        .bind(now - 30 * DAY)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM reset_notices WHERE created_at <= ?")
+        .bind(now - 30 * DAY)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use sqlx::ConnectOptions;
+
+    #[tokio::test]
+    async fn diagnostics_expire_at_seven_days_and_security_at_thirty() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("rc-logs-{}.sqlite", uuid::Uuid::now_v7()));
+        let db = Db::open(&path).await?;
+        crate::seed::seed_if_empty(&db).await?;
+        let now = 1_900_000_000_000_i64;
+        let week = now - 604_800_000;
+        let month = now - 2_592_000_000;
+        for offset in [-1, 0, 1] {
+            sqlx::query("INSERT INTO activity_log (type, created_at) VALUES ('SERVER_STARTED', ?), ('USER_USED_RECOVERY_CODE', ?)")
+                .bind(week + offset).bind(month + offset).execute(&db.write).await?;
+            sqlx::query("INSERT INTO logins (user_id, created_at) VALUES (1, ?)")
+                .bind(month + offset)
+                .execute(&db.write)
+                .await?;
+            sqlx::query("INSERT INTO reset_notices (user_id, kind, notice, created_at) VALUES (1, ?, 'reset', ?)")
+                .bind(offset).bind(month + offset).execute(&db.write).await?;
+        }
+        expire_logs(&db.write, now).await?;
+        let activity: Vec<i64> =
+            sqlx::query_scalar("SELECT created_at FROM activity_log ORDER BY created_at")
+                .fetch_all(&db.read)
+                .await?;
+        assert_eq!(activity, [month + 1, week + 1]);
+        let logins: Vec<i64> = sqlx::query_scalar("SELECT created_at FROM logins")
+            .fetch_all(&db.read)
+            .await?;
+        assert_eq!(logins, [month + 1]);
+        let notices: Vec<i64> = sqlx::query_scalar("SELECT created_at FROM reset_notices")
+            .fetch_all(&db.read)
+            .await?;
+        assert_eq!(notices, [month + 1]);
+        db.close().await;
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn direct_history_survives_rollback_outside_the_drizzle_tables() -> Result<()> {

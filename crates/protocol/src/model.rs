@@ -78,6 +78,9 @@ pub struct Me {
     pub identity: String,
     pub must_change_password: bool,
     pub totp_enabled: bool,
+    /// The last Owner reset of each kind, visible only to this account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reset_notices: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

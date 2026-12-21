@@ -1,4 +1,5 @@
 import ActivityKit
+import Foundation
 import os
 
 /// One local activity per call, independent of the lifetime of its media room.
@@ -50,7 +51,7 @@ final class VoiceActivity {
             activityID = try Call.request(attributes: VoiceAttributes(), content: latest).id
         } catch {
             Logger(subsystem: "nz.ripcord", category: "voice")
-                .error("starting voice activity failed: \(error)")
+                .error("starting voice activity failed: \((error as NSError).code)")
         }
     }
 

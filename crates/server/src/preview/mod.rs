@@ -65,9 +65,9 @@ pub async fn run(state: Weak<AppState>, jobs: mpsc::Receiver<Job>) {
     stream::unfold(jobs, |mut rx| async { Some((rx.recv().await?, rx)) })
         .for_each_concurrent(4, |job| async {
             if let Some(state) = state.upgrade()
-                && let Err(error) = update(&state, job).await
+                && update(&state, job).await.is_err()
             {
-                tracing::warn!(%error, "updating link preview");
+                tracing::warn!(code = "preview_failed", "updating link preview");
             }
         })
         .await;

@@ -60,7 +60,8 @@ final class VoiceRulesTests: XCTestCase {
     }
 
     func testLiveKitConnectsToTheServerOriginWithWebSockets() {
-        XCTAssertEqual(VoiceRules.livekitURL("http://127.0.0.1:4991"), "ws://127.0.0.1:4991")
+        XCTAssertNil(VoiceRules.livekitURL("http://192.168.1.3:4991"))
+        XCTAssertEqual(VoiceRules.livekitURL("chat.example.com:8443"), "wss://chat.example.com:8443")
         XCTAssertEqual(VoiceRules.livekitURL("https://chat.example.com"), "wss://chat.example.com")
         XCTAssertNil(VoiceRules.livekitURL("ftp://chat.example.com"))
     }

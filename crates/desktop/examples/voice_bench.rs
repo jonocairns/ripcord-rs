@@ -5,12 +5,13 @@
 //! Not part of the app.
 //!
 //! ```text
-//! voice_bench --url http://127.0.0.1:4000 --identity vera --password pw [--name Vera] \
+//! voice_bench --url https://chat.example.org --identity vera --password pw [--name Vera] \
 //!   [--channel "General Voice"] [--size 1280x820] [--share-source "Exact picker label" | --share-window MAC_ID] \
 //!   [--preset 1080p60|1440p30] [--camera] [--watch [camera]] \
-//!   [--output DEVICE] [--settings voice] [--picker] \
-//!   [--claim SECRET] [--confirm-delete NAME] [--no-voice]
+//!   [--output DEVICE] [--settings voice|invites|server] [--picker] \
+//!   [--confirm-delete NAME] [--no-voice]
 //! ```
+//! For a new account set RIPCORD_BENCH_INVITE to an invite or Owner code.
 
 use std::{collections::HashMap, time::Duration};
 
@@ -20,17 +21,15 @@ use livekit::prelude::TrackSource;
 use ripcord_client::{
     Auth,
     protocol::{
-        http::{LoginRequest, LoginResponse},
-        methods::{ClaimOwnership, ClaimOwnershipParams, UpdateProfile, UpdateProfileParams},
+        http::{LoginMode, LoginRequest, LoginResponse},
+        methods::{UpdateProfile, UpdateProfileParams},
     },
 };
 use ripcord_desktop::{
     app::{RipcordApp, Screen},
     chat::Action,
     media::{self, ShareSource},
-    net,
     settings::Page,
-    store,
 };
 
 fn main() {
@@ -92,10 +91,12 @@ fn main() {
     let name = get("name");
     let page = get("settings").map(|p| match p.as_str() {
         "voice" => Page::Voice,
+        "invites" => Page::Invites,
+        "server" => Page::Server,
         _ => Page::Account,
     });
     let picker = args.contains_key("picker");
-    let claim = get("claim");
+    let invite = std::env::var("RIPCORD_BENCH_INVITE").ok();
     let confirm_delete = get("confirm-delete");
 
     // Sign in before the window opens, so the app resumes the session.
@@ -107,6 +108,8 @@ fn main() {
         .block_on(auth.login(&LoginRequest {
             identity: identity.clone(),
             password,
+            mode: invite.as_ref().map(|_| LoginMode::Register),
+            invite,
             ..Default::default()
         }))
         .expect("signing in");
@@ -133,14 +136,6 @@ fn main() {
         )
         .unwrap();
     }
-    store::save(
-        &dir,
-        &store::Saved {
-            server_url: Some(url),
-            tokens: Some(tokens),
-        },
-    );
-
     gpui_platform::application()
         .with_assets(ripcord_desktop::Assets)
         .run(move |cx| {
@@ -153,13 +148,13 @@ fn main() {
                 },
                 move |window, cx| {
                     window.set_window_title(&format!("Ripcord bench {identity}"));
-                    let view = cx.new(|cx| RipcordApp::new(dir.clone(), window, cx));
+                    let view = cx.new(|cx| RipcordApp::temporary(dir, url, tokens, window, cx));
                     cx.new(|cx| Root::new(view, window, cx))
                 },
             );
             cx.activate(true);
             // Each step runs once, when what it needs is there.
-            let mut done = [false; 7];
+            let mut done = [false; 6];
             cx.spawn(async move |cx| {
                 let handle = opened.await.expect("opening the window");
                 let app = handle
@@ -187,16 +182,6 @@ fn main() {
                                 .find(|m| m.name == name)
                                 .map(|m| m.id)
                         };
-                        if let (Some(token), false) = (&claim, done[0]) {
-                            done[0] = true;
-                            let client = chat.read(cx).client.clone();
-                            let token = token.clone();
-                            drop(net::spawn(cx, async move {
-                                client
-                                    .request::<ClaimOwnership>(ClaimOwnershipParams { token })
-                                    .await
-                            }));
-                        }
                         if let (Some(name), false) = (&channel, done[1]) {
                             let id = state
                                 .visible_channels()
@@ -216,8 +201,8 @@ fn main() {
                                 v.share(source, cx)
                             });
                         }
-                        if camera && in_voice && !done[6] {
-                            done[6] = true;
+                        if camera && in_voice && !done[0] {
+                            done[0] = true;
                             voice.update(cx, |v, cx| v.set_camera(true, cx));
                         }
                         if let (Some(source), true) = (watch, in_voice) {

@@ -23,9 +23,8 @@ services:
     container_name: ripcord
     restart: unless-stopped
     ports:
-      # Web and WebSocket. Behind a reverse proxy on this host, publish it
-      # on loopback only: "127.0.0.1:4991:4991".
-      - "4991:4991"
+      # Only the reverse proxy on this host should reach plain HTTP.
+      - "127.0.0.1:4991:4991"
       # Voice and video. Both protocols, same number inside and out.
       - "40000:40000/udp"
       - "40000:40000/tcp"
@@ -41,17 +40,17 @@ volumes:
   ripcord_data:
 ```
 
-Start it with `docker compose up -d`. Logs are JSON lines in `docker logs ripcord`.
+Start it with `docker compose up -d`. Logs are JSON lines in `docker logs ripcord`. The operator controls how long logs are kept. See [Diagnostics](diagnostics.md) for retention guidance.
 
-## Open two ports to the internet
+## Allow two ports from members’ networks
 
 | Port | Protocol | What uses it |
 | --- | --- | --- |
-| 443 (your proxy) or 4991 | TCP | The apps: sign-in, chat, uploads, and voice signalling |
+| 443 (your HTTPS proxy) | TCP | The apps: sign-in, chat, uploads, and voice signalling |
 | 40000 | UDP | Voice and video |
 | 40000 | TCP | Voice and video for networks that block UDP |
 
-Forward these on your router and allow them in your firewall. Nothing else listens outside the container. The media port is not HTTP and never goes through the reverse proxy.
+For a public server behind a router, forward these ports and allow them in your firewall. For LAN-only hosting, restrict them to the LAN without port forwarding. The media port is not HTTP and never goes through the reverse proxy.
 
 To use another media port, set `RIPCORD_RTC_PORT` and publish the same number on both sides, such as `-p 41000:41000/udp -p 41000:41000/tcp` with `RIPCORD_RTC_PORT=41000`. LiveKit tells clients its own port number, so a mapping from one number to another breaks voice.
 
@@ -63,11 +62,17 @@ To use another media port, set `RIPCORD_RTC_PORT` and publish the same number on
 - At home behind a router, use your public IP and forward port 40000 (UDP and TCP) to the host.
 - For a LAN-only server, use the host's LAN IP.
 
-A hostname works too, which suits a dynamic DNS name. Ripcord looks it up once at start, so restart the container after the address changes. The server logs the address it uses on the `starting livekit-server` line.
+A hostname works too, which suits a dynamic DNS name. Ripcord looks it up once at start, so restart the container after the address changes. Check DNS from the host and test a call from a member’s network.
 
 ## Put a reverse proxy with TLS in front
 
-The proxy serves HTTPS and passes WebSocket upgrades on `/ws` (chat) and `/rtc` (voice signalling). Clients then connect to `https://chat.example.com`. Allow large request bodies: uploads go up to the server's file size limit, 2 GB by default.
+Desktop and iOS require trusted HTTPS, including on a LAN. Give members the final origin, such as `https://chat.example.com` (a bare hostname also uses HTTPS). Serve it at the root, without redirects. The proxy must pass WebSocket upgrades on `/ws` (chat) and `/rtc` and its subpaths (voice signalling). Allow large request bodies: uploads go up to the server's file size limit, 2 GB by default. WebRTC media stays encrypted between the member and LiveKit. The operator can read messages, including DMs, and open files. Ripcord does not provide end-to-end encryption.
+
+Use a publicly trusted certificate with the right hostname and full chain. For private service, use DNS validation for a domain you control, private DNS pointing to the LAN IP, and firewall both the HTTPS and media ports to your group. Do not open inbound ports to the internet for LAN hosting. A locally installed root alone may work for login but fail for chat, which uses bundled roots. Keep the unencrypted upstream on loopback or an isolated container network. Never expose port 4991 to members.
+
+Before cutover and after renewal, test `/healthz`, sign-in, a chat message, file upload and download, a call and reconnect on desktop and iOS. If trust fails, fix the chain, DNS or expiry and retry with the saved session. Old HTTP sessions require a new sign-in at the confirmed HTTPS address. Ripcord never sends their saved tokens to a replacement address.
+
+Forward `X-Token` and `Range` to Ripcord without logging their values. Never cache all of `/public` at the proxy: it serves both public assets and private attachments. Honour `Cache-Control: no-store`. Each new attachment request checks current access. Removing a member stops future requests, including seeks that need more data. It cannot recall a download already in progress or a local copy.
 
 Caddy gets a certificate and handles WebSockets and `X-Forwarded-For` by itself:
 
@@ -147,25 +152,47 @@ docker run --rm --volumes-from ripcord -v "$PWD":/backup debian:trixie-slim sh -
 docker compose start ripcord
 ```
 
-## Claim ownership with the secret token
+## Set up the first Owner
 
-On its first start with an empty volume, Ripcord prints a secret token once:
+New servers require an invite. Once the server is running, the operator runs this in a private terminal on the host:
 
 ```sh
-docker logs ripcord 2>/dev/null | grep "Secret token"
+docker exec ripcord ripcord-server owner-code
 ```
 
-Save it somewhere private: anyone with it can become an Owner. In the Ripcord desktop app, add the server, sign in with your own account (a new name creates an account while registration is open), and open **Server settings**. Paste the token under **Claim ownership** and choose **Claim**. The token works again later, so keep it for recovery. If you lose it, another Owner can give your account the Owner role.
+For a native install, run `ripcord-server owner-code` with the same `RIPCORD_DATA_DIR` as the server. Only this command prints the code. It works **once, for ten minutes**. Issuing another immediately invalidates the previous one. Anyone with the code can create an Owner, even without the server password. Protect host and database access, including backups. Don't paste codes into chat, logs or tickets.
+
+Owner codes work only in the desktop app's **Create account** form. The iOS invite field accepts ordinary invitations. On desktop, check the server's HTTPS address, choose a new username and password and paste the entire code into the invite or Owner code field. Leave the shared server password blank. The code cannot sign in to or promote an existing account.
+
+In **Settings → Invites**, create a code and share it privately with one person. By default it works once and expires after seven days. Set the maximum uses to 0 for unlimited uses until expiry. **Revoke** stops further use without removing existing members. **Overview → Access → Registration without an invite** lets anyone with the address and any required server password join. Turn it off to require invites again.
+
+### Recover a locked-out sole Owner
+
+1. Verify the Owner's identity outside Ripcord. Run the same command and create a temporary Owner under a different username. Give it a distinct display name under **My account**. Keep registration closed.
+2. If the shared server password is lost, change it under **Overview → Access**. On the original account, choose **Manage member → Account access → Reset password**. Confirm with the temporary Owner’s own password and, if enabled, an authenticator or recovery code. Use **Reset 2FA** separately only if the original Owner also lost their authenticator and recovery codes.
+3. Sign in as the original Owner with the temporary password and set a new password when prompted. Check that the account still has its history and Owner access. From that account, select the temporary Owner and choose **Manage member → Account access → Delete user**. A used code expires immediately, but the account it created stays an Owner until removed. Send new invites from the restored account.
+
+### Lost devices
+
+Use **Sign out everywhere** from a device you control to end all sessions and calls on this server, including the current one. Change your password if someone may know it. Ordinary **Sign out** only clears the current device and revokes its refresh session when online. If you cannot sign in, contact an Owner outside Ripcord. After a reset, check the Owner’s display name, member ID and time in the notice. Report any reset you did not request.
+
+### Abuse reports and account removal
+
+Give members a way to reach the Owner outside Ripcord, such as an email address included with every invitation. Keep it available after lockout. For abuse reports, ask for the server, channel, time and account involved. For deletion, verify the requester's identity before using **Manage member → Account access → Delete user**. Never ask for passwords or recovery codes.
+
+Signing out leaves the account and history intact. Deleting a user disconnects them, invalidates their access and frees the username. It removes their channel and group messages, including posts in groups they left. Other people's channel and group posts remain. One-to-one conversations with the deleted account disappear for both participants.
+
+Deletion also removes the member's reactions, custom emoji they uploaded and invitations they created. It does not recall downloads, screenshots or backups. Explain these effects and your backup retention policy before deleting an account.
 
 ## Upgrade from v2.8
 
-Ripcord opens the v2.8 database as it is, keeps its schema, and accepts every existing password. Users need the new Ripcord desktop app: the v2.8 apps and the browser client cannot connect to this server.
+Ripcord preserves existing accounts, registration settings and invites. Old ownership tokens no longer work. Users need the new Ripcord desktop app: the v2.8 apps and the browser client cannot connect to this server.
 
 1. Back up the data as above, with v2.8 stopped. v2.8's Compose file also named its container `ripcord`, so the same commands work.
 2. **Set `RIPCORD_RTC_IP` before you swap the image, or voice breaks.** v2.8 found its public IP by itself, and its Compose file set no address; Ripcord does not look it up, and without the setting announces the container's private address. See [Set the announced address](#set-the-announced-address-or-voice-will-not-connect).
 3. Check your other settings. Ripcord reads `SHARKORD_PORT`, `SHARKORD_WEBRTC_PORT`, `SHARKORD_WEBRTC_IPV4_ANNOUNCED_ADDRESS` (and the older `SHARKORD_WEBRTC_ANNOUNCED_ADDRESS`), and `port` under `[server]` in `config.ini`. It does not read the `[webRtc]` section of `config.ini`, so move a media port or address set there into the environment. v2.8 trusted any private-range proxy by default when `SHARKORD_TRUST_PROXY` was on; Ripcord trusts only what `RIPCORD_TRUSTED_PROXIES` lists. `RIPCORD_CLIENT_IP_HEADER` is not supported.
-4. Change `image:` to `ripcord-server`, add `RIPCORD_RTC_IP` (and `RIPCORD_TRUSTED_PROXIES` behind a proxy) under `environment:`, and run `docker compose up -d`. Keep the `ports:` and `volumes:` lines as they are. Check that `docker logs ripcord` shows no `RIPCORD_RTC_IP is not set` warning.
-5. If the built-in account (user 1) still had the old default password, the first start replaces it and prints the new one once, as v2.8 did. Find it with `docker logs ripcord 2>/dev/null | grep "New password"`.
+4. Change `image:` to `ripcord-server` and add `RIPCORD_RTC_IP` and `RIPCORD_TRUSTED_PROXIES` under `environment:`. Keep the volume and media ports. Restrict the HTTP port to the [HTTPS proxy](#put-a-reverse-proxy-with-tls-in-front), then run `docker compose up -d`. Check that `docker logs ripcord` shows no `RIPCORD_RTC_IP is not set` warning.
+5. If user 1 still had the old default password, startup replaces it, discards the replacement and revokes its sessions. Use [Owner recovery](#recover-a-locked-out-sole-owner) if you used that account. Check **Overview → Access**: previously open servers stay open until you close registration.
 
 ### Roll back by starting v2.8 on the same volume
 

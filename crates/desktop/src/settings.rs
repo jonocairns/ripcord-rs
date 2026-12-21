@@ -1,7 +1,7 @@
 //! Settings and the owner's administration, shown in place of the channel:
 //! the account (profile, presence, password, 2FA), voice and video devices
-//! with global voice keys, server settings and the
-//! ownership claim, channels and categories with private channels and
+//! with global voice keys, server settings,
+//! channels and categories with private channels and
 //! overrides, roles, and invites. Each page shows only to members holding its
 //! permission. Moderation lives on member profiles in `chat.rs`.
 
@@ -36,19 +36,19 @@ use ripcord_client::{
         Permission, PresenceStatus, TempFile,
         methods::{
             CategoryIdParams, ChangePassword, ChangePasswordParams, ChannelIdParams,
-            ChannelOverrideSubject, ClaimOwnership, ClaimOwnershipParams, CreateCategory,
-            CreateCategoryParams, CreateChannel, CreateChannelParams, CreateEmoji,
-            CreateEmojiParams, CreateInvite, CreateInviteParams, CreateRole, DeleteCategory,
-            DeleteChannel, DeleteChannelOverride, DeleteEmoji, DeleteInvite, DeleteRole,
-            EmojiIdParams, GetChannelOverrides, InviteIdParams, ListInvites, PasswordAndCodeParams,
-            PasswordParams, RenameEmoji, RenameEmojiParams, ReorderCategories,
-            ReorderCategoriesParams, ReorderChannels, ReorderChannelsParams, RoleIdParams,
-            SetAvatar, SetBanner, SetChannelOverride, SetChannelOverrideParams, SetDefaultRole,
-            SetImageParams, SetServerLogo, SetStatus, SetStatusParams, TotpConfirm,
-            TotpConfirmParams, TotpDisable, TotpRegenerateRecoveryCodes, TotpSetup,
-            TotpSetupOutput, UpdateCategory, UpdateCategoryParams, UpdateChannel,
-            UpdateChannelParams, UpdateProfile, UpdateProfileParams, UpdateRole, UpdateRoleParams,
-            UpdateServerSettings, UpdateServerSettingsParams,
+            ChannelOverrideSubject, CreateCategory, CreateCategoryParams, CreateChannel,
+            CreateChannelParams, CreateEmoji, CreateEmojiParams, CreateInvite, CreateInviteParams,
+            CreateRole, DeleteCategory, DeleteChannel, DeleteChannelOverride, DeleteEmoji,
+            DeleteInvite, DeleteRole, EmojiIdParams, GetChannelOverrides, InviteIdParams,
+            ListInvites, PasswordAndCodeParams, PasswordParams, RenameEmoji, RenameEmojiParams,
+            ReorderCategories, ReorderCategoriesParams, ReorderChannels, ReorderChannelsParams,
+            RoleIdParams, SetAvatar, SetBanner, SetChannelOverride, SetChannelOverrideParams,
+            SetDefaultRole, SetImageParams, SetServerLogo, SetStatus, SetStatusParams,
+            SignOutEverywhere, TotpConfirm, TotpConfirmParams, TotpDisable,
+            TotpRegenerateRecoveryCodes, TotpSetup, TotpSetupOutput, UpdateCategory,
+            UpdateCategoryParams, UpdateChannel, UpdateChannelParams, UpdateProfile,
+            UpdateProfileParams, UpdateRole, UpdateRoleParams, UpdateServerSettings,
+            UpdateServerSettingsParams,
         },
     },
 };
@@ -114,7 +114,6 @@ pub struct Inputs {
     pub server_name: Entity<InputState>,
     pub server_description: Entity<TextareaState>,
     pub server_password: Entity<InputState>,
-    pub claim_token: Entity<InputState>,
     /// The name for a new category or channel, or a category rename.
     pub new_name: Entity<InputState>,
     pub channel_name: Entity<InputState>,
@@ -246,12 +245,6 @@ fn channel_permission_label(permission: ChannelPermission) -> &'static str {
     }
 }
 
-fn notify_done<V: 'static>(
-    message: &'static str,
-) -> impl FnOnce(&mut V, Empty, &mut Window, &mut Context<V>) + 'static {
-    move |_, _, window, cx| window.push_notification(Notification::success(message), cx)
-}
-
 fn value(input: &Entity<InputState>, cx: &gpui::App) -> String {
     input.read(cx).value().trim().to_string()
 }
@@ -291,15 +284,6 @@ fn setting_row(
                         .child(detail),
                 ),
         )
-}
-
-fn section(title: &'static str, cx: &gpui::App) -> impl IntoElement {
-    div()
-        .mt(space::XS)
-        .border_t_1()
-        .border_color(palette(cx).rule)
-        .pt(space::LG)
-        .child(heading(title))
 }
 
 fn field(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
@@ -427,13 +411,12 @@ impl SettingsView {
                     .placeholder("Description")
             }),
             server_password: input("New server password", true, window, cx),
-            claim_token: input("Secret token from the server log", true, window, cx),
             new_name: input("Name", false, window, cx),
             channel_name: input("Channel name", false, window, cx),
             channel_topic: input("Topic", false, window, cx),
             role_name: input("Role name", false, window, cx),
             role_color: input("#99aab5", false, window, cx),
-            invite_uses: input("Unlimited", false, window, cx),
+            invite_uses: input("1", false, window, cx),
             emoji_name: input("party_parrot", false, window, cx),
             emoji_rename: input("Emoji name", false, window, cx),
             push_release_delay: input("20", false, window, cx),
@@ -445,7 +428,6 @@ impl SettingsView {
             &inputs.banner,
             &inputs.server_name,
             &inputs.server_password,
-            &inputs.claim_token,
             &inputs.channel_name,
             &inputs.channel_topic,
             &inputs.role_name,
@@ -455,7 +437,6 @@ impl SettingsView {
             &inputs.new_password,
             &inputs.totp_password,
             &inputs.totp_code,
-            &inputs.claim_token,
             &inputs.invite_uses,
             &inputs.emoji_name,
             &inputs.push_release_delay,
@@ -1049,9 +1030,8 @@ impl SettingsView {
                 })
             }),
             Page::Server => {
-                (self.state.has_permission(Permission::ManageSettings)
-                    && (self.server_dirty(cx) || !value(&inputs.server_password, cx).is_empty()))
-                    || (!self.state.is_owner() && !value(&inputs.claim_token, cx).is_empty())
+                self.state.has_permission(Permission::ManageSettings)
+                    && (self.server_dirty(cx) || !value(&inputs.server_password, cx).is_empty())
             }
             Page::Channels => {
                 !self.channel_drafts.is_empty()
@@ -1258,6 +1238,25 @@ impl SettingsView {
             auto: false,
         };
         call::<SetStatus, _>(&self.client, params, window, cx, |_, _, _, _| {});
+    }
+
+    fn confirm_sign_out_everywhere(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
+            let view = view.clone();
+            settings_alert(dialog.confirm(), cx)
+                .title("Sign out everywhere?")
+                .description("This ends your calls and signs you out of this server on every device, including this one. Your account and messages stay here.")
+                .ok_text("Sign out everywhere")
+                .ok_variant(gpui_component::button::ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    view.update(cx, |this, cx| {
+                        // The terminal close clears this device, just like a remote reset.
+                        call::<SignOutEverywhere, _>(&this.client, Empty {}, window, cx, |_, _, _, _| {});
+                    }).ok();
+                    true
+                })
+        });
     }
 
     fn change_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1476,19 +1475,6 @@ impl SettingsView {
                 };
                 window.push_notification(Notification::success(message), cx)
             },
-        );
-    }
-
-    fn claim(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let params = ClaimOwnershipParams {
-            token: value(&self.inputs.claim_token, cx),
-        };
-        call::<ClaimOwnership, _>(
-            &self.client,
-            params,
-            window,
-            cx,
-            notify_done("You are now an owner"),
         );
     }
 
@@ -2377,12 +2363,26 @@ impl SettingsView {
             .child(tabs)
             .child(
                 v_flex()
+                    .gap(space::XS)
+                    .child(
+                        div()
+                            .id("connected-server")
+                            .role(gpui::Role::Label)
+                            .aria_label(self.origin.clone())
+                            .type_role(Type::Label)
+                            .child(self.origin.clone()),
+                    )
+                    .child(crate::connect::trust_notice(cx)),
+            )
+            .children(crate::chat::reset_notices(&self.state.me.reset_notices, cx))
+            .child(
+                v_flex()
                     .border_t_1()
                     .border_color(colors.rule)
                     .child(row(
                         IconName::Key,
                         "Password",
-                        format!("Change the password you use on {server}."),
+                        "Changing your password ends calls and signs out other devices.".into(),
                         toggle("password", "Change"),
                     ))
                     .when(self.security_form == Some("password"), |el| {
@@ -2411,7 +2411,7 @@ impl SettingsView {
                     })
                     .child(row(
                         IconName::Monitor,
-                        "Session",
+                        "This device",
                         format!("Signed in as {name} on {server}."),
                         Button::new("sign-out")
                             .outline()
@@ -2419,6 +2419,19 @@ impl SettingsView {
                             .label("Sign out")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.chat.update(cx, |chat, cx| chat.sign_out(cx)).ok();
+                            })),
+                    ))
+                    .child(row(
+                        IconName::Lock,
+                        "All devices",
+                        "Lost a device? End all sessions on this server.".into(),
+                        Button::new("sign-out-everywhere")
+                            .outline()
+                            .text_color(colors.danger)
+                            .label("Sign out everywhere")
+                            .debug_selector(|| "sign-out-everywhere".into())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_sign_out_everywhere(window, cx)
                             })),
                     )),
             )
@@ -2518,33 +2531,8 @@ impl SettingsView {
                 server.description.clone().filter(|d| !d.is_empty()),
                 |el, d| el.child(div().type_role(Type::Label).child(d)),
             );
-        let claim = (!self.state.is_owner()).then(|| {
-            v_flex()
-                .gap(space::MD)
-                .child(section("Claim ownership", cx))
-                .child(
-                    div()
-                        .type_role(Type::Label)
-                        .text_color(colors.secondary)
-                        .child("Enter the secret token from the server log to become its owner."),
-                )
-                .child(field("Secret token", &self.inputs.claim_token))
-                .child(
-                    Button::new("claim")
-                        .debug_selector(|| "claim".into())
-                        .self_end()
-                        .primary()
-                        .label("Claim")
-                        .disabled(value(&self.inputs.claim_token, cx).is_empty())
-                        .on_click(cx.listener(|this, _, window, cx| this.claim(window, cx))),
-                )
-        });
         if !can_manage {
-            return v_flex()
-                .gap(space::MD)
-                .child(identity)
-                .children(claim)
-                .into_any_element();
+            return identity.into_any_element();
         }
 
         let tab = |id: &'static str, label: &'static str, access: bool| {
@@ -2713,17 +2701,25 @@ impl SettingsView {
             .child(identity)
             .child(tabs)
             .child(content)
-            .children(claim)
             .into_any_element()
     }
 
     fn render_invites(&self, cx: &Context<Self>) -> gpui::AnyElement {
         let colors = palette(cx);
+        let now = jiff::Timestamp::now().as_millisecond();
         let rows =
             self.invites.iter().map(|invite| {
                 let id = invite.id;
+                let expiry = match invite.expires_at {
+                    Some(at) if at <= now => "Expired".into(),
+                    Some(at) => format!("Expires {}", local_date(at)),
+                    None => "No expiry".into(),
+                };
                 let uses = match invite.max_uses {
+                    Some(1) if invite.uses == 0 => "Single use".into(),
+                    Some(1) => "Used".into(),
                     Some(max) if max > 0 => format!("{} of {max} uses", invite.uses),
+                    _ if invite.uses == 1 => "1 use".into(),
                     _ => format!("{} uses", invite.uses),
                 };
                 let creator = self
@@ -2731,7 +2727,11 @@ impl SettingsView {
                     .members
                     .get(&invite.creator_id)
                     .map_or_else(String::new, |m| m.name.clone());
-                let copied = self.copied_invite == Some(id);
+                let inactive = invite.expires_at.is_some_and(|at| at <= now)
+                    || invite
+                        .max_uses
+                        .is_some_and(|max| max > 0 && invite.uses >= max);
+                let copied = !inactive && self.copied_invite == Some(id);
                 h_flex()
                     .id(("invite", id as u64))
                     .role(gpui::Role::ListItem)
@@ -2757,15 +2757,13 @@ impl SettingsView {
                                     .truncate()
                                     .type_role(Type::Caption)
                                     .text_color(colors.secondary)
-                                    .child(format!(
-                                        "{uses} · {creator} · {}",
-                                        local_date(invite.created_at)
-                                    )),
+                                    .child(format!("{uses} · {expiry} · {creator}")),
                             ),
                     )
                     .child(
                         Button::new(("invite-copy", id as u64))
                             .outline()
+                            .disabled(inactive)
                             .small()
                             .min_w(ui(84.))
                             .when(copied, |button| button.text_color(colors.online))
@@ -2823,7 +2821,7 @@ impl SettingsView {
                         div()
                             .type_role(Type::Label)
                             .text_color(colors.secondary)
-                            .child("New codes copy automatically."),
+                            .child("Invites expire in 7 days. New codes copy automatically."),
                     ),
             )
             .child(
@@ -2831,7 +2829,7 @@ impl SettingsView {
                     .gap(space::MD)
                     .items_end()
                     .child(inline_field(
-                        "Maximum uses (empty for unlimited)",
+                        "Maximum uses (0 for unlimited)",
                         &self.inputs.invite_uses,
                     ))
                     .child(

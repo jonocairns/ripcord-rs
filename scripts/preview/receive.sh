@@ -13,6 +13,8 @@ config=/boot/config/ripcord-preview
 state=/mnt/cache/appdata/ripcord-preview-deploy
 repo=jonocairns/ripcord-rs
 ip=$(cat "$config/ip")
+url=$(cat "$config/url")
+RIPCORD_PREVIEW_URL=$url bash "$config/check-url.sh"
 test -d "$state"
 exec 8>/var/lock/ripcord-preview-receive.lock
 flock -n 8
@@ -53,7 +55,7 @@ for file in windows-x64.zip macos-arm64.dmg; do
 done
 zip=packages/Ripcord-Preview-windows-x64.zip
 unzip -tq "$zip"
-test "$(unzip -p "$zip" 'Ripcord Preview/server.txt')" = "http://$ip:4992"
+test "$(unzip -p "$zip" 'Ripcord Preview/server.txt')" = "$url"
 
 tag=ghcr.io/jonocairns/ripcord-rs:preview
 config_blob=$(tar -xzOf "$server" manifest.json | jq -er --arg tag "$tag" '
@@ -68,7 +70,7 @@ jq -e --arg sha "$sha" '.architecture == "amd64" and .os == "linux" and
   .config.Labels["org.opencontainers.image.revision"] == $sha' image.json >/dev/null
 test "$(head_sha)" = "$sha"
 docker load -i "$server"
-bash "$config/tycho.sh" "$ip" "$sha" "sha256:$image"
+RIPCORD_PREVIEW_URL=$url bash "$config/tycho.sh" "$ip" "$sha" "sha256:$image"
 echo "$sha" >packages/revision
 rm -rf "$state/previous"
 if [[ -d $state/latest ]]; then mv "$state/latest" "$state/previous"; fi

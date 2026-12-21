@@ -50,7 +50,7 @@ Take the shared heavy-run lock for either run; each takes about seven minutes. F
 ```sh
 export CARGO_TARGET_DIR=$HOME/.cache/rc-target/<worktree>
 nix develop -c cargo build --manifest-path Cargo.toml --release -p ripcord-server
-nix develop -c cargo build --manifest-path Cargo.toml -p ripcord-e2e --bin ripcord-voice-peer --example memory
+nix develop -c cargo build --manifest-path Cargo.toml -p ripcord-e2e --features ripcord-client/test-loopback --bin ripcord-voice-peer --example memory
 T=$CARGO_TARGET_DIR
 ```
 

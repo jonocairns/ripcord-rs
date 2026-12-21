@@ -1,4 +1,5 @@
 import PhotosUI
+import QuickLook
 import SwiftUI
 
 /// One chat for server channels, pairs (including empty drafts) and groups.
@@ -19,8 +20,10 @@ struct ChatView: View {
     @State private var deleting: Message?
     /// The message the reaction picker is open for.
     @State private var reactingTo: Message?
-    /// The image attachment open full screen.
+    /// The image or media attachment open full screen.
     @State private var viewing: FileRef?
+    @State private var downloading: FileRef?
+    @State private var previewFile: URL?
     @State private var showingMembers = false
     @State private var choosingPhoto = false
     @State private var photo: PhotosPickerItem?
@@ -151,6 +154,11 @@ struct ChatView: View {
             }
         }
         .task(id: channel?.id) {
+            if channel == nil {
+                viewing = nil
+                downloading = nil
+                previewFile = nil
+            }
             guard let chat = session.openChat(destination) else { return }
             self.chat = chat
             await chat.reload()
@@ -161,6 +169,28 @@ struct ChatView: View {
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled, self.readThrough == readThrough else { return }
             await chat?.markRead(through: readThrough)
+        }
+        .quickLookPreview($previewFile)
+        .onChange(of: previewFile) { old, _ in
+            if let old { try? FileManager.default.removeItem(at: old.deletingLastPathComponent()) }
+        }
+        .task(id: downloading?.id) {
+            defer { downloading = nil }
+            guard let file = downloading, let url = session.url(of: file), let client = session.client else { return }
+            do {
+                let download = try await ServerFiles.download(url, attachment: (client, file))
+                defer { try? FileManager.default.removeItem(at: download) }
+                try Task.checkCancellation()
+                let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+                let name = (file.originalName as NSString).lastPathComponent
+                guard !["", ".", "..", "/"].contains(name) else { throw URLError(.badURL) }
+                let local = folder.appending(component: name)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+                try FileManager.default.moveItem(at: download, to: local)
+                previewFile = local
+            } catch {
+                if !Task.isCancelled { chat?.draft.errorMessage = "Could not download the file." }
+            }
         }
         .alert(
             "Something went wrong",
@@ -207,8 +237,12 @@ struct ChatView: View {
         .fullScreenCover(
             isPresented: Binding(get: { viewing != nil }, set: { if !$0 { viewing = nil } })
         ) {
-            if let file = viewing, let url = session.url(of: file) {
-                ImageViewer(url: url, name: file.originalName)
+            if let file = viewing, let url = session.url(of: file), let client = session.client {
+                if file.isPlayable {
+                    AttachmentPlayer(client: client, file: file)
+                } else {
+                    ImageViewer(url: url, client: client, file: file)
+                }
             }
         }
         .photosPicker(isPresented: $choosingPhoto, selection: $photo, matching: .images)
@@ -493,8 +527,7 @@ struct ChatView: View {
         }
     }
 
-    /// An image as a thumbnail that opens full screen, or another file as a
-    /// link with its name and size that opens it.
+    /// Play media in the app. Quick Look receives only completed local downloads.
     @ViewBuilder private func attachment(_ file: FileRef) -> some View {
         if let url = session.url(of: file) {
             if file.mimeType.hasPrefix("image/") {
@@ -513,9 +546,12 @@ struct ChatView: View {
                 .accessibilityHint("Opens the image")
                 .accessibilityIdentifier("attachment-\(file.originalName)")
             } else {
-                Link(destination: url) {
+                Button {
+                    if file.isPlayable { viewing = file } else { downloading = file }
+                } label: {
                     HStack(spacing: RipcordTheme.Space.md) {
-                        Image(systemName: "doc.text").font(RipcordTheme.Typography.heading)
+                        if downloading?.id == file.id { ProgressView() }
+                        Image(systemName: file.isPlayable ? "play.circle" : "doc.text").font(RipcordTheme.Typography.heading)
                             .foregroundStyle(RipcordTheme.palette.secondary)
                             .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
@@ -529,6 +565,7 @@ struct ChatView: View {
                     }
                     .attachmentCard()
                 }
+                .disabled(downloading != nil)
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("attachment-\(file.originalName)")
             }

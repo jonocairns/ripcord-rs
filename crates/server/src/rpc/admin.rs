@@ -1,4 +1,4 @@
-//! The ownership claim, server settings, invites, and kick and ban.
+//! Server settings, invites, and kick and ban.
 
 use ripcord_protocol::{
     Empty, ErrorCode, Event, Invite, OWNER_ROLE_ID, Permission, ServerInfo, close, methods::*,
@@ -7,61 +7,12 @@ use serde_json::json;
 
 use super::Ctx;
 use crate::{
-    access::{self, Change},
+    access,
     auth::password,
-    db::{activity, now_ms, sha256_hex},
+    db::{activity, now_ms},
     error::{ApiError, ApiResult},
     store,
 };
-
-pub async fn claim_ownership(
-    (state, session): Ctx<'_>,
-    p: ClaimOwnershipParams,
-) -> ApiResult<Empty> {
-    state.limits.secret_token.check(
-        &format!("user:{}", session.user_id),
-        "Too many requests. Please try again shortly.",
-    )?;
-    let stored: Option<String> = sqlx::query_scalar("SELECT secret_token FROM settings LIMIT 1")
-        .fetch_one(&state.db.read)
-        .await?;
-    if stored.is_none_or(|stored| stored != sha256_hex(&p.token)) {
-        tracing::warn!(user_id = session.user_id, "failed secret token attempt");
-        return Err(ApiError::forbidden("Invalid secret token"));
-    }
-    let change = Change::begin(state).await?;
-    let mut tx = state.db.write.begin().await?;
-    let inserted = sqlx::query(
-        "INSERT OR IGNORE INTO user_roles (user_id, role_id, created_at) VALUES (?, ?, ?)",
-    )
-    .bind(session.user_id)
-    .bind(OWNER_ROLE_ID)
-    .bind(now_ms())
-    .execute(&mut *tx)
-    .await?;
-    if inserted.rows_affected() == 0 {
-        return Err(ApiError::new(
-            ErrorCode::Conflict,
-            "You are already an Owner",
-        ));
-    }
-    activity(
-        &mut tx,
-        "USER_USED_SECRET_TOKEN",
-        Some(session.user_id),
-        None,
-        None,
-    )
-    .await?;
-    tx.commit().await?;
-    tracing::info!(
-        user_id = session.user_id,
-        "secret token used; owner role granted"
-    );
-    publish_user(state, session.user_id).await?;
-    change.publish().await?;
-    Ok(Empty {})
-}
 
 pub(super) async fn publish_user(state: &crate::state::AppState, user_id: i64) -> ApiResult<()> {
     if let Some(member) = store::member(state, user_id).await? {
@@ -102,8 +53,6 @@ pub async fn update_settings(
     .execute(&mut *tx)
     .await?;
     let values = json!({
-        "name": p.name,
-        "description": p.description,
         "allowNewUsers": p.allow_new_users,
         "passwordChanged": p.password.is_some(),
     });
@@ -112,7 +61,6 @@ pub async fn update_settings(
         "EDIT_SERVER_SETTINGS",
         Some(session.user_id),
         Some(json!({ "values": values })),
-        None,
     )
     .await?;
     tx.commit().await?;
@@ -123,7 +71,7 @@ pub async fn update_settings(
 
 pub async fn create_invite((state, session): Ctx<'_>, p: CreateInviteParams) -> ApiResult<Invite> {
     access::require(&state.db.read, session.user_id, Permission::ManageInvites).await?;
-    let max_uses = p.max_uses.unwrap_or(0);
+    let max_uses = p.max_uses.unwrap_or(1);
     if !(0..=100).contains(&max_uses) {
         return Err(ApiError::field(
             ErrorCode::BadRequest,
@@ -132,6 +80,13 @@ pub async fn create_invite((state, session): Ctx<'_>, p: CreateInviteParams) -> 
         ));
     }
     let code = match p.code {
+        Some(code) if code.starts_with(crate::seed::OWNER_PREFIX) => {
+            return Err(ApiError::field(
+                ErrorCode::BadRequest,
+                "code",
+                "Reserved code prefix",
+            ));
+        }
         Some(code) if !(4..=64).contains(&code.chars().count()) => {
             return Err(ApiError::field(
                 ErrorCode::BadRequest,
@@ -143,8 +98,8 @@ pub async fn create_invite((state, session): Ctx<'_>, p: CreateInviteParams) -> 
         None => random_code(24),
     };
     let max_uses = (max_uses > 0).then_some(max_uses);
-    let expires_at = p.expires_at.filter(|at| *at > 0);
     let now = now_ms();
+    let expires_at = Some(p.expires_at.unwrap_or(now + 7 * 86_400_000)).filter(|at| *at > 0);
     let mut tx = state.db.write.begin().await?;
     let id: Option<i64> = sqlx::query_scalar(
         "INSERT OR IGNORE INTO invites (code, creator_id, max_uses, uses, expires_at, created_at)
@@ -167,8 +122,7 @@ pub async fn create_invite((state, session): Ctx<'_>, p: CreateInviteParams) -> 
         &mut tx,
         "CREATED_INVITE",
         Some(session.user_id),
-        Some(json!({ "code": code, "maxUses": max_uses.unwrap_or(0), "expiresAt": expires_at })),
-        None,
+        Some(json!({ "inviteId": id, "maxUses": max_uses.unwrap_or(0), "expiresAt": expires_at })),
     )
     .await?;
     tx.commit().await?;
@@ -191,20 +145,18 @@ pub async fn list_invites((state, session): Ctx<'_>) -> ApiResult<Vec<Invite>> {
 pub async fn delete_invite((state, session): Ctx<'_>, p: InviteIdParams) -> ApiResult<Empty> {
     access::require(&state.db.read, session.user_id, Permission::ManageInvites).await?;
     let mut tx = state.db.write.begin().await?;
-    let code: Option<String> =
-        sqlx::query_scalar("DELETE FROM invites WHERE id = ? RETURNING code")
-            .bind(p.invite_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some(code) = code else {
+    let deleted = sqlx::query("DELETE FROM invites WHERE id = ?")
+        .bind(p.invite_id)
+        .execute(&mut *tx)
+        .await?;
+    if deleted.rows_affected() == 0 {
         return Err(ApiError::not_found("Invite not found"));
-    };
+    }
     activity(
         &mut tx,
         "DELETED_INVITE",
         Some(session.user_id),
-        Some(json!({ "code": code })),
-        None,
+        Some(json!({ "inviteId": p.invite_id })),
     )
     .await?;
     tx.commit().await?;
@@ -254,8 +206,7 @@ pub async fn kick(ctx: Ctx<'_>, p: ModerateUserParams) -> ApiResult<Empty> {
         &mut conn,
         "USER_KICKED",
         Some(p.user_id),
-        Some(json!({ "reason": p.reason, "kickedBy": session.user_id })),
-        None,
+        Some(json!({ "kickedBy": session.user_id })),
     )
     .await?;
     Ok(Empty {})
@@ -282,8 +233,7 @@ pub async fn ban(ctx: Ctx<'_>, p: ModerateUserParams) -> ApiResult<Empty> {
         &mut tx,
         "USER_BANNED",
         Some(p.user_id),
-        Some(json!({ "reason": p.reason, "bannedBy": session.user_id })),
-        None,
+        Some(json!({ "bannedBy": session.user_id })),
     )
     .await?;
     tx.commit().await?;

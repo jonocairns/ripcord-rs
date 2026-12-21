@@ -98,8 +98,7 @@ method!(
     MarkChannelRead, "channels.markRead", MarkReadParams => ReadState
 );
 method!(
-    /// Replaces the channel's attachment signing key, so links handed out
-    /// before stop working in private channels. Needs `MANAGE_CHANNELS`, and
+    /// Replaces the channel's legacy signing key. Needs `MANAGE_CHANNELS`, and
     /// `VIEW_CHANNEL` on private channels. Viewers get `channel.fileAccess`.
     RotateFileAccessToken, "channels.rotateFileAccessToken", RotateFileAccessParams => Empty
 );
@@ -114,9 +113,8 @@ method!(
     DeleteAttachment, "files.delete", FileIdParams => Empty
 );
 method!(
-    /// Signs attachments again, after a rotation or for links held a long
-    /// time. At most 100 ids; ids that are not attachments in a channel the
-    /// caller can see are left out.
+    /// Legacy request, at most 100 ids. Returns an empty list: file links
+    /// no longer carry credentials.
     RefreshFileAccessTokens, "files.refreshAccessTokens", RefreshAccessTokensParams => Vec<FileAccessToken>
 );
 method!(

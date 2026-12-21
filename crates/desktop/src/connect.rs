@@ -1,10 +1,10 @@
 //! Server setup and sign-in: the server URL and its `/info`, then Sign in or
 //! Create account with the join password and an invite, then the 2FA code or
 //! a recovery code. Servers without `separate_registration` get their
-//! combined login, which registers unknown usernames. Ends by connecting a
-//! [`Client`] and emitting [`Connected`].
+//! combined login, which registers unknown usernames. The app saves the
+//! resulting tokens before opening the connection.
 
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
@@ -32,20 +32,24 @@ use crate::{
 };
 use ripcord_client::protocol::{self, http::LoginMode};
 
-/// A connected session, handed from sign-in to the chat view.
+pub struct Authenticated {
+    pub server_url: String,
+    pub tokens: Tokens,
+}
+
 pub struct Connected {
     pub client: Arc<Client>,
-    pub server_url: String,
+    pub session: store::Session,
+    pub saved_tokens: Tokens,
 }
 
 enum Step {
     Server,
     Login(ServerInfo),
-    TwoFactor { info: ServerInfo, challenge: String },
+    TwoFactor { challenge: String },
 }
 
 pub struct ConnectView {
-    dir: PathBuf,
     step: Step,
     auth: Option<Auth>,
     pub url: Entity<InputState>,
@@ -65,14 +69,17 @@ pub struct ConnectView {
     _subscriptions: Vec<gpui::Subscription>,
 }
 
-impl EventEmitter<Connected> for ConnectView {}
+impl EventEmitter<Authenticated> for ConnectView {}
 
 /// A message for the user from a failed call.
 pub fn describe(error: &Error) -> String {
     match error {
         Error::Api(body) if body.code == ErrorCode::Forbidden => forbidden(&body.message),
         Error::Api(body) => body.message.clone(),
-        Error::Http(_) => "Could not reach the server. Check the address.".into(),
+        Error::Http(_) | Error::WebSocket(_) => {
+            "Could not connect securely. Check the address, connection and server certificate."
+                .into()
+        }
         Error::Closed(Some(info)) if info.code == close::BANNED => {
             format!("You are banned: {}", info.reason)
         }
@@ -101,21 +108,12 @@ fn forbidden(message: &str) -> String {
     }
 }
 
-/// Adds `http://` to a bare host, as people type `chat.example.com:4991`.
-fn normalize_url(url: &str) -> String {
-    let url = url.trim().trim_end_matches('/');
-    if url.contains("://") {
-        url.to_string()
-    } else {
-        format!("http://{url}")
-    }
-}
+pub(crate) const ADDRESS_ERROR: &str = "Enter the server’s HTTPS address without a path. Ask the operator for the new address if you used HTTP.";
 
 impl ConnectView {
     /// Starts at the server step with `server_url` filled in, showing
     /// `error` if there is one (such as why the last session ended).
     pub fn new(
-        dir: PathBuf,
         server_url: Option<String>,
         error: Option<String>,
         window: &mut Window,
@@ -139,7 +137,7 @@ impl ConnectView {
         let identity = input("", false, window, cx);
         let password = input("", true, window, cx);
         let server_password = input("Shared by the server owner", true, window, cx);
-        let invite = input("From a server member", false, window, cx);
+        let invite = input("", true, window, cx);
         let code = input("", false, window, cx);
 
         // Enter submits whichever step is showing.
@@ -156,7 +154,6 @@ impl ConnectView {
         url.update(cx, |state, cx| state.focus(window, cx));
 
         Self {
-            dir,
             step: Step::Server,
             auth: None,
             url,
@@ -247,10 +244,22 @@ impl ConnectView {
     }
 
     pub fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         self.step = Step::Server;
+        self.auth = None;
         self.error = None;
         self.offer_switch = false;
         self.recovery = false;
+        for input in [
+            &self.password,
+            &self.server_password,
+            &self.invite,
+            &self.code,
+        ] {
+            input.update(cx, |state, cx| state.set_value("", window, cx));
+        }
         self.url.update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
     }
@@ -260,7 +269,12 @@ impl ConnectView {
         if url.trim().is_empty() {
             return;
         }
-        let auth = Auth::new(&normalize_url(&url));
+        let auth = Auth::new(&url);
+        if auth.base_url().is_empty() {
+            self.error = Some(ADDRESS_ERROR.into());
+            cx.notify();
+            return;
+        }
         let info = net::spawn(cx, {
             let auth = auth.clone();
             async move { auth.info().await }
@@ -296,12 +310,8 @@ impl ConnectView {
             this.update_in(cx, |this, window, cx| match response {
                 Ok(LoginResponse::Ok(tokens)) => this.finish(tokens, cx),
                 Ok(LoginResponse::TwoFactorRequired { challenge_token }) => {
-                    let Step::Login(info) = std::mem::replace(&mut this.step, Step::Server) else {
-                        return;
-                    };
                     this.busy = false;
                     this.step = Step::TwoFactor {
-                        info,
                         challenge: challenge_token,
                     };
                     this.code.update(cx, |state, cx| state.focus(window, cx));
@@ -329,26 +339,12 @@ impl ConnectView {
         .detach();
     }
 
-    /// Connects with fresh tokens and saves them, then hands over the
-    /// session.
     fn finish(&mut self, tokens: Tokens, cx: &mut Context<Self>) {
-        let Some(auth) = self.auth.clone() else {
-            return;
-        };
-        let server_url = auth.base_url().to_string();
-        let dir = self.dir.clone();
-        let connected = connect(auth, tokens, dir, cx);
-        cx.spawn(async move |this, cx| {
-            let connected = connected.await;
-            this.update(cx, |this, cx| match connected {
-                Ok(client) => {
-                    this.busy = false;
-                    cx.emit(Connected { client, server_url });
-                }
-                Err(error) => this.fail(&error, cx),
-            })
-        })
-        .detach();
+        let auth = self.auth.as_ref().expect("signed in");
+        cx.emit(Authenticated {
+            server_url: auth.base_url().to_string(),
+            tokens,
+        });
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
@@ -372,36 +368,6 @@ impl ConnectView {
     }
 }
 
-/// Connects a client with `tokens` and saves the tokens it ends up with,
-/// whether or not connecting worked, since connecting may refresh them.
-pub fn connect(
-    auth: Auth,
-    tokens: Tokens,
-    dir: PathBuf,
-    cx: &gpui::App,
-) -> impl Future<Output = Result<Arc<Client>, Error>> + use<> {
-    net::spawn(cx, async move {
-        let server_url = auth.base_url().to_string();
-        let mut tokens = tokens;
-        let result = Client::connect(auth, &mut tokens).await;
-        let refused =
-            matches!(&result, Err(Error::Closed(Some(info))) if info.code == close::UNAUTHORIZED);
-        store::save(
-            &dir,
-            &store::Saved {
-                server_url: Some(server_url),
-                tokens: (!refused).then_some(tokens),
-            },
-        );
-        result.map(Arc::new)
-    })
-}
-
-/// The server address without its scheme, as people type it.
-fn host(url: &str) -> &str {
-    url.split_once("://").map_or(url, |(_, rest)| rest)
-}
-
 /// A labelled input on a sign-in card.
 pub fn field(label: &'static str, input: &Entity<InputState>) -> gpui::Div {
     v_flex()
@@ -416,6 +382,41 @@ fn hint(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
         .type_role(Role::Caption)
         .text_color(cx.theme().muted_foreground)
         .child(text.into())
+}
+
+pub(crate) fn trust_notice(cx: &App) -> gpui::Stateful<gpui::Div> {
+    hint(ripcord_client::TRUST_NOTICE, cx)
+        .id("trust-notice")
+        .role(gpui::Role::Label)
+        .aria_label(ripcord_client::TRUST_NOTICE)
+}
+
+pub(crate) fn storage_prompt(
+    message: &'static str,
+    retry: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    temporary: Option<impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static>,
+    cx: &App,
+) -> gpui::Div {
+    let body = v_flex()
+        .gap(space::MD)
+        .child(div().type_role(Role::Label).child(message))
+        .child(
+            Button::new("retry-storage")
+                .debug_selector(|| "retry-storage".into())
+                .primary()
+                .label("Try again")
+                .on_click(retry),
+        )
+        .when_some(temporary, |body, temporary| {
+            body.child(
+                Button::new("temporary-session")
+                    .debug_selector(|| "temporary-session".into())
+                    .ghost()
+                    .label("Use until I close Ripcord")
+                    .on_click(temporary),
+            )
+        });
+    auth_screen("Secure storage unavailable".into(), None, body, cx)
 }
 
 /// The dusk scene with a centred card headed by the Ripcord mark, `title`
@@ -449,6 +450,9 @@ pub fn auth_screen(
                 .when_some(subtitle, |el, subtitle| {
                     el.child(
                         div()
+                            .id("auth-subtitle")
+                            .role(gpui::Role::Label)
+                            .aria_label(subtitle.clone())
                             .type_role(Role::Label)
                             .text_color(theme.muted_foreground)
                             .child(subtitle),
@@ -498,7 +502,7 @@ impl ConnectView {
     fn login_form(&self, info: &ServerInfo, cx: &Context<Self>) -> gpui::Div {
         let separate = info.separate_registration;
         let registering = separate && self.register;
-        let wants_invite = !info.allow_new_users && (registering || !separate);
+        let wants_invite = registering || (!separate && !info.allow_new_users);
         v_flex()
             .gap(space::MD)
             .when(separate, |form| {
@@ -536,8 +540,10 @@ impl ConnectView {
             })
             .when(wants_invite, |form| {
                 form.child(field(
-                    if separate {
-                        "Invite code (required)"
+                    if info.allow_new_users {
+                        "Owner code (optional)"
+                    } else if separate {
+                        "Invite or Owner code (required)"
                     } else {
                         "Invite code"
                     },
@@ -602,10 +608,7 @@ impl ConnectView {
 
 impl Render for ConnectView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let address = self
-            .auth
-            .as_ref()
-            .map(|auth| host(auth.base_url()).to_string());
+        let address = self.auth.as_ref().map(|auth| auth.base_url().to_string());
         let (title, subtitle, form, submit_label): (
             SharedString,
             Option<SharedString>,
@@ -614,7 +617,7 @@ impl Render for ConnectView {
         ) = match &self.step {
             Step::Server => (
                 "Connect to Ripcord".into(),
-                Some("Enter the address your server owner shared.".into()),
+                Some("Enter the HTTPS address your operator shared.".into()),
                 field("Server address", &self.url).into_any_element(),
                 if self.error.is_some() {
                     "Try again"
@@ -632,12 +635,9 @@ impl Render for ConnectView {
                     "Sign in"
                 },
             ),
-            Step::TwoFactor { info, .. } => (
+            Step::TwoFactor { .. } => (
                 "Two-factor sign-in".into(),
-                Some(match address {
-                    Some(address) => format!("{} · {address}", info.name).into(),
-                    None => info.name.clone().into(),
-                }),
+                address.map(Into::into),
                 self.code_form(cx).into_any_element(),
                 "Verify",
             ),
@@ -681,46 +681,36 @@ impl Render for ConnectView {
                         .children(switch.map(|switch| switch.self_start())),
                 )
         });
-        let body = v_flex().gap(space::LG).child(form).children(error).child(
-            v_flex()
-                .gap(space::SM)
-                .child(
-                    Button::new("submit")
-                        .primary()
-                        .label(submit_label)
-                        .loading(self.busy)
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                )
-                .when(!matches!(self.step, Step::Server), |el| {
-                    el.child(
-                        Button::new("back")
-                            .ghost()
-                            .label("Change server")
-                            .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
+        let body = v_flex()
+            .gap(space::LG)
+            .child(form)
+            .when(!matches!(self.step, Step::TwoFactor { .. }), |el| {
+                el.child(trust_notice(cx))
+            })
+            .children(error)
+            .child(
+                v_flex()
+                    .gap(space::SM)
+                    .child(
+                        Button::new("submit")
+                            .primary()
+                            .label(submit_label)
+                            .loading(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                     )
-                }),
-        );
+                    .when(!matches!(self.step, Step::Server), |el| {
+                        el.child(
+                            Button::new("back")
+                                .ghost()
+                                .label("Change server")
+                                .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
+                        )
+                    }),
+            );
         #[cfg(debug_assertions)]
         let body = body.when(matches!(self.step, Step::Server), |body| {
             body.child(crate::library::entry().label("Developer · Component library"))
         });
         auth_screen(title, subtitle, body, cx)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bare_hosts_get_http() {
-        assert_eq!(
-            normalize_url(" chat.example.com:4991/ "),
-            "http://chat.example.com:4991"
-        );
-        assert_eq!(
-            normalize_url("https://chat.example.com"),
-            "https://chat.example.com"
-        );
     }
 }

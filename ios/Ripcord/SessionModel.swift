@@ -24,7 +24,15 @@ final class SessionModel {
 
     // The sign-in form.
     var serverURL: String {
-        didSet { if serverURL != oldValue { challengeToken = nil } }
+        didSet {
+            if serverURL != oldValue {
+                challengeToken = nil
+                password = ""
+                joinPassword = ""
+                invite = ""
+                code = ""
+            }
+        }
     }
     var identity = "" {
         didSet { if identity != oldValue { challengeToken = nil } }
@@ -56,7 +64,7 @@ final class SessionModel {
     /// The chat on screen, if any.
     @ObservationIgnored private weak var chat: ChatModel?
     /// The server `client` is connected to.
-    @ObservationIgnored private var clientURL = ""
+    @ObservationIgnored private(set) var clientURL = ""
     @ObservationIgnored private var saved: SavedSession?
     @ObservationIgnored private let store: KeychainStore
     @ObservationIgnored private let log = Logger(subsystem: "nz.ripcord", category: "session")
@@ -64,8 +72,8 @@ final class SessionModel {
     init(store: KeychainStore = .app) {
         self.store = store
         let environment = ProcessInfo.processInfo.environment
-        serverURL = UserDefaults.standard.string(forKey: "serverURL")
-            ?? Bundle.main.object(forInfoDictionaryKey: "RipcordInitialServer") as? String ?? ""
+        let last = UserDefaults.standard.string(forKey: "serverURL")
+        serverURL = last.flatMap(Self.normalized) ?? Self.initialServer ?? last ?? ""
         #if DEBUG
             // The UI tests start from a known server and no saved session.
             if let url = environment["RIPCORD_SERVER_URL"] { serverURL = url }
@@ -98,9 +106,15 @@ final class SessionModel {
     /// Connects with the saved session, if there is one.
     func resume() async {
         guard phase == .signedOut, let saved = loadSaved() else { return }
-        serverURL = saved.serverURL
+        // Do not spend the old tokens, even if Preview supplies a new address.
+        guard let url = Self.normalized(saved.serverURL) else {
+            serverURL = Self.initialServer ?? saved.serverURL
+            errorMessage = Self.addressError
+            return
+        }
+        serverURL = url
         phase = .resuming
-        await connect(Auth(baseUrl: saved.serverURL), tokens: saved.tokens)
+        await connect(Auth(baseUrl: url), tokens: saved.tokens)
     }
 
     /// Tries the saved session again after it could not connect: when the
@@ -124,7 +138,7 @@ final class SessionModel {
     func signIn() async {
         guard !busy else { return }
         guard let url = Self.normalized(serverURL) else {
-            errorMessage = "Enter the server address, starting with https:// or http://."
+            errorMessage = Self.addressError
             return
         }
         busy = true
@@ -141,6 +155,7 @@ final class SessionModel {
                         isRecoveryCode: useRecoveryCode))
             } else {
                 await loadServerInfo()
+                guard Self.normalized(serverURL) == url else { return }
                 if needsJoinPassword && joinPassword.isEmpty {
                     errorMessage = "This server needs its join password."
                     return
@@ -189,10 +204,25 @@ final class SessionModel {
         errorMessage = nil
         do {
             try await client.changePassword(current: current, new: new)
+            voice?.close()
             return true
         } catch {
             errorMessage = Self.message(for: error)
             return false
+        }
+    }
+
+    /// Keep the local session on failure so the member can retry revocation.
+    func signOutEverywhere() async {
+        guard let client, !busy else { return }
+        busy = true
+        defer { busy = false }
+        errorMessage = nil
+        do {
+            try await client.signOutEverywhere()
+            if self.client === client { end(reason: nil) }
+        } catch {
+            if self.client === client { errorMessage = Self.message(for: error) }
         }
     }
 
@@ -337,7 +367,7 @@ final class SessionModel {
         do {
             try store.clear()
         } catch {
-            log.error("clearing the saved session failed: \(String(describing: error))")
+            log.error("clearing the saved session failed: \((error as NSError).code)")
         }
         phase = .signedOut
         errorMessage = reason
@@ -347,7 +377,7 @@ final class SessionModel {
         do {
             saved = try store.load()
         } catch {
-            log.error("reading the saved session failed: \(String(describing: error))")
+            log.error("reading the saved session failed: \((error as NSError).code)")
             try? store.clear()
         }
         return saved
@@ -361,17 +391,18 @@ final class SessionModel {
             try store.save(session)
             saved = session
         } catch {
-            log.error("saving the session failed: \(String(describing: error))")
+            log.error("saving the session failed: \((error as NSError).code)")
         }
     }
 
-    /// The `http` or `https` origin in `text`, without a trailing slash.
+    private static let addressError = "Enter the server’s HTTPS address without a path. Ask the operator for the new address if you used HTTP."
+
+    private static var initialServer: String? {
+        (Bundle.main.object(forInfoDictionaryKey: "RipcordInitialServer") as? String).flatMap(normalized)
+    }
+
     nonisolated static func normalized(_ text: String) -> String? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed), ["http", "https"].contains(url.scheme),
-            url.host() != nil
-        else { return nil }
-        return trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+        serverOrigin(address: text)
     }
 
     /// What to tell the user about a failed call.
@@ -391,7 +422,9 @@ final class SessionModel {
         case .Closed:
             return "The server closed the connection. Try again."
         case .Network:
-            return "Couldn't reach the server. Check the address and your connection."
+            return "Couldn’t connect securely. Check the address, connection and server certificate."
+        case .Protocol(let message) where message == "Use the final HTTPS server address instead of a redirect.":
+            return message
         case .Protocol:
             return "This server runs a version of Ripcord this app doesn't support."
         }

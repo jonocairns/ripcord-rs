@@ -1,9 +1,10 @@
 //! First-start seeding and the seed owner account, matching
 //! `apps/server/src/db/seed.ts` and `seed-owner.ts` in production mode.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ripcord_protocol::{OWNER_ROLE_ID, Permission};
+use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 
 use crate::{
     auth::password,
@@ -11,28 +12,25 @@ use crate::{
 };
 
 /// Seeds a new database: settings, the default categories and channels, the
-/// Owner and Member roles, and user 1 with random credentials. Returns the
-/// ownership secret token, which is stored only as a hash.
-pub async fn seed_if_empty(db: &Db) -> Result<Option<String>> {
+/// Owner and Member roles, and user 1 with random credentials.
+pub async fn seed_if_empty(db: &Db) -> Result<()> {
     let mut tx = db.write.begin().await?;
     let seeded: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settings")
         .fetch_one(&mut *tx)
         .await?;
     if seeded > 0 {
-        return Ok(None);
+        return Ok(());
     }
 
     let now = now_ms();
-    let secret_token = uuid::Uuid::now_v7().to_string();
     sqlx::query(
-        "INSERT INTO settings (name, description, password, server_id, secret_token, auth_token_secret,
+        "INSERT INTO settings (name, description, password, server_id, auth_token_secret,
             allow_new_users, storage_uploads_enabled, storage_quota, storage_upload_max_file_size,
             storage_space_quota_by_user, storage_overflow_action, enable_plugins)
          VALUES ('ripcord', 'This is the default Ripcord description. Change me in the server settings!', '',
-            ?, ?, ?, 1, 1, ?, ?, 0, 'prevent', 0)",
+            ?, ?, 0, 1, ?, ?, 0, 'prevent', 0)",
     )
     .bind(uuid::Uuid::now_v7().to_string())
-    .bind(sha256_hex(&secret_token))
     .bind(format!("{}.{}", uuid::Uuid::now_v7(), uuid::Uuid::now_v7()))
     .bind(100_i64 * 1024 * 1024 * 1024)
     .bind(2_i64 * 1024 * 1024 * 1024)
@@ -94,8 +92,7 @@ pub async fn seed_if_empty(db: &Db) -> Result<Option<String>> {
         .await?;
     }
 
-    // Nobody signs in as user 1; the operator claims ownership on their own
-    // account with the secret token.
+    // User 1 authors the welcome message. The operator creates a separate account.
     let password_hash = password::hash(random_secret()).await?;
     sqlx::query(
         "INSERT INTO users (identity, name, password, bio, banner_color, last_login_at, created_at)
@@ -121,57 +118,66 @@ pub async fn seed_if_empty(db: &Db) -> Result<Option<String>> {
     .await?;
 
     tx.commit().await?;
-    Ok(Some(secret_token))
+    tracing::info!("Run ripcord-server owner-code to set up the first Owner");
+    Ok(())
 }
 
-/// User 1's new credentials, for the operator, when its default password was
-/// rotated on an account that has been used.
-pub struct RotatedOwner {
-    pub identity: String,
-    pub password: String,
+pub const OWNER_PREFIX: &str = "rc-owner-";
+
+/// The operator command must not bootstrap or migrate a second database.
+/// Reissuing replaces the sole outstanding code, even across restarts.
+pub async fn issue_owner_code(path: &std::path::Path) -> Result<String> {
+    let mut conn = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(path))
+        .await
+        .context("start the server first and check RIPCORD_DATA_DIR")?;
+    let code = format!("{OWNER_PREFIX}{}", random_secret());
+    sqlx::query("INSERT OR REPLACE INTO owner_setup (id, code_hash, expires_at) VALUES (1, ?, ?)")
+        .bind(sha256_hex(&code))
+        .bind(now_ms() + 10 * 60 * 1000)
+        .execute(&mut conn)
+        .await?;
+    Ok(code)
+}
+
+pub async fn consume_owner_code(
+    conn: &mut SqliteConnection,
+    code: &str,
+    now: i64,
+) -> sqlx::Result<bool> {
+    let spent = sqlx::query("DELETE FROM owner_setup WHERE code_hash = ? AND expires_at > ?")
+        .bind(sha256_hex(code))
+        .bind(now)
+        .execute(conn)
+        .await?;
+    Ok(spent.rows_affected() == 1)
 }
 
 /// A development-seeded v2.8 database leaves user 1 with the password
-/// `ripcord`. Rotate it and revoke its sessions. If the account was used, the
-/// new password is returned for the operator and must be changed at sign-in.
-pub async fn rotate_default_owner_password(db: &Db) -> Result<Option<RotatedOwner>> {
-    let Some((identity, stored, created_at, last_login_at)) =
-        sqlx::query_as::<_, (String, String, i64, i64)>(
-            "SELECT identity, password, created_at, last_login_at FROM users WHERE id = 1",
-        )
+/// `ripcord`. Discard the replacement password and revoke its sessions.
+pub async fn rotate_default_owner_password(db: &Db) -> Result<()> {
+    let Some(stored) = sqlx::query_scalar::<_, String>("SELECT password FROM users WHERE id = 1")
         .fetch_optional(&db.read)
         .await?
     else {
-        return Ok(None);
+        return Ok(());
     };
     if !password::verify("ripcord".into(), stored.clone()).await {
-        return Ok(None);
+        return Ok(());
     }
 
-    let new_password = random_secret();
-    let new_hash = password::hash(new_password.clone()).await?;
+    let new_hash = password::hash(random_secret()).await?;
     let now = now_ms();
     let mut tx = db.write.begin().await?;
-    let has_logins: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM logins WHERE user_id = 1) OR EXISTS(SELECT 1 FROM refresh_tokens WHERE user_id = 1)",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    // lastLoginAt defaults to the insert time, so only a join well after the
-    // account was created counts as use.
-    let used = has_logins || last_login_at > created_at + 60_000;
     let updated = sqlx::query(
-        "UPDATE users SET password = ?, token_version = token_version + 1,
-            must_change_password = CASE WHEN ? THEN 1 ELSE must_change_password END
+        "UPDATE users SET password = ?, token_version = token_version + 1, must_change_password = 1
          WHERE id = 1 AND password = ?",
     )
     .bind(&new_hash)
-    .bind(used)
     .bind(&stored)
     .execute(&mut *tx)
     .await?;
     if updated.rows_affected() == 0 {
-        return Ok(None);
+        return Ok(());
     }
     sqlx::query(
         "UPDATE refresh_tokens SET revoked_at = ?, updated_at = ? WHERE user_id = 1 AND revoked_at IS NULL",
@@ -185,12 +191,25 @@ pub async fn rotate_default_owner_password(db: &Db) -> Result<Option<RotatedOwne
     tracing::warn!(
         "seed owner account (user 1) default password was rotated; existing sessions were revoked"
     );
-    Ok(used.then_some(RotatedOwner {
-        identity,
-        password: new_password,
-    }))
+    Ok(())
 }
 
 fn random_secret() -> String {
     URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
+}
+
+#[tokio::test]
+async fn owner_code_expires_after_ten_minutes() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("rc-owner-{}.sqlite", uuid::Uuid::now_v7()));
+    let db = Db::open(&path).await?;
+    let before = now_ms();
+    let code = issue_owner_code(&path).await?;
+    let after = now_ms();
+    let mut conn = db.write.acquire().await?;
+    assert!(!consume_owner_code(&mut conn, &code, after + 600_000).await?);
+    assert!(consume_owner_code(&mut conn, &code, before + 599_999).await?);
+    drop(conn);
+    db.close().await;
+    std::fs::remove_file(path)?;
+    Ok(())
 }

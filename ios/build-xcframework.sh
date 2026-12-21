@@ -16,10 +16,12 @@ if [ -z "${IN_NIX_SHELL:-}" ] && command -v nix >/dev/null; then
 fi
 
 targets=(aarch64-apple-ios-sim)
+flags=(--locked --release -p ripcord-ffi)
 case "${1:-}" in
   "") ;;
   --device) targets+=(aarch64-apple-ios) ;;
-  *) echo "usage: $0 [--device]" >&2; exit 2 ;;
+  --e2e) flags+=(--features ripcord-client/test-loopback) ;;
+  *) echo "usage: $0 [--device|--e2e]" >&2; exit 2 ;;
 esac
 
 cd "$rust_dir"
@@ -49,7 +51,7 @@ for target in "${targets[@]}"; do
   export "AR_$var=$(xcrun --sdk "$sdk" -f ar)"
   export "CFLAGS_$var=-isysroot $(xcrun --sdk "$sdk" --show-sdk-path)"
   rustup target add "$target" >/dev/null
-  cargo rustc --locked --release -p ripcord-ffi --lib --crate-type staticlib --target "$target"
+  cargo rustc "${flags[@]}" --lib --crate-type staticlib --target "$target"
   libraries+=("$CARGO_TARGET_DIR/$target/release/libripcord_ffi.a")
 done
 

@@ -79,8 +79,7 @@ pub async fn create((state, session): Ctx<'_>) -> ApiResult<Role> {
         &mut tx,
         "CREATED_ROLE",
         Some(session.user_id),
-        Some(json!({ "roleId": id, "roleName": "New Role" })),
-        None,
+        Some(json!({ "roleId": id })),
     )
     .await?;
     tx.commit().await?;
@@ -157,8 +156,7 @@ pub async fn update((state, session): Ctx<'_>, p: UpdateRoleParams) -> ApiResult
         &mut tx,
         "UPDATED_ROLE",
         Some(session.user_id),
-        Some(json!({ "roleId": p.role_id, "permissions": p.permissions, "values": p })),
-        None,
+        Some(json!({ "roleId": p.role_id })),
     )
     .await?;
     tx.commit().await?;
@@ -216,8 +214,7 @@ pub async fn delete((state, session): Ctx<'_>, p: RoleIdParams) -> ApiResult<Emp
         &mut tx,
         "DELETED_ROLE",
         Some(session.user_id),
-        Some(json!({ "roleId": role.id, "roleName": role.name })),
-        None,
+        Some(json!({ "roleId": role.id })),
     )
     .await?;
     tx.commit().await?;
@@ -240,8 +237,8 @@ pub async fn set_default((state, session): Ctx<'_>, p: RoleIdParams) -> ApiResul
     // Every new account gets the default role, so this is a role grant.
     assert_can_grant_role(state, &grants, role.id).await?;
     let mut tx = state.db.write.begin().await?;
-    let previous: Vec<(i64, String)> =
-        sqlx::query_as("UPDATE roles SET is_default = 0 WHERE is_default = 1 RETURNING id, name")
+    let previous: Vec<i64> =
+        sqlx::query_scalar("UPDATE roles SET is_default = 0 WHERE is_default = 1 RETURNING id")
             .fetch_all(&mut *tx)
             .await?;
     sqlx::query("UPDATE roles SET is_default = 1 WHERE id = ?")
@@ -254,15 +251,12 @@ pub async fn set_default((state, session): Ctx<'_>, p: RoleIdParams) -> ApiResul
         Some(session.user_id),
         Some(json!({
             "newRoleId": role.id,
-            "newRoleName": role.name,
-            "oldRoleId": previous.first().map(|(id, _)| id),
-            "oldRoleName": previous.first().map(|(_, name)| name),
+            "oldRoleId": previous.first(),
         })),
-        None,
     )
     .await?;
     tx.commit().await?;
-    for id in previous.iter().map(|(id, _)| *id).chain([role.id]) {
+    for id in previous.into_iter().chain([role.id]) {
         state
             .hub
             .broadcast(Event::RoleUpdated(existing_role(state, id).await?));
@@ -295,7 +289,6 @@ pub async fn add_to_user(ctx: Ctx<'_>, p: UserRoleParams) -> ApiResult<Empty> {
         "USER_ROLE_ADDED",
         Some(session.user_id),
         Some(json!({ "targetUserId": p.user_id, "roleId": p.role_id })),
-        None,
     )
     .await?;
     tx.commit().await?;
@@ -327,7 +320,6 @@ pub async fn remove_from_user(ctx: Ctx<'_>, p: UserRoleParams) -> ApiResult<Empt
         "USER_ROLE_REMOVED",
         Some(session.user_id),
         Some(json!({ "targetUserId": p.user_id, "roleId": p.role_id })),
-        None,
     )
     .await?;
     tx.commit().await?;

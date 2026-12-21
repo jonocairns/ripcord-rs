@@ -31,7 +31,7 @@ fi
 
 cd "$rust_dir"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$rust_dir")}"
-cargo build --locked --bin ripcord-server --bin ripcord-e2e --bin ripcord-voice-peer
+cargo build --locked --features ripcord-client/test-loopback --bin ripcord-server --bin ripcord-e2e --bin ripcord-voice-peer
 bin="$CARGO_TARGET_DIR/debug"
 
 image="${RIPCORD_DOCKER_IMAGE:-ripcord-server:dev}"
@@ -44,16 +44,21 @@ volumes=()
 
 cleanup() {
   local status=$?
-  if [ "$status" -ne 0 ]; then
-    for c in "${containers[@]}"; do
-      echo "--- last lines of $c"
-      docker logs --tail 20 "$c" 2>&1 || true
+  for c in "${containers[@]}"; do
+    docker logs "$c" >"$work/$c.log" 2>&1 || status=1
+  done
+  if ! python3 scripts/check-diagnostics.py "$work" "$status"; then
+    status=1
+  elif [ "$status" -ne 0 ]; then
+    for log in "$work"/*.log; do
+      [ -f "$log" ] && { echo "--- last lines of $(basename "$log")"; tail -n 20 "$log"; }
     done
   fi
   [ ${#containers[@]} -gt 0 ] && docker rm -f "${containers[@]}" >/dev/null 2>&1
   [ ${#volumes[@]} -gt 0 ] && docker volume rm "${volumes[@]}" >/dev/null 2>&1
   [ "${RIPCORD_DOCKER_KEEP:-}" = 1 ] || docker image rm "$image" >/dev/null 2>&1
   rm -rf "$work"
+  exit "$status"
 }
 trap cleanup EXIT
 
@@ -131,18 +136,14 @@ start_container fresh
 fresh_url=$url
 fresh=$container
 fresh_rtc=$rtc
-secret_token=$(docker logs "$fresh" 2>/dev/null | sed -n 's/^Secret token: //p')
 
 start_container fixture
 fixture_url=$url
-fixture_owner_password=$(docker logs "$container" 2>/dev/null | sed -n 's/^New password: //p')
+fixture_container=$container
 
 idle_timeout_secs=3
 start_container idle -e RIPCORD_IDLE_TIMEOUT_SECS="$idle_timeout_secs"
 idle_url=$url
-
-[ -n "$secret_token" ] || { echo "the fresh container printed no secret token" >&2; exit 1; }
-[ -n "$fixture_owner_password" ] || { echo "the fixture container did not rotate the seed owner" >&2; exit 1; }
 
 # Only HTTP and the two media ports, once livekit-server is up.
 want=$(printf '%s\n' tcp/4991 "tcp/$fresh_rtc" "udp/$fresh_rtc" | sort | tr '\n' ' ')
@@ -164,9 +165,10 @@ done
 
 RIPCORD_E2E_SKIP="after a drop and a restart|livekit-server restarts|heap flat|trusted proxies|link previews" \
   RIPCORD_E2E_URL="$fresh_url" \
-  RIPCORD_E2E_SECRET_TOKEN="$secret_token" \
+  RIPCORD_E2E_CONTAINER_FRESH="$fresh" \
+  RIPCORD_E2E_CONTAINER_FIXTURE="$fixture_container" \
+  RIPCORD_E2E_CONTAINER_IDLE="$container" \
   RIPCORD_E2E_FIXTURE_URL="$fixture_url" \
-  RIPCORD_E2E_FIXTURE_OWNER_PASSWORD="$fixture_owner_password" \
   RIPCORD_E2E_FIXTURE="$fixture/fixture.json" \
   RIPCORD_E2E_IDLE_URL="$idle_url" \
   RIPCORD_E2E_IDLE_TIMEOUT_SECS="$idle_timeout_secs" \

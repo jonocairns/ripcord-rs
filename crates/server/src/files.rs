@@ -1,7 +1,7 @@
 //! Stored files, laid out as v2.8 lays them out so either server can serve
 //! them: `public/<name>` with a `files` row each, `uploads/` for uploads in
 //! flight, and `tmp/` for temporary files waiting to be used. Matches
-//! `apps/server/src/utils/file-manager.ts`, `helpers/files-crypto.ts`, and
+//! `apps/server/src/utils/file-manager.ts` and
 //! `crons/cleanup-files.ts`.
 //!
 //! An upload becomes a temporary file held in memory for [`TEMP_TTL`]. Using
@@ -17,9 +17,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use hmac::{Hmac, KeyInit, Mac};
 use ripcord_protocol::{ErrorCode, FileRef, StorageOverflowAction, StorageSettings, TempFile};
-use sha2::Sha256;
 use sqlx::SqlitePool;
 use unicode_normalization::UnicodeNormalization;
 
@@ -177,7 +175,7 @@ impl FileStore {
         }
         if let Err(error) = tokio::fs::rename(staged, &path).await {
             self.temps.lock().expect("temps lock").remove(&id);
-            return Err(ApiError::internal(error));
+            return Err(ApiError::io("staging upload", error));
         }
         Ok(self.temps.lock().expect("temps lock")[&id].file.clone())
     }
@@ -269,7 +267,7 @@ pub async fn promote(state: &AppState, user_id: i64, temp_ids: &[String]) -> Api
         let destination = store.public_dir.join(&name);
         tokio::fs::rename(&temp.path, &destination)
             .await
-            .map_err(ApiError::internal)?;
+            .map_err(|e| ApiError::io("promoting upload", e))?;
         let mime_type = mime_guess::from_path(&destination)
             .first_raw()
             .unwrap_or("application/octet-stream");
@@ -355,7 +353,7 @@ pub async fn remove_file(state: &AppState, file_id: i64) -> sqlx::Result<()> {
     if let Some(name) = name
         && let Err(error) = tokio::fs::remove_file(state.files.public_dir.join(&name)).await
     {
-        tracing::warn!(%error, file = %name, "deleting a stored file");
+        tracing::warn!(code = ?error.kind(), "deleting a stored file");
     }
     Ok(())
 }
@@ -431,31 +429,6 @@ pub async fn file_ref(pool: &SqlitePool, id: Option<i64>) -> sqlx::Result<Option
     Ok(file_refs(pool, &[id]).await?.remove(&id))
 }
 
-/// The attachment token v2.8 issues: HMAC-SHA256, keyed by the server's
-/// auth secret, over `<fileId>:<channel fileAccessToken>`, as hex.
-pub fn access_token(secret: &str, file_id: i64, channel_token: &str) -> String {
-    hex::encode(
-        token_mac(secret, file_id, channel_token)
-            .finalize()
-            .into_bytes(),
-    )
-}
-
-pub fn verify_access_token(secret: &str, file_id: i64, channel_token: &str, given: &str) -> bool {
-    hex::decode(given).is_ok_and(|bytes| {
-        token_mac(secret, file_id, channel_token)
-            .verify_slice(&bytes)
-            .is_ok()
-    })
-}
-
-fn token_mac(secret: &str, file_id: i64, channel_token: &str) -> Hmac<Sha256> {
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key length");
-    mac.update(format!("{file_id}:{channel_token}").as_bytes());
-    mac
-}
-
 /// Prunes expired temporary files every minute and deletes orphaned files at
 /// start and every 15 minutes.
 pub async fn cleanup_loop(state: std::sync::Arc<AppState>) {
@@ -469,7 +442,9 @@ pub async fn cleanup_loop(state: std::sync::Arc<AppState>) {
             match remove_orphans(&state).await {
                 Ok(0) => {}
                 Ok(count) => tracing::info!(count, "deleted orphaned files"),
-                Err(error) => tracing::error!(%error, "deleting orphaned files"),
+                Err(e) => {
+                    crate::error::report("deleting orphaned files", e);
+                }
             }
         }
     }
@@ -670,21 +645,5 @@ mod tests {
         assert_eq!(sanitize_original_name("..."), "file");
         assert_eq!(extension_of(&sanitize_original_name("x.JPG")), ".jpg");
         assert_eq!(extension_of(&sanitize_original_name("noext")), "");
-    }
-
-    #[test]
-    fn access_tokens_match_v28() {
-        // v2.8: createHmac('sha256', 'secret').update('7:chan').digest('hex'),
-        // computed independently with Python's hmac module.
-        let token = access_token("secret", 7, "chan");
-        assert_eq!(
-            token,
-            "486f79b32b0ed42769eedde87d9f966f96ca2d8c73ade326dbb0f08331432e96"
-        );
-        assert!(verify_access_token("secret", 7, "chan", &token));
-        assert!(!verify_access_token("secret", 7, "other", &token));
-        assert!(!verify_access_token("secret", 8, "chan", &token));
-        assert!(!verify_access_token("secret", 7, "chan", "zz"));
-        assert!(!verify_access_token("secret", 7, "chan", ""));
     }
 }
