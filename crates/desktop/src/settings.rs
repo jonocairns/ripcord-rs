@@ -942,7 +942,12 @@ impl SettingsView {
                                                         this.save_voice_keys(window, cx)
                                                     })),
                                             ),
-                                    ),
+                                    )
+                                    .when(prefs.advanced_noise_suppression, |el| {
+                                        el.child(div().type_role(Type::Caption).text_color(colors.secondary).child(
+                                            "If Advanced cuts off your last word, try a longer release delay. This keeps the mic open longer after you release push to talk.",
+                                        ))
+                                    }),
                             )
                         }),
                 )
