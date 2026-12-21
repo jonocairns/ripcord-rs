@@ -30,6 +30,7 @@ try {
     New-Item -ItemType Directory $stage | Out-Null
     Copy-Item (Join-Path $out "ripcord-desktop.exe") (Join-Path $stage "$name.exe")
     Copy-Item "assets/fonts/figtree/OFL.txt" (Join-Path $stage "Figtree-LICENSE.txt")
+    Copy-Item "assets/voice-filter/*.txt" $stage
     if ($Preview -and $env:RIPCORD_PREVIEW_URL) {
         [IO.File]::WriteAllText((Join-Path $stage "server.txt"), $env:RIPCORD_PREVIEW_URL)
     }

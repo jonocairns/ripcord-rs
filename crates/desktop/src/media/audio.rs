@@ -10,6 +10,8 @@
 //! `RIPCORD_FAKE_AUDIO=1` replaces the mic with a 440 Hz tone and plays
 //! nothing, for the headless tests.
 
+mod mic;
+
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
@@ -21,7 +23,7 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use futures_util::StreamExt;
+use futures_util::{FutureExt as _, StreamExt};
 use livekit::{
     prelude::*,
     webrtc::{
@@ -36,26 +38,31 @@ pub const RATE: u32 = 48_000;
 /// 10 ms of mono audio, the unit the APM and the audio sources work in.
 pub const CHUNK: usize = 480;
 
-pub type PcmSender = tokio::sync::mpsc::UnboundedSender<Vec<i16>>;
+#[derive(Clone)]
+pub struct PcmSender(NativeAudioSource);
 
-/// An audio track fed with 10 ms mono chunks sent to the returned sender.
-/// Call inside the tokio runtime.
+impl PcmSender {
+    pub fn send(&self, chunk: Vec<i16>) -> Result<()> {
+        let frame = AudioFrame {
+            data: chunk.into(),
+            sample_rate: RATE,
+            num_channels: 1,
+            samples_per_channel: CHUNK as u32,
+        };
+        self.0
+            .capture_frame(&frame)
+            .now_or_never()
+            .context("expected unbuffered audio")??;
+        Ok(())
+    }
+}
+
+/// A zero-length native queue delivers each 10 ms frame synchronously. The
+/// only queue is upstream of the mute gate, where we can discard stale frames.
 pub fn pcm_track(name: &str) -> (LocalAudioTrack, PcmSender) {
-    let native = NativeAudioSource::new(AudioSourceOptions::default(), RATE, 1, 50);
+    let native = NativeAudioSource::new(AudioSourceOptions::default(), RATE, 1, 0);
     let track = LocalAudioTrack::create_audio_track(name, RtcAudioSource::Native(native.clone()));
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<i16>>();
-    tokio::spawn(async move {
-        while let Some(chunk) = rx.recv().await {
-            let frame = AudioFrame {
-                data: chunk.into(),
-                sample_rate: RATE,
-                num_channels: 1,
-                samples_per_channel: CHUNK as u32,
-            };
-            let _ = native.capture_frame(&frame).await;
-        }
-    });
-    (track, tx)
+    (track, PcmSender(native))
 }
 
 /// The chosen devices by name; `None` is the system default.
@@ -63,6 +70,7 @@ pub fn pcm_track(name: &str) -> (LocalAudioTrack, PcmSender) {
 pub struct Devices {
     pub input: Option<String>,
     pub output: Option<String>,
+    pub advanced_noise_suppression: bool,
 }
 
 /// The input and output device names cpal can open.
@@ -116,8 +124,6 @@ impl Effects {
 #[derive(Default)]
 struct Flags {
     effects: Effects,
-    /// Mic chunks go out only while set.
-    transmitting: AtomicBool,
     /// Silences remote tracks, not local effects.
     deafened: AtomicBool,
 }
@@ -136,7 +142,8 @@ pub struct Audio {
     flags: Arc<Flags>,
     /// The mic track's sender; `None` for a listen-only session.
     mic: Option<PcmSender>,
-    apm: Arc<Mutex<AudioProcessingModule>>,
+    gate: Arc<Mutex<mic::Gate>>,
+    pub(super) filter_failed: bool,
     fake: Option<Arc<Mutex<Playback>>>,
     /// Signalled when a stream fails, such as when its device goes away.
     lost: Arc<tokio::sync::Notify>,
@@ -144,6 +151,12 @@ pub struct Audio {
     opened: Names,
     /// Dropping it stops the device thread or the tone.
     _running: std::sync::mpsc::Sender<()>,
+}
+
+impl Drop for Audio {
+    fn drop(&mut self) {
+        self.set_transmitting(false);
+    }
 }
 
 impl Audio {
@@ -157,9 +170,6 @@ impl Audio {
         effects: Effects,
     ) -> Result<Audio> {
         let fake = std::env::var_os("RIPCORD_FAKE_AUDIO").is_some_and(|v| v == "1");
-        let apm = Arc::new(Mutex::new(AudioProcessingModule::new(
-            true, true, true, true,
-        )));
         let (running, stop) = std::sync::mpsc::channel();
         let mut audio = Audio {
             mixer: Mixer::default(),
@@ -168,7 +178,8 @@ impl Audio {
                 ..Default::default()
             }),
             mic,
-            apm,
+            gate: Default::default(),
+            filter_failed: false,
             fake: fake.then_some(playback),
             lost,
             opened: (None, None),
@@ -181,6 +192,8 @@ impl Audio {
     /// Reopens on other devices, or the same ones after a failure. The old
     /// streams close first; the mixer, and the tracks playing into it, stay.
     pub fn set_devices(&mut self, devices: &Devices) -> Result<()> {
+        self.set_transmitting(false);
+        self.gate = Default::default();
         let (running, stop) = std::sync::mpsc::channel();
         self._running = running;
         // After a failure nothing is open, so a device appearing counts as a
@@ -204,10 +217,31 @@ impl Audio {
     }
 
     /// Opens the streams, returning the device names.
-    fn open(&self, devices: &Devices, stop: std::sync::mpsc::Receiver<()>) -> Result<Names> {
+    fn open(&mut self, devices: &Devices, stop: std::sync::mpsc::Receiver<()>) -> Result<Names> {
+        let advanced = self.mic.is_some() && devices.advanced_noise_suppression;
+        let filter = if advanced {
+            mic::load_filter()
+                .inspect_err(|error| tracing::warn!(%error, "loading DPDFNet"))
+                .ok()
+        } else {
+            None
+        };
+        self.filter_failed = advanced && filter.is_none();
+        let gate = self.gate.clone();
+        gate.lock().unwrap().advanced = filter.is_some();
+        let mic = self
+            .mic
+            .clone()
+            .map(|sender| {
+                mic::start(gate.clone(), filter, move |chunk| {
+                    let _ = sender.send(chunk);
+                })
+            })
+            .transpose()?;
         if let Some(playback) = &self.fake {
             spawn_fake_devices(
-                self.mic.clone(),
+                mic,
+                gate,
                 self.flags.clone(),
                 self.mixer.clone(),
                 playback.clone(),
@@ -216,10 +250,8 @@ impl Audio {
             return Ok((None, None));
         }
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let (devices, mic, apm, mixer, flags, lost) = (
+        let (devices, mixer, flags, lost) = (
             devices.clone(),
-            self.mic.clone(),
-            self.apm.clone(),
             self.mixer.clone(),
             self.flags.clone(),
             self.lost.clone(),
@@ -229,7 +261,7 @@ impl Audio {
         std::thread::Builder::new()
             .name("ripcord-audio".into())
             .spawn(
-                move || match run_devices(&devices, mic, apm, mixer, flags, lost) {
+                move || match run_devices(&devices, mic, gate, mixer, flags, lost) {
                     Ok((streams, names)) => {
                         let _ = ready_tx.send(Ok(names));
                         let _ = stop.recv();
@@ -244,7 +276,7 @@ impl Audio {
     }
 
     pub fn set_transmitting(&self, on: bool) {
-        self.flags.transmitting.store(on, Ordering::Relaxed);
+        self.gate.lock().unwrap().set(on);
     }
 
     pub fn set_deafened(&self, on: bool) {
@@ -281,7 +313,8 @@ impl Audio {
 
 /// A 440 Hz tone in place of the mic, and a metered speaker sink.
 fn spawn_fake_devices(
-    mic: Option<PcmSender>,
+    mic: Option<mic::Input>,
+    gate: Arc<Mutex<mic::Gate>>,
     flags: Arc<Flags>,
     mixer: Mixer,
     playback: Arc<Mutex<Playback>>,
@@ -308,15 +341,16 @@ fn spawn_fake_devices(
                 meter.loud += u64::from(peak > 1000);
             }
             let Some(mic) = &mic else { continue };
+            let Some(generation) = gate.lock().unwrap().current() else {
+                continue;
+            };
             let chunk: Vec<i16> = (0..CHUNK)
                 .map(|_| {
                     phase += step;
                     (phase.sin() * 8000.0) as i16
                 })
                 .collect();
-            if flags.transmitting.load(Ordering::Relaxed) && mic.send(chunk).is_err() {
-                return;
-            }
+            let _ = mic.try_send((generation, chunk));
         }
     });
 }
@@ -414,8 +448,8 @@ pub(crate) fn pick(
 
 fn run_devices(
     devices: &Devices,
-    mic: Option<PcmSender>,
-    apm: Arc<Mutex<AudioProcessingModule>>,
+    mic: Option<mic::Input>,
+    gate: Arc<Mutex<mic::Gate>>,
     mixer: Mixer,
     flags: Arc<Flags>,
     lost: Arc<tokio::sync::Notify>,
@@ -457,11 +491,14 @@ fn run_devices(
             "audio devices"
         );
         input_name = input.name().ok();
-        let in_channels = in_config.channels as usize;
-        let (apm, output_delay_ms, flags) = (apm.clone(), output_delay_ms.clone(), flags.clone());
+        let mut capture = mic::capture(
+            mic,
+            gate.clone(),
+            in_config.sample_rate.0,
+            in_config.channels as usize,
+        );
+        let output_delay_ms = output_delay_ms.clone();
         let lost = lost.clone();
-        let mut to_48k = Resample::new(in_config.sample_rate.0, RATE);
-        let mut pending: Vec<i16> = Vec::with_capacity(CHUNK * 4);
         let stream = input.build_input_stream(
             &in_config,
             move |data: &[f32], info: &cpal::InputCallbackInfo| {
@@ -469,23 +506,7 @@ fn run_devices(
                 let input_delay = ts.callback.duration_since(&ts.capture).unwrap_or_default();
                 let delay_ms =
                     input_delay.as_millis() as i32 + output_delay_ms.load(Ordering::Relaxed);
-                for frame in data.chunks(in_channels) {
-                    let mono = frame.iter().sum::<f32>() / in_channels as f32;
-                    pending.push((mono.clamp(-1.0, 1.0) * i16::MAX as f32) as i16);
-                }
-                while pending.len() >= to_48k.chunk() {
-                    let raw: Vec<i16> = pending.drain(..to_48k.chunk()).collect();
-                    let mut chunk = to_48k.convert(&raw);
-                    // Processed while muted too, so the canceller stays converged.
-                    {
-                        let mut apm = apm.lock().unwrap();
-                        let _ = apm.set_stream_delay_ms(delay_ms);
-                        let _ = apm.process_stream(&mut chunk, RATE as i32, 1);
-                    }
-                    if flags.transmitting.load(Ordering::Relaxed) {
-                        let _ = mic.send(chunk);
-                    }
-                }
+                capture(data, delay_ms);
             },
             move |error| {
                 tracing::warn!(%error, "microphone stream");
@@ -510,11 +531,15 @@ fn run_devices(
             for frame in data.chunks_mut(out_channels) {
                 if ready.is_empty() {
                     let chunk = mix(&mixer, &flags);
-                    let mut far_end = chunk.clone();
-                    let _ =
-                        apm.lock()
-                            .unwrap()
-                            .process_reverse_stream(&mut far_end, RATE as i32, 1);
+                    let apm = gate.lock().unwrap().apm.clone();
+                    if let Some(apm) = apm {
+                        let mut far_end = chunk.clone();
+                        let _ = apm.lock().unwrap().process_reverse_stream(
+                            &mut far_end,
+                            RATE as i32,
+                            1,
+                        );
+                    }
                     ready.extend(from_48k.convert(&chunk));
                 }
                 let sample = ready.pop_front().unwrap_or(0);

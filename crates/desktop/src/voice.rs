@@ -53,6 +53,7 @@ use crate::{
 pub struct Prefs {
     pub input: Option<String>,
     pub output: Option<String>,
+    pub advanced_noise_suppression: bool,
     pub camera: Option<String>,
     /// v2.8's keybind format, such as `Control+Space`.
     pub push_to_talk: Option<String>,
@@ -80,6 +81,7 @@ impl Prefs {
         Devices {
             input: self.input.clone(),
             output: self.output.clone(),
+            advanced_noise_suppression: self.advanced_noise_suppression,
         }
     }
 }

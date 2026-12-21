@@ -964,8 +964,7 @@ impl Worker {
             Audio::start(mic, &devices, lost, playback, effects)
         })
         .await??;
-        self.audio = Some(opened);
-        self.apply_audio();
+        self.attach_audio(opened);
         // Tracks subscribed before a reopen play through the new mixer.
         let subscribed: Vec<RemoteAudioTrack> = self
             .room
@@ -983,6 +982,14 @@ impl Worker {
         Ok(())
     }
 
+    fn attach_audio(&mut self, audio: Audio) {
+        if audio.filter_failed {
+            self.problem("Advanced noise suppression couldn't start. Using standard noise suppression instead.".into());
+        }
+        self.audio = Some(audio);
+        self.apply_audio();
+    }
+
     /// Reopens the devices in place after a change of choice, a lost device,
     /// or a new system default. The mixer, the tracks playing into it, and
     /// the mic publication stay.
@@ -997,7 +1004,7 @@ impl Worker {
         })
         .await
         .expect("reopening the audio devices");
-        self.audio = Some(audio);
+        self.attach_audio(audio);
         // The 2 s tick retries a failed default device, so the problem shows
         // once until a reopen works.
         match reopened {

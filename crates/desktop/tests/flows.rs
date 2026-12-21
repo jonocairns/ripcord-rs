@@ -490,9 +490,21 @@ fn sign_in_pick_a_channel_and_see_presence() {
     h.wait_until("the device menus", |cx| {
         cx.debug_bounds("voice-input").is_some() && cx.debug_bounds("voice-output").is_some()
     });
+    let voice = h.cx.update(|_, cx| chat.read(cx).voice.clone());
+    let advanced = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| voice.read(cx).prefs.advanced_noise_suppression)
+    };
+    assert!(!advanced(h.cx));
+    for enabled in [true, false] {
+        click(h.cx, "advanced-noise-suppression");
+        assert_eq!(advanced(h.cx), enabled);
+        assert_eq!(
+            ripcord_desktop::voice::Prefs::load(&h._dir.0).advanced_noise_suppression,
+            enabled
+        );
+    }
     // Push to talk exists only where the platform has a global key.
     if ripcord_desktop::media::ptt::SUPPORTED {
-        let voice = h.cx.update(|_, cx| chat.read(cx).voice.clone());
         let ptt = |cx: &mut VisualTestContext| {
             cx.update(|_, cx| voice.read(cx).prefs.push_to_talk.clone())
         };

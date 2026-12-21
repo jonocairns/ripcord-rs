@@ -730,6 +730,29 @@ impl SettingsView {
                     )),
                 )
             })
+            .child(
+                setting_row(
+                    IconName::AudioLines,
+                    "Advanced noise suppression",
+                    "Filters more background noise on this device. Uses more CPU and adds a short delay.".into(),
+                    cx,
+                )
+                .border_b_0()
+                .border_t_1()
+                .pt(space::LG)
+                .pb_0()
+                .child(
+                    div().debug_selector(|| "advanced-noise-suppression".into()).child(
+                        gpui_component::switch::Switch::new("advanced-noise-suppression")
+                            .checked(prefs.advanced_noise_suppression)
+                            .color(colors.accent)
+                            .accessibility_label("Advanced noise suppression")
+                            .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                                this.set_voice_prefs(|p| p.advanced_noise_suppression = *checked, window, cx)
+                            })),
+                    ),
+                ),
+            )
             .when(ptt::SUPPORTED, |page| {
                 let plus = || div().text_color(colors.secondary).child("+");
                 let key = h_flex()

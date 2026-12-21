@@ -29,6 +29,9 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 # audio devices.
 livekit = { version = "0.13.0", features = ["rustls-tls-native-roots"] }
 cpal = "0.16"
+# Static CPU builds include ONNX Runtime and use /MT on Windows like libwebrtc.
+sherpa-onnx = "=2.0.4"
+tempfile = "3"
 futures-util.workspace = true
 rodio = { version = "0.21.1", default-features = false, features = ["playback", "mp3"] }
 

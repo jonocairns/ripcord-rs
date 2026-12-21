@@ -2,6 +2,21 @@
 
 Voice runs in the GPUI desktop app on macOS. Clicking a voice channel joins it with `voice.join`. The app then connects LiveKit through the server's own origin, where `/rtc` proxies signalling. Mic processing runs through libwebrtc's APM. The app also covers mute, deafen, global push-to-talk, speaking rings, device choice, the camera, screen and window share with audio, and watching one share or camera at a time. Each voice channel lists its members with their state. The code is in `crates/desktop/src/voice.rs` (UI and server calls) and `crates/desktop/src/media/` (the LiveKit session, capture, audio and push-to-talk). The rules it follows come from [spike-desktop-media.md](spike-desktop-media.md#what-c3-should-know).
 
+## Advanced noise suppression trades CPU and delay for quieter background noise
+
+Voice & video defaults to WebRTC. Advanced noise suppression replaces only the APM's noise suppressor with Electron 2.9's Ceva DPDFNet 8 HR model. Both paths keep echo cancellation, high-pass filtering and gain control. If the model cannot load, Ripcord reports the problem and uses WebRTC.
+
+A dedicated worker processes one 10 ms frame at a time and queues at most five. Muting invalidates the queue and any inference in flight. The next talk burst discards the device buffer that may straddle unmute and starts with fresh resampler, APM and model state. This keeps buffered speech out of the next press, at the cost of the echo canceller relearning the room after each unmute.
+
+[sherpa-onnx's streaming API](https://k2-fsa.github.io/sherpa/onnx/speech-enhancement/dpdfnet.html) handles the 48 kHz model's windowing and reads the initial state from its metadata. Its [static Rust builds](https://github.com/k2-fsa/sherpa-onnx/blob/v2.0.4/rust-api-examples/for-advanced-users.md) include ONNX Runtime and match libwebrtc's Windows `/MT` runtime. Cargo fetches native libraries at build time. The app embeds the model and writes it to a private temporary file only while opening the native session. No first-use download or runtime installation is required. The model hash and licenses are in `assets/voice-filter`.
+
+A WSL run on a Ryzen 7 7800X3D replayed the same 1,213 mono frames through both paths, with silent echo reference. The input was Flite speech with white noise, a 180 Hz hum and short noise bursts, padded with two seconds of noise at each end. These are processing measurements, excluding network and playback, not a listening test.
+
+| Path | One core | p99 per frame | Delay by cross-correlation | Speech interval RMS | Noise-only RMS |
+|---|---:|---:|---:|---:|---:|
+| WebRTC | 0.92% | 0.13 ms | 19 ms | −12.6 dBFS | −46.0 dBFS |
+| Advanced | 39.13% | 4.42 ms | 63 ms | −15.0 dBFS | PCM silence |
+
 ## Bitrates follow v2.8, except the screen-share start cap
 
 The tables are v2.8's `screen` and `camera` tables from `apps/client/src/components/voice-provider/video/video-bitrate-policy.ts`, unchanged. A preset picks the first row whose pixel count is at least its own, then the first column whose frame rate is at least its own. Video is H.264, one layer without simulcast, with `MaintainFramerateAndResolution`.
