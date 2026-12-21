@@ -493,59 +493,65 @@ fn sign_in_pick_a_channel_and_see_presence() {
         cx.update(|_, cx| voice.read(cx).prefs.advanced_noise_suppression)
     };
     assert!(!advanced(h.cx));
-    for enabled in [true, false] {
-        click(h.cx, "advanced-noise-suppression");
-        assert_eq!(advanced(h.cx), enabled);
+    let toggle_suppression = |cx: &mut VisualTestContext, enabled| {
+        click(cx, "advanced-noise-suppression");
+        assert_eq!(advanced(cx), enabled);
         assert_eq!(
             ripcord_desktop::voice::Prefs::load(&h._dir.0).advanced_noise_suppression,
             enabled
         );
-    }
+    };
+    toggle_suppression(h.cx, true);
     if ripcord_desktop::media::ptt::SUPPORTED {
-        let edit = |cx: &mut VisualTestContext, talk: &str, mute: &str, delay: &str| {
+        let record = |cx: &mut VisualTestContext, selector, chord: &str| {
+            click(cx, selector);
+            cx.simulate_keystrokes(chord);
+            cx.run_until_parked();
+        };
+        let delay = |cx: &mut VisualTestContext, delay: &str| {
             cx.update(|w, cx| {
-                let inputs = &settings.read(cx).inputs;
-                for (input, value) in [
-                    (inputs.push_to_talk.clone(), talk),
-                    (inputs.push_to_mute.clone(), mute),
-                    (inputs.push_release_delay.clone(), delay),
-                ] {
-                    input.update(cx, |i, cx| i.set_value(value.to_owned(), w, cx));
-                }
+                let input = settings.read(cx).inputs.push_release_delay.clone();
+                input.update(cx, |i, cx| i.set_value(delay.to_owned(), w, cx));
             });
         };
         assert!(h.cx.debug_bounds("save-voice-keys").is_none());
         click(h.cx, "change-voice-keys");
-        edit(h.cx, "F13", "F14", "0");
+        record(h.cx, "record-talk", "f13");
+        delay(h.cx, "0");
         click(h.cx, "change-voice-keys");
         assert!(h.cx.debug_bounds("save-voice-keys").is_none());
         click(h.cx, "change-voice-keys");
         h.cx.update(|_, cx| {
             let inputs = &settings.read(cx).inputs;
-            assert!(inputs.push_to_mute.read(cx).value().is_empty());
             assert_eq!(inputs.push_release_delay.read(cx).value().as_str(), "20");
         });
-        for (mute, delay) in [("Ctrl + F13", "125"), ("F14", "2001"), ("Shift", "0")] {
-            edit(h.cx, "Control+F13", mute, delay);
+        record(h.cx, "record-talk", "ctrl-shift-v");
+        for (mute, ms) in [("ctrl-shift-v", "125"), ("f14", "2001")] {
+            record(h.cx, "record-mute", mute);
+            delay(h.cx, ms);
             click(h.cx, "save-voice-keys");
             assert!(h.cx.debug_bounds("save-voice-keys").is_some());
             assert!(h.cx.update(|_, cx| voice.read(cx).prefs.push_to_talk.is_none()));
         }
-        edit(h.cx, "Control+F13", "F14", "125");
+        record(h.cx, "record-talk", "escape");
+        delay(h.cx, "125");
         click(h.cx, "save-voice-keys");
         assert!(h.cx.debug_bounds("save-voice-keys").is_none());
         let saved = ripcord_desktop::voice::Prefs::load(&h._dir.0);
-        assert_eq!(saved.push_to_talk.as_deref(), Some("Control+F13"));
+        assert_eq!(saved.push_to_talk.as_deref(), Some("Control+Shift+KeyV"));
         assert_eq!(saved.push_to_mute.as_deref(), Some("F14"));
         assert_eq!(saved.push_release_delay_ms, 125);
         click(h.cx, "change-voice-keys");
-        edit(h.cx, "", "F14", "0");
+        click(h.cx, "clear-talk");
+        delay(h.cx, "0");
         click(h.cx, "save-voice-keys");
         let saved = ripcord_desktop::voice::Prefs::load(&h._dir.0);
         assert_eq!(saved.push_to_talk, None);
         assert_eq!(saved.push_to_mute.as_deref(), Some("F14"));
         assert_eq!(saved.push_release_delay_ms, 0);
+        assert!(saved.advanced_noise_suppression);
     }
+    toggle_suppression(h.cx, false);
 
     // Escape still works after switching away from a focused field.
     let name = h.cx.update(|_, cx| settings.read(cx).inputs.name.clone());
@@ -3239,6 +3245,25 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
         })
     });
     live(&mut h, false);
+    if ripcord_desktop::media::ptt::SUPPORTED {
+        h.cx.update(|w, cx| chat.update(cx, |c, cx| c.open_settings(w, cx)));
+        h.click("page-Voice & video");
+        h.wait_until("shortcut editor", |cx| {
+            cx.debug_bounds("change-voice-keys").is_some()
+        });
+        h.click("change-voice-keys");
+        h.click("record-talk");
+        // A global press already queued when the recorder opened must be ignored.
+        talk(&mut h);
+        assert!(!h.cx.update(|_, cx| voice.read(cx).transmitting()));
+        h.cx.simulate_keystrokes("ctrl-f17");
+        live(&mut h, false);
+        h.click("change-voice-keys");
+        h.cx.simulate_keystrokes("escape");
+        h.wait_until("back in voice", |cx| {
+            cx.update(|_, cx| chat.read(cx).settings.is_none())
+        });
+    }
     talk(&mut h);
     live(&mut h, true);
     h.click("voice-deafen");

@@ -112,6 +112,79 @@ fn key_code(name: &str) -> Option<u16> {
     })
 }
 
+/// GPUI reports the key label. Keep v2.8's physical-key names on disk.
+pub fn record(stroke: &gpui::Keystroke) -> Option<String> {
+    let m = stroke.modifiers;
+    let mut parts = Vec::new();
+    for (held, name) in [
+        (m.control, "Control"),
+        (m.alt, "Alt"),
+        (m.shift, "Shift"),
+        (m.platform, "Meta"),
+    ] {
+        if held {
+            parts.push(name);
+        }
+    }
+    let key = stroke.key.as_str();
+    let primary = match key.as_bytes() {
+        [c] if c.is_ascii_alphabetic() => format!("Key{}", key.to_ascii_uppercase()),
+        [c] if c.is_ascii_digit() => {
+            let pad = format!("Numpad{key}");
+            if key_code(&pad).is_some_and(down) {
+                pad
+            } else {
+                format!("Digit{key}")
+            }
+        }
+        [b'f', ..] => key.to_ascii_uppercase(),
+        _ => match key {
+            "space" => "Space",
+            "enter" => "Enter",
+            "tab" => "Tab",
+            "backspace" => "Backspace",
+            "left" => "ArrowLeft",
+            "right" => "ArrowRight",
+            "up" => "ArrowUp",
+            "down" => "ArrowDown",
+            "delete" => "Delete",
+            "insert" => "Insert",
+            "home" => "Home",
+            "end" => "End",
+            "pageup" => "PageUp",
+            "pagedown" => "PageDown",
+            "`" | "~" => "Backquote",
+            "-" | "_" => "Minus",
+            "=" | "+" => "Equal",
+            "[" | "{" => "BracketLeft",
+            "]" | "}" => "BracketRight",
+            "\\" | "|" => "Backslash",
+            ";" | ":" => "Semicolon",
+            "'" | "\"" => "Quote",
+            "," | "<" => "Comma",
+            "." | ">" => "Period",
+            "/" | "?" => "Slash",
+            _ => return None,
+        }
+        .to_owned(),
+    };
+    key_code(&primary)?;
+    parts.push(&primary);
+    Some(parts.join("+"))
+}
+
+pub fn label(part: &str) -> &str {
+    match part.trim() {
+        "Meta" if cfg!(target_os = "macos") => "Command",
+        "Meta" if cfg!(windows) => "Win",
+        "Alt" if cfg!(target_os = "macos") => "Option",
+        name => name
+            .strip_prefix("Key")
+            .or_else(|| name.strip_prefix("Digit"))
+            .unwrap_or(name),
+    }
+}
+
 impl Keybind {
     pub fn parse(keybind: &str) -> Result<Keybind, String> {
         let mut modifiers = [false; 4];

@@ -126,9 +126,6 @@ pub struct Inputs {
     pub emoji_name: Entity<InputState>,
     /// The new name for the emoji being renamed in its row.
     pub emoji_rename: Entity<InputState>,
-    /// Global shortcuts, such as `Control+Space`.
-    pub push_to_talk: Entity<InputState>,
-    pub push_to_mute: Entity<InputState>,
     pub push_release_delay: Entity<InputState>,
 }
 
@@ -222,7 +219,9 @@ pub struct SettingsView {
     /// Input and output device names and cameras, listed when the voice page
     /// opens.
     pub devices: Option<(Vec<String>, Vec<String>, Vec<capture::Camera>)>,
-    editing_voice_keys: bool,
+    // Talk, mute. Both changes are saved together so they can swap keys.
+    voice_keys: Option<[Option<String>; 2]>,
+    recording: Option<(usize, gpui::Subscription)>,
 }
 
 /// `SEND_MESSAGES` as "Send messages".
@@ -437,8 +436,6 @@ impl SettingsView {
             invite_uses: input("Unlimited", false, window, cx),
             emoji_name: input("party_parrot", false, window, cx),
             emoji_rename: input("Emoji name", false, window, cx),
-            push_to_talk: input("Control+Space", false, window, cx),
-            push_to_mute: input("Control+KeyM", false, window, cx),
             push_release_delay: input("20", false, window, cx),
         };
         inputs.reset_profile(&state, window, cx);
@@ -461,8 +458,6 @@ impl SettingsView {
             &inputs.claim_token,
             &inputs.invite_uses,
             &inputs.emoji_name,
-            &inputs.push_to_talk,
-            &inputs.push_to_mute,
             &inputs.push_release_delay,
         ] {
             cx.subscribe(input, |_, _, event: &InputEvent, cx| {
@@ -482,6 +477,22 @@ impl SettingsView {
         }
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        cx.on_blur(&focus, window, |this, _, cx| this.stop_recording(cx))
+            .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.stop_recording(cx);
+            }
+        })
+        .detach();
+        cx.on_release(|this, cx| {
+            if this.recording.is_some()
+                && let Some(voice) = this.voice(cx)
+            {
+                voice.update(cx, |v, cx| v.set_recording_key(false, cx));
+            }
+        })
+        .detach();
         Self {
             focus,
             editing_banner: false,
@@ -516,7 +527,8 @@ impl SettingsView {
             invites: Vec::new(),
             copied_invite: None,
             devices: None,
-            editing_voice_keys: false,
+            voice_keys: None,
+            recording: None,
         }
     }
 
@@ -581,6 +593,7 @@ impl SettingsView {
     }
 
     pub fn open(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_recording(cx);
         self.focus.focus(window, cx);
         if self.page != page {
             self.page_changed = Some(cx.background_executor().now());
@@ -638,9 +651,55 @@ impl SettingsView {
         cx.notify();
     }
 
+    fn stop_recording(&mut self, cx: &mut Context<Self>) {
+        if self.recording.take().is_some() {
+            if let Some(voice) = self.voice(cx) {
+                voice.update(cx, |v, cx| v.set_recording_key(false, cx));
+            }
+            cx.notify();
+        }
+    }
+
+    fn record_key(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(voice) = self.voice(cx) else { return };
+        voice.update(cx, |v, cx| v.set_recording_key(true, cx));
+        self.focus.focus(window, cx);
+        let focus = self.focus.clone();
+        let settings = cx.weak_entity();
+        // Intercept before normal actions (including Escape and app shortcuts).
+        let subscription = cx.intercept_keystrokes(move |event, window, cx| {
+            if !focus.is_focused(window) {
+                return;
+            }
+            cx.stop_propagation();
+            let _ = settings.update(cx, |this, cx| {
+                match event.keystroke.key.as_str() {
+                    "shift" | "alt" | "control" | "platform" | "function" => return,
+                    "escape" => (),
+                    _ => {
+                        let Some(key) = ptt::record(&event.keystroke) else {
+                            return window.push_notification(
+                                Notification::error("Unsupported shortcut. Try another key."),
+                                cx,
+                            );
+                        };
+                        if let Some(keys) = &mut this.voice_keys {
+                            keys[index] = Some(key);
+                        }
+                    }
+                }
+                this.stop_recording(cx);
+            });
+        });
+        self.recording = Some((index, subscription));
+        cx.notify();
+    }
+
     fn save_voice_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let talk = value(&self.inputs.push_to_talk, cx);
-        let mute = value(&self.inputs.push_to_mute, cx);
+        self.stop_recording(cx);
+        let Some([talk, mute]) = self.voice_keys.clone() else {
+            return;
+        };
         let delay = value(&self.inputs.push_release_delay, cx).parse::<u64>();
         let Ok(delay @ 0..=ptt::MAX_DELAY_MS) = delay else {
             return window.push_notification(
@@ -650,9 +709,7 @@ impl SettingsView {
         };
         let mut first = None;
         for (label, key) in [("Push to talk", &talk), ("Push to mute", &mute)] {
-            if key.is_empty() {
-                continue;
-            }
+            let Some(key) = key else { continue };
             match ptt::Keybind::parse(key) {
                 Ok(bind) if Some(bind) == first => {
                     return window.push_notification(
@@ -669,11 +726,11 @@ impl SettingsView {
                 }
             }
         }
-        self.editing_voice_keys = false;
+        self.voice_keys = None;
         self.set_voice_prefs(
             |p| {
-                p.push_to_talk = (!talk.is_empty()).then_some(talk);
-                p.push_to_mute = (!mute.is_empty()).then_some(mute);
+                p.push_to_talk = talk;
+                p.push_to_mute = mute;
                 p.push_release_delay_ms = delay;
             },
             window,
@@ -682,25 +739,15 @@ impl SettingsView {
     }
 
     fn toggle_voice_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_recording(cx);
         let Some(voice) = self.voice(cx) else { return };
         let prefs = voice.read(cx).prefs.clone();
-        for (input, saved) in [
-            (
-                &self.inputs.push_to_talk,
-                prefs.push_to_talk.unwrap_or_default(),
-            ),
-            (
-                &self.inputs.push_to_mute,
-                prefs.push_to_mute.unwrap_or_default(),
-            ),
-            (
-                &self.inputs.push_release_delay,
-                prefs.push_release_delay_ms.to_string(),
-            ),
-        ] {
-            input.update(cx, |i, cx| i.set_value(saved, window, cx));
+        if self.voice_keys.take().is_none() {
+            self.voice_keys = Some([prefs.push_to_talk, prefs.push_to_mute]);
+            self.inputs.push_release_delay.update(cx, |i, cx| {
+                i.set_value(prefs.push_release_delay_ms.to_string(), window, cx)
+            });
         }
-        self.editing_voice_keys = !self.editing_voice_keys;
         cx.notify();
     }
 
@@ -717,7 +764,7 @@ impl SettingsView {
                 .into_any_element();
         };
         let names = |list: &Vec<String>| list.iter().map(|n| (n.clone(), n.clone())).collect();
-        let editing = self.editing_voice_keys;
+        let editing = self.voice_keys.is_some();
         v_flex()
             .gap(space::LG)
             .child(
@@ -798,7 +845,7 @@ impl SettingsView {
                                 h_flex()
                                     .gap(space::XS)
                                     .when(ix > 0, |el| el.child(plus()))
-                                    .child(Kbd::label(part.trim().to_string()).outline())
+                                    .child(Kbd::label(ptt::label(part).to_string()).outline())
                             },
                         )),
                         None => el.text_color(colors.secondary).child("Off"),
@@ -846,7 +893,26 @@ impl SettingsView {
                                 .child(key("Push to mute", &prefs.push_to_mute))
                                 .child(h_flex().gap(space::XS).child(div().w(ui(130.)).child("Release delay")).child(format!("{} ms", prefs.push_release_delay_ms)))
                         })
-                        .when(editing, |el| {
+                        .when_some(self.voice_keys.as_ref(), |el, keys| {
+                            let recorder = |index: usize, label: &'static str, record: &'static str, clear: &'static str| {
+                                let active = self.recording.as_ref().is_some_and(|(i, _)| *i == index);
+                                let title = if active { "Press keys…".to_owned() } else {
+                                    keys[index].as_deref().map(|chord| chord.split('+').map(ptt::label).collect::<Vec<_>>().join(" + ")).unwrap_or_else(|| "Record shortcut".to_owned())
+                                };
+                                v_flex().flex_1().min_w(ui(230.)).gap(space::XS)
+                                    .child(div().type_role(Type::Label).child(label))
+                                    .child(h_flex().gap(space::XS)
+                                        .child(Button::new(record).outline().selected(active).flex_1().label(title)
+                                            .debug_selector(move || record.into())
+                                            .on_click(cx.listener(move |this, _, window, cx| this.record_key(index, window, cx))))
+                                        .child(Button::new(clear).ghost().label("Clear").disabled(keys[index].is_none() && !active)
+                                            .debug_selector(move || clear.into())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.stop_recording(cx);
+                                                if let Some(keys) = &mut this.voice_keys { keys[index] = None; }
+                                                cx.notify();
+                                            }))))
+                            };
                             el.child(
                                 v_flex()
                                     .gap(space::MD)
@@ -854,11 +920,11 @@ impl SettingsView {
                                     .rounded(radius::PANEL)
                                     .bg(colors.raised)
                                     .child(div().type_role(Type::Label).text_color(colors.secondary).child(
-                                        "Type a key like F13 or Control+KeyV. Leave a shortcut blank to turn it off.",
+                                        "Click a shortcut, then press the keys you want. Esc cancels recording.",
                                     ))
                                     .child(h_flex().flex_wrap().gap(space::SM)
-                                        .child(div().flex_1().min_w(ui(150.)).child(field("Push to talk", &self.inputs.push_to_talk)))
-                                        .child(div().flex_1().min_w(ui(150.)).child(field("Push to mute", &self.inputs.push_to_mute))))
+                                        .child(recorder(0, "Push to talk", "record-talk", "clear-talk"))
+                                        .child(recorder(1, "Push to mute", "record-mute", "clear-mute")))
                                     .child(
                                         h_flex()
                                             .items_end()
@@ -901,18 +967,15 @@ impl SettingsView {
                     .any(|i| !i.read(cx).value().is_empty())
             }
             Page::Appearance => self.appearance.is_some(),
-            Page::Voice => {
-                self.editing_voice_keys
-                    && self.voice(cx).is_some_and(|voice| {
-                        let prefs = &voice.read(cx).prefs;
-                        value(&inputs.push_to_talk, cx)
-                            != prefs.push_to_talk.as_deref().unwrap_or_default()
-                            || value(&inputs.push_to_mute, cx)
-                                != prefs.push_to_mute.as_deref().unwrap_or_default()
-                            || value(&inputs.push_release_delay, cx)
-                                != prefs.push_release_delay_ms.to_string()
-                    })
-            }
+            Page::Voice => self.voice_keys.as_ref().is_some_and(|[talk, mute]| {
+                self.voice(cx).is_some_and(|voice| {
+                    let prefs = &voice.read(cx).prefs;
+                    *talk != prefs.push_to_talk
+                        || *mute != prefs.push_to_mute
+                        || value(&inputs.push_release_delay, cx)
+                            != prefs.push_release_delay_ms.to_string()
+                })
+            }),
             Page::Server => {
                 (self.state.has_permission(Permission::ManageSettings)
                     && (self.server_dirty(cx) || !value(&inputs.server_password, cx).is_empty()))
@@ -944,6 +1007,7 @@ impl SettingsView {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_recording(cx);
         let pages: Vec<_> = self
             .pages()
             .into_iter()

@@ -156,6 +156,7 @@ pub struct Voice {
     /// The picker's name for what is shared, while the share lasts.
     pub share_name: Option<String>,
     pub stage: Entity<Stage>,
+    recording_key: bool,
     push_keys: Option<(Task<()>, tokio::sync::watch::Sender<Duration>)>,
     _session_events: Option<Task<()>>,
     _quit: gpui::Subscription,
@@ -187,6 +188,7 @@ impl Voice {
             share_preset: media::P1080_60,
             share_name: None,
             stage: cx.new(|_| Stage::default()),
+            recording_key: false,
             push_keys: None,
             _session_events: None,
             // Others would see a ghost seat for the 60 s grace period.
@@ -512,8 +514,16 @@ impl Voice {
         cx.notify();
     }
 
+    pub(crate) fn set_recording_key(&mut self, recording: bool, cx: &mut Context<Self>) {
+        self.recording_key = recording;
+        self.reset_push_keys(cx);
+        self.apply_audio(cx);
+        cx.notify();
+    }
+
     fn can_use_keys(&self) -> bool {
-        !self.deafened
+        !self.recording_key
+            && !self.deafened
             && !self.joining
             && self.client.status() == Status::Connected
             && self.generation == self.client.generation()
