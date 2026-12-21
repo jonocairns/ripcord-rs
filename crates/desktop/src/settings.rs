@@ -386,9 +386,15 @@ fn segment_group(
         .bg(palette(cx).navigation)
 }
 
-fn segment(id: &'static str, label: &'static str, selected: bool, cx: &gpui::App) -> Button {
+fn segment(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    cx: &gpui::App,
+) -> Button {
     let colors = palette(cx);
-    Button::new(id)
+    let id = id.into();
+    Button::new(id.clone())
         .cursor_pointer()
         .custom(
             ButtonCustomVariant::new(cx)
@@ -400,10 +406,18 @@ fn segment(id: &'static str, label: &'static str, selected: bool, cx: &gpui::App
         .selected(selected)
         .toggled(selected)
         .label(label)
-        .debug_selector(move || id.into())
+        .debug_selector(move || id.to_string())
         .when(selected, |b| {
             b.bg(colors.control_highlight).text_color(colors.heading)
         })
+}
+
+fn list_metadata(cx: &gpui::App) -> gpui::Div {
+    h_flex()
+        .flex_wrap()
+        .gap_x(space::MD)
+        .type_role(Type::Caption)
+        .text_color(palette(cx).secondary)
 }
 
 pub(crate) fn status_control<T: 'static>(
@@ -821,7 +835,7 @@ impl SettingsView {
             });
         let suppression = setting_row(
             "Advanced noise suppression",
-            "Filters background noise locally. Uses more CPU and adds a short delay.",
+            "Runs locally. Uses more CPU and adds a short delay.",
             cx,
         )
         .mt(space::SM)
@@ -856,7 +870,7 @@ impl SettingsView {
         let detail = if self.recording.is_some() {
             "Press a key combination, or Esc to cancel recording."
         } else {
-            "Hold a shortcut in any app. Mute wins if you hold both."
+            "Changes apply when you save. Hold a shortcut in any app. Mute wins if you hold both."
         };
         let mut shortcuts = v_flex().child(section_title("Global shortcuts", detail, cx));
         for (index, label, record, clear) in [
@@ -878,7 +892,7 @@ impl SettingsView {
                 _ => "Set shortcut".to_owned(),
             };
             let control = h_flex()
-                .min_w(ui(172.))
+                .min_w(ui(200.))
                 .max_w_full()
                 .min_h(size::CHANNEL_ROW)
                 .rounded(radius::CONTROL)
@@ -945,7 +959,7 @@ impl SettingsView {
         let delay = wide_row(
             "Release delay",
             if prefs.advanced_noise_suppression {
-                "Keeps the shortcut active after release. Increase it if noise suppression cuts off your last word."
+                "Extends the hold after you let go to avoid clipping speech."
             } else {
                 "How long the shortcut stays active after you let go."
             },
@@ -953,6 +967,7 @@ impl SettingsView {
             stacked,
             cx,
         )
+        .when(!stacked, |row| row.items_start())
         .mt(space::SM);
         let actions = || {
             h_flex()
@@ -2346,12 +2361,14 @@ impl SettingsView {
                 v_flex()
                     .mt(space::LG)
                     .gap(space::XS)
+                    .child(heading("Server"))
                     .child(
                         div()
                             .id("connected-server")
                             .role(gpui::Role::Label)
                             .aria_label(self.origin.clone())
-                            .type_role(Type::Label)
+                            .type_role(Type::Caption)
+                            .text_color(colors.secondary)
                             .child(self.origin.clone()),
                     )
                     .child(crate::connect::trust_notice(cx)),
@@ -2665,86 +2682,85 @@ impl SettingsView {
     fn render_invites(&self, cx: &Context<Self>) -> gpui::AnyElement {
         let colors = palette(cx);
         let now = jiff::Timestamp::now().as_millisecond();
-        let rows =
-            self.invites.iter().map(|invite| {
-                let id = invite.id;
-                let expiry = match invite.expires_at {
-                    Some(at) if at <= now => "Expired".into(),
-                    Some(at) => format!("Expires {}", local_date(at)),
-                    None => "No expiry".into(),
-                };
-                let uses = match invite.max_uses {
-                    Some(1) if invite.uses == 0 => "Single use".into(),
-                    Some(1) => "Used".into(),
-                    Some(max) if max > 0 => format!("{} of {max} uses", invite.uses),
-                    _ if invite.uses == 1 => "1 use".into(),
-                    _ => format!("{} uses", invite.uses),
-                };
-                let creator = self
-                    .state
-                    .members
-                    .get(&invite.creator_id)
-                    .map_or_else(String::new, |m| m.name.clone());
-                let inactive = invite.expires_at.is_some_and(|at| at <= now)
-                    || invite
-                        .max_uses
-                        .is_some_and(|max| max > 0 && invite.uses >= max);
-                let copied = !inactive && self.copied_invite == Some(id);
-                h_flex()
-                    .id(("invite", id as u64))
-                    .role(gpui::Role::ListItem)
-                    .aria_label(SharedString::from(invite.code.clone()))
-                    .flex_wrap()
-                    .gap(space::SM)
-                    .py(space::SM)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(ui(140.))
-                            .gap(ui(2.))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .child(invite.code.clone()),
-                            )
-                            .child(
-                                div()
-                                    .type_role(Type::Caption)
-                                    .text_color(colors.secondary)
-                                    .child(format!("{uses} · {expiry} · {creator}")),
-                            ),
-                    )
-                    .child(
-                        Button::new(("invite-copy", id as u64))
-                            .outline()
-                            .disabled(inactive)
-                            .small()
-                            .min_w(ui(84.))
-                            .when(copied, |button| button.text_color(colors.online))
-                            .icon(if copied {
-                                IconName::Check
-                            } else {
-                                IconName::Copy
-                            })
-                            .label(if copied { "Copied" } else { "Copy" })
-                            .debug_selector(move || format!("invite-copy-{id}"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
+        let rows = self.invites.iter().map(|invite| {
+            let id = invite.id;
+            let expiry = match invite.expires_at {
+                Some(at) if at <= now => "Expired".into(),
+                Some(at) => format!("Expires {}", local_date(at)),
+                None => "No expiry".into(),
+            };
+            let uses = match invite.max_uses {
+                Some(1) if invite.uses == 0 => "Single use".into(),
+                Some(1) => "Used".into(),
+                Some(max) if max > 0 => format!("{} of {max} uses", invite.uses),
+                _ if invite.uses == 1 => "1 use".into(),
+                _ => format!("{} uses", invite.uses),
+            };
+            let creator = self.state.members.get(&invite.creator_id);
+            let inactive = invite.expires_at.is_some_and(|at| at <= now)
+                || invite
+                    .max_uses
+                    .is_some_and(|max| max > 0 && invite.uses >= max);
+            let copied = !inactive && self.copied_invite == Some(id);
+            h_flex()
+                .id(("invite", id as u64))
+                .role(gpui::Role::ListItem)
+                .aria_label(SharedString::from(invite.code.clone()))
+                .flex_wrap()
+                .gap(space::SM)
+                .py(space::SM)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(ui(140.))
+                        .gap(ui(2.))
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .child(invite.code.clone()),
+                        )
+                        .child(
+                            list_metadata(cx)
+                                .child(div().child(uses))
+                                .child(div().whitespace_nowrap().child(expiry))
+                                .when_some(creator, |row, member| {
+                                    row.child(div().truncate().child(format!("By {}", member.name)))
+                                }),
+                        ),
+                )
+                .child(
+                    Button::new(("invite-copy", id as u64))
+                        .outline()
+                        .disabled(inactive)
+                        .small()
+                        .min_w(ui(84.))
+                        .when(copied, |button| button.text_color(colors.online))
+                        .icon(if copied {
+                            IconName::Check
+                        } else {
+                            IconName::Copy
+                        })
+                        .label(if copied { "Copied" } else { "Copy" })
+                        .debug_selector(move || format!("invite-copy-{id}"))
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| {
                                 this.copy_invite(id, window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new(("invite-revoke", id as u64))
-                            .ghost()
-                            .small()
-                            .label("Revoke")
-                            .text_color(colors.danger)
-                            .debug_selector(move || format!("invite-revoke-{id}"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.confirm_revoke_invite(id, window, cx)
-                            })),
-                    )
-            });
+                            }),
+                        ),
+                )
+                .child(
+                    Button::new(("invite-revoke", id as u64))
+                        .ghost()
+                        .small()
+                        .label("Revoke")
+                        .text_color(colors.danger)
+                        .debug_selector(move || format!("invite-revoke-{id}"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.confirm_revoke_invite(id, window, cx)
+                        })),
+                )
+        });
         let empty = self.invites.is_empty().then(|| {
             v_flex()
                 .items_center()
@@ -2770,14 +2786,17 @@ impl SettingsView {
                 "Invites expire in 7 days. New codes copy automatically.",
                 cx,
             ))
-            .child(
+            .child(labelled_input(
+                "Maximum uses (0 for unlimited)",
                 h_flex()
                     .gap(space::MD)
-                    .items_end()
-                    .child(inline_field(
-                        "Maximum uses (0 for unlimited)",
-                        &self.inputs.invite_uses,
-                    ))
+                    .flex_wrap()
+                    .child(
+                        div().w(ui(120.)).child(
+                            Input::new(&self.inputs.invite_uses)
+                                .aria_label("Maximum uses (0 for unlimited)"),
+                        ),
+                    )
                     .child(
                         Button::new("create-invite")
                             .primary()
@@ -2787,7 +2806,7 @@ impl SettingsView {
                                 cx.listener(|this, _, window, cx| this.create_invite(window, cx)),
                             ),
                     ),
-            )
+            ))
             .child(section_break(cx))
             .child(heading("Invite codes"))
             .child(
@@ -2905,11 +2924,7 @@ impl SettingsView {
                             ),
                     );
             }
-            let creator = self
-                .state
-                .members
-                .get(&emoji.user_id)
-                .map_or_else(String::new, |m| m.name.clone());
+            let creator = self.state.members.get(&emoji.user_id);
             row.child(
                 v_flex()
                     .flex_1()
@@ -2922,13 +2937,15 @@ impl SettingsView {
                             .child(format!(":{}:", emoji.name)),
                     )
                     .child(
-                        div()
-                            .type_role(Type::Caption)
-                            .text_color(colors.secondary)
-                            .child(format!(
-                                "Added by {creator} · {}",
-                                local_date(emoji.created_at)
-                            )),
+                        list_metadata(cx)
+                            .when_some(creator, |row, member| {
+                                row.child(div().truncate().child(format!("By {}", member.name)))
+                            })
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .child(local_date(emoji.created_at)),
+                            ),
                     ),
             )
             .child(

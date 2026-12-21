@@ -396,8 +396,8 @@ impl SettingsView {
                         .flex_none()
                         .mt(space::MD)
                         .gap(space::XS)
-                        .type_role(Type::Title)
-                        .text_color(colors.heading)
+                        .type_role(Type::Section)
+                        .text_color(colors.secondary)
                         .child(div().flex_1().min_w_0().truncate().child(name))
                         .when(channels, |el| el.child(self.new_channel_menu(id, cx)))
                         .when(categories, |el| {
@@ -854,6 +854,17 @@ impl SettingsView {
         let colors = palette(cx);
         let mut roles: Vec<_> = self.state.roles.values().collect();
         roles.sort_by_key(|r| r.id);
+        let badge = |label: &'static str| {
+            div()
+                .flex_none()
+                .rounded(radius::SM)
+                .bg(colors.navigation)
+                .text_color(colors.body)
+                .px_1p5()
+                .py_0p5()
+                .type_role(Type::Caption)
+                .child(label)
+        };
         let rows = roles.into_iter().enumerate().map(|(index, role)| {
             let id = role.id;
             let open = self.role == Some(id);
@@ -898,22 +909,8 @@ impl SettingsView {
                             .text_color(colors.secondary)
                             .child(row_text(dot, &role.name, &summary, open, cx))
                             .when(unsaved, |el| el.child(unsaved_marker("role", id, cx)))
-                            .when(role.is_default, |el| {
-                                el.child(
-                                    div()
-                                        .flex_none()
-                                        .rounded(radius::SM)
-                                        .bg(colors.navigation)
-                                        .text_color(colors.body)
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .type_role(Type::Caption)
-                                        .child("Default"),
-                                )
-                            })
-                            .when(owner, |el| {
-                                el.child(div().type_role(Type::Caption).child("Locked"))
-                            })
+                            .when(role.is_default, |el| el.child(badge("Default")))
+                            .when(owner, |el| el.child(badge("Permissions locked")))
                             .child(chevron(open)),
                     )
                     .on_click(cx.listener(move |this, _, w, cx| this.toggle_role(id, w, cx))),

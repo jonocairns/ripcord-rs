@@ -93,27 +93,22 @@ impl SettingsView {
             .child(wide_row(
                 "Interface zoom",
                 "Adjust text size and spacing.",
-                h_flex()
-                    .flex_wrap()
-                    .when(!stacked, |row| row.justify_end())
-                    .gap(space::XS)
-                    .children(store::ZOOM_LEVELS.map(|zoom| {
-                        let selected = preview.zoom == zoom;
-                        Button::new(("zoom", u64::from(zoom)))
-                            .outline()
+                h_flex().when(!stacked, |row| row.justify_end()).child(
+                    segment_group("interface-zoom", "Interface zoom", cx)
+                        .flex_wrap()
+                        .children(store::ZOOM_LEVELS.map(|zoom| {
+                            segment(
+                                format!("zoom-{zoom}"),
+                                format!("{zoom}%"),
+                                preview.zoom == zoom,
+                                cx,
+                            )
                             .px(space::SM)
-                            .label(format!("{zoom}%"))
-                            .debug_selector(move || format!("zoom-{zoom}"))
-                            .toggled(selected)
-                            .when(selected, |b| {
-                                b.border_1()
-                                    .border_color(colors.accent)
-                                    .text_color(colors.accent)
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                change(this, Preview { zoom, ..preview }, cx)
-                            }))
-                    })),
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| change(this, Preview { zoom, ..preview }, cx),
+                            ))
+                        })),
+                ),
                 stacked,
                 cx,
             ))
