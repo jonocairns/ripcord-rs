@@ -228,9 +228,7 @@ impl Hold {
         now: Instant,
         delay: Duration,
     ) -> bool {
-        // Only a fresh primary press can activate a chord. A key already
-        // down on join/rebind cannot activate, nor can mute turn into talk
-        // when its modifier comes up on a shared primary.
+        // Modifier changes alone cannot turn mute into talk on a shared key.
         if self.armed && down && matches {
             self.pressed = true;
             self.release = None;
@@ -277,6 +275,19 @@ impl Keys {
         })
     }
 
+    /// Reconcile mute synchronously, before applying audio. A previously
+    /// latched mute can have lost its modifier while the primary stayed down.
+    /// Talk always starts disarmed and needs a fresh primary press.
+    pub fn initial(&mut self, muted: bool) -> Held {
+        self.start(muted, down)
+    }
+
+    fn start(&mut self, muted: bool, down: impl Fn(u16) -> bool) -> Held {
+        self.muting.armed = true;
+        self.muting.pressed = muted;
+        self.sample(down, Instant::now(), Duration::ZERO)
+    }
+
     fn sample(&mut self, down: impl Fn(u16) -> bool, now: Instant, delay: Duration) -> Held {
         let either = |left, right| down(left) || down(right);
         let modifiers = [
@@ -287,27 +298,27 @@ impl Keys {
         ];
         // Shift to sprint must not cut speech or unmute. Only talk needs
         // its required modifiers to stay down after activation.
+        let includes = |b: Keybind| {
+            b.modifiers
+                .iter()
+                .zip(modifiers)
+                .all(|(&required, pressed)| !required || pressed)
+        };
         let talk_down = self.talk.is_some_and(|b| down(b.key));
-        let mute_down = self.mute.is_some_and(|m| {
-            if self.talk.is_some_and(|t| t.key == m.key) {
-                talk_down
-            } else {
-                down(m.key)
-            }
-        });
         Held {
             talk: self.talk.is_some_and(|b| {
-                let keep = b
-                    .modifiers
-                    .iter()
-                    .zip(modifiers)
-                    .all(|(&required, pressed)| !required || pressed);
                 self.talking
-                    .update(talk_down, modifiers == b.modifiers, keep, now, delay)
+                    .update(talk_down, modifiers == b.modifiers, includes(b), now, delay)
             }),
             mute: self.mute.is_some_and(|b| {
-                self.muting
-                    .update(mute_down, modifiers == b.modifiers, true, now, delay)
+                let shared = self.talk.is_some_and(|talk| talk.key == b.key);
+                let pressed = if shared { talk_down } else { down(b.key) };
+                let matches = if shared {
+                    modifiers == b.modifiers
+                } else {
+                    includes(b)
+                };
+                self.muting.update(pressed, matches, true, now, delay)
             }),
         }
     }
@@ -389,6 +400,52 @@ mod tests {
         assert!(!talk(&[]));
         assert!(talk(&[space, left]));
         assert!(!talk(&[]));
+    }
+
+    #[test]
+    fn sprint_before_mute_and_paste_before_talk() {
+        let shift = code(0x38, 0xA0);
+        let ctrl = code(0x3B, 0xA2);
+        let v = code(0x09, 0x56);
+        let m = code(0x2E, 0x4D);
+        let mut keys = Keys::new(Some("KeyV"), Some("KeyM"), |_| unreachable!()).unwrap();
+        let mut sample =
+            |pressed: &[u16]| keys.sample(|c| pressed.contains(&c), Instant::now(), Duration::ZERO);
+        assert_eq!(sample(&[shift]), Held::default());
+        assert!(sample(&[shift, m]).mute);
+        assert_eq!(sample(&[ctrl]), Held::default());
+        assert!(!sample(&[ctrl, v]).talk);
+        assert!(!sample(&[v]).talk);
+        let mut shared = Keys::new(Some("Ctrl+KeyV"), Some("KeyV"), |_| unreachable!()).unwrap();
+        shared.start(false, |_| false);
+        assert_eq!(
+            shared.sample(|c| [ctrl, v].contains(&c), Instant::now(), Duration::ZERO),
+            Held {
+                talk: true,
+                mute: false
+            }
+        );
+    }
+
+    #[test]
+    fn restart_resamples_mute_without_rearming_talk() {
+        let space = code(0x31, 0x20);
+        let ctrl = code(0x3B, 0xA2);
+        let new = || Keys::new(Some("Space"), Some("Ctrl+Space"), |_| unreachable!()).unwrap();
+        let muted = Held {
+            talk: false,
+            mute: true,
+        };
+        assert_eq!(new().start(false, |c| [space, ctrl].contains(&c)), muted);
+        assert_eq!(new().start(false, |c| c == space), Held::default());
+        assert_eq!(new().start(true, |_| false), Held::default());
+        let mut keys = new();
+        assert_eq!(keys.start(true, |c| c == space), muted);
+        let mut sample =
+            |pressed| keys.sample(|c| pressed && c == space, Instant::now(), Duration::ZERO);
+        assert_eq!(sample(true), muted);
+        assert_eq!(sample(false), Held::default());
+        assert!(sample(true).talk);
     }
 
     #[test]

@@ -3258,6 +3258,22 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
         assert!(!h.cx.update(|_, cx| voice.read(cx).transmitting()));
         h.cx.simulate_keystrokes("ctrl-f17");
         live(&mut h, false);
+        // Starting a recording must also preserve an existing temporary mute.
+        h.cx.update(|_, cx| {
+            voice.update(cx, |v, cx| {
+                v.set_push_held(
+                    Held {
+                        talk: false,
+                        mute: true,
+                    },
+                    cx,
+                );
+                v.set_muted(false, cx);
+            })
+        });
+        h.click("record-mute");
+        assert!(!h.cx.update(|_, cx| voice.read(cx).transmitting()));
+        h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_muted(true, cx)));
         h.click("change-voice-keys");
         h.cx.simulate_keystrokes("escape");
         h.wait_until("back in voice", |cx| {

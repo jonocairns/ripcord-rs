@@ -245,8 +245,12 @@ impl Voice {
 
     /// Temporary overrides never change the user's mute toggle.
     pub fn transmitting(&self) -> bool {
-        let allowed = self.read(|s| s.allowed.mic).unwrap_or(false);
-        allowed && !self.deafened && !self.held.mute && (self.held.talk || !self.mic_muted)
+        !self.deafened
+            && !self.held.mute
+            && self.read(|s| {
+                s.allowed.mic
+                    && (!self.mic_muted || (self.held.talk && s.mic_epoch == self.mic_epoch))
+            }) == Some(true)
     }
 
     /// Reads the media session's snapshot, while connected.
@@ -465,7 +469,11 @@ impl Voice {
         let Some(session) = &self.session else {
             return;
         };
-        session.send(Cmd::Transmit(transmitting));
+        session.send(if transmitting && self.mic_muted {
+            Cmd::PushToTalk(self.mic_epoch)
+        } else {
+            Cmd::Transmit(transmitting)
+        });
         session.send(Cmd::Deafen(self.deafened));
         let state = (!transmitting, self.deafened);
         if self.sent.replace(state) == Some(state) {
@@ -536,30 +544,36 @@ impl Voice {
     }
 
     pub fn set_push_held(&mut self, held: ptt::Held, cx: &mut Context<Self>) {
-        self.held = if self.can_use_keys() {
-            held
+        if self.can_use_keys() {
+            self.held = held;
         } else {
-            ptt::Held::default()
-        };
+            self.held.talk = false;
+        }
         self.apply_audio(cx);
         cx.notify();
     }
 
-    /// Drop the old receiver, including queued presses and pending releases.
-    /// The caller reapplies the resting mic state immediately.
+    /// Forget talk immediately. Keep an active mute through recording or
+    /// interruption until we can check its primary before reopening the mic.
     fn reset_push_keys(&mut self, cx: &mut Context<Self>) {
         self.push_keys = None;
-        self.held = ptt::Held::default();
-        if !ptt::SUPPORTED || !self.can_use_keys() {
+        self.held.talk = false;
+        if !ptt::SUPPORTED {
+            self.held.mute = false;
             return;
         }
-        let Some(keys) = ptt::Keys::new(
+        if !self.can_use_keys() {
+            return;
+        }
+        let Some(mut keys) = ptt::Keys::new(
             self.prefs.push_to_talk.as_deref(),
             self.prefs.push_to_mute.as_deref(),
             |message| self.problem(message, cx),
         ) else {
+            self.held.mute = false;
             return;
         };
+        self.held = keys.initial(self.held.mute);
         let (delay, changes) =
             tokio::sync::watch::channel(Duration::from_millis(self.prefs.push_release_delay_ms));
         let (tx, mut rx) = tokio::sync::watch::channel(self.held);
@@ -638,7 +652,7 @@ impl Voice {
             && let Some(session) = &self.session
         {
             session.signalling_lost();
-            if self.push_keys.is_some() || self.held != ptt::Held::default() {
+            if self.push_keys.is_some() || self.held.talk {
                 self.reset_push_keys(cx);
                 self.apply_audio(cx);
                 cx.notify();

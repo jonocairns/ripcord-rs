@@ -396,8 +396,10 @@ pub struct Snapshot {
 }
 
 pub enum Cmd {
-    /// Sends the mic, as mute, deafen and push-to-talk decide.
+    /// Sets the mic state, cancelling any previous temporary talk override.
     Transmit(bool),
+    /// Opens a muted mic only for the uninterrupted session that saw the press.
+    PushToTalk(u64),
     Deafen(bool),
     /// Starts or switches a screen share, or stops it with `None`.
     Share(Option<(ShareSource, Preset)>),
@@ -503,6 +505,7 @@ impl Session {
             paused: false,
             signalling_lost: false,
             transmit: join.transmitting,
+            talk_epoch: None,
             deafened: join.deafened,
             devices: join.devices,
             watch: None,
@@ -700,6 +703,7 @@ struct Worker {
     signalling_lost: bool,
     /// What the UI wants: sending the mic, and deafened.
     transmit: bool,
+    talk_epoch: Option<u64>,
     deafened: bool,
     devices: Devices,
     /// Watch the same participant and source even if LiveKit replaces its SID.
@@ -945,7 +949,7 @@ impl Worker {
     async fn open_audio(&mut self) -> Result<()> {
         if self.allowed.mic && self.mic.is_none() {
             let (track, tx) = audio::pcm_track("microphone");
-            if self.paused || !self.transmit || self.deafened {
+            if !self.transmitting() {
                 track.mute();
             }
             let publication = self
@@ -1024,9 +1028,21 @@ impl Worker {
         }
     }
 
+    // A regrant can reopen audio before the UI has observed the revoke.
+    // Check the press here too, including commands already in the queue.
+    fn transmitting(&self) -> bool {
+        !self.paused
+            && !self.deafened
+            && self.allowed.mic
+            && self.transmit
+            && self
+                .talk_epoch
+                .is_none_or(|epoch| self.shared.snapshot.lock().unwrap().mic_epoch == epoch)
+    }
+
     /// Applies mute and deafen to the devices and the mic publication.
     fn apply_audio(&self) {
-        let transmitting = !self.paused && self.transmit && !self.deafened && self.allowed.mic;
+        let transmitting = self.transmitting();
         if let Some(audio) = &self.audio {
             audio.set_transmitting(transmitting && self.mic.is_some());
             audio.set_deafened(self.deafened);
@@ -1050,6 +1066,12 @@ impl Worker {
         match cmd {
             Cmd::Transmit(on) => {
                 self.transmit = on;
+                self.talk_epoch = None;
+                self.apply_audio();
+            }
+            Cmd::PushToTalk(epoch) => {
+                self.transmit = true;
+                self.talk_epoch = Some(epoch);
                 self.apply_audio();
             }
             Cmd::Deafen(on) => {
@@ -1270,15 +1292,19 @@ impl Worker {
     async fn event(&mut self, event: RoomEvent) {
         let reconnected = matches!(event, RoomEvent::Reconnected);
         match event {
-            RoomEvent::Reconnecting => self.shared.update(|s| {
-                s.reconnecting = true;
-                s.mic_epoch += 1;
-            }),
+            RoomEvent::Reconnecting => {
+                self.shared.update(|s| {
+                    s.reconnecting = true;
+                    s.mic_epoch += 1;
+                });
+                self.apply_audio();
+            }
             RoomEvent::Reconnected => {
                 self.shared.update(|s| {
                     s.reconnecting = false;
                     s.mic_epoch += 1;
                 });
+                self.apply_audio();
                 self.check_captures().await;
                 self.reconcile_publications().await;
             }
@@ -1289,11 +1315,9 @@ impl Worker {
             } => {
                 self.check_captures().await;
                 self.last_frames.remove(&previous_sid);
+                let transmitting = self.transmitting();
                 let slot = match publication.source() {
-                    TrackSource::Microphone => self
-                        .mic
-                        .as_mut()
-                        .map(|(p, _)| (p, self.transmit && !self.deafened && self.allowed.mic)),
+                    TrackSource::Microphone => self.mic.as_mut().map(|(p, _)| (p, transmitting)),
                     TrackSource::Camera => self
                         .camera
                         .as_mut()
