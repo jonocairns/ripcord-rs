@@ -29,6 +29,20 @@ A WSL run on a Ryzen 7 7800X3D replayed the same 1,213 mono frames through both 
 | WebRTC | 0.92% | 0.13 ms | 19 ms | −12.6 dBFS | −46.0 dBFS |
 | Advanced | 39.13% | 4.42 ms | 63 ms | −15.0 dBFS | PCM silence |
 
+### Why Advanced runs on the CPU
+
+Ripcord ships CPU-only sherpa-onnx libraries. We tested the same model directly in ONNX Runtime to see whether a different build would be worthwhile. These numbers measure inference alone, not microphone-to-speaker delay or performance during a game.
+
+| Windows, 10 ms audio frames | Mean time | p99 time | Process CPU time per frame |
+|---|---:|---:|---:|
+| Ryzen 7 7800X3D, one thread | 4.17 ms | 5.52 ms | 4.17 ms |
+| RTX 5080, DirectML | 6.98 ms | 7.49 ms | 4.63 ms |
+| Integrated Radeon, DirectML | 6.88 ms | 7.58 ms | 2.66 ms |
+
+After 50 warm-up frames, ONNX Runtime 1.24.4 processed 1,000 frames of synthetic speech and noise at real-time intervals. Both GPUs ran with CPU fallback disabled. All three paths stayed under 10 ms. Only the Radeon saved CPU time, about 15% of one core, and it left less time for other audio work.
+
+On an M4 Pro, Core ML with CPU and GPU enabled preferred the CPU for all 927 operations. It averaged 4.41 ms against 4.21 ms for the CPU provider. Revisit GPU support if a test under game load shows fewer missed audio deadlines or better game frame times.
+
 ## Bitrates follow v2.8, except the screen-share start cap
 
 The tables are v2.8's `screen` and `camera` tables from `apps/client/src/components/voice-provider/video/video-bitrate-policy.ts`, unchanged. A preset picks the first row whose pixel count is at least its own, then the first column whose frame rate is at least its own. Video is H.264, one layer without simulcast, with `MaintainFramerateAndResolution`.
