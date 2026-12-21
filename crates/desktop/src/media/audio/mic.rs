@@ -49,8 +49,11 @@ pub(super) fn load_filter() -> Result<OnlineSpeechDenoiser> {
     model.write_all(include_bytes!(
         "../../../../../assets/voice-filter/dpdfnet8_48khz_hr.onnx"
     ))?;
+    // Windows needs the writer closed before ONNX Runtime reopens the file.
+    // Keep the path guard alive through creation so it still cleans up on error.
+    let model_path = model.into_temp_path();
     let mut config = OnlineSpeechDenoiserConfig::default();
-    config.model.dpdfnet.model = Some(model.path().to_str().context("invalid model path")?.into());
+    config.model.dpdfnet.model = Some(model_path.to_str().context("invalid model path")?.into());
     let filter = OnlineSpeechDenoiser::create(&config).context("could not load DPDFNet")?;
     anyhow::ensure!(
         filter.sample_rate() == RATE as i32 && filter.frame_shift_in_samples() == CHUNK as i32
