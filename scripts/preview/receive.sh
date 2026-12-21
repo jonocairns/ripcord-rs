@@ -14,6 +14,7 @@ state=/mnt/cache/appdata/ripcord-preview-deploy
 repo=jonocairns/ripcord-rs
 ip=$(cat "$config/ip")
 url=$(cat "$config/url")
+proxy=$(cat "$config/proxy")
 RIPCORD_PREVIEW_URL=$url bash "$config/check-url.sh"
 test -d "$state"
 exec 8>/var/lock/ripcord-preview-receive.lock
@@ -70,7 +71,7 @@ jq -e --arg sha "$sha" '.architecture == "amd64" and .os == "linux" and
   .config.Labels["org.opencontainers.image.revision"] == $sha' image.json >/dev/null
 test "$(head_sha)" = "$sha"
 docker load -i "$server"
-RIPCORD_PREVIEW_URL=$url bash "$config/tycho.sh" "$ip" "$sha" "sha256:$image"
+RIPCORD_PREVIEW_URL=$url RIPCORD_PREVIEW_PROXY=$proxy bash "$config/tycho.sh" "$ip" "$sha" "sha256:$image"
 echo "$sha" >packages/revision
 rm -rf "$state/previous"
 if [[ -d $state/latest ]]; then mv "$state/latest" "$state/previous"; fi

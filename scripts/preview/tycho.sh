@@ -11,8 +11,8 @@ exec 9>/var/lock/ripcord-preview.lock
 flock -n 9
 
 healthy() {
-  # Verify the private proxy's certificate and routing before accepting a swap.
-  curl --noproxy '*' --proto '=https' --resolve "${RIPCORD_PREVIEW_URL#https://}:443:$ip" \
+  # The proxy has its own LAN address. Use the same private DNS as clients.
+  curl --noproxy '*' --proto '=https' \
     -fs --max-time 3 --location --max-redirs 0 "$RIPCORD_PREVIEW_URL/healthz" |
     jq -e '.status == "ok" and .checks.db == true' >/dev/null
 }
@@ -25,21 +25,26 @@ verify() {
 
 # Refuse drift rather than replacing a different installation or a missing disk.
 test -d "$data"
-old=$(docker inspect --type container "$name" | jq -er --arg ip "$ip" --arg bind "$data:$mount" '
-  .[0] | select(.State.Running and .HostConfig.NetworkMode == "bridge" and
+old=$(docker inspect --type container "$name" | jq -er --arg ip "$ip" --arg bind "$data:$mount" --arg network "$name" '
+  .[0] | select(.State.Running and .HostConfig.NetworkMode == $network and
+    (.NetworkSettings.Networks | keys) == [$network] and
     .HostConfig.Binds == [$bind] and .HostConfig.PortBindings == {
-      "4991/tcp":[{HostIp:"127.0.0.1",HostPort:"4992"}],
       "41000/tcp":[{HostIp:$ip,HostPort:"41000"}],
       "41000/udp":[{HostIp:$ip,HostPort:"41000"}]} and
     (.Config.Env | index("RIPCORD_RTC_IP="+$ip) != null and index("RIPCORD_RTC_PORT=41000") != null)) | .Id')
 docker image inspect "$tag" | jq -e --arg image "$image" --arg rev "$revision" '
   .[0] | .Id == $image and .Architecture == "amd64" and .Os == "linux" and
     .Config.Labels["org.opencontainers.image.revision"] == $rev' >/dev/null
-# Only the host proxy reaches the loopback binding through the bridge gateway.
-# Trust that hop, not the whole network, for per-client login limits.
-gateway=$(docker inspect -f '{{.NetworkSettings.Networks.bridge.Gateway}}' "$old")
-test -n "$gateway"
-proxy="RIPCORD_TRUSTED_PROXIES=$gateway"
+# A dynamic address can move on restart and put every login in one bucket.
+docker network inspect "$name" | jq -e '
+  .[0] | .Driver == "bridge" and any(.IPAM.Config[]; .IPRange | length > 0)' >/dev/null
+proxy_ip=$(docker inspect --type container "${RIPCORD_PREVIEW_PROXY:?}" | jq -er --arg network "$name" '
+  .[0] | select(.State.Running) | .NetworkSettings.Networks[$network] |
+  select(.IPAddress == .IPAMConfig.IPv4Address) | .IPAddress | select(length > 0)') || {
+  echo 'Preview needs a running proxy with a static address on its bridge' >&2
+  exit 1
+}
+proxy="RIPCORD_TRUSTED_PROXIES=$proxy_ip"
 if docker inspect "$old" | jq -e --arg image "$image" --arg proxy "$proxy" '
   .[0] | .Image == $image and (.Config.Env | index($proxy) != null)' >/dev/null; then
   verify
@@ -47,11 +52,12 @@ if docker inspect "$old" | jq -e --arg image "$image" --arg proxy "$proxy" '
   exit 0
 fi
 
+healthy || { echo 'Preview HTTPS health check failed before swap' >&2; exit 1; }
 old_image=$(docker inspect -f '{{.Image}}' "$old")
-candidate=$(docker create --pull=never --name "$name-next" --network bridge --restart unless-stopped \
+candidate=$(docker create --pull=never --name "$name-next" --network "$name" --restart unless-stopped \
   --security-opt no-new-privileges --cap-drop ALL \
   -v "$data:$mount" -e "RIPCORD_RTC_IP=$ip" -e RIPCORD_RTC_PORT=41000 -e "$proxy" \
-  -p "127.0.0.1:4992:4991" -p "$ip:41000:41000/tcp" -p "$ip:41000:41000/udp" "$image")
+  -p "$ip:41000:41000/tcp" -p "$ip:41000:41000/udp" "$image")
 
 rollback() {
   trap - EXIT HUP INT TERM
