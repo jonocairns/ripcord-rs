@@ -1,6 +1,12 @@
 # c3: voice in the desktop app
 
-Voice runs in the GPUI desktop app on macOS. Clicking a voice channel joins it with `voice.join`. The app then connects LiveKit through the server's own origin, where `/rtc` proxies signalling. Mic processing runs through libwebrtc's APM. The app also covers mute, deafen, global push-to-talk, speaking rings, device choice, the camera, screen and window share with audio, and watching one share or camera at a time. Each voice channel lists its members with their state. The code is in `crates/desktop/src/voice.rs` (UI and server calls) and `crates/desktop/src/media/` (the LiveKit session, capture, audio and push-to-talk). The rules it follows come from [spike-desktop-media.md](spike-desktop-media.md#what-c3-should-know).
+Clicking a voice channel in the GPUI desktop app joins it with `voice.join`. The app then connects LiveKit through the server's own origin, where `/rtc` proxies signalling. Mic processing runs through libwebrtc's audio processing module (APM). The code is in `crates/desktop/src/voice.rs` (UI and server calls) and `crates/desktop/src/media/` (the LiveKit session, capture, audio and global shortcuts).
+
+## Global shortcuts temporarily override the mic toggle
+
+On Windows and macOS, open **Voice & video → Global shortcuts → Change**. Click **Record shortcut**, press the keys, then save. Both shortcuts start off. Hold push-to-talk to speak while muted, or hold push-to-mute to silence an open mic. Mute wins if both are down. Neither shortcut overrides deafen or channel permissions.
+
+The release delay defaults to 20 ms per key. If Advanced cuts off the end of a word, try a longer delay. A longer delay also keeps the mic open longer after you release talk. Talk requires an exact combination to start, so binding V won't open the mic when you paste with Ctrl+V. Pressing Shift to sprint during a hold won't release it. After reconnecting, press talk again.
 
 ## Advanced noise suppression trades CPU and delay for quieter background noise
 
@@ -75,10 +81,10 @@ The test content matters. A first version never restored its noise rows, so afte
 ## Other known gaps
 
 - Each unpublish leaves a transceiver in the publisher's peer connection until the room closes (livekit 0.13). The app unpublishes only on a revoke or a preset change, so this rarely grows.
-- Capture runs on macOS and [Windows](windows-capture.md). Global push-to-talk and the zero-copy video stage are macOS-only; elsewhere watched video is drawn as images. See [c4-desktop-packaging.md](c4-desktop-packaging.md#unproven-on-windows-and-linux).
+- Capture and global shortcuts run on macOS and [Windows](windows-capture.md). The zero-copy video stage is macOS-only; elsewhere watched video is drawn as images. See [c4-desktop-packaging.md](c4-desktop-packaging.md#unproven-on-windows-and-linux).
 
 ## Tests
 
-`scripts/e2e.sh` runs two desktop voice tests. `tests/flows.rs::join_voice_talk_mute_deafen_share_and_watch` drives the real app against the real server and a `ripcord_e2e::peer::Peer`. `tests/media.rs` drives the media session against a bare livekit-server and covers a revoke. Both use a tone for the mic (`RIPCORD_FAKE_AUDIO=1`) and the synthetic share source, so they run headless.
+`scripts/e2e.sh` runs the desktop voice flows in `tests/flows.rs` against a real Ripcord server, including shortcut recording, simultaneous holds and interruptions. `tests/media.rs` drives the media session against a bare livekit-server, including switching suppression during a call. Both use a tone for the mic (`RIPCORD_FAKE_AUDIO=1`) and the synthetic share source, so they run headless. Check physical shortcuts with a game in focus and listen for clipped words or echo with real speakers before switching clients.
 
 To repeat a run, start a server, then run `cargo run --release -p ripcord-desktop --example voice_bench -- <flags>`. The flags are listed in the doc comment of `crates/desktop/examples/voice_bench.rs`. Run it once as the sharer with `--share-window <window id>` and once as the viewer with `--watch`, both with `RUST_LOG=info,ripcord_desktop::stats=debug` to get the 2-second stats lines.

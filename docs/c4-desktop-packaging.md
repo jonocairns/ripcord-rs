@@ -102,7 +102,7 @@ The media layer was macOS-only. Voice audio (cpal, the LiveKit SDK and its echo 
 | --- | --- | --- |
 | Screen, window and camera capture | ScreenCaptureKit and AVFoundation in `capture.swift` | [Windows Graphics Capture and Media Foundation](windows-capture.md); Linux keeps Share and Camera disabled |
 | Drawing a watched video | GPUI's `surface` from the decoded CVPixelBuffer, no copy | libwebrtc converts each frame to BGRA and the stage draws it as an image, dropping the last one from the sprite atlas |
-| Global push-to-talk | `CGEventSourceKeyState` polling | `ptt::SUPPORTED` is false; Settings hides the key, and a saved keybind is refused with "Global push-to-talk works only on macOS for now." |
+| Global push-to-talk and push-to-mute | `CGEventSourceKeyState` polling | Windows polls `GetAsyncKeyState`. Linux hides global shortcuts. |
 | Memory stats log | `proc_pid_rusage` | Not logged |
 
 ## Unproven on Windows and Linux
@@ -117,6 +117,6 @@ Nothing below has run on real hardware:
 - **Capture.** Windows needs hardware checks for display changes, game windows and webcam switching. Linux still needs screen capture and V4L2.
 - **Per-app audio.** Windows uses WASAPI process loopback in-process. Verify isolation on real devices. Linux still needs PulseAudio or PipeWire capture.
 - **Hardware encode.** The LiveKit Rust SDK has no Windows hardware encoder ([livekit/rust-sdks#835](https://github.com/livekit/rust-sdks/issues/835)), and on Linux only NVIDIA and VAAPI, untested. Shares would encode in software.
-- **Global push-to-talk.** Windows needs a low-level keyboard hook or raw input, X11 can poll or use XInput2, and Wayland offers no global key access to ordinary apps, only the GlobalShortcuts portal.
+- **Global shortcuts.** Check both holds with a fullscreen Windows game in focus. Linux needs separate X11 and Wayland support.
 - **The session's location on Windows.** It is saved under `%APPDATA%\Ripcord`, which no one has checked on Windows.
 - **Packaging beyond the tarball and zip.** No AppImage, Flatpak, .deb, MSI or MSIX, no Windows code signing (SmartScreen warns on an unsigned exe), and no x86_64 Linux build.
