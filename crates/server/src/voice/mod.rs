@@ -223,6 +223,12 @@ impl Voice {
         self.seats().is_empty()
     }
 
+    pub fn holds_seat(&self, user_id: i64, conn: ConnId) -> bool {
+        self.seats()
+            .get(&user_id)
+            .is_some_and(|seat| seat.conn == Connection::Open(conn))
+    }
+
     /// Every seat in the channels `visible` accepts, by user id.
     pub fn members(&self, mut visible: impl FnMut(i64) -> bool) -> Vec<VoiceMember> {
         let mut members: Vec<VoiceMember> = self

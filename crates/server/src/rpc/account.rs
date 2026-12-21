@@ -80,7 +80,6 @@ async fn renew((state, session): Ctx<'_>, version: i64, reason: &str) -> ApiResu
         reason,
         Some(session.conn_id),
     );
-    crate::voice::evict_locked(state, session.user_id).await;
     tokens::issue(state, session.user_id, version).await
 }
 
@@ -119,6 +118,7 @@ pub async fn change_password(ctx: Ctx<'_>, p: ChangePasswordParams) -> ApiResult
     )
     .await?;
     tx.commit().await?;
+    crate::voice::evict_locked(state, session.user_id).await;
     renew(
         ctx,
         version,
@@ -310,5 +310,9 @@ async fn set_totp(
     let version = tokens::rotate_credentials(&mut tx, session.user_id).await?;
     activity(&mut tx, activity_kind, Some(session.user_id), None).await?;
     tx.commit().await?;
+    // Changing 2FA keeps the caller signed in, including their current call.
+    if !state.voice.holds_seat(session.user_id, session.conn_id) {
+        crate::voice::evict_locked(state, session.user_id).await;
+    }
     Ok(version)
 }

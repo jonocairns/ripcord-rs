@@ -7,9 +7,10 @@ use anyhow::{Result, anyhow, bail};
 use ripcord_client::{
     Auth, Client, Error, Status,
     protocol::{
-        Empty, ErrorCode, Event, Method, PresenceStatus, close,
+        ChannelKind, Empty, ErrorCode, Event, Method, PresenceStatus, close,
         http::{LoginMode, LoginResponse, Verify2faRequest},
         methods::*,
+        voice::{VoiceJoin, VoiceJoinParams, VoiceLeave},
     },
 };
 
@@ -703,7 +704,8 @@ pub async fn private_diagnostics(env: &Env) -> Result<()> {
 
 pub async fn two_factor(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
-    let (old_tokens, frank, _, _frank_events) = connect(&auth, "frank", "frank-password").await?;
+    let (old_tokens, frank, ready, _frank_events) =
+        connect(&auth, "frank", "frank-password").await?;
     let (_other, _, mut other_events) = auth.connect(&old_tokens.token).await?;
 
     let wrong = PasswordParams {
@@ -732,12 +734,24 @@ pub async fn two_factor(env: &Env) -> Result<()> {
             .await,
         ErrorCode::BadRequest,
     )?;
+    let voice = VoiceJoinParams {
+        channel_id: ready
+            .channels
+            .iter()
+            .find(|c| c.kind == ChannelKind::Voice)
+            .ok_or_else(|| anyhow!("missing voice channel"))?
+            .id,
+        ..Default::default()
+    };
+    frank.request::<VoiceJoin>(voice).await?;
     let mut used_codes = Vec::new();
     let renewed = frank
         .request::<TotpConfirm>(confirm(
             fresh_totp_code(&setup.secret, &mut used_codes).await?,
         ))
         .await?;
+    // The connection that enabled 2FA keeps its existing call.
+    frank.request::<VoiceLeave>(Empty {}).await?;
 
     let kicked = wait_closed(&mut other_events).await?;
     ensure(
@@ -791,7 +805,7 @@ pub async fn two_factor(env: &Env) -> Result<()> {
         true,
     )
     .await?;
-    let (_watcher, _, mut watcher_events) = auth.connect(&tokens.token).await?;
+    let (watcher, _, mut watcher_events) = auth.connect(&tokens.token).await?;
 
     // Regenerating replaces every unused recovery code.
     let password_and_code = |code: String| PasswordAndCodeParams {
@@ -832,6 +846,7 @@ pub async fn two_factor(env: &Env) -> Result<()> {
             .await,
         ErrorCode::BadRequest,
     )?;
+    let other_call = watcher.request::<VoiceJoin>(voice).await?;
     let disabled = frank
         .request::<TotpDisable>(password_and_code(
             fresh_totp_code(&setup.secret, &mut used_codes).await?,
@@ -841,6 +856,15 @@ pub async fn two_factor(env: &Env) -> Result<()> {
     ensure(
         kicked.code == close::KICKED,
         format!("disabling 2FA closed the other session with {kicked:?}"),
+    )?;
+    let response = reqwest::Client::new()
+        .get(format!("{}/rtc/validate", env.url))
+        .bearer_auth(other_call.token)
+        .send()
+        .await?;
+    ensure(
+        response.status() == 401,
+        "disabling 2FA revoked the other device's call grant",
     )?;
     let status = frank.request::<TotpStatus>(Empty {}).await?;
     ensure(!status.enabled, "2FA is off")?;
