@@ -3,6 +3,7 @@
 //! running the model.
 
 use std::{
+    collections::VecDeque,
     io::Write as _,
     sync::{Arc, Mutex, mpsc},
 };
@@ -15,30 +16,72 @@ use super::{AudioProcessingModule, CHUNK, RATE, Resample};
 /// A quick release/repress must invalidate even a frame already in inference.
 #[derive(Default)]
 pub(super) struct Gate {
-    pub advanced: bool,
-    pub apm: Option<Arc<Mutex<AudioProcessingModule>>>,
+    apm: Option<AudioProcessingModule>,
+    advanced: bool,
+    reference: VecDeque<[i16; CHUNK]>,
+    delay_ms: i32,
+    transmitting: bool,
     generation: u64,
+    dropped: u32,
+    was_slow: bool,
 }
 
 impl Gate {
-    pub fn set(&mut self, on: bool) {
-        if on && self.apm.is_none() {
-            // WebRTC's suppression can retain a tail well past its nominal
-            // delay. Start each burst with fresh state off the device thread.
-            self.apm = Some(Arc::new(Mutex::new(AudioProcessingModule::new(
-                true,
-                true,
-                true,
-                !self.advanced,
-            ))));
-            self.generation += 1;
-        } else if !on {
-            self.apm = None;
+    pub fn enqueue(&mut self, mic: &Input, generation: u64, chunk: Vec<i16>) {
+        if mic.try_send((generation, chunk)).is_err() {
+            self.dropped += 1;
         }
     }
 
+    /// Require at least 100 ms lost in each of two consecutive 2 s ticks.
+    pub fn overloaded(&mut self) -> bool {
+        let slow = std::mem::take(&mut self.dropped) >= 10;
+        let previous = std::mem::replace(&mut self.was_slow, slow);
+        self.advanced && slow && previous
+    }
+
+    pub fn render(&mut self, chunk: &[i16]) {
+        let Some(apm) = &mut self.apm else { return };
+        let mut frame: [i16; CHUNK] = chunk.try_into().unwrap();
+        if self.reference.len() == 10 {
+            self.reference.pop_front();
+        }
+        self.reference.push_back(frame);
+        let _ = apm.process_reverse_stream(&mut frame, RATE as i32, 1);
+    }
+
+    fn has_reference(&self) -> bool {
+        self.reference.iter().flatten().any(|&sample| sample != 0)
+    }
+
+    pub fn set(&mut self, on: bool) {
+        if !on || self.transmitting {
+            self.transmitting = on;
+            return;
+        }
+        let has_reference = self.has_reference();
+        let Some(apm) = &mut self.apm else { return };
+        if !has_reference {
+            // No recent playback to cancel. Priming with silence alone
+            // can drive gain into clipping, so start fresh instead.
+            *apm = AudioProcessingModule::new(true, true, true, !self.advanced);
+        } else {
+            // Loud mic input can ring for 40 hops. Drain both streams together
+            // off the device thread, ending with the last 100 ms of playback
+            // to restore delay alignment without losing the learned echo path.
+            let silence = std::iter::repeat_n([0; CHUNK], 50 - self.reference.len());
+            for mut far in silence.chain(self.reference.iter().copied()) {
+                let _ = apm.process_reverse_stream(&mut far, RATE as i32, 1);
+                let _ = apm.set_stream_delay_ms(self.delay_ms);
+                let _ = apm.process_stream(&mut [0; CHUNK], RATE as i32, 1);
+            }
+        }
+        self.generation += 1;
+        self.transmitting = true;
+    }
+
     pub fn current(&self) -> Option<u64> {
-        self.apm.as_ref().map(|_| self.generation)
+        self.transmitting.then_some(self.generation)
     }
 }
 
@@ -71,46 +114,53 @@ pub(super) fn capture(
 ) -> impl FnMut(&[f32], i32) {
     let mut to_48k = Resample::new(rate, RATE);
     let mut pending = Vec::with_capacity(CHUNK * 4);
-    let mut previous = 0;
+    let mut previous = None;
     move |data, delay_ms| {
-        let (generation, apm) = {
-            let gate = gate.lock().unwrap();
-            let Some(apm) = &gate.apm else { return };
-            (gate.generation, apm.clone())
-        };
-        if generation != previous {
+        let generation = gate.lock().unwrap().current();
+        let opening = generation.is_some() && generation != previous;
+        previous = generation;
+        if opening {
             // Drop the device buffer straddling unmute, the partial frame
             // and any samples left in the resampler from the previous burst.
             pending.clear();
             to_48k = Resample::new(rate, RATE);
-            previous = generation;
-            return;
-        }
-        for frame in data.chunks(channels) {
-            let mono = frame.iter().sum::<f32>() / channels as f32;
-            pending.push((mono.clamp(-1.0, 1.0) * i16::MAX as f32) as i16);
+            pending.resize(data.len() / channels, 0);
+        } else {
+            for frame in data.chunks(channels) {
+                let mono = frame.iter().sum::<f32>() / channels as f32;
+                pending.push((mono.clamp(-1.0, 1.0) * i16::MAX as f32) as i16);
+            }
         }
         while pending.len() >= to_48k.chunk() {
             let raw: Vec<i16> = pending.drain(..to_48k.chunk()).collect();
             let mut chunk = to_48k.convert(&raw);
-            {
-                let mut apm = apm.lock().unwrap();
-                let _ = apm.set_stream_delay_ms(delay_ms);
-                let _ = apm.process_stream(&mut chunk, RATE as i32, 1);
+            // A callback already in progress must not refill a drained APM.
+            let mut gate = gate.lock().unwrap();
+            if gate.current() != generation || opening && !gate.has_reference() {
+                return;
             }
-            let _ = mic.try_send((generation, chunk));
+            gate.delay_ms = delay_ms;
+            let Some(apm) = &mut gate.apm else { return };
+            let _ = apm.set_stream_delay_ms(delay_ms);
+            let _ = apm.process_stream(&mut chunk, RATE as i32, 1);
+            if !opening && let Some(generation) = generation {
+                gate.enqueue(&mic, generation, chunk);
+            }
         }
     }
 }
 
 pub(super) fn start(
     gate: Arc<Mutex<Gate>>,
+    rx: mpsc::Receiver<(u64, Vec<i16>)>,
     filter: Option<OnlineSpeechDenoiser>,
     mut publish: impl FnMut(Vec<i16>) + Send + 'static,
-) -> Result<Input> {
-    // Allow a device to deliver several 10 ms chunks in one callback, but
-    // never let slow inference build up a growing backlog of speech.
-    let (tx, rx) = mpsc::sync_channel::<(u64, Vec<i16>)>(5);
+) -> Result<()> {
+    {
+        let mut gate = gate.lock().unwrap();
+        gate.advanced = filter.is_some();
+        gate.apm = Some(AudioProcessingModule::new(true, true, true, !gate.advanced));
+    }
     std::thread::Builder::new()
         .name("ripcord-mic".into())
         .spawn(move || {
@@ -146,13 +196,72 @@ pub(super) fn start(
                 }
             }
         })?;
-    Ok(tx)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn only_sustained_advanced_queue_loss_triggers_fallback() {
+        let (input, _rx) = mpsc::sync_channel(1);
+        let mut gate = Gate {
+            advanced: true,
+            ..Default::default()
+        };
+        gate.enqueue(&input, 1, vec![0; CHUNK]);
+        for (lost, fallback) in [(10, false), (9, false), (10, false), (10, true)] {
+            for _ in 0..lost {
+                gate.enqueue(&input, 1, vec![0; CHUNK]);
+            }
+            assert_eq!(gate.overloaded(), fallback);
+        }
+    }
+
+    #[test]
+    fn the_first_second_after_unmute_still_cancels_playback() {
+        let gate = Arc::new(Mutex::new(Gate::default()));
+        let (tx, rx) = mpsc::channel();
+        let (input, queue) = mpsc::sync_channel(5);
+        start(gate.clone(), queue, None, move |chunk| {
+            tx.send(chunk).unwrap()
+        })
+        .unwrap();
+        let mut capture = capture(input, gate.clone(), RATE, 1);
+        // Five seconds to learn a 30 ms echo, one second muted, one back on.
+        let mut seed = 17u32;
+        let mut history = VecDeque::from([[0; CHUNK]; 3]);
+        let mut energy = 0.;
+        for i in 0..700 {
+            if i == 0 || i == 500 || i == 600 {
+                gate.lock().unwrap().set(i != 500);
+            }
+            let far = std::array::from_fn(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed as i32 >> 17) as i16
+            });
+            gate.lock().unwrap().render(&far);
+            history.push_back(far);
+            let mut echo = history.pop_front().unwrap().map(|s| s as f32 / 65536.);
+            // A loud local tone during mute must not leak through on unmute.
+            if (580..600).contains(&i) {
+                for (j, sample) in echo.iter_mut().enumerate() {
+                    *sample += 0.6 * (std::f32::consts::TAU * j as f32 / 120.).sin();
+                }
+            }
+            capture(&echo, 30);
+            if (1..500).contains(&i) || i > 600 {
+                let frame = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                if i > 600 {
+                    energy += frame.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+                }
+            }
+        }
+        let rms = (energy / (99 * CHUNK) as f64).sqrt();
+        assert!(rms < 100., "residual echo RMS: {rms}");
+    }
 
     #[test]
     fn mute_discards_partial_queued_and_delayed_audio_even_on_quick_repress() {
@@ -163,8 +272,8 @@ mod tests {
     fn check_mute(filter: Option<OnlineSpeechDenoiser>) {
         let gate = Arc::new(Mutex::new(Gate::default()));
         let (tx, rx) = mpsc::channel();
-        gate.lock().unwrap().advanced = filter.is_some();
-        let input = start(gate.clone(), filter, move |chunk| {
+        let (input, queue) = mpsc::sync_channel(5);
+        start(gate.clone(), queue, filter, move |chunk| {
             tx.send(chunk).unwrap();
         })
         .unwrap();
@@ -189,13 +298,9 @@ mod tests {
         for muted_frames in [20, 0] {
             gate.lock().unwrap().set(false);
             gate.lock().unwrap().set(true);
-            let apm = gate.lock().unwrap().apm.clone().unwrap();
             let mut peak = 0;
             for (i, frame) in frames.iter().enumerate() {
-                apm.lock()
-                    .unwrap()
-                    .process_reverse_stream(&mut [0; CHUNK], RATE as i32, 1)
-                    .unwrap();
+                gate.lock().unwrap().render(&[0; CHUNK]);
                 capture(frame, 20);
                 if i > 0 {
                     peak = peak.max(receive_peak());

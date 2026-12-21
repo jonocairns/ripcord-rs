@@ -817,7 +817,12 @@ impl Worker {
                 _ = tick.tick() => {
                     self.check_captures().await;
                     self.stats().await;
-                    if self.audio.as_ref().is_some_and(|a| a.default_changed(&self.devices)) {
+                    if self.audio.as_ref().is_some_and(Audio::filter_overloaded) {
+                        // Fall back for this call without changing the saved preference.
+                        self.devices.advanced_noise_suppression = false;
+                        self.problem("Advanced noise suppression couldn't keep up. Switched to standard noise suppression for this call.".into());
+                        self.reopen_devices().await;
+                    } else if self.audio.as_ref().is_some_and(|a| a.default_changed(&self.devices)) {
                         self.reopen_devices().await;
                     }
                 }

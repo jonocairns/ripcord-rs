@@ -218,26 +218,37 @@ impl Audio {
 
     /// Opens the streams, returning the device names.
     fn open(&mut self, devices: &Devices, stop: std::sync::mpsc::Receiver<()>) -> Result<Names> {
-        let advanced = self.mic.is_some() && devices.advanced_noise_suppression;
-        let filter = if advanced {
-            mic::load_filter()
-                .inspect_err(|error| tracing::warn!(%error, "loading DPDFNet"))
-                .ok()
-        } else {
-            None
-        };
-        self.filter_failed = advanced && filter.is_none();
+        self.filter_failed = false;
+        // Don't load the model on every retry while a device is unavailable.
+        let (tx, rx) = std::sync::mpsc::sync_channel(5);
+        let names = self.open_streams(devices, self.mic.as_ref().map(|_| tx), stop)?;
+        if let Some(sender) = self.mic.clone() {
+            let filter = if devices.advanced_noise_suppression {
+                mic::load_filter()
+                    .inspect_err(|error| tracing::warn!(%error, "loading DPDFNet"))
+                    .ok()
+            } else {
+                None
+            };
+            self.filter_failed = devices.advanced_noise_suppression && filter.is_none();
+            mic::start(self.gate.clone(), rx, filter, move |chunk| {
+                let _ = sender.send(chunk);
+            })?;
+        }
+        Ok(names)
+    }
+
+    pub(super) fn filter_overloaded(&self) -> bool {
+        self.gate.lock().unwrap().overloaded()
+    }
+
+    fn open_streams(
+        &self,
+        devices: &Devices,
+        mic: Option<mic::Input>,
+        stop: std::sync::mpsc::Receiver<()>,
+    ) -> Result<Names> {
         let gate = self.gate.clone();
-        gate.lock().unwrap().advanced = filter.is_some();
-        let mic = self
-            .mic
-            .clone()
-            .map(|sender| {
-                mic::start(gate.clone(), filter, move |chunk| {
-                    let _ = sender.send(chunk);
-                })
-            })
-            .transpose()?;
         if let Some(playback) = &self.fake {
             spawn_fake_devices(
                 mic,
@@ -341,7 +352,8 @@ fn spawn_fake_devices(
                 meter.loud += u64::from(peak > 1000);
             }
             let Some(mic) = &mic else { continue };
-            let Some(generation) = gate.lock().unwrap().current() else {
+            let mut gate = gate.lock().unwrap();
+            let Some(generation) = gate.current() else {
                 continue;
             };
             let chunk: Vec<i16> = (0..CHUNK)
@@ -350,7 +362,7 @@ fn spawn_fake_devices(
                     (phase.sin() * 8000.0) as i16
                 })
                 .collect();
-            let _ = mic.try_send((generation, chunk));
+            gate.enqueue(mic, generation, chunk);
         }
     });
 }
@@ -531,15 +543,7 @@ fn run_devices(
             for frame in data.chunks_mut(out_channels) {
                 if ready.is_empty() {
                     let chunk = mix(&mixer, &flags);
-                    let apm = gate.lock().unwrap().apm.clone();
-                    if let Some(apm) = apm {
-                        let mut far_end = chunk.clone();
-                        let _ = apm.lock().unwrap().process_reverse_stream(
-                            &mut far_end,
-                            RATE as i32,
-                            1,
-                        );
-                    }
+                    gate.lock().unwrap().render(&chunk);
                     ready.extend(from_48k.convert(&chunk));
                 }
                 let sample = ready.pop_front().unwrap_or(0);
