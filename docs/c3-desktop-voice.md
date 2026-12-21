@@ -4,9 +4,11 @@ Clicking a voice channel in the GPUI desktop app joins it with `voice.join`. The
 
 ## Global shortcuts temporarily override the mic toggle
 
-On Windows and macOS, open **Voice & video → Global shortcuts → Change**. Click **Record shortcut**, press the keys, then save. Both shortcuts start off. Hold push-to-talk to speak while muted, or hold push-to-mute to silence an open mic. Mute wins if both are down. Neither shortcut overrides deafen or channel permissions.
+On Windows and macOS, open **Voice & video → Global shortcuts**. Click **Set shortcut** or an existing binding and press the keys. Escape cancels recording. **Save shortcuts** applies both bindings and the release delay together, so you can swap keys before saving.
 
-The release delay defaults to 20 ms per key. If Advanced cuts off the end of a word, try a longer delay. A longer delay also keeps the mic open longer after you release talk. Talk requires an exact combination to start, so binding V won't open the mic when you paste with Ctrl+V. Pressing Shift to sprint during a hold won't release it. After reconnecting, press talk again.
+Both shortcuts start off. Hold push-to-talk to speak while muted, or hold push-to-mute to silence an open mic. Mute wins if both are down. Neither shortcut overrides deafen or channel permissions. Talk requires an exact combination to start, so binding V won't open the mic when you paste with Ctrl+V. Pressing Shift to sprint during a hold won't release it. After reconnecting, press talk again.
+
+Drag **Release delay** or enter a whole number from 0 to 2000 ms. Both shortcuts stay active for that long after release. The default is 20 ms. If advanced noise suppression cuts off the end of a word, try a longer delay. This also keeps the mic open longer after you release push-to-talk.
 
 ## Advanced noise suppression trades CPU and delay for quieter background noise
 

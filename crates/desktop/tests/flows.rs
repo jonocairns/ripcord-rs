@@ -407,6 +407,7 @@ fn sign_in_and_create_account_are_separate_choices() {
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn sign_in_pick_a_channel_and_see_presence() {
+    let host = OwnServer::start();
     let mut h = open_app();
 
     // A wrong server address shows an error and stays on the server step.
@@ -420,12 +421,12 @@ fn sign_in_pick_a_channel_and_see_presence() {
     assert_eq!(h.cx.update(|_, cx| view.read(cx).step()), "server");
 
     let identity = unique("alice");
-    h.sign_in(&identity);
+    h.sign_in_at(&host.url(), &identity);
     let chat = h.chat_view();
 
     // The session is saved, so the tokens can be reused at the next launch.
     let (saved, tokens) = h.store().restore().unwrap().unwrap();
-    assert_eq!(saved.server_url, url());
+    assert_eq!(saved.server_url, host.url());
     assert!(h.cx.update(|_, cx| chat.read(cx).client.tokens() == tokens));
 
     // The first text channel opens; picking another one moves the selection.
@@ -455,7 +456,7 @@ fn sign_in_pick_a_channel_and_see_presence() {
 
     // Another member coming online shows in the member list.
     let rt = tokio();
-    let auth = Auth::new(&url());
+    let auth = Auth::new(&host.url());
     let bob = unique("bob");
     let mut tokens = register(&auth, &rt, &bob);
     let bob_client = rt.block_on(Client::connect(auth, &mut tokens)).unwrap();
@@ -545,7 +546,7 @@ fn sign_in_pick_a_channel_and_see_presence() {
     );
     assert!(h.cx.debug_bounds("page-Roles").is_none());
 
-    // Voice & video keeps both global shortcuts behind Change.
+    // Device changes are live. Shortcuts and the delay form one draft.
     let click = |cx: &mut VisualTestContext, selector| {
         let target = cx.debug_bounds(selector).unwrap().center();
         cx.simulate_click(target, Default::default());
@@ -582,12 +583,53 @@ fn sign_in_pick_a_channel_and_see_presence() {
             });
         };
         assert!(h.cx.debug_bounds("save-voice-keys").is_none());
-        click(h.cx, "change-voice-keys");
+        let number = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                settings
+                    .read(cx)
+                    .inputs
+                    .push_release_delay
+                    .read(cx)
+                    .value()
+                    .to_string()
+            })
+        };
+        click(h.cx, "delay-slider");
+        assert_eq!(number(h.cx), "500");
+        for (key, expected) in [
+            ("home", "0"),
+            ("right", "1"),
+            ("pageup", "101"),
+            ("end", "2000"),
+            ("pagedown", "1900"),
+        ] {
+            h.cx.simulate_keystrokes(key);
+            h.cx.run_until_parked();
+            assert_eq!(number(h.cx), expected, "{key}");
+        }
+        click(h.cx, "delay-number");
+        delay(h.cx, "27");
+        h.cx.simulate_keystrokes("enter");
+        h.cx.run_until_parked();
+        delay(h.cx, "2001");
+        h.cx.simulate_keystrokes("enter");
+        h.cx.run_until_parked();
+        assert_eq!(number(h.cx), "27");
+        assert!(h.cx.debug_bounds("delay-error").is_some());
+        click(h.cx, "page-Appearance");
+        click(h.cx, "page-Voice & video");
+        assert!(h.cx.debug_bounds("delay-error").is_none());
+        assert_eq!(number(h.cx), "27");
+        click(h.cx, "delay-number");
+        delay(h.cx, "42");
+        h.cx.simulate_keystrokes("escape");
+        h.cx.run_until_parked();
+        assert_eq!(number(h.cx), "27");
+        assert!(h.cx.debug_bounds("delay-error").is_none());
         record(h.cx, "record-talk", "f13");
         delay(h.cx, "0");
-        click(h.cx, "change-voice-keys");
+        click(h.cx, "cancel-voice-keys");
         assert!(h.cx.debug_bounds("save-voice-keys").is_none());
-        click(h.cx, "change-voice-keys");
         h.cx.update(|_, cx| {
             let inputs = &settings.read(cx).inputs;
             assert_eq!(inputs.push_release_delay.read(cx).value().as_str(), "20");
@@ -595,6 +637,7 @@ fn sign_in_pick_a_channel_and_see_presence() {
         record(h.cx, "record-talk", "ctrl-shift-v");
         for (mute, ms) in [("ctrl-shift-v", "125"), ("f14", "2001")] {
             record(h.cx, "record-mute", mute);
+            click(h.cx, "delay-number");
             delay(h.cx, ms);
             click(h.cx, "save-voice-keys");
             assert!(h.cx.debug_bounds("save-voice-keys").is_some());
@@ -608,7 +651,6 @@ fn sign_in_pick_a_channel_and_see_presence() {
         assert_eq!(saved.push_to_talk.as_deref(), Some("Control+Shift+KeyV"));
         assert_eq!(saved.push_to_mute.as_deref(), Some("F14"));
         assert_eq!(saved.push_release_delay_ms, 125);
-        click(h.cx, "change-voice-keys");
         click(h.cx, "clear-talk");
         delay(h.cx, "0");
         click(h.cx, "save-voice-keys");
@@ -1356,11 +1398,9 @@ fn an_owner_sets_the_server_password_and_registration_from_access() {
     let open =
         h.cx.update(|_, cx| chat.read(cx).state.server.allow_new_users);
 
-    // Details and access are separate: the password is not part of Save.
+    // Details and access share a page, but the password is not part of Save.
     assert!(h.cx.debug_bounds("save-server").is_some());
-    assert!(h.cx.debug_bounds("change-server-password").is_none());
-    click(h.cx, "overview-access");
-    assert!(h.cx.debug_bounds("save-server").is_none());
+    assert!(h.cx.debug_bounds("change-server-password").is_some());
     assert!(!server(&mut h).has_password);
 
     // Setting a password makes every sign-in ask for it, existing members
@@ -1373,13 +1413,11 @@ fn an_owner_sets_the_server_password_and_registration_from_access() {
     let server_name =
         h.cx.update(|_, cx| settings.read(cx).inputs.server_name.clone());
     h.cx.update(|w, cx| server_name.update(cx, |i, cx| i.set_value("Draft name", w, cx)));
-    click(h.cx, "overview-details");
     click(h.cx, "cancel-server");
     assert_eq!(
         h.cx.update(|_, cx| server_name.read(cx).value().to_string()),
         server(&mut h).name
     );
-    click(h.cx, "overview-access");
     assert_eq!(h.cx.update(|_, cx| input.read(cx).value()), "shared-secret");
     click(h.cx, "set-server-password");
     h.wait_until("the server password", |cx| {
@@ -1505,6 +1543,7 @@ fn an_owner_opens_every_admin_page() {
     h.cx.update(|w, cx| topic.update(cx, |i, cx| i.set_value("Plans", w, cx)));
     h.cx.run_until_parked();
     click(h.cx, "admin-channel-2");
+    assert!(h.cx.debug_bounds("draft-channel-1").is_some());
     assert_eq!(h.cx.update(|_, cx| settings.read(cx).channel), Some(2));
     assert_ne!(h.cx.update(|_, cx| topic.read(cx).value()), "Plans");
     // Back also protects drafts in collapsed rows on other pages. The
@@ -1523,6 +1562,7 @@ fn an_owner_opens_every_admin_page() {
     assert_eq!(h.cx.update(|_, cx| settings.read(cx).page), Page::Channels);
     click(h.cx, "page-Channels");
     click(h.cx, "admin-channel-1");
+    assert!(h.cx.debug_bounds("draft-channel-1").is_none());
     assert_eq!(h.cx.update(|_, cx| topic.read(cx).value()), "Plans");
     click(h.cx, "cancel-edit");
     assert_eq!(h.cx.update(|_, cx| topic.read(cx).value()), original);
@@ -1546,6 +1586,12 @@ fn an_owner_opens_every_admin_page() {
     );
     h.cx.run_until_parked();
     click(h.cx, "group-Messages");
+    let role_row: &'static str = format!("admin-role-{id}").leak();
+    let marker: &'static str = format!("draft-role-{id}").leak();
+    click(h.cx, role_row);
+    assert!(h.cx.debug_bounds(marker).is_some());
+    click(h.cx, role_row);
+    assert!(h.cx.debug_bounds(marker).is_none());
     click(h.cx, "save-edit");
     h.wait_until("saved role permissions", |cx| {
         cx.update(|_, cx| chat.read(cx).state.roles[&id].permissions == [Permission::SendMessages])
@@ -3508,15 +3554,18 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
     };
     assert_eq!(std::env::var("RIPCORD_FAKE_AUDIO").as_deref(), Ok("1"));
     let rt = tokio();
-    let auth = Auth::new(&url());
-    let tokens = register(&auth, &rt, &unique("owner"));
+    let host = OwnServer::fresh();
+    let auth = Auth::new(&host.url());
+    let tokens = rt
+        .block_on(ripcord_e2e::setup::local(
+            &auth,
+            &host.data.0,
+            "owner",
+            PASSWORD,
+        ))
+        .unwrap();
     let (owner, ready, _events) = rt.block_on(auth.connect(&tokens.token)).unwrap();
-    rt.block_on(owner.request::<ClaimOwnership>(ClaimOwnershipParams {
-        token: std::env::var("RIPCORD_E2E_SECRET_TOKEN").unwrap(),
-    }))
-    .unwrap();
-    let port = url().rsplit_once(':').unwrap().1.parse().unwrap();
-    let (proxy, online) = rt.block_on(signalling_proxy(port));
+    let (proxy, online) = rt.block_on(signalling_proxy(host.port));
     let mut h = open_app();
     h.sign_in_at(&proxy, &unique("speaker"));
     let chat = h.chat_view();
@@ -3600,9 +3649,8 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
         h.cx.update(|w, cx| chat.update(cx, |c, cx| c.open_settings(w, cx)));
         h.click("page-Voice & video");
         h.wait_until("shortcut editor", |cx| {
-            cx.debug_bounds("change-voice-keys").is_some()
+            cx.debug_bounds("record-talk").is_some()
         });
-        h.click("change-voice-keys");
         h.click("record-talk");
         // A global press already queued when the recorder opened must be ignored.
         talk(&mut h);
@@ -3625,7 +3673,7 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
         h.click("record-mute");
         assert!(!h.cx.update(|_, cx| voice.read(cx).transmitting()));
         h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_muted(true, cx)));
-        h.click("change-voice-keys");
+        h.click("cancel-voice-keys");
         h.cx.simulate_keystrokes("escape");
         h.wait_until("back in voice", |cx| {
             cx.update(|_, cx| chat.read(cx).settings.is_none())

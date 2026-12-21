@@ -10,11 +10,13 @@ use std::{collections::HashMap, sync::Arc};
 mod admin;
 mod appearance;
 pub(crate) mod avatar;
+mod delay;
+pub(crate) use delay::ReleaseDelay;
 
 use gpui::{
-    AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
+    AppContext as _, ClipboardItem, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
@@ -176,8 +178,6 @@ pub struct SettingsView {
     origin: String,
     state: Arc<State>,
     chat: WeakEntity<ChatView>,
-    /// Whether Overview shows Access rather than the server details.
-    server_access: bool,
     /// Whether Access shows the field for a new server password.
     password_form: bool,
     focus: gpui::FocusHandle,
@@ -220,6 +220,7 @@ pub struct SettingsView {
     pub devices: Option<(Vec<String>, Vec<String>, Vec<capture::Camera>)>,
     // Talk, mute. Both changes are saved together so they can swap keys.
     voice_keys: Option<[Option<String>; 2]>,
+    delay: Entity<ReleaseDelay>,
     recording: Option<(usize, gpui::Subscription)>,
 }
 
@@ -257,32 +258,68 @@ fn settings_alert(dialog: AlertDialog, cx: &gpui::App) -> AlertDialog {
     dialog.centered().width(crate::ui_px(420., cx))
 }
 
+fn section_break(cx: &gpui::App) -> gpui::Div {
+    div().my(ui(20.)).h(px(1.)).flex_none().bg(palette(cx).rule)
+}
+
+fn section_title(title: &'static str, detail: &'static str, cx: &gpui::App) -> gpui::Div {
+    v_flex()
+        .gap(space::XS)
+        .mb(space::MD)
+        .text_color(palette(cx).heading)
+        .child(heading(title))
+        .child(
+            div()
+                .type_role(Type::Caption)
+                .text_color(palette(cx).secondary)
+                .child(detail),
+        )
+}
+
 fn setting_row(
-    icon: IconName,
     title: impl Into<SharedString>,
-    detail: String,
+    detail: impl Into<SharedString>,
     cx: &gpui::App,
 ) -> gpui::Div {
     let colors = palette(cx);
-    h_flex()
-        .flex_wrap()
-        .gap(space::MD)
-        .py(space::MD)
-        .border_b_1()
-        .border_color(colors.rule)
-        .child(div().text_color(colors.accent).child(icon))
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w(ui(166.))
-                .text_color(colors.heading)
-                .child(heading(title))
-                .child(
+    let detail = detail.into();
+    h_flex().min_h(ui(44.)).flex_wrap().gap(space::MD).child(
+        v_flex()
+            .flex_1()
+            .min_w(ui(125.))
+            .gap(ui(2.))
+            .text_color(colors.heading)
+            .child(div().type_role(Type::Label).child(title.into()))
+            .when(!detail.is_empty(), |el| {
+                el.child(
                     div()
                         .type_role(Type::Caption)
                         .text_color(colors.secondary)
                         .child(detail),
-                ),
+                )
+            }),
+    )
+}
+
+pub(crate) fn wide_row(
+    label: &'static str,
+    detail: &'static str,
+    control: impl IntoElement,
+    stacked: bool,
+    cx: &gpui::App,
+) -> gpui::Div {
+    setting_row(label, detail, cx)
+        .when(stacked, |row| {
+            row.flex_col()
+                .flex_nowrap()
+                .items_stretch()
+                .gap(space::XS)
+                .py(ui(6.))
+        })
+        .child(
+            div()
+                .when(!stacked, |el| el.w(gpui::relative(0.55)).max_w(ui(352.)))
+                .child(control),
         )
 }
 
@@ -423,6 +460,8 @@ impl SettingsView {
         };
         inputs.reset_profile(&state, window, cx);
         inputs.reset_server(&state, window, cx);
+        let delay = cx.new(|cx| ReleaseDelay::new(inputs.push_release_delay.clone(), window, cx));
+        cx.observe(&delay, |_, _, cx| cx.notify()).detach();
         for input in [
             &inputs.name,
             &inputs.banner,
@@ -439,7 +478,7 @@ impl SettingsView {
             &inputs.totp_code,
             &inputs.invite_uses,
             &inputs.emoji_name,
-            &inputs.push_release_delay,
+            &inputs.emoji_rename,
         ] {
             cx.subscribe(input, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -483,7 +522,6 @@ impl SettingsView {
             origin,
             state,
             chat,
-            server_access: false,
             password_form: false,
             page: Page::Account,
             page_changed: None,
@@ -509,6 +547,7 @@ impl SettingsView {
             copied_invite: None,
             devices: None,
             voice_keys: None,
+            delay,
             recording: None,
         }
     }
@@ -524,10 +563,17 @@ impl SettingsView {
         if self.role.is_some_and(|id| !state.roles.contains_key(&id)) {
             self.role = None;
         }
-        self.channel_drafts
-            .retain(|id, _| state.channels.contains_key(id));
-        self.role_drafts
-            .retain(|id, _| state.roles.contains_key(id));
+        self.channel_drafts.retain(|id, (name, topic)| {
+            state
+                .channels
+                .get(id)
+                .is_some_and(|c| admin::channel_changed(c, name, topic))
+        });
+        self.role_drafts.retain(|id, draft| {
+            state.roles.get(id).is_some_and(|r| {
+                admin::role_changed(r, &draft.name, &draft.color, &draft.permissions)
+            })
+        });
         self.state = state;
         if !self.pages().contains(&self.page) {
             self.page = Page::Account;
@@ -593,6 +639,11 @@ impl SettingsView {
             );
         }
         if page == Page::Voice {
+            if self.voice_keys.is_none() {
+                self.reset_voice_keys(window, cx);
+            } else {
+                self.delay.update(cx, ReleaseDelay::clear_error);
+            }
             let listed = cx.background_spawn(async {
                 let (inputs, outputs) = audio::list_devices();
                 (inputs, outputs, capture::list_cameras())
@@ -676,38 +727,30 @@ impl SettingsView {
         cx.notify();
     }
 
+    fn shortcut_error(&self) -> Option<String> {
+        let [talk, mute] = self.voice_keys.as_ref()?;
+        let mut first = None;
+        for (label, key) in [("Push to talk", talk), ("Push to mute", mute)] {
+            let Some(key) = key else { continue };
+            match ptt::Keybind::parse(key) {
+                Ok(bind) if Some(bind) == first => {
+                    return Some("Choose different keys for push to talk and push to mute.".into());
+                }
+                Ok(bind) => first = Some(bind),
+                Err(error) => return Some(format!("{label}: {error}")),
+            }
+        }
+        None
+    }
+
     fn save_voice_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_recording(cx);
         let Some([talk, mute]) = self.voice_keys.clone() else {
             return;
         };
-        let delay = value(&self.inputs.push_release_delay, cx).parse::<u64>();
-        let Ok(delay @ 0..=ptt::MAX_DELAY_MS) = delay else {
-            return window.push_notification(
-                Notification::error("Enter a release delay from 0 to 2000 ms."),
-                cx,
-            );
+        let Some(delay) = self.delay.update(cx, |delay, cx| delay.accept(window, cx)) else {
+            return;
         };
-        let mut first = None;
-        for (label, key) in [("Push to talk", &talk), ("Push to mute", &mute)] {
-            let Some(key) = key else { continue };
-            match ptt::Keybind::parse(key) {
-                Ok(bind) if Some(bind) == first => {
-                    return window.push_notification(
-                        Notification::error(
-                            "Choose different keys for push to talk and push to mute.",
-                        ),
-                        cx,
-                    );
-                }
-                Ok(bind) => first = Some(bind),
-                Err(error) => {
-                    return window
-                        .push_notification(Notification::error(format!("{label}: {error}")), cx);
-                }
-            }
-        }
-        self.voice_keys = None;
         self.set_voice_prefs(
             |p| {
                 p.push_to_talk = talk;
@@ -719,16 +762,14 @@ impl SettingsView {
         );
     }
 
-    fn toggle_voice_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn reset_voice_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_recording(cx);
         let Some(voice) = self.voice(cx) else { return };
         let prefs = voice.read(cx).prefs.clone();
-        if self.voice_keys.take().is_none() {
-            self.voice_keys = Some([prefs.push_to_talk, prefs.push_to_mute]);
-            self.inputs.push_release_delay.update(cx, |i, cx| {
-                i.set_value(prefs.push_release_delay_ms.to_string(), window, cx)
-            });
-        }
+        self.voice_keys = Some([prefs.push_to_talk, prefs.push_to_mute]);
+        self.delay.update(cx, |delay, cx| {
+            delay.reset(prefs.push_release_delay_ms, window, cx)
+        });
         cx.notify();
     }
 
@@ -745,29 +786,11 @@ impl SettingsView {
                 .into_any_element();
         };
         let names = |list: &Vec<String>| list.iter().map(|n| (n.clone(), n.clone())).collect();
-        let title = |text: &'static str| {
-            div()
-                .type_role(Type::Heading)
-                .text_color(colors.heading)
-                .child(text)
-        };
-        let caption = |text: &'static str| {
-            div()
-                .type_role(Type::Caption)
-                .text_color(colors.secondary)
-                .child(text)
-        };
-        let columns = || {
-            h_flex()
-                .items_start()
-                .gap(space::MD)
-                .when(stacked, |el| el.flex_col().items_stretch())
-        };
-        let devices = columns()
+        let devices = v_flex()
             .child(device_menu(
                 "voice-input",
                 "Microphone",
-                IconName::Mic,
+                stacked,
                 &prefs.input,
                 names(inputs),
                 cx,
@@ -776,7 +799,7 @@ impl SettingsView {
             .child(device_menu(
                 "voice-output",
                 "Speakers",
-                IconName::Headphones,
+                stacked,
                 &prefs.output,
                 names(outputs),
                 cx,
@@ -786,7 +809,7 @@ impl SettingsView {
                 row.child(device_menu(
                     "voice-camera",
                     "Camera",
-                    IconName::Video,
+                    stacked,
                     &prefs.camera,
                     cameras
                         .iter()
@@ -797,13 +820,11 @@ impl SettingsView {
                 ))
             });
         let suppression = setting_row(
-            IconName::AudioLines,
             "Advanced noise suppression",
-            "Filters more background noise locally. Uses more CPU and adds a short delay.".into(),
+            "Filters background noise locally. Uses more CPU and adds a short delay.",
             cx,
         )
-        .border_b_0()
-        .pb_0()
+        .mt(space::SM)
         .child(
             div()
                 .debug_selector(|| "advanced-noise-suppression".into())
@@ -822,185 +843,155 @@ impl SettingsView {
                 ),
         );
         let page = v_flex()
-            .gap(space::LG)
-            .child(
-                v_flex()
-                    .gap(space::XS)
-                    .child(title("Devices"))
-                    .child(caption("Changes apply immediately, even during a call.")),
-            )
+            .child(section_title(
+                "Devices",
+                "Device changes apply immediately, even during a call.",
+                cx,
+            ))
             .child(devices)
             .child(suppression);
         if !ptt::SUPPORTED {
             return page.into_any_element();
         }
-        let editing = self.voice_keys.is_some();
         let detail = if self.recording.is_some() {
             "Press a key combination, or Esc to cancel recording."
         } else {
-            "Hold a shortcut in any app. Mute takes priority if you hold both."
+            "Hold a shortcut in any app. Mute wins if you hold both."
         };
-        let toggle_editor = || {
-            Button::new("change-voice-keys")
-                .debug_selector(|| "change-voice-keys".into())
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_voice_keys(window, cx)))
-        };
-        let header = h_flex()
-            .gap(space::MD)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(space::XS)
-                    .child(title("Global shortcuts"))
-                    .child(caption(detail)),
-            )
-            .when(!editing, |el| {
-                el.child(
-                    toggle_editor()
-                        .outline()
-                        .label("Change")
-                        .accessibility_label("Change global shortcuts"),
-                )
-            });
-        let field = |label: &'static str, control: gpui::Div| {
-            div()
-                .w_full()
-                .flex_auto()
-                .min_w_0()
-                .child(labelled_input(label, control))
-        };
-        let mut shortcuts = columns();
-        for (index, label, record, clear, saved) in [
-            (
-                0,
-                "Push to talk",
-                "record-talk",
-                "clear-talk",
-                &prefs.push_to_talk,
-            ),
-            (
-                1,
-                "Push to mute",
-                "record-mute",
-                "clear-mute",
-                &prefs.push_to_mute,
-            ),
+        let mut shortcuts = v_flex().child(section_title("Global shortcuts", detail, cx));
+        for (index, label, record, clear) in [
+            (0, "Push to talk", "record-talk", "clear-talk"),
+            (1, "Push to mute", "record-mute", "clear-mute"),
         ] {
-            let control = if let Some(keys) = &self.voice_keys {
-                let active = self.recording.as_ref().is_some_and(|(i, _)| *i == index);
-                let chord = keys[index].as_deref();
-                let text = match (active, chord) {
-                    (true, _) => "Press keys…".to_owned(),
-                    (_, Some(chord)) => chord
-                        .split('+')
-                        .map(ptt::label)
-                        .collect::<Vec<_>>()
-                        .join(" + "),
-                    _ => "Record shortcut".to_owned(),
-                };
-                h_flex()
-                    .gap(space::XS)
-                    .min_w_0()
-                    .w_full()
-                    .child(
-                        Button::new(record)
-                            .outline()
-                            .selected(active)
-                            .when(active, |b| {
-                                b.border_color(colors.accent).text_color(colors.accent)
-                            })
-                            .flex_1()
-                            .min_w_0()
-                            .accessibility_label(format!("{label}: {text}"))
-                            .child(div().min_w_0().truncate().child(text))
-                            .debug_selector(move || record.into())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.record_key(index, window, cx)
+            let active = self.recording.as_ref().is_some_and(|(i, _)| *i == index);
+            let chord = self
+                .voice_keys
+                .as_ref()
+                .and_then(|keys| keys[index].as_deref());
+            let text = match (active, chord) {
+                (true, _) => "Press keys…".to_owned(),
+                (_, Some(chord)) => chord
+                    .split('+')
+                    .map(ptt::label)
+                    .collect::<Vec<_>>()
+                    .join(" + "),
+                _ => "Set shortcut".to_owned(),
+            };
+            let control = h_flex()
+                .min_w(ui(172.))
+                .max_w_full()
+                .min_h(size::CHANNEL_ROW)
+                .rounded(radius::CONTROL)
+                .border_1()
+                .bg(colors.raised)
+                .border_color(if active { colors.accent } else { colors.rule })
+                .child(
+                    Button::new(record)
+                        .ghost()
+                        .min_h(ui(30.))
+                        .px(space::SM)
+                        .flex_auto()
+                        .min_w_0()
+                        .accessibility_label(format!("{label}: {text}"))
+                        .tooltip(text.clone())
+                        .child(if let Some(chord) = chord.filter(|_| !active) {
+                            h_flex().w_full().overflow_hidden().gap(ui(2.)).children(
+                                chord.split('+').map(|part| {
+                                    let key = match part {
+                                        "Control" => "Ctrl",
+                                        _ => ptt::label(part),
+                                    };
+                                    Kbd::label(key.to_owned())
+                                        .outline()
+                                        .type_role(Type::Caption)
+                                        .text_color(colors.body)
+                                        .bg(colors.control_highlight)
+                                }),
+                            )
+                        } else {
+                            div()
+                                .w_full()
+                                .type_role(Type::Caption)
+                                .text_color(colors.accent)
+                                .child(text)
+                        })
+                        .debug_selector(move || record.into())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.record_key(index, window, cx)
+                        })),
+                )
+                .when(chord.is_some() && !active, |el| {
+                    el.child(
+                        Button::new(clear)
+                            .ghost()
+                            .small()
+                            .text_color(colors.secondary)
+                            .icon(gpui_component::IconName::Close)
+                            .tooltip("Clear shortcut")
+                            .accessibility_label(format!("Clear {label}"))
+                            .debug_selector(move || clear.into())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.stop_recording(cx);
+                                if let Some(keys) = &mut this.voice_keys {
+                                    keys[index] = None;
+                                }
+                                cx.notify();
                             })),
                     )
-                    .when(chord.is_some(), |el| {
-                        el.child(
-                            Button::new(clear)
-                                .ghost()
-                                .icon(gpui_component::IconName::Close)
-                                .tooltip("Clear shortcut")
-                                .accessibility_label(format!("Clear {label}"))
-                                .debug_selector(move || clear.into())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.stop_recording(cx);
-                                    if let Some(keys) = &mut this.voice_keys {
-                                        keys[index] = None;
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                    })
-            } else if let Some(chord) = saved {
-                h_flex()
-                    .min_h(size::CHANNEL_ROW)
-                    .flex_wrap()
-                    .gap(space::XS)
-                    .children(chord.split('+').map(|part| {
-                        Kbd::label(ptt::label(part).to_owned())
-                            .outline()
-                            .type_role(Type::Label)
-                            .text_color(colors.body)
-                            .bg(colors.raised)
-                            .px(space::SM)
-                    }))
-            } else {
-                h_flex()
-                    .min_h(size::CHANNEL_ROW)
-                    .text_color(colors.secondary)
-                    .child("Not set")
-            };
-            shortcuts = shortcuts.child(field(label, control));
+                });
+            shortcuts = shortcuts.child(setting_row(label, "", cx).child(control));
         }
-        let delay = if editing {
-            div().child(
-                Input::new(&self.inputs.push_release_delay)
-                    .aria_label("Release delay in milliseconds, 0 to 2000")
-                    .suffix(div().text_color(colors.secondary).child("ms")),
-            )
-        } else {
-            h_flex()
-                .min_h(size::CHANNEL_ROW)
-                .child(format!("{} ms", prefs.push_release_delay_ms))
-        };
+        let error = self.shortcut_error();
+        let delay = wide_row(
+            "Release delay",
+            if prefs.advanced_noise_suppression {
+                "Keeps the shortcut active after release. Increase it if noise suppression cuts off your last word."
+            } else {
+                "How long the shortcut stays active after you let go."
+            },
+            self.delay.clone(),
+            stacked,
+            cx,
+        )
+        .mt(space::SM);
         let actions = || {
             h_flex()
                 .justify_end()
+                .mt(space::LG)
                 .gap(space::SM)
-                .child(toggle_editor().ghost().label("Cancel"))
+                .child(
+                    Button::new("cancel-voice-keys")
+                        .ghost()
+                        .label("Cancel")
+                        .debug_selector(|| "cancel-voice-keys".into())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.reset_voice_keys(window, cx)),
+                        ),
+                )
                 .child(
                     Button::new("save-voice-keys")
                         .primary()
                         .label("Save shortcuts")
-                        .disabled(!self.has_draft(Page::Voice, cx))
+                        .disabled(error.is_some())
                         .debug_selector(|| "save-voice-keys".into())
                         .on_click(
                             cx.listener(|this, _, window, cx| this.save_voice_keys(window, cx)),
                         ),
                 )
         };
-        let hint = if prefs.advanced_noise_suppression {
-            "If noise suppression cuts off your last word, increase the delay. This keeps the mic open longer after you release push to talk."
-        } else {
-            "The delay keeps each shortcut active for 0–2000 ms after you release the keys."
-        };
-        page.child(
-            v_flex()
-                .gap(space::LG)
-                .mt(space::SM)
-                .pt(space::XL)
-                .border_t_1()
-                .border_color(colors.rule)
-                .child(header)
-                .child(shortcuts.child(field("Release delay", delay)))
-                .when(editing, |el| el.child(caption(hint)).child(actions())),
-        )
-        .into_any_element()
+        page.child(section_break(cx))
+            .child(shortcuts)
+            .when_some(error.as_ref(), |el, error| {
+                el.child(
+                    div()
+                        .type_role(Type::Caption)
+                        .text_color(colors.danger)
+                        .child(error.clone()),
+                )
+            })
+            .child(delay)
+            .when(self.has_draft(Page::Voice, cx), |el| el.child(actions()))
+            .into_any_element()
     }
 
     fn has_draft(&self, page: Page, cx: &gpui::App) -> bool {
@@ -2107,21 +2098,11 @@ impl SettingsView {
                     ),
             )
             .child(
-                h_flex()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(space::SM)
-                    .pt(space::LG)
+                setting_row("Status", "Updates immediately.", cx)
+                    .mt(space::XS)
+                    .pt(ui(20.))
                     .border_t_1()
                     .border_color(colors.rule)
-                    .child(
-                        v_flex().type_role(Type::Label).child("Status").child(
-                            div()
-                                .type_role(Type::Caption)
-                                .text_color(colors.secondary)
-                                .child("Updates immediately"),
-                        ),
-                    )
                     .child(status_control(status, Self::set_status, cx)),
             );
         let preview = me.map(|member| {
@@ -2314,8 +2295,8 @@ impl SettingsView {
                 .into_any_element();
         }
         let server = &self.state.server.name;
-        let row = |icon: IconName, title: &'static str, detail: String, action: Button| {
-            setting_row(icon, title, detail, cx).child(action)
+        let row = |title: &'static str, detail: String, action: Button| {
+            setting_row(title, detail, cx).child(action)
         };
         let toggle = |form: &'static str, closed: &'static str| {
             let id = format!("toggle-{form}");
@@ -2359,10 +2340,11 @@ impl SettingsView {
             );
         let name = me.map_or(String::new(), |m| m.name.clone());
         v_flex()
-            .gap(space::LG)
+            .max_w(ui(680.))
             .child(tabs)
             .child(
                 v_flex()
+                    .mt(space::LG)
                     .gap(space::XS)
                     .child(
                         div()
@@ -2375,12 +2357,12 @@ impl SettingsView {
                     .child(crate::connect::trust_notice(cx)),
             )
             .children(crate::chat::reset_notices(&self.state.me.reset_notices, cx))
+            .child(section_break(cx))
             .child(
                 v_flex()
-                    .border_t_1()
-                    .border_color(colors.rule)
+                    .gap(space::MD)
+                    .child(heading("Sign-in"))
                     .child(row(
-                        IconName::Key,
                         "Password",
                         "Changing your password ends calls and signs out other devices.".into(),
                         toggle("password", "Change"),
@@ -2389,7 +2371,6 @@ impl SettingsView {
                         el.child(form(password))
                     })
                     .child(row(
-                        IconName::Shield,
                         "Two-factor sign-in",
                         if self.totp_enabled {
                             "On. Signing in also asks for a code from your authenticator app."
@@ -2408,9 +2389,14 @@ impl SettingsView {
                     ))
                     .when(self.security_form == Some("two-factor"), |el| {
                         el.child(form(totp))
-                    })
+                    }),
+            )
+            .child(section_break(cx))
+            .child(
+                v_flex()
+                    .gap(space::MD)
+                    .child(heading("Sessions"))
                     .child(row(
-                        IconName::Monitor,
                         "This device",
                         format!("Signed in as {name} on {server}."),
                         Button::new("sign-out")
@@ -2422,7 +2408,6 @@ impl SettingsView {
                             })),
                     ))
                     .child(row(
-                        IconName::Lock,
                         "All devices",
                         "Lost a device? End all sessions on this server.".into(),
                         Button::new("sign-out-everywhere")
@@ -2470,11 +2455,6 @@ impl SettingsView {
         };
         let identity = v_flex()
             .gap(space::MD)
-            .p(space::LG)
-            .rounded(radius::PANEL)
-            .border_1()
-            .border_color(colors.rule)
-            .bg(colors.raised)
             .child(
                 h_flex()
                     .flex_wrap()
@@ -2528,30 +2508,21 @@ impl SettingsView {
                     }),
             )
             .when_some(
-                server.description.clone().filter(|d| !d.is_empty()),
+                server
+                    .description
+                    .clone()
+                    .filter(|d| !can_manage && !d.is_empty()),
                 |el, d| el.child(div().type_role(Type::Label).child(d)),
             );
         if !can_manage {
             return identity.into_any_element();
         }
 
-        let tab = |id: &'static str, label: &'static str, access: bool| {
-            segment(id, label, self.server_access == access, cx).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    this.focus.focus(window, cx);
-                    this.server_access = access;
-                    cx.notify();
-                },
-            ))
-        };
-        let tabs = segment_group("overview-view", "Overview view", cx)
-            .self_start()
-            .child(tab("overview-details", "Server details", false))
-            .child(tab("overview-access", "Access", true));
-        let content = if !self.server_access {
+        let details = {
             let dirty = self.server_dirty(cx);
             v_flex()
                 .gap(space::MD)
+                .child(heading("Server details"))
                 .child(field("Server name", &self.inputs.server_name))
                 .child(labelled_input(
                     "Description",
@@ -2564,7 +2535,7 @@ impl SettingsView {
                         .child(
                             Button::new("cancel-server")
                                 .debug_selector(|| "cancel-server".into())
-                                .outline()
+                                .ghost()
                                 .min_w(ui(84.))
                                 .label("Cancel")
                                 .disabled(!dirty)
@@ -2575,31 +2546,29 @@ impl SettingsView {
                         .child(
                             Button::new("save-server")
                                 .primary()
-                                .label("Save changes")
+                                .label("Save details")
                                 .debug_selector(|| "save-server".into())
-                                .disabled(!dirty)
+                                .disabled(!dirty || value(&self.inputs.server_name, cx).is_empty())
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.save_server(window, cx)),
                                 ),
                         ),
                 )
-        } else {
+        };
+        let access = {
             let has_password = server.has_password;
             let password_row = setting_row(
-                IconName::Lock,
                 format!("Server password · {}", if has_password { "On" } else { "Off" }),
                 if has_password {
                     "Everyone enters it at every sign-in, including existing members."
                 } else {
                     "Set one to make everyone enter it at every sign-in, including existing members."
-                }
-                .into(),
+                },
                 cx,
             )
             .child(
                 Button::new("change-server-password")
                     .outline()
-                    .small()
                     .debug_selector(|| "change-server-password".into())
                     .label(match (self.password_form, has_password) {
                         (true, _) => "Cancel",
@@ -2637,9 +2606,9 @@ impl SettingsView {
             let password_form = self.password_form.then(|| {
                 h_flex()
                     .gap(space::SM)
-                    .py(space::MD)
-                    .border_b_1()
-                    .border_color(colors.rule)
+                    .p(space::LG)
+                    .bg(colors.raised)
+                    .rounded(radius::PANEL)
                     .child(div().flex_1().min_w_0().child(
                         Input::new(&self.inputs.server_password).aria_label("New server password"),
                     ))
@@ -2656,7 +2625,6 @@ impl SettingsView {
             });
             let open = server.allow_new_users;
             let registration = setting_row(
-                IconName::Users,
                 "Registration without an invite",
                 match (open, has_password) {
                     (true, false) => "Anyone with the server address can create an account.",
@@ -2664,8 +2632,7 @@ impl SettingsView {
                         "Anyone with the server address and password can create an account."
                     }
                     (false, _) => "New members need an invite code.",
-                }
-                .into(),
+                },
                 cx,
             )
             .child(
@@ -2680,27 +2647,18 @@ impl SettingsView {
                 ),
             );
             v_flex()
-                .child(
-                    div()
-                        .pb(space::XS)
-                        .type_role(Type::Caption)
-                        .text_color(colors.secondary)
-                        .child("Access changes apply as soon as you make them."),
-                )
-                .child(
-                    v_flex()
-                        .border_t_1()
-                        .border_color(colors.rule)
-                        .child(password_row)
-                        .children(password_form)
-                        .child(registration),
-                )
+                .gap(space::MD)
+                .child(heading("Access"))
+                .child(registration)
+                .child(password_row)
+                .children(password_form)
         };
         v_flex()
-            .gap(space::LG)
             .child(identity)
-            .child(tabs)
-            .child(content)
+            .child(section_break(cx))
+            .child(details)
+            .child(section_break(cx))
+            .child(access)
             .into_any_element()
     }
 
@@ -2738,9 +2696,7 @@ impl SettingsView {
                     .aria_label(SharedString::from(invite.code.clone()))
                     .flex_wrap()
                     .gap(space::SM)
-                    .py(space::MD)
-                    .border_t_1()
-                    .border_color(colors.rule)
+                    .py(space::SM)
                     .child(
                         v_flex()
                             .flex_1()
@@ -2754,7 +2710,6 @@ impl SettingsView {
                             )
                             .child(
                                 div()
-                                    .truncate()
                                     .type_role(Type::Caption)
                                     .text_color(colors.secondary)
                                     .child(format!("{uses} · {expiry} · {creator}")),
@@ -2795,8 +2750,6 @@ impl SettingsView {
                 .items_center()
                 .gap(space::XS)
                 .py(space::XL)
-                .border_t_1()
-                .border_color(colors.rule)
                 .text_color(colors.secondary)
                 .child(IconName::Link2)
                 .child(
@@ -2812,18 +2765,11 @@ impl SettingsView {
                 )))
         });
         v_flex()
-            .gap(space::MD)
-            .child(
-                v_flex()
-                    .gap(space::XS)
-                    .child(heading("Create an invite"))
-                    .child(
-                        div()
-                            .type_role(Type::Label)
-                            .text_color(colors.secondary)
-                            .child("Invites expire in 7 days. New codes copy automatically."),
-                    ),
-            )
+            .child(section_title(
+                "Create an invite",
+                "Invites expire in 7 days. New codes copy automatically.",
+                cx,
+            ))
             .child(
                 h_flex()
                     .gap(space::MD)
@@ -2842,14 +2788,14 @@ impl SettingsView {
                             ),
                     ),
             )
+            .child(section_break(cx))
+            .child(heading("Invite codes"))
             .child(
                 v_flex()
                     .id("invite-list")
                     .role(gpui::Role::List)
                     .aria_label("Invites")
                     .mt(space::XS)
-                    .border_b_1()
-                    .border_color(colors.rule)
                     .children(rows)
                     .children(empty),
             )
@@ -2918,12 +2864,14 @@ impl SettingsView {
                 .aria_label(SharedString::from(format!(":{}:", emoji.name)))
                 .flex_wrap()
                 .gap(space::SM)
-                .py(space::MD)
-                .border_t_1()
-                .border_color(colors.rule)
+                .py(space::SM)
                 .child(img(self.file_url(&emoji.file)).flex_none().size(ui(32.)));
             if self.renaming_emoji == Some(id) {
+                let name = value(&self.inputs.emoji_rename, cx);
                 return row
+                    .p(space::MD)
+                    .rounded(radius::PANEL)
+                    .bg(colors.raised)
                     .child(
                         div()
                             .flex_1()
@@ -2931,23 +2879,30 @@ impl SettingsView {
                             .child(Input::new(&self.inputs.emoji_rename).aria_label("Emoji name")),
                     )
                     .child(
-                        Button::new("emoji-rename-save")
-                            .primary()
-                            .small()
-                            .label("Save")
-                            .debug_selector(|| "emoji-rename-save".into())
-                            .on_click(cx.listener(|this, _, w, cx| this.rename_emoji(w, cx))),
-                    )
-                    .child(
-                        Button::new("emoji-rename-cancel")
-                            .ghost()
-                            .small()
-                            .label("Cancel")
-                            .debug_selector(|| "emoji-rename-cancel".into())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.renaming_emoji = None;
-                                cx.notify();
-                            })),
+                        h_flex()
+                            .gap(space::SM)
+                            .child(
+                                Button::new("emoji-rename-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .debug_selector(|| "emoji-rename-cancel".into())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.renaming_emoji = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("emoji-rename-save")
+                                    .primary()
+                                    .small()
+                                    .label("Save name")
+                                    .disabled(name == emoji.name || name.is_empty())
+                                    .debug_selector(|| "emoji-rename-save".into())
+                                    .on_click(
+                                        cx.listener(|this, _, w, cx| this.rename_emoji(w, cx)),
+                                    ),
+                            ),
                     );
             }
             let creator = self
@@ -2968,7 +2923,6 @@ impl SettingsView {
                     )
                     .child(
                         div()
-                            .truncate()
                             .type_role(Type::Caption)
                             .text_color(colors.secondary)
                             .child(format!(
@@ -3004,8 +2958,6 @@ impl SettingsView {
                 .items_center()
                 .gap(space::XS)
                 .py(space::XL)
-                .border_t_1()
-                .border_color(colors.rule)
                 .text_color(colors.secondary)
                 .child(IconName::FaceSlightlySmiling)
                 .child(
@@ -3022,15 +2974,11 @@ impl SettingsView {
                 )
         });
         v_flex()
-            .gap(space::MD)
-            .child(
-                v_flex().gap(ui(2.)).child(heading("Custom emoji")).child(
-                    div()
-                        .type_role(Type::Label)
-                        .text_color(colors.secondary)
-                        .child("Use 2 to 32 lowercase letters, digits or underscores."),
-                ),
-            )
+            .child(section_title(
+                "Add an emoji",
+                "Use 2 to 32 lowercase letters, digits or underscores.",
+                cx,
+            ))
             .child(
                 h_flex()
                     .gap(space::MD)
@@ -3045,14 +2993,14 @@ impl SettingsView {
                             ),
                     ),
             )
+            .child(section_break(cx))
+            .child(heading("Custom emoji"))
             .child(
                 v_flex()
                     .id("emoji-list")
                     .role(gpui::Role::List)
                     .aria_label("Custom emoji")
                     .mt(space::XS)
-                    .border_b_1()
-                    .border_color(colors.rule)
                     .children(rows)
                     .children(empty),
             )
@@ -3064,7 +3012,7 @@ impl SettingsView {
 fn device_menu(
     id: &'static str,
     label: &'static str,
-    icon: IconName,
+    stacked: bool,
     current: &Option<String>,
     devices: Vec<(String, String)>,
     cx: &Context<SettingsView>,
@@ -3081,53 +3029,47 @@ fn device_menu(
         .map_or("Not connected".to_string(), |(_, name)| name.clone());
     let current = current.clone();
     let view = cx.entity().downgrade();
-    v_flex()
-        .flex_auto()
-        .w_full()
-        .min_w_0()
-        .gap(space::XS)
-        .child(
-            h_flex()
-                .gap(space::SM)
-                .type_role(Type::Label)
-                .text_color(colors.heading)
-                .child(div().text_color(colors.accent).child(icon))
-                .child(label),
-        )
-        .child(
-            Button::new(id)
-                .outline()
-                .w_full()
-                .dropdown_caret(true)
-                .accessibility_label(label)
-                .debug_selector(move || id.into())
-                .child(div().flex_1().min_w_0().truncate().child(selected))
-                .dropdown_menu(move |mut menu, window, cx| {
-                    let viewport = window.viewport_size();
-                    let available = viewport.width - crate::ui_px(24., cx);
-                    menu = menu
-                        .min_w(crate::ui_px(260., cx).min(available))
-                        .max_w(crate::ui_px(440., cx).min(available))
-                        .max_h(crate::ui_px(320., cx).min(viewport.height * 0.7))
-                        .scrollable(true);
-                    for (value, name) in &choices {
-                        let view = view.clone();
-                        let value = value.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(name.clone())
-                                .checked(value == current)
-                                .on_click(move |_, window, cx| {
-                                    let value = value.clone();
-                                    view.update(cx, |this, cx| {
-                                        this.set_voice_prefs(|p| set(p, value), window, cx)
-                                    })
-                                    .ok();
-                                }),
-                        );
-                    }
-                    menu
-                }),
-        )
+    wide_row(
+        label,
+        "",
+        Button::new(id)
+            .outline()
+            .w_full()
+            .bg(colors.raised)
+            .rounded(crate::theme::resolve(radius::CONTROL, cx))
+            .tooltip(selected.clone())
+            .dropdown_caret(true)
+            .accessibility_label(label)
+            .debug_selector(move || id.into())
+            .child(div().flex_1().min_w_0().truncate().child(selected))
+            .dropdown_menu(move |mut menu, window, cx| {
+                let viewport = window.viewport_size();
+                let available = viewport.width - crate::ui_px(24., cx);
+                menu = menu
+                    .min_w(crate::ui_px(260., cx).min(available))
+                    .max_w(crate::ui_px(440., cx).min(available))
+                    .max_h(crate::ui_px(320., cx).min(viewport.height * 0.7))
+                    .scrollable(true);
+                for (value, name) in &choices {
+                    let view = view.clone();
+                    let value = value.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(name.clone())
+                            .checked(value == current)
+                            .on_click(move |_, window, cx| {
+                                let value = value.clone();
+                                view.update(cx, |this, cx| {
+                                    this.set_voice_prefs(|p| set(p, value), window, cx)
+                                })
+                                .ok();
+                            }),
+                    );
+                }
+                menu
+            }),
+        stacked,
+        cx,
+    )
 }
 
 impl SettingsView {
@@ -3273,7 +3215,9 @@ impl Render for SettingsView {
             chat.settings_width.min(limit)
         };
         let content_width = width - nav_width;
-        let compact = content_width < px(492.);
+        let compact = content_width < px(558.);
+        let inset = if compact { space::LG } else { space::XL };
+        let stacked = content_width - if compact { px(32.) } else { px(48.) } < px(510.);
         let in_voice = chat.voice.read(cx).channel_id.is_some();
         let windows_frame = crate::app::windows_frame(window, cx);
         let sidebar = v_flex()
@@ -3323,8 +3267,8 @@ impl Render for SettingsView {
             });
         let content = match page {
             Page::Account => self.render_account(content_width < px(742.), cx),
-            Page::Appearance => self.render_appearance(cx),
-            Page::Voice => self.render_voice(content_width < px(676.), cx),
+            Page::Appearance => self.render_appearance(stacked, cx),
+            Page::Voice => self.render_voice(stacked, cx),
             Page::Server => self.render_server(cx),
             Page::Channels => self.render_channels(content_width < px(592.), cx),
             Page::Roles => self.render_roles(cx),
@@ -3343,6 +3287,7 @@ impl Render for SettingsView {
             .overflow_hidden()
             .child(
                 crate::app::main_header(window, cx)
+                    .pl(inset)
                     .type_role(Type::Title)
                     .text_color(colors.heading)
                     .gap(space::SM)
@@ -3371,18 +3316,14 @@ impl Render for SettingsView {
                     .flex_1()
                     .min_h_0()
                     .when(!scrolls_rows, |el| el.overflow_y_scroll())
-                    .p(if compact { space::MD } else { space::XL })
+                    .p(inset)
                     .child(
                         div()
                             .when(scrolls_rows, |el| el.h_full())
                             .max_w(ui(match page {
-                                Page::Account | Page::Voice => 800.,
-                                Page::Appearance
-                                | Page::Channels
-                                | Page::Roles
-                                | Page::Invites
-                                | Page::Emoji => 900.,
-                                _ => 600.,
+                                Page::Account => 800.,
+                                Page::Channels | Page::Roles | Page::Invites | Page::Emoji => 900.,
+                                _ => 680.,
                             }))
                             .child(content),
                     ),
@@ -3399,7 +3340,17 @@ impl Render for SettingsView {
             .key_context("Settings")
             .capture_action(
                 cx.listener(|this, _: &gpui_component::input::Escape, window, cx| {
-                    this.close(window, cx);
+                    if this
+                        .inputs
+                        .push_release_delay
+                        .focus_handle(cx)
+                        .is_focused(window)
+                    {
+                        this.delay.update(cx, |delay, cx| delay.revert(window, cx));
+                        this.focus.focus(window, cx);
+                    } else {
+                        this.close(window, cx);
+                    }
                     cx.stop_propagation();
                 }),
             )
