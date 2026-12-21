@@ -751,7 +751,7 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn render_voice(&self, cx: &Context<Self>) -> gpui::AnyElement {
+    fn render_voice(&self, stacked: bool, cx: &Context<Self>) -> gpui::AnyElement {
         let colors = palette(cx);
         let prefs = self
             .voice(cx)
@@ -764,195 +764,262 @@ impl SettingsView {
                 .into_any_element();
         };
         let names = |list: &Vec<String>| list.iter().map(|n| (n.clone(), n.clone())).collect();
-        let editing = self.voice_keys.is_some();
-        v_flex()
+        let title = |text: &'static str| {
+            div()
+                .type_role(Type::Heading)
+                .text_color(colors.heading)
+                .child(text)
+        };
+        let caption = |text: &'static str| {
+            div()
+                .type_role(Type::Caption)
+                .text_color(colors.secondary)
+                .child(text)
+        };
+        let columns = || {
+            h_flex()
+                .items_start()
+                .gap(space::MD)
+                .when(stacked, |el| el.flex_col().items_stretch())
+        };
+        let devices = columns()
+            .child(device_menu(
+                "voice-input",
+                "Microphone",
+                IconName::Mic,
+                &prefs.input,
+                names(inputs),
+                cx,
+                |p, v| p.input = v,
+            ))
+            .child(device_menu(
+                "voice-output",
+                "Speakers",
+                IconName::Headphones,
+                &prefs.output,
+                names(outputs),
+                cx,
+                |p, v| p.output = v,
+            ))
+            .when(capture::SUPPORTED, |row| {
+                row.child(device_menu(
+                    "voice-camera",
+                    "Camera",
+                    IconName::Video,
+                    &prefs.camera,
+                    cameras
+                        .iter()
+                        .map(|c| (c.id.clone(), c.name.clone()))
+                        .collect(),
+                    cx,
+                    |p, v| p.camera = v,
+                ))
+            });
+        let suppression = setting_row(
+            IconName::AudioLines,
+            "Advanced noise suppression",
+            "Filters more background noise locally. Uses more CPU and adds a short delay.".into(),
+            cx,
+        )
+        .border_b_0()
+        .pb_0()
+        .child(
+            div()
+                .debug_selector(|| "advanced-noise-suppression".into())
+                .child(
+                    gpui_component::switch::Switch::new("advanced-noise-suppression")
+                        .checked(prefs.advanced_noise_suppression)
+                        .color(colors.accent)
+                        .accessibility_label("Advanced noise suppression")
+                        .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                            this.set_voice_prefs(
+                                |p| p.advanced_noise_suppression = *checked,
+                                window,
+                                cx,
+                            )
+                        })),
+                ),
+        );
+        let page = v_flex()
             .gap(space::LG)
             .child(
-                div()
-                    .type_role(Type::Label)
-                    .text_color(colors.secondary)
-                    .child("Device changes apply immediately."),
+                v_flex()
+                    .gap(space::XS)
+                    .child(title("Devices"))
+                    .child(caption("Changes apply immediately, even during a call.")),
             )
+            .child(devices)
+            .child(suppression);
+        if !ptt::SUPPORTED {
+            return page.into_any_element();
+        }
+        let editing = self.voice_keys.is_some();
+        let detail = if self.recording.is_some() {
+            "Press a key combination, or Esc to cancel recording."
+        } else {
+            "Hold a shortcut in any app. Mute takes priority if you hold both."
+        };
+        let toggle_editor = || {
+            Button::new("change-voice-keys")
+                .debug_selector(|| "change-voice-keys".into())
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_voice_keys(window, cx)))
+        };
+        let header = h_flex()
+            .gap(space::MD)
             .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(space::XS)
+                    .child(title("Global shortcuts"))
+                    .child(caption(detail)),
+            )
+            .when(!editing, |el| {
+                el.child(
+                    toggle_editor()
+                        .outline()
+                        .label("Change")
+                        .accessibility_label("Change global shortcuts"),
+                )
+            });
+        let field = |label: &'static str, control: gpui::Div| {
+            div()
+                .w_full()
+                .flex_auto()
+                .min_w_0()
+                .child(labelled_input(label, control))
+        };
+        let mut shortcuts = columns();
+        for (index, label, record, clear, saved) in [
+            (
+                0,
+                "Push to talk",
+                "record-talk",
+                "clear-talk",
+                &prefs.push_to_talk,
+            ),
+            (
+                1,
+                "Push to mute",
+                "record-mute",
+                "clear-mute",
+                &prefs.push_to_mute,
+            ),
+        ] {
+            let control = if let Some(keys) = &self.voice_keys {
+                let active = self.recording.as_ref().is_some_and(|(i, _)| *i == index);
+                let chord = keys[index].as_deref();
+                let text = match (active, chord) {
+                    (true, _) => "Press keys…".to_owned(),
+                    (_, Some(chord)) => chord
+                        .split('+')
+                        .map(ptt::label)
+                        .collect::<Vec<_>>()
+                        .join(" + "),
+                    _ => "Record shortcut".to_owned(),
+                };
                 h_flex()
-                    .flex_wrap()
-                    .gap(space::LG)
-                    .child(device_menu(
-                        "voice-input",
-                        "Microphone",
-                        IconName::Mic,
-                        &prefs.input,
-                        names(inputs),
-                        cx,
-                        |p, v| p.input = v,
-                    ))
-                    .child(device_menu(
-                        "voice-output",
-                        "Speakers",
-                        IconName::Headphones,
-                        &prefs.output,
-                        names(outputs),
-                        cx,
-                        |p, v| p.output = v,
-                    )),
-            )
-            .when(capture::SUPPORTED, |page| {
-                page.child(
-                    div().pt(space::LG).border_t_1().border_color(colors.rule).child(device_menu(
-                        "voice-camera",
-                        "Camera",
-                        IconName::Video,
-                        &prefs.camera,
-                        cameras.iter().map(|c| (c.id.clone(), c.name.clone())).collect(),
-                        cx,
-                        |p, v| p.camera = v,
-                    )),
-                )
-            })
-            .child(
-                setting_row(
-                    IconName::AudioLines,
-                    "Advanced noise suppression",
-                    "Filters more background noise on this device. Uses more CPU and adds a short delay.".into(),
-                    cx,
-                )
-                .border_b_0()
-                .border_t_1()
-                .pt(space::LG)
-                .pb_0()
-                .child(
-                    div().debug_selector(|| "advanced-noise-suppression".into()).child(
-                        gpui_component::switch::Switch::new("advanced-noise-suppression")
-                            .checked(prefs.advanced_noise_suppression)
-                            .color(colors.accent)
-                            .accessibility_label("Advanced noise suppression")
-                            .on_change(cx.listener(|this, checked: &bool, window, cx| {
-                                this.set_voice_prefs(|p| p.advanced_noise_suppression = *checked, window, cx)
+                    .gap(space::XS)
+                    .min_w_0()
+                    .w_full()
+                    .child(
+                        Button::new(record)
+                            .outline()
+                            .selected(active)
+                            .when(active, |b| {
+                                b.border_color(colors.accent).text_color(colors.accent)
+                            })
+                            .flex_1()
+                            .min_w_0()
+                            .accessibility_label(format!("{label}: {text}"))
+                            .child(div().min_w_0().truncate().child(text))
+                            .debug_selector(move || record.into())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.record_key(index, window, cx)
                             })),
-                    ),
-                ),
-            )
-            .when(ptt::SUPPORTED, |page| {
-                let plus = || div().text_color(colors.secondary).child("+");
-                let key = |label: &'static str, binding: &Option<String>| h_flex()
+                    )
+                    .when(chord.is_some(), |el| {
+                        el.child(
+                            Button::new(clear)
+                                .ghost()
+                                .icon(gpui_component::IconName::Close)
+                                .tooltip("Clear shortcut")
+                                .accessibility_label(format!("Clear {label}"))
+                                .debug_selector(move || clear.into())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.stop_recording(cx);
+                                    if let Some(keys) = &mut this.voice_keys {
+                                        keys[index] = None;
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
+            } else if let Some(chord) = saved {
+                h_flex()
+                    .min_h(size::CHANNEL_ROW)
                     .flex_wrap()
                     .gap(space::XS)
-                    .type_role(Type::Label)
-                    .child(div().w(ui(130.)).child(label))
-                    .map(|el| match binding {
-                        Some(keybind) => el.children(keybind.split('+').enumerate().map(
-                            |(ix, part)| {
-                                h_flex()
-                                    .gap(space::XS)
-                                    .when(ix > 0, |el| el.child(plus()))
-                                    .child(Kbd::label(ptt::label(part).to_string()).outline())
-                            },
-                        )),
-                        None => el.text_color(colors.secondary).child("Off"),
-                    });
-                page.child(
-                    v_flex()
-                        .gap(space::MD)
-                        .py(space::MD)
-                        .border_t_1()
-                        .border_b_1()
-                        .border_color(colors.rule)
-                        .child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap(space::MD)
-                                .child(
-                                    div().text_color(colors.accent).child(IconName::Key),
-                                )
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w(ui(160.))
-                                        .child(
-                                            div()
-                                                .type_role(Type::Title)
-                                                .text_color(colors.heading)
-                                                .child("Global shortcuts"),
-                                        )
-                                        .child(div().type_role(Type::Caption).text_color(colors.secondary).child(
-                                            "Hold to speak or mute while another app has focus. Mute takes priority.",
-                                        )),
-                                )
-                                .child(
-                                    Button::new("change-voice-keys")
-                                        .outline()
-                                        .label(if editing { "Cancel" } else { "Change" })
-                                        .debug_selector(|| "change-voice-keys".into())
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.toggle_voice_keys(window, cx)
-                                        })),
-                                ),
-                        )
-                        .when(!editing, |el| {
-                            el.child(key("Push to talk", &prefs.push_to_talk))
-                                .child(key("Push to mute", &prefs.push_to_mute))
-                                .child(h_flex().gap(space::XS).child(div().w(ui(130.)).child("Release delay")).child(format!("{} ms", prefs.push_release_delay_ms)))
-                        })
-                        .when_some(self.voice_keys.as_ref(), |el, keys| {
-                            let recorder = |index: usize, label: &'static str, record: &'static str, clear: &'static str| {
-                                let active = self.recording.as_ref().is_some_and(|(i, _)| *i == index);
-                                let title = if active { "Press keys…".to_owned() } else {
-                                    keys[index].as_deref().map(|chord| chord.split('+').map(ptt::label).collect::<Vec<_>>().join(" + ")).unwrap_or_else(|| "Record shortcut".to_owned())
-                                };
-                                v_flex().flex_1().min_w(ui(230.)).gap(space::XS)
-                                    .child(div().type_role(Type::Label).child(label))
-                                    .child(h_flex().gap(space::XS)
-                                        .child(Button::new(record).outline().selected(active).flex_1().label(title)
-                                            .debug_selector(move || record.into())
-                                            .on_click(cx.listener(move |this, _, window, cx| this.record_key(index, window, cx))))
-                                        .child(Button::new(clear).ghost().label("Clear").disabled(keys[index].is_none() && !active)
-                                            .debug_selector(move || clear.into())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.stop_recording(cx);
-                                                if let Some(keys) = &mut this.voice_keys { keys[index] = None; }
-                                                cx.notify();
-                                            }))))
-                            };
-                            el.child(
-                                v_flex()
-                                    .gap(space::MD)
-                                    .p(space::MD)
-                                    .rounded(radius::PANEL)
-                                    .bg(colors.raised)
-                                    .child(div().type_role(Type::Label).text_color(colors.secondary).child(
-                                        "Click a shortcut, then press the keys you want. Esc cancels recording.",
-                                    ))
-                                    .child(h_flex().flex_wrap().gap(space::SM)
-                                        .child(recorder(0, "Push to talk", "record-talk", "clear-talk"))
-                                        .child(recorder(1, "Push to mute", "record-mute", "clear-mute")))
-                                    .child(
-                                        h_flex()
-                                            .items_end()
-                                            .gap(space::SM)
-                                            .child(inline_field(
-                                                "Release delay (0–2000 ms)",
-                                                &self.inputs.push_release_delay,
-                                            ))
-                                            .child(
-                                                Button::new("save-voice-keys")
-                                                    .primary()
-                                                    .label("Save shortcuts")
-                                                    .debug_selector(|| "save-voice-keys".into())
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.save_voice_keys(window, cx)
-                                                    })),
-                                            ),
-                                    )
-                                    .when(prefs.advanced_noise_suppression, |el| {
-                                        el.child(div().type_role(Type::Caption).text_color(colors.secondary).child(
-                                            "If Advanced cuts off your last word, try a longer release delay. This keeps the mic open longer after you release push to talk.",
-                                        ))
-                                    }),
-                            )
-                        }),
+                    .children(chord.split('+').map(|part| {
+                        Kbd::label(ptt::label(part).to_owned())
+                            .outline()
+                            .type_role(Type::Label)
+                            .text_color(colors.body)
+                            .bg(colors.raised)
+                            .px(space::SM)
+                    }))
+            } else {
+                h_flex()
+                    .min_h(size::CHANNEL_ROW)
+                    .text_color(colors.secondary)
+                    .child("Not set")
+            };
+            shortcuts = shortcuts.child(field(label, control));
+        }
+        let delay = if editing {
+            div().child(
+                Input::new(&self.inputs.push_release_delay)
+                    .aria_label("Release delay in milliseconds, 0 to 2000")
+                    .suffix(div().text_color(colors.secondary).child("ms")),
+            )
+        } else {
+            h_flex()
+                .min_h(size::CHANNEL_ROW)
+                .child(format!("{} ms", prefs.push_release_delay_ms))
+        };
+        let actions = || {
+            h_flex()
+                .justify_end()
+                .gap(space::SM)
+                .child(toggle_editor().ghost().label("Cancel"))
+                .child(
+                    Button::new("save-voice-keys")
+                        .primary()
+                        .label("Save shortcuts")
+                        .disabled(!self.has_draft(Page::Voice, cx))
+                        .debug_selector(|| "save-voice-keys".into())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.save_voice_keys(window, cx)),
+                        ),
                 )
-            })
-            .into_any_element()
+        };
+        let hint = if prefs.advanced_noise_suppression {
+            "If noise suppression cuts off your last word, increase the delay. This keeps the mic open longer after you release push to talk."
+        } else {
+            "The delay keeps each shortcut active for 0–2000 ms after you release the keys."
+        };
+        page.child(
+            v_flex()
+                .gap(space::LG)
+                .mt(space::SM)
+                .pt(space::XL)
+                .border_t_1()
+                .border_color(colors.rule)
+                .child(header)
+                .child(shortcuts.child(field("Release delay", delay)))
+                .when(editing, |el| el.child(caption(hint)).child(actions())),
+        )
+        .into_any_element()
     }
 
     fn has_draft(&self, page: Page, cx: &gpui::App) -> bool {
@@ -3017,14 +3084,14 @@ fn device_menu(
     let current = current.clone();
     let view = cx.entity().downgrade();
     v_flex()
-        .flex_1()
-        .flex_basis(ui(220.))
+        .flex_auto()
+        .w_full()
         .min_w_0()
-        .gap(space::SM)
+        .gap(space::XS)
         .child(
             h_flex()
                 .gap(space::SM)
-                .type_role(Type::Title)
+                .type_role(Type::Label)
                 .text_color(colors.heading)
                 .child(div().text_color(colors.accent).child(icon))
                 .child(label),
@@ -3259,7 +3326,7 @@ impl Render for SettingsView {
         let content = match page {
             Page::Account => self.render_account(content_width < px(742.), cx),
             Page::Appearance => self.render_appearance(cx),
-            Page::Voice => self.render_voice(cx),
+            Page::Voice => self.render_voice(content_width < px(676.), cx),
             Page::Server => self.render_server(cx),
             Page::Channels => self.render_channels(content_width < px(592.), cx),
             Page::Roles => self.render_roles(cx),
@@ -3311,7 +3378,7 @@ impl Render for SettingsView {
                         div()
                             .when(scrolls_rows, |el| el.h_full())
                             .max_w(ui(match page {
-                                Page::Account => 800.,
+                                Page::Account | Page::Voice => 800.,
                                 Page::Appearance
                                 | Page::Channels
                                 | Page::Roles
