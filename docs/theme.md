@@ -1,0 +1,40 @@
+# Dusk Quiet: Ripcord’s UI guide
+
+People should be able to glance at Ripcord during a game and tell which channel is open, who’s talking and whether their mic is live. Keep navigation quiet, give messages room and make changes of state unmistakable.
+
+The theme defines colours, typography and spacing by purpose. Components decide which state to show. For example, a channel row pairs a `selected` background with an `accent` icon. Changing the palette shouldn’t require editing the row.
+
+## Start with a working example
+
+| Platform | Theme and scale | Component library in a debug build |
+| --- | --- | --- |
+| Desktop | [theme.rs](../crates/desktop/src/theme.rs): `palette(cx)`, `type_role`, `space`, `radius`, `size` | [Developer → Component library](../crates/desktop/src/library.rs) on the connection screen or in Settings |
+| iOS | [RipcordTheme.swift](../ios/Ripcord/RipcordTheme.swift): `palette`, `Typography`, `Space`, `Radius`, `Size` | In the channel list, open [⋯ → Developer → Component library](../ios/Ripcord/ComponentLibrary.swift) |
+
+Reuse the components behind these examples. The libraries use local data so you can try states without sending messages or changing a call. Show new shared states there. Keep exact values in the theme files and update this guide when a design rule changes.
+
+## Give each visual cue one job
+
+- Use `navigation` for sidebars, `chat` for the main surface, `raised` for previews, popovers and expanded editors, and `stage` behind video. Group ordinary content with spacing and headings.
+- Use `heading` for hierarchy, `body` for reading and `secondary` for supporting detail. Reserve the accent for actions, focus and emphasis. Use `mention`, `reaction`, `online`, `away`, `silenced` and `danger` for their named states, plus `speaking` on iOS. Pair important states with text or an icon. Keep selection visible after hover ends.
+- Keep fixed UI colours in the palette. User-chosen role and profile colours are content. Check `apply_palette` before overriding desktop controls: `gpui-component` calls the action colour `primary` and the highlighted fill `accent`.
+- Use the type roles and spacing scale. Desktop uses Figtree and zoom-aware `ui` units. Pass rems directly to GPUI and resolve them once for pixel-only APIs. iOS shares the dark palette and hierarchy while supporting light appearance, Increased Contrast and Dynamic Type. Keep touch targets at least 44 × 44 points.
+
+## Match the control to what happens next
+
+Make the effect clear before someone acts. If live and draft controls share a page, say which apply immediately and which need Save. When only part of an editor is locked, name that part: “Permissions locked” leaves room for an editable role name and colour.
+
+| Situation | Pattern |
+| --- | --- |
+| Reading and replying | Reuse [message rows and reactions](../crates/desktop/src/messages.rs) and the [composer](../crates/desktop/src/composer.rs). On iOS start with [MessageContent](../ios/Ripcord/MessageParts.swift) and [ChatComposer](../ios/Ripcord/ChatComposer.swift). |
+| In a call | Keep mic, deafen and sharing states visible without hover. Reuse the [desktop call panel](../crates/desktop/src/chat.rs), [in-call controls](../crates/desktop/src/chat/call.rs) or [iOS voice bar](../ios/Ripcord/VoiceBar.swift). |
+| Independent preference | Use a flat [settings row](../crates/desktop/src/settings.rs) with a label, short consequence and trailing control. A device change applies immediately. Stack wide controls below the label when space runs out. |
+| Related changes | Put labels above inputs and previews beside drafts. End with quiet Cancel and a specific action such as Save profile. Keep both shortcuts and the [release delay](../crates/desktop/src/settings/delay.rs) together so people can swap keys before saving. |
+| Managing a list | Put creation above the list. Keep row actions reachable and expand [complex editors](../crates/desktop/src/settings/admin.rs) in place. Mark unsaved rows. Separate destructive actions from Save and name the target in the confirmation. |
+
+Use sentence case and short verbs. Explain correctable errors beside the field and preserve the rest of the draft. Give icon buttons accessible names. Keep keyboard focus visible and respect reduced motion.
+
+## Check the rendered result
+
+- Inspect the real screen at ordinary and narrow widths, including 150% desktop zoom or large iOS text. Try a long name and the relevant selected, disabled, error or empty state. Check that labels, focus and actions remain visible.
+- Check contrast on the surface people actually see, including overlays. Aim for at least 4.5:1 for normal text and 3:1 for essential control cues. For palette changes, check the desktop [contrast tests](../crates/desktop/src/theme.rs) and [fixed-colour guard](../crates/desktop/tests/theme.rs), plus [iOS theme tests](../ios/RipcordTests/RipcordThemeTests.swift) for shared colours and adaptive appearances.
