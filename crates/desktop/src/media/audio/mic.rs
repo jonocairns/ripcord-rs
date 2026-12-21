@@ -43,15 +43,15 @@ impl Gate {
     pub fn render(&mut self, chunk: &[i16]) {
         let Some(apm) = &mut self.apm else { return };
         let mut frame: [i16; CHUNK] = chunk.try_into().unwrap();
-        if self.reference.len() == 10 {
-            self.reference.pop_front();
+        // Once playback starts, keep the learned path even across silent gaps
+        // between speakers. A fresh canceller can suppress both sides of a call.
+        if !self.reference.is_empty() || frame.iter().any(|&sample| sample != 0) {
+            if self.reference.len() == 10 {
+                self.reference.pop_front();
+            }
+            self.reference.push_back(frame);
         }
-        self.reference.push_back(frame);
         let _ = apm.process_reverse_stream(&mut frame, RATE as i32, 1);
-    }
-
-    fn has_reference(&self) -> bool {
-        self.reference.iter().flatten().any(|&sample| sample != 0)
     }
 
     pub fn set(&mut self, on: bool) {
@@ -59,11 +59,10 @@ impl Gate {
             self.transmitting = on;
             return;
         }
-        let has_reference = self.has_reference();
         let Some(apm) = &mut self.apm else { return };
-        if !has_reference {
-            // No recent playback to cancel. Priming with silence alone
-            // can drive gain into clipping, so start fresh instead.
+        if self.reference.is_empty() {
+            // Before first playback there's no echo path to preserve, and
+            // priming with silence alone can drive gain into clipping.
             *apm = AudioProcessingModule::new(true, true, true, !self.advanced);
         } else {
             // Loud mic input can ring for 40 hops. Drain both streams together
@@ -136,7 +135,7 @@ pub(super) fn capture(
             let mut chunk = to_48k.convert(&raw);
             // A callback already in progress must not refill a drained APM.
             let mut gate = gate.lock().unwrap();
-            if gate.current() != generation || opening && !gate.has_reference() {
+            if gate.current() != generation || opening && gate.reference.is_empty() {
                 return;
             }
             gate.delay_ms = delay_ms;
@@ -222,6 +221,27 @@ mod tests {
 
     #[test]
     fn the_first_second_after_unmute_still_cancels_playback() {
+        let residual = rms(&simulate_echo(false));
+        assert!(residual < 100., "residual echo RMS: {residual}");
+    }
+
+    #[test]
+    fn quiet_unmute_keeps_local_speech_when_playback_resumes() {
+        let out = simulate_echo(true);
+        // The first 10 ms device buffer straddles unmute and is discarded.
+        assert!(out[..9 * CHUNK].iter().all(|x| x.saturating_abs() <= 1));
+        // Measure 100–300 ms into the overlap, after playback has reached the mic.
+        let overlap = &out[59 * CHUNK..79 * CHUNK];
+        let level = rms(overlap);
+        assert!(level > 1000., "lost near speech: {level}");
+        assert!(overlap.iter().all(|x| x.saturating_abs() < i16::MAX));
+    }
+
+    fn rms(frame: &[i16]) -> f64 {
+        (frame.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / frame.len() as f64).sqrt()
+    }
+
+    fn simulate_echo(quiet: bool) -> Vec<i16> {
         let gate = Arc::new(Mutex::new(Gate::default()));
         let (tx, rx) = mpsc::channel();
         let (input, queue) = mpsc::sync_channel(5);
@@ -230,18 +250,25 @@ mod tests {
         })
         .unwrap();
         let mut capture = capture(input, gate.clone(), RATE, 1);
-        // Five seconds to learn a 30 ms echo, one second muted, one back on.
+        // Learn a 30 ms echo for five seconds, then mute for one. In the
+        // quiet case the other speaker joins 500 ms after we unmute.
         let mut seed = 17u32;
         let mut history = VecDeque::from([[0; CHUNK]; 3]);
-        let mut energy = 0.;
+        let mut out = Vec::new();
+        let mut low = 0;
         for i in 0..700 {
             if i == 0 || i == 500 || i == 600 {
                 gate.lock().unwrap().set(i != 500);
             }
-            let far = std::array::from_fn(|_| {
+            let mut far = std::array::from_fn(|_| {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                (seed as i32 >> 17) as i16
+                let noise = seed as i32 >> 17;
+                low = (7 * low + noise) / 8;
+                if quiet { low as i16 } else { noise as i16 }
             });
+            if quiet && (500..650).contains(&i) {
+                far.fill(0);
+            }
             gate.lock().unwrap().render(&far);
             history.push_back(far);
             let mut echo = history.pop_front().unwrap().map(|s| s as f32 / 65536.);
@@ -251,16 +278,22 @@ mod tests {
                     *sample += 0.6 * (std::f32::consts::TAU * j as f32 / 120.).sin();
                 }
             }
+            if quiet && (610..680).contains(&i) {
+                for (j, sample) in echo.iter_mut().enumerate() {
+                    let t = ((i - 610) * CHUNK + j) as f32 / RATE as f32;
+                    let phase = std::f32::consts::TAU * (140. + 100. * t) * t;
+                    *sample += 0.08 * (phase.sin() + (3. * phase).sin());
+                }
+            }
             capture(&echo, 30);
             if (1..500).contains(&i) || i > 600 {
                 let frame = rx.recv_timeout(Duration::from_secs(2)).unwrap();
                 if i > 600 {
-                    energy += frame.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+                    out.extend(frame);
                 }
             }
         }
-        let rms = (energy / (99 * CHUNK) as f64).sqrt();
-        assert!(rms < 100., "residual echo RMS: {rms}");
+        out
     }
 
     #[test]
