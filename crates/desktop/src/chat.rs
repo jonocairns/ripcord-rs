@@ -2168,8 +2168,6 @@ impl ChatView {
         let allowed = voice.read(|s| s.allowed).unwrap_or_default();
         let deafened = voice.deafened;
         let muted = voice.mic_muted || deafened;
-        // Push-to-talk temporarily opens the mic without changing the toggle.
-        let talking_on_hold = muted && voice.transmitting();
         let presence = me.map_or(PresenceStatus::Online, |m| m.status);
         let (status, color) = if !connected {
             (presence_label(presence), colors.secondary)
@@ -2177,8 +2175,10 @@ impl ChatView {
             ("Deafened", colors.silenced)
         } else if !allowed.mic {
             ("Listen only", colors.secondary)
-        } else if talking_on_hold {
+        } else if muted && voice.transmitting() {
             ("Live · key held", colors.online)
+        } else if !muted && !voice.transmitting() {
+            ("Muted · key held", colors.silenced)
         } else {
             ("In voice", colors.secondary)
         };

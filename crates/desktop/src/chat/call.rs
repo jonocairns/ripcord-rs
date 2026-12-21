@@ -363,6 +363,7 @@ impl ChatView {
         // Before joining, the toggles choose the state sent with voice.join.
         let listen_only = voice.channel_id.is_some() && !allowed.mic;
         let held = muted && voice.transmitting();
+        let held_mute = !muted && allowed.mic && !voice.transmitting();
         let control = |id: &'static str, label, icon, tone| {
             call_control(id, label, icon, tone, cx)
                 .debug_selector(move || {
@@ -388,19 +389,21 @@ impl ChatView {
                 "Unmute and undeafen"
             } else if held {
                 "Unmute and stay live after key release"
+            } else if held_mute {
+                "Mute and stay muted after key release"
             } else if muted {
                 "Unmute"
             } else {
                 "Mute"
             },
-            if muted || listen_only {
+            if muted || held_mute || listen_only {
                 IconName::MicOff
             } else {
                 IconName::Mic
             },
             if held {
                 Active
-            } else if muted {
+            } else if muted || held_mute {
                 Silenced
             } else {
                 Normal

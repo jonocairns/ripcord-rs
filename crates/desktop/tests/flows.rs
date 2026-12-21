@@ -32,7 +32,7 @@ use ripcord_desktop::{
     app::{RipcordApp, Screen},
     chat::{Action, ChatView},
     connect::ConnectView,
-    media::{ShareSource, capture::Source},
+    media::{ShareSource, capture::Source, ptt::Held},
     messages::MessageError,
     settings::Page,
     voice::open_picker,
@@ -478,9 +478,7 @@ fn sign_in_pick_a_channel_and_see_presence() {
     );
     assert!(h.cx.debug_bounds("page-Roles").is_none());
 
-    // Voice & video shows each chosen device as a menu and keeps the
-    // push-to-talk editor behind Change. Cancel drops an unsaved key; Save
-    // key applies it and closes the editor.
+    // Voice & video keeps both global shortcuts behind Change.
     let click = |cx: &mut VisualTestContext, selector| {
         let target = cx.debug_bounds(selector).unwrap().center();
         cx.simulate_click(target, Default::default());
@@ -503,25 +501,50 @@ fn sign_in_pick_a_channel_and_see_presence() {
             enabled
         );
     }
-    // Push to talk exists only where the platform has a global key.
     if ripcord_desktop::media::ptt::SUPPORTED {
-        let ptt = |cx: &mut VisualTestContext| {
-            cx.update(|_, cx| voice.read(cx).prefs.push_to_talk.clone())
+        let edit = |cx: &mut VisualTestContext, talk: &str, mute: &str, delay: &str| {
+            cx.update(|w, cx| {
+                let inputs = &settings.read(cx).inputs;
+                for (input, value) in [
+                    (inputs.push_to_talk.clone(), talk),
+                    (inputs.push_to_mute.clone(), mute),
+                    (inputs.push_release_delay.clone(), delay),
+                ] {
+                    input.update(cx, |i, cx| i.set_value(value.to_owned(), w, cx));
+                }
+            });
         };
-        let key =
-            h.cx.update(|_, cx| settings.read(cx).inputs.push_to_talk.clone());
-        assert!(h.cx.debug_bounds("save-push-to-talk").is_none());
-        click(h.cx, "change-push-to-talk");
-        h.cx.update(|w, cx| key.update(cx, |i, cx| i.set_value("F13", w, cx)));
-        click(h.cx, "change-push-to-talk");
-        assert!(h.cx.debug_bounds("save-push-to-talk").is_none());
-        assert_eq!(h.cx.update(|_, cx| key.read(cx).value().to_string()), "");
-        assert_eq!(ptt(h.cx), None);
-        click(h.cx, "change-push-to-talk");
-        h.cx.update(|w, cx| key.update(cx, |i, cx| i.set_value("Control+F13", w, cx)));
-        click(h.cx, "save-push-to-talk");
-        assert_eq!(ptt(h.cx).as_deref(), Some("Control+F13"));
-        assert!(h.cx.debug_bounds("save-push-to-talk").is_none());
+        assert!(h.cx.debug_bounds("save-voice-keys").is_none());
+        click(h.cx, "change-voice-keys");
+        edit(h.cx, "F13", "F14", "0");
+        click(h.cx, "change-voice-keys");
+        assert!(h.cx.debug_bounds("save-voice-keys").is_none());
+        click(h.cx, "change-voice-keys");
+        h.cx.update(|_, cx| {
+            let inputs = &settings.read(cx).inputs;
+            assert!(inputs.push_to_mute.read(cx).value().is_empty());
+            assert_eq!(inputs.push_release_delay.read(cx).value().as_str(), "20");
+        });
+        for (mute, delay) in [("Ctrl + F13", "125"), ("F14", "2001"), ("Shift", "0")] {
+            edit(h.cx, "Control+F13", mute, delay);
+            click(h.cx, "save-voice-keys");
+            assert!(h.cx.debug_bounds("save-voice-keys").is_some());
+            assert!(h.cx.update(|_, cx| voice.read(cx).prefs.push_to_talk.is_none()));
+        }
+        edit(h.cx, "Control+F13", "F14", "125");
+        click(h.cx, "save-voice-keys");
+        assert!(h.cx.debug_bounds("save-voice-keys").is_none());
+        let saved = ripcord_desktop::voice::Prefs::load(&h._dir.0);
+        assert_eq!(saved.push_to_talk.as_deref(), Some("Control+F13"));
+        assert_eq!(saved.push_to_mute.as_deref(), Some("F14"));
+        assert_eq!(saved.push_release_delay_ms, 125);
+        click(h.cx, "change-voice-keys");
+        edit(h.cx, "", "F14", "0");
+        click(h.cx, "save-voice-keys");
+        let saved = ripcord_desktop::voice::Prefs::load(&h._dir.0);
+        assert_eq!(saved.push_to_talk, None);
+        assert_eq!(saved.push_to_mute.as_deref(), Some("F14"));
+        assert_eq!(saved.push_release_delay_ms, 0);
     }
 
     // Escape still works after switching away from a focused field.
@@ -2870,34 +2893,42 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
         })
     });
 
-    // Holding push-to-talk opens the mic, but the button still unmutes it.
+    // Overrides are silent and independent of the button's resting state.
     h.cx.simulate_accessibility_activation();
-    for (held, action) in [
-        (true, "Unmute and stay live after key release"),
-        (false, "Unmute"),
-    ] {
-        h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_ptt_held(held, cx)));
-        h.wait_until("push-to-talk state on the server", |cx| {
+    let hold = |h: &mut Harness, talk, mute, live, action: &str| {
+        h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_push_held(Held { talk, mute }, cx)));
+        assert_eq!(h.cx.update(|_, cx| voice.read(cx).transmitting()), live);
+        h.wait_until("effective mute on the server", |cx| {
             cx.update(|_, cx| {
                 c.read(cx)
                     .state
                     .my_voice()
-                    .is_some_and(|v| v.state.mic_muted != held)
+                    .is_some_and(|v| v.state.mic_muted != live)
             })
         });
-        h.cx.run_until_parked();
-        let tree: serde_json::Value = h.cx.update(|window, _| {
-            serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap()
-        });
-        assert!(
-            tree["nodes"]
-                .as_object()
-                .unwrap()
-                .values()
-                .any(|node| node["aria"]["label"] == action)
-        );
-    }
+        h.accessible("Button", action);
+    };
+    let talking = "Unmute and stay live after key release";
+    hold(&mut h, true, false, true, talking);
+    hold(&mut h, true, true, false, "Unmute");
+    hold(&mut h, true, false, true, talking);
+    hold(&mut h, false, false, false, "Unmute");
     h.click("voice-mute");
+    hold(
+        &mut h,
+        false,
+        true,
+        false,
+        "Mute and stay muted after key release",
+    );
+    hold(&mut h, false, false, true, "Mute");
+    hold(
+        &mut h,
+        false,
+        true,
+        false,
+        "Mute and stay muted after key release",
+    );
     h.click("voice-deafen");
     h.wait_until("deafened on the server", |cx| {
         cx.update(|_, cx| {
@@ -3106,6 +3137,138 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     app_cx.quit();
     seated(false, "the seat to go on quit");
     rt.block_on(walt.close());
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn voice_keys_need_a_fresh_press_after_interruption() {
+    use ripcord_client::protocol::{
+        ChannelPermission::{Join, Speak, ViewChannel},
+        methods::{
+            ChannelOverrideSubject, CreateChannel, CreateChannelParams, SetChannelOverride,
+            SetChannelOverrideParams, UpdateChannel, UpdateChannelParams,
+        },
+    };
+    assert_eq!(std::env::var("RIPCORD_FAKE_AUDIO").as_deref(), Ok("1"));
+    let rt = tokio();
+    let auth = Auth::new(&url());
+    let tokens = register(&auth, &rt, &unique("owner"));
+    let (owner, ready, _events) = rt.block_on(auth.connect(&tokens.token)).unwrap();
+    rt.block_on(owner.request::<ClaimOwnership>(ClaimOwnershipParams {
+        token: std::env::var("RIPCORD_E2E_SECRET_TOKEN").unwrap(),
+    }))
+    .unwrap();
+    let port = url().rsplit_once(':').unwrap().1.parse().unwrap();
+    let (proxy, online) = rt.block_on(signalling_proxy(port));
+    let mut h = open_app();
+    h.sign_in_at(&proxy, &unique("speaker"));
+    let chat = h.chat_view();
+    let (voice, client) = h.cx.update(|_, cx| {
+        let c = chat.read(cx);
+        (c.voice.clone(), c.client.clone())
+    });
+    let channel_id = rt
+        .block_on(owner.request::<CreateChannel>(CreateChannelParams {
+            kind: ChannelKind::Voice,
+            name: unique("keys"),
+            category_id: ready.categories[0].id,
+        }))
+        .unwrap()
+        .id;
+    let permissions = |permissions| {
+        rt.block_on(
+            owner.request::<SetChannelOverride>(SetChannelOverrideParams {
+                subject: ChannelOverrideSubject {
+                    channel_id,
+                    user_id: Some(client.state().me.id),
+                    role_id: None,
+                },
+                permissions,
+            }),
+        )
+        .unwrap();
+    };
+    permissions(vec![ViewChannel, Join, Speak]);
+    rt.block_on(owner.request::<UpdateChannel>(UpdateChannelParams {
+        channel_id,
+        private: Some(true),
+        ..Default::default()
+    }))
+    .unwrap();
+    h.cx.update(|w, cx| {
+        voice.update(cx, |v, cx| {
+            v.set_muted(true, cx);
+            v.join(channel_id, w, cx);
+        })
+    });
+    let allowed = |h: &mut Harness, expected| {
+        h.wait_until("microphone permission", |cx| {
+            cx.update(|_, cx| voice.read(cx).read(|s| s.allowed.mic) == Some(expected))
+        });
+    };
+    let talk = |h: &mut Harness| {
+        h.cx.update(|_, cx| {
+            voice.update(cx, |v, cx| {
+                v.set_push_held(
+                    Held {
+                        talk: true,
+                        mute: false,
+                    },
+                    cx,
+                );
+            })
+        })
+    };
+    let live = |h: &mut Harness, expected| {
+        h.wait_until("temporary override and seat agree", |cx| {
+            cx.update(|_, cx| voice.read(cx).transmitting() == expected && voice.read(cx).mic_muted)
+                && client
+                    .state()
+                    .my_voice()
+                    .is_some_and(|s| s.state.mic_muted != expected)
+        });
+    };
+    allowed(&mut h, true);
+    talk(&mut h);
+    live(&mut h, true);
+    h.cx.update(|_, cx| {
+        voice.update(cx, |v, cx| {
+            let mut prefs = v.prefs.clone();
+            prefs.push_to_talk = Some("Ctrl+F17".into());
+            v.set_prefs(prefs, cx);
+        })
+    });
+    live(&mut h, false);
+    talk(&mut h);
+    live(&mut h, true);
+    h.click("voice-deafen");
+    talk(&mut h);
+    h.click("voice-deafen");
+    live(&mut h, false);
+    talk(&mut h);
+    live(&mut h, true);
+    permissions(vec![ViewChannel, Join]);
+    allowed(&mut h, false);
+    talk(&mut h);
+    permissions(vec![ViewChannel, Join, Speak]);
+    allowed(&mut h, true);
+    live(&mut h, false);
+    talk(&mut h);
+    live(&mut h, true);
+    let generation = client.generation();
+    online.send_replace(false);
+    h.wait_until("voice keys stopped offline", |cx| {
+        client.status() != Status::Connected && cx.update(|_, cx| !voice.read(cx).transmitting())
+    });
+    online.send_replace(true);
+    h.wait_until("restored seat", |cx| {
+        client.generation() != generation && cx.update(|_, cx| !voice.read(cx).joining)
+    });
+    live(&mut h, false);
+    h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
+    h.wait_until("seat released", |_| client.state().my_voice().is_none());
+    rt.block_on(owner.request::<DeleteChannel>(ChannelIdParams { channel_id }))
+        .unwrap();
 }
 
 /// Cut only the desktop's WebSocket and LiveKit signalling. The other peer

@@ -1,6 +1,6 @@
 //! Settings and the owner's administration, shown in place of the channel:
 //! the account (profile, presence, password, 2FA), voice and video devices
-//! with the push-to-talk key, server settings and the
+//! with global voice keys, server settings and the
 //! ownership claim, channels and categories with private channels and
 //! overrides, roles, and invites. Each page shows only to members holding its
 //! permission. Moderation lives on member profiles in `chat.rs`.
@@ -126,8 +126,10 @@ pub struct Inputs {
     pub emoji_name: Entity<InputState>,
     /// The new name for the emoji being renamed in its row.
     pub emoji_rename: Entity<InputState>,
-    /// A push-to-talk keybind, such as `Control+Space`.
+    /// Global shortcuts, such as `Control+Space`.
     pub push_to_talk: Entity<InputState>,
+    pub push_to_mute: Entity<InputState>,
+    pub push_release_delay: Entity<InputState>,
 }
 
 impl Inputs {
@@ -220,8 +222,7 @@ pub struct SettingsView {
     /// Input and output device names and cameras, listed when the voice page
     /// opens.
     pub devices: Option<(Vec<String>, Vec<String>, Vec<capture::Camera>)>,
-    /// Whether the push-to-talk key editor is open.
-    editing_push_to_talk: bool,
+    editing_voice_keys: bool,
 }
 
 /// `SEND_MESSAGES` as "Send messages".
@@ -437,6 +438,8 @@ impl SettingsView {
             emoji_name: input("party_parrot", false, window, cx),
             emoji_rename: input("Emoji name", false, window, cx),
             push_to_talk: input("Control+Space", false, window, cx),
+            push_to_mute: input("Control+KeyM", false, window, cx),
+            push_release_delay: input("20", false, window, cx),
         };
         inputs.reset_profile(&state, window, cx);
         inputs.reset_server(&state, window, cx);
@@ -459,6 +462,8 @@ impl SettingsView {
             &inputs.invite_uses,
             &inputs.emoji_name,
             &inputs.push_to_talk,
+            &inputs.push_to_mute,
+            &inputs.push_release_delay,
         ] {
             cx.subscribe(input, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -511,7 +516,7 @@ impl SettingsView {
             invites: Vec::new(),
             copied_invite: None,
             devices: None,
-            editing_push_to_talk: false,
+            editing_voice_keys: false,
         }
     }
 
@@ -594,15 +599,6 @@ impl SettingsView {
             );
         }
         if page == Page::Voice {
-            if self.devices.is_none() {
-                let keybind = self
-                    .voice(cx)
-                    .and_then(|v| v.read(cx).prefs.push_to_talk.clone())
-                    .unwrap_or_default();
-                self.inputs
-                    .push_to_talk
-                    .update(cx, |i, cx| i.set_value(keybind, window, cx));
-            }
             let listed = cx.background_spawn(async {
                 let (inputs, outputs) = audio::list_devices();
                 (inputs, outputs, capture::list_cameras())
@@ -628,7 +624,7 @@ impl SettingsView {
     pub fn set_voice_prefs(
         &mut self,
         change: impl FnOnce(&mut Prefs),
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(voice) = self.voice(cx) else {
@@ -637,38 +633,74 @@ impl SettingsView {
         voice.update(cx, |voice, cx| {
             let mut prefs = voice.prefs.clone();
             change(&mut prefs);
-            voice.set_prefs(prefs, window, cx)
+            voice.set_prefs(prefs, cx)
         });
         cx.notify();
     }
 
-    fn save_push_to_talk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let keybind = self.inputs.push_to_talk.read(cx).value().trim().to_string();
-        if keybind.is_empty() {
-            self.editing_push_to_talk = false;
-            return self.set_voice_prefs(|p| p.push_to_talk = None, window, cx);
-        }
-        match ptt::Keybind::parse(&keybind) {
-            Ok(_) => {
-                self.editing_push_to_talk = false;
-                self.set_voice_prefs(|p| p.push_to_talk = Some(keybind), window, cx)
+    fn save_voice_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let talk = value(&self.inputs.push_to_talk, cx);
+        let mute = value(&self.inputs.push_to_mute, cx);
+        let delay = value(&self.inputs.push_release_delay, cx).parse::<u64>();
+        let Ok(delay @ 0..=ptt::MAX_DELAY_MS) = delay else {
+            return window.push_notification(
+                Notification::error("Enter a release delay from 0 to 2000 ms."),
+                cx,
+            );
+        };
+        let mut first = None;
+        for (label, key) in [("Push to talk", &talk), ("Push to mute", &mute)] {
+            if key.is_empty() {
+                continue;
             }
-            Err(message) => window.push_notification(Notification::error(message), cx),
+            match ptt::Keybind::parse(key) {
+                Ok(bind) if Some(bind) == first => {
+                    return window.push_notification(
+                        Notification::error(
+                            "Choose different keys for push to talk and push to mute.",
+                        ),
+                        cx,
+                    );
+                }
+                Ok(bind) => first = Some(bind),
+                Err(error) => {
+                    return window
+                        .push_notification(Notification::error(format!("{label}: {error}")), cx);
+                }
+            }
         }
+        self.editing_voice_keys = false;
+        self.set_voice_prefs(
+            |p| {
+                p.push_to_talk = (!talk.is_empty()).then_some(talk);
+                p.push_to_mute = (!mute.is_empty()).then_some(mute);
+                p.push_release_delay_ms = delay;
+            },
+            window,
+            cx,
+        );
     }
 
-    /// Opens the key editor, or closes it and drops an unsaved key.
-    fn toggle_push_to_talk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editing_push_to_talk {
-            let saved = self
-                .voice(cx)
-                .and_then(|v| v.read(cx).prefs.push_to_talk.clone())
-                .unwrap_or_default();
-            self.inputs
-                .push_to_talk
-                .update(cx, |i, cx| i.set_value(saved, window, cx));
+    fn toggle_voice_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(voice) = self.voice(cx) else { return };
+        let prefs = voice.read(cx).prefs.clone();
+        for (input, saved) in [
+            (
+                &self.inputs.push_to_talk,
+                prefs.push_to_talk.unwrap_or_default(),
+            ),
+            (
+                &self.inputs.push_to_mute,
+                prefs.push_to_mute.unwrap_or_default(),
+            ),
+            (
+                &self.inputs.push_release_delay,
+                prefs.push_release_delay_ms.to_string(),
+            ),
+        ] {
+            input.update(cx, |i, cx| i.set_value(saved, window, cx));
         }
-        self.editing_push_to_talk = !self.editing_push_to_talk;
+        self.editing_voice_keys = !self.editing_voice_keys;
         cx.notify();
     }
 
@@ -685,7 +717,7 @@ impl SettingsView {
                 .into_any_element();
         };
         let names = |list: &Vec<String>| list.iter().map(|n| (n.clone(), n.clone())).collect();
-        let editing = self.editing_push_to_talk;
+        let editing = self.editing_voice_keys;
         v_flex()
             .gap(space::LG)
             .child(
@@ -755,11 +787,12 @@ impl SettingsView {
             )
             .when(ptt::SUPPORTED, |page| {
                 let plus = || div().text_color(colors.secondary).child("+");
-                let key = h_flex()
+                let key = |label: &'static str, binding: &Option<String>| h_flex()
                     .flex_wrap()
                     .gap(space::XS)
                     .type_role(Type::Label)
-                    .map(|el| match &prefs.push_to_talk {
+                    .child(div().w(ui(130.)).child(label))
+                    .map(|el| match binding {
                         Some(keybind) => el.children(keybind.split('+').enumerate().map(
                             |(ix, part)| {
                                 h_flex()
@@ -792,23 +825,27 @@ impl SettingsView {
                                             div()
                                                 .type_role(Type::Title)
                                                 .text_color(colors.heading)
-                                                .child("Push to talk"),
+                                                .child("Global shortcuts"),
                                         )
                                         .child(div().type_role(Type::Caption).text_color(colors.secondary).child(
-                                            "Hold to speak while muted, even in the background.",
+                                            "Hold to speak or mute while another app has focus. Mute takes priority.",
                                         )),
                                 )
-                                .when(!editing, |row| row.child(key))
                                 .child(
-                                    Button::new("change-push-to-talk")
+                                    Button::new("change-voice-keys")
                                         .outline()
                                         .label(if editing { "Cancel" } else { "Change" })
-                                        .debug_selector(|| "change-push-to-talk".into())
+                                        .debug_selector(|| "change-voice-keys".into())
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.toggle_push_to_talk(window, cx)
+                                            this.toggle_voice_keys(window, cx)
                                         })),
                                 ),
                         )
+                        .when(!editing, |el| {
+                            el.child(key("Push to talk", &prefs.push_to_talk))
+                                .child(key("Push to mute", &prefs.push_to_mute))
+                                .child(h_flex().gap(space::XS).child(div().w(ui(130.)).child("Release delay")).child(format!("{} ms", prefs.push_release_delay_ms)))
+                        })
                         .when(editing, |el| {
                             el.child(
                                 v_flex()
@@ -817,23 +854,26 @@ impl SettingsView {
                                     .rounded(radius::PANEL)
                                     .bg(colors.raised)
                                     .child(div().type_role(Type::Label).text_color(colors.secondary).child(
-                                        "Clear the key to turn push to talk off.",
+                                        "Type a key like F13 or Control+KeyV. Leave a shortcut blank to turn it off.",
                                     ))
+                                    .child(h_flex().flex_wrap().gap(space::SM)
+                                        .child(div().flex_1().min_w(ui(150.)).child(field("Push to talk", &self.inputs.push_to_talk)))
+                                        .child(div().flex_1().min_w(ui(150.)).child(field("Push to mute", &self.inputs.push_to_mute))))
                                     .child(
                                         h_flex()
                                             .items_end()
                                             .gap(space::SM)
                                             .child(inline_field(
-                                                "Key, such as Control+Space or F13",
-                                                &self.inputs.push_to_talk,
+                                                "Release delay (0–2000 ms)",
+                                                &self.inputs.push_release_delay,
                                             ))
                                             .child(
-                                                Button::new("save-push-to-talk")
+                                                Button::new("save-voice-keys")
                                                     .primary()
-                                                    .label("Save key")
-                                                    .debug_selector(|| "save-push-to-talk".into())
+                                                    .label("Save shortcuts")
+                                                    .debug_selector(|| "save-voice-keys".into())
                                                     .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.save_push_to_talk(window, cx)
+                                                        this.save_voice_keys(window, cx)
                                                     })),
                                             ),
                                     ),
@@ -862,16 +902,15 @@ impl SettingsView {
             }
             Page::Appearance => self.appearance.is_some(),
             Page::Voice => {
-                ptt::SUPPORTED
-                    && self.devices.is_some()
+                self.editing_voice_keys
                     && self.voice(cx).is_some_and(|voice| {
+                        let prefs = &voice.read(cx).prefs;
                         value(&inputs.push_to_talk, cx)
-                            != voice
-                                .read(cx)
-                                .prefs
-                                .push_to_talk
-                                .as_deref()
-                                .unwrap_or_default()
+                            != prefs.push_to_talk.as_deref().unwrap_or_default()
+                            || value(&inputs.push_to_mute, cx)
+                                != prefs.push_to_mute.as_deref().unwrap_or_default()
+                            || value(&inputs.push_release_delay, cx)
+                                != prefs.push_release_delay_ms.to_string()
                     })
             }
             Page::Server => {

@@ -386,6 +386,9 @@ pub struct Snapshot {
     /// The camera's device id while on (empty for the default camera).
     pub camera: Option<String>,
     pub allowed: Allowed,
+    /// A voice key held before an interruption cannot open a new mic.
+    pub(crate) mic_epoch: u64,
+    pub(crate) reconnecting: bool,
     /// The last thing that went wrong, for a notification.
     pub problem: Option<String>,
     /// Set once LiveKit ends the session for good.
@@ -887,7 +890,11 @@ impl Worker {
             anyhow::bail!("the voice channel or caller changed");
         }
         self.room = Arc::new(room);
-        self.shared.update(|s| s.ended = None);
+        self.shared.update(|s| {
+            s.ended = None;
+            s.reconnecting = false;
+            s.mic_epoch += 1;
+        });
         // Publish muted. Voice confirms the call is still current and sends
         // the latest controls after any stops queued during publication.
         self.open_audio().await?;
@@ -1263,7 +1270,15 @@ impl Worker {
     async fn event(&mut self, event: RoomEvent) {
         let reconnected = matches!(event, RoomEvent::Reconnected);
         match event {
+            RoomEvent::Reconnecting => self.shared.update(|s| {
+                s.reconnecting = true;
+                s.mic_epoch += 1;
+            }),
             RoomEvent::Reconnected => {
+                self.shared.update(|s| {
+                    s.reconnecting = false;
+                    s.mic_epoch += 1;
+                });
                 self.check_captures().await;
                 self.reconcile_publications().await;
             }
@@ -1445,7 +1460,12 @@ impl Worker {
         {
             self.problem(format!("Could not open the microphone: {error:#}"));
         }
-        self.shared.update(|s| s.allowed = allowed);
+        self.shared.update(|s| {
+            if s.allowed.mic != allowed.mic {
+                s.mic_epoch += 1;
+            }
+            s.allowed = allowed;
+        });
     }
 
     /// Deafen drains audio through the silent mixer. Unsubscribing and
