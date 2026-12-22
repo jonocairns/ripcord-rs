@@ -7,7 +7,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use ripcord_protocol::{ErrorCode, Event, Method, Ready, Tokens, close};
+use ripcord_protocol::{
+    ErrorCode, Event, Method, Ready, Tokens, close,
+    methods::{TotpConfirm, TotpDisable},
+};
 use tokio::{
     sync::{broadcast, watch},
     task::JoinHandle,
@@ -15,6 +18,8 @@ use tokio::{
 };
 
 use crate::{Auth, CloseInfo, Connection, Error, Events, Sound, State};
+
+mod files;
 
 const FIRST_RETRY: Duration = Duration::from_millis(500);
 const MAX_RETRY: Duration = Duration::from_secs(30);
@@ -157,11 +162,20 @@ impl Client {
     /// wakes [`Client::subscribe`], so save the tokens as after any change.
     /// A refused refresh token fails with [`Error::Api`] (`Unauthorized`).
     pub async fn refresh_tokens(&self) -> Result<Tokens, Error> {
+        self.refresh_if_current(&self.tokens()).await
+    }
+
+    /// Retry a rejected request with the pair another read, upload or
+    /// reconnect already obtained while this one was waiting for the lock.
+    pub async fn refresh_if_current(&self, used: &Tokens) -> Result<Tokens, Error> {
         let _refreshing = self.shared.refreshing.lock().await;
-        let used = self.tokens();
+        let current = self.tokens();
+        if current != *used {
+            return Ok(current);
+        }
         let fresh = self.shared.auth.refresh(&used.refresh_token).await?;
-        self.shared.save_refreshed(&used, fresh.clone());
-        Ok(fresh)
+        self.shared.save_refreshed(used, fresh);
+        Ok(self.tokens())
     }
 
     /// Sends a request on the current connection. Fails with
@@ -179,10 +193,26 @@ impl Client {
         }
     }
 
+    /// Keep credential rotation and reconnect in order: a password change
+    /// closes the socket as soon as the server sends the replacement pair.
+    pub async fn request_renewing<M: Method<Output = Tokens>>(
+        &self,
+        params: M::Params,
+    ) -> Result<(), Error> {
+        let _refreshing = self.shared.refreshing.lock().await;
+        let tokens = self.request::<M>(params).await?;
+        if matches!(M::NAME, TotpConfirm::NAME | TotpDisable::NAME) {
+            let mut state = self.shared.state.lock().expect("state lock");
+            Arc::make_mut(&mut state).me.totp_enabled = M::NAME == TotpConfirm::NAME;
+        }
+        self.set_tokens(tokens);
+        Ok(())
+    }
+
     /// Adopts tokens returned by a request that renews them, such as
-    /// `auth.changePassword`. The server moves this connection to them, so it
-    /// stays open, except after a forced password change: that `ready` was
-    /// empty, so the client reconnects for a full one.
+    /// `auth.changePassword`. Password changes reconnect with the new pair.
+    /// Also drop a restricted connection locally for older servers that kept
+    /// it open with the empty `ready`.
     pub fn set_tokens(&self, tokens: Tokens) {
         *self.shared.tokens.lock().expect("tokens lock") = tokens;
         if self.state().me.must_change_password {
@@ -268,6 +298,20 @@ async fn open(
     auth.connect_as(&token, instance_id).await
 }
 
+// Never include the URL, peer-supplied close reason or protocol payload.
+fn diagnostic_code(error: &Error) -> String {
+    match error {
+        Error::Api(body) => format!("{:?}", body.code),
+        Error::Http(e) if e.is_timeout() => "http_timeout".into(),
+        Error::Http(e) if e.is_connect() => "http_connect".into(),
+        Error::Http(_) => "http".into(),
+        Error::WebSocket(_) => "websocket".into(),
+        Error::Closed(Some(info)) => info.code.to_string(),
+        Error::Closed(None) => "closed".into(),
+        Error::Protocol(_) => "protocol".into(),
+    }
+}
+
 /// The close that ends the session, given the codes that do.
 fn stopping(error: Option<Error>, codes: &[u16]) -> Option<CloseInfo> {
     match error {
@@ -328,7 +372,8 @@ async fn run(shared: Arc<Shared>, mut events: Events) {
         // An expired token on a live connection is worth a refresh, so only
         // kicks and bans stop here.
         let ended = events.ended();
-        tracing::info!(?ended, "connection ended");
+        let code = ended.as_ref().map(diagnostic_code);
+        tracing::info!(code, "connection ended");
         if let Some(info) = stopping(ended, &[close::KICKED, close::BANNED]) {
             return shared.set_status(Status::Stopped(info));
         }
@@ -351,7 +396,7 @@ async fn run(shared: Arc<Shared>, mut events: Events) {
             match result {
                 Ok(opened) => break opened,
                 Err(error) => {
-                    tracing::info!(%error, ?delay, "reconnect failed");
+                    tracing::info!(code = diagnostic_code(&error), ?delay, "reconnect failed");
                     let codes = [close::KICKED, close::BANNED, close::UNAUTHORIZED];
                     if let Some(info) = stopping(Some(error), &codes) {
                         return shared.set_status(Status::Stopped(info));

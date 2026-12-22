@@ -6,6 +6,16 @@ use std::{
 
 use anyhow::{Context, Result};
 
+/// Only these static names, never the underlying parse errors, reach diagnostics.
+#[derive(Debug)]
+pub struct Setting(pub &'static str);
+
+impl std::fmt::Display for Setting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
 /// Server settings, read once at start from the environment and the v2.8
 /// `config.ini` in the data dir.
 #[derive(Debug, Clone)]
@@ -40,8 +50,7 @@ impl Config {
             Some(dir) => PathBuf::from(dir),
             None => default_data_dir()?,
         };
-        std::fs::create_dir_all(&data_dir)
-            .with_context(|| format!("creating data dir {}", data_dir.display()))?;
+        std::fs::create_dir_all(&data_dir).context(Setting("RIPCORD_DATA_DIR"))?;
 
         let port = match env_parse::<u16>("RIPCORD_PORT")?.or(env_parse("SHARKORD_PORT")?) {
             Some(port) => port,
@@ -51,9 +60,7 @@ impl Config {
         let trusted_proxies = crate::client_ip::parse_list(
             &std::env::var("RIPCORD_TRUSTED_PROXIES").unwrap_or_default(),
         )
-        .map_err(|entry| {
-            anyhow::anyhow!("RIPCORD_TRUSTED_PROXIES: {entry} is not an address or CIDR range")
-        })?;
+        .map_err(|_| anyhow::Error::msg(Setting("RIPCORD_TRUSTED_PROXIES")))?;
 
         Ok(Config {
             data_dir,
@@ -76,12 +83,12 @@ impl Config {
     }
 }
 
-fn env_parse<T: std::str::FromStr>(name: &str) -> Result<Option<T>> {
+fn env_parse<T: std::str::FromStr>(name: &'static str) -> Result<Option<T>> {
     match std::env::var(name) {
         Ok(value) if !value.is_empty() => value
             .parse()
             .map(Some)
-            .map_err(|_| anyhow::anyhow!("{name} has an invalid value: {value}")),
+            .map_err(|_| anyhow::Error::msg(Setting(name))),
         _ => Ok(None),
     }
 }
@@ -98,9 +105,7 @@ fn default_data_dir() -> Result<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| home().map(|h| h.join(".config")))
     };
-    Ok(base
-        .context("cannot find the home directory; set RIPCORD_DATA_DIR")?
-        .join("sharkord"))
+    Ok(base.context(Setting("RIPCORD_DATA_DIR"))?.join("sharkord"))
 }
 
 /// Reads `port` from the `[server]` section of a v2.8 `config.ini`.
@@ -120,7 +125,7 @@ fn ini_port(path: &Path) -> Result<Option<u16>> {
             return value
                 .parse()
                 .map(Some)
-                .with_context(|| format!("invalid port in {}", path.display()));
+                .context(Setting("config.ini [server] port"));
         }
     }
     Ok(None)

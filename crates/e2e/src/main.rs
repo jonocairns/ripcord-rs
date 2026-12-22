@@ -3,10 +3,8 @@
 //! binary against both with these variables:
 //!
 //! - `RIPCORD_E2E_URL`: the fresh server.
-//! - `RIPCORD_E2E_SECRET_TOKEN`: the ownership token it printed at first start.
+//! - `RIPCORD_E2E_CONTAINER_{FRESH,FIXTURE,IDLE}`: optional Docker names for owner-code.
 //! - `RIPCORD_E2E_FIXTURE_URL`: the server on the v2.8 fixture.
-//! - `RIPCORD_E2E_FIXTURE_OWNER_PASSWORD`: the password it printed when it
-//!   rotated the fixture's seed owner.
 //! - `RIPCORD_E2E_FIXTURE`: the fixture's `fixture.json`.
 //! - `RIPCORD_E2E_IDLE_URL`: a third server on a fresh data dir whose
 //!   WebSocket idle timeout is `RIPCORD_E2E_IDLE_TIMEOUT_SECS`, so the idle
@@ -41,9 +39,8 @@ use anyhow::{Context, Result};
 
 pub struct Env {
     pub url: String,
-    pub secret_token: String,
+    pub owner: ripcord_client::protocol::Tokens,
     pub fixture_url: String,
-    pub fixture_owner_password: String,
     pub fixture: serde_json::Value,
     pub idle_url: String,
     pub idle_timeout: std::time::Duration,
@@ -55,6 +52,21 @@ pub struct Env {
 
 fn var(name: &str) -> Result<String> {
     std::env::var(name).with_context(|| format!("{name} is not set; run scripts/e2e.sh"))
+}
+
+fn owner_code(name: &str) -> Result<String> {
+    if let Ok(container) = std::env::var(format!("RIPCORD_E2E_CONTAINER_{}", name.to_uppercase())) {
+        let output = std::process::Command::new("docker")
+            .args(["exec", &container, "ripcord-server", "owner-code"])
+            .output()?;
+        anyhow::ensure!(output.status.success(), "docker exec owner-code failed");
+        anyhow::ensure!(
+            !String::from_utf8_lossy(&output.stderr).contains("rc-owner-"),
+            "Owner code on stderr"
+        );
+        return Ok(String::from_utf8(output.stdout)?.trim().to_owned());
+    }
+    ripcord_e2e::setup::code(&std::path::Path::new(&var("RIPCORD_E2E_WORK")?).join(name))
 }
 
 async fn run(name: &str, failures: &mut Vec<String>, scenario: impl Future<Output = Result<()>>) {
@@ -80,12 +92,19 @@ async fn run(name: &str, failures: &mut Vec<String>, scenario: impl Future<Outpu
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let work_dir = std::path::PathBuf::from(var("RIPCORD_E2E_WORK")?);
+    tracing_subscriber::fmt()
+        .with_env_filter("ripcord_client=trace")
+        .with_writer(std::fs::File::create(work_dir.join("client.log"))?)
+        .init();
     let fixture_path = var("RIPCORD_E2E_FIXTURE")?;
+    let url = var("RIPCORD_E2E_URL")?;
+    let owner = scenarios::owner_setup(&url).await.context("Owner setup")?;
+    println!("PASS  single-use Owner setup and recovery with registration closed");
     let env = Env {
-        url: var("RIPCORD_E2E_URL")?,
-        secret_token: var("RIPCORD_E2E_SECRET_TOKEN")?,
+        url,
+        owner,
         fixture_url: var("RIPCORD_E2E_FIXTURE_URL")?,
-        fixture_owner_password: var("RIPCORD_E2E_FIXTURE_OWNER_PASSWORD")?,
         fixture: serde_json::from_str(&std::fs::read_to_string(&fixture_path)?)
             .with_context(|| format!("reading {fixture_path}"))?,
         idle_url: var("RIPCORD_E2E_IDLE_URL")?,
@@ -95,13 +114,25 @@ async fn main() -> Result<()> {
                 .context("RIPCORD_E2E_IDLE_TIMEOUT_SECS")?,
         ),
         server_bin: var("RIPCORD_E2E_SERVER_BIN")?,
-        work_dir: var("RIPCORD_E2E_WORK")?.into(),
+        work_dir,
         voice_peer_bin: var("RIPCORD_E2E_VOICE_PEER_BIN")?,
         livekit_debug_url: var("RIPCORD_E2E_LIVEKIT_DEBUG_URL")?,
     };
 
     let mut failures = Vec::new();
     let f = &mut failures;
+    run(
+        "private diagnostics",
+        f,
+        scenarios::private_diagnostics(&env),
+    )
+    .await;
+    run(
+        "never follow credential or file redirects",
+        f,
+        scenarios::reject_redirects(),
+    )
+    .await;
     run(
         "register and log in",
         f,
@@ -112,12 +143,6 @@ async fn main() -> Result<()> {
         "websocket auth and ready",
         f,
         scenarios::websocket_ready(&env),
-    )
-    .await;
-    run(
-        "owner claim with the secret token",
-        f,
-        scenarios::owner_claim(&env),
     )
     .await;
     run(
@@ -238,9 +263,9 @@ async fn main() -> Result<()> {
     )
     .await;
     run(
-        "private channel attachments need a valid token, also after rotation",
+        "attachment access: copied links, playback, revocation and reconnect",
         f,
-        messaging::private_attachment_tokens(&env),
+        messaging::attachment_access(&env),
     )
     .await;
     run(

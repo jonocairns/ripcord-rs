@@ -93,7 +93,7 @@ fn has_clear_edges(image: &DynamicImage) -> bool {
 enum Source {
     File(PathBuf),
     Original(Original),
-    Published(String),
+    Published { origin: String, url: String },
 }
 
 impl Source {
@@ -108,19 +108,20 @@ impl Source {
                 );
                 (Arc::new(tokio::fs::read(path).await?), None)
             }
-            Self::Published(url) => {
-                let mut response = reqwest::Client::new()
-                    .get(url)
-                    .timeout(std::time::Duration::from_secs(20))
-                    .send()
-                    .await
-                    .and_then(|r| r.error_for_status())
-                    .map_err(|_| anyhow::anyhow!("Could not load your current avatar."))?;
-                let mut bytes = Vec::new();
-                while let Some(chunk) = response.chunk().await? {
-                    anyhow::ensure!(bytes.len() + chunk.len() <= MAX_BYTES, too_large);
-                    bytes.extend_from_slice(&chunk);
-                }
+            Self::Published { origin, url } => {
+                let bytes = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    let mut response = ripcord_client::Auth::new(&origin)
+                        .download(&url)
+                        .await
+                        .map_err(|_| anyhow::anyhow!("Could not load your current avatar."))?;
+                    let mut bytes = Vec::new();
+                    while let Some(chunk) = response.chunk().await? {
+                        anyhow::ensure!(bytes.len() + chunk.len() <= MAX_BYTES, too_large);
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    Ok::<_, anyhow::Error>(bytes)
+                })
+                .await??;
                 (Arc::new(bytes), None)
             }
         };
@@ -178,7 +179,10 @@ impl SettingsView {
         {
             Source::Original(original.clone())
         } else if let Some(file) = self.state.my_member().and_then(|m| m.avatar.as_ref()) {
-            Source::Published(self.file_url(file))
+            Source::Published {
+                origin: self.origin.clone(),
+                url: self.file_url(file),
+            }
         } else {
             return;
         };

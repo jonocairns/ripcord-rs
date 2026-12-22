@@ -53,7 +53,9 @@ What users see with this build:
 
 - **Every build asks for permissions again.** An ad hoc signature's designated requirement is the code hash, so macOS treats each build as a new app. The rebuilt bundle (a new CDHash) raised the microphone prompt again (`c4-prompt-microphone-rebuilt.png`) and the Screen Recording prompt again, though both had been answered for the previous build. Screen Recording is the costly one: it cannot be granted from the prompt, only by switching Ripcord on in System Settings, and macOS keeps the old, now useless entry in the list. So every update means a trip to System Settings before sharing works, and a growing list of stale Ripcord entries.
 
-A Developer ID and notarization fix both. The signature's designated requirement becomes the team id and bundle id, so grants survive updates, and a notarized, stapled dmg opens without a warning. The release steps would be:
+- macOS may ask for Keychain access again after an ad hoc update. In a two-build check with Keychain prompts suppressed, macOS denied the second build silent access to the saved session. The original build could still read it. Allow access in the macOS prompt if you trust the new build, then retry in Ripcord. Ripcord cannot bypass the prompt or save tokens to a file instead.
+
+A Developer ID and notarization address Gatekeeper and repeated device permission prompts. The signature's designated requirement becomes the team id and bundle id, so grants survive updates, and a notarized, stapled dmg opens without a warning. Verify Keychain access across two signed builds separately. The release steps would be:
 
 ```sh
 codesign --force --timestamp --options runtime --sign "Developer ID Application: …" \
@@ -102,7 +104,7 @@ The media layer was macOS-only. Voice audio (cpal, the LiveKit SDK and its echo 
 | --- | --- | --- |
 | Screen, window and camera capture | ScreenCaptureKit and AVFoundation in `capture.swift` | [Windows Graphics Capture and Media Foundation](windows-capture.md); Linux keeps Share and Camera disabled |
 | Drawing a watched video | GPUI's `surface` from the decoded CVPixelBuffer, no copy | libwebrtc converts each frame to BGRA and the stage draws it as an image, dropping the last one from the sprite atlas |
-| Global push-to-talk | `CGEventSourceKeyState` polling | `ptt::SUPPORTED` is false; Settings hides the key, and a saved keybind is refused with "Global push-to-talk works only on macOS for now." |
+| Global push-to-talk and push-to-mute | `CGEventSourceKeyState` polling | Windows polls `GetAsyncKeyState`. Linux hides global shortcuts. |
 | Memory stats log | `proc_pid_rusage` | Not logged |
 
 ## Unproven on Windows and Linux
@@ -117,6 +119,6 @@ Nothing below has run on real hardware:
 - **Capture.** Windows needs hardware checks for display changes, game windows and webcam switching. Linux still needs screen capture and V4L2.
 - **Per-app audio.** Windows uses WASAPI process loopback in-process. Verify isolation on real devices. Linux still needs PulseAudio or PipeWire capture.
 - **Hardware encode.** The LiveKit Rust SDK has no Windows hardware encoder ([livekit/rust-sdks#835](https://github.com/livekit/rust-sdks/issues/835)), and on Linux only NVIDIA and VAAPI, untested. Shares would encode in software.
-- **Global push-to-talk.** Windows needs a low-level keyboard hook or raw input, X11 can poll or use XInput2, and Wayland offers no global key access to ordinary apps, only the GlobalShortcuts portal.
+- **Global shortcuts.** Check both holds with a fullscreen Windows game in focus. Linux needs separate X11 and Wayland support.
 - **The session's location on Windows.** It is saved under `%APPDATA%\Ripcord`, which no one has checked on Windows.
 - **Packaging beyond the tarball and zip.** No AppImage, Flatpak, .deb, MSI or MSIX, no Windows code signing (SmartScreen warns on an unsigned exe), and no x86_64 Linux build.

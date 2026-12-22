@@ -20,10 +20,8 @@ struct MemberAvatar: View {
             .background(RipcordTheme.avatarColor(for: userId), in: Circle())
             .overlay {
                 if let imageURL {
-                    AsyncImage(url: imageURL) { image in
-                        image.resizable().scaledToFill()
-                    } placeholder: {
-                        Color.clear
+                    ServerImage(url: imageURL) { phase in
+                        if let image = phase.image { image.resizable().scaledToFill() }
                     }
                     .frame(width: side, height: side)
                     .clipShape(Circle())

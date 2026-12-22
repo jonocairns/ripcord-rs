@@ -35,7 +35,14 @@ where
 {
     let params: M::Params = serde_json::from_value(params)
         .map_err(|e| ApiError::new(ErrorCode::BadRequest, format!("Invalid params: {e}")))?;
-    let output = handler(params).await?;
+    let output = handler(params).await.inspect_err(|error| {
+        let code = error.0.code;
+        if matches!(code, ErrorCode::Internal | ErrorCode::Unknown) {
+            tracing::error!(operation = M::NAME, ?code, "RPC failed");
+        } else {
+            tracing::warn!(operation = M::NAME, ?code, "RPC failed");
+        }
+    })?;
     Ok(serde_json::to_value(output).expect("outputs serialize"))
 }
 
@@ -53,6 +60,9 @@ pub async fn dispatch(
     }
     let s = (state, session);
     match method {
+        SignOutEverywhere::NAME => {
+            call::<SignOutEverywhere, _, _>(params, |_| account::sign_out_everywhere(s)).await
+        }
         ChangePassword::NAME => {
             call::<ChangePassword, _, _>(params, |p| account::change_password(s, p)).await
         }
@@ -68,9 +78,9 @@ pub async fn dispatch(
             call::<TotpRegenerateRecoveryCodes, _, _>(params, |p| account::totp_regenerate(s, p))
                 .await
         }
-        ClaimOwnership::NAME => {
-            call::<ClaimOwnership, _, _>(params, |p| admin::claim_ownership(s, p)).await
-        }
+        ClaimOwnership::NAME => Err(ApiError::forbidden(
+            "Use a new Owner code when creating an account",
+        )),
         UpdateServerSettings::NAME => {
             call::<UpdateServerSettings, _, _>(params, |p| admin::update_settings(s, p)).await
         }

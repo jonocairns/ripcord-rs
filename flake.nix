@@ -28,10 +28,14 @@
       devShells = forAllSystems (pkgs: {
         # rust-toolchain.toml pins the Rust version that rustup installs.
         default = pkgs.mkShell {
+          # The host bzip2 found by pkg-config may not link inside the Nix
+          # SDK. Use bzip2-sys's bundled copy for the sherpa build script.
+          BZIP2_NO_PKG_CONFIG = "1";
           buildInputs =
             with pkgs;
             [
               gh
+              python3
               rustup
               ripgrep
             ]

@@ -3,8 +3,6 @@
 //! `channels.rotateFileAccessToken`. Channel events go through
 //! `access::send_to_viewers`; DMs go only to current participants.
 
-use std::collections::{HashMap, HashSet};
-
 use ripcord_protocol::{
     ChannelPermission, Empty, ErrorCode, Event, FileAccessChanged, Message, MessageDeleted,
     MessagePage, Permission, ReadState, Typing, methods::*,
@@ -579,7 +577,6 @@ pub async fn rotate_file_access(
         "ROTATE_CHANNEL_FILE_ACCESS_TOKEN",
         Some(session.user_id),
         Some(json!({ "channelId": p.channel_id })),
-        None,
     )
     .await?;
     tx.commit().await?;
@@ -628,7 +625,7 @@ pub async fn delete_attachment(ctx: Ctx<'_>, p: FileIdParams) -> ApiResult<Empty
 }
 
 pub async fn refresh_access_tokens(
-    (state, session): Ctx<'_>,
+    _ctx: Ctx<'_>,
     p: RefreshAccessTokensParams,
 ) -> ApiResult<Vec<FileAccessToken>> {
     if p.file_ids.len() > MAX_REFRESH_IDS {
@@ -638,40 +635,8 @@ pub async fn refresh_access_tokens(
             format!("At most {MAX_REFRESH_IDS} file ids"),
         ));
     }
-    let ids: HashSet<i64> = p.file_ids.into_iter().collect();
-    let attachments: Vec<(i64, i64, String)> = sqlx::query_as(
-        "SELECT DISTINCT mf.file_id, c.id, c.file_access_token FROM message_files mf
-         JOIN messages m ON m.id = mf.message_id JOIN channels c ON c.id = m.channel_id
-         WHERE mf.file_id IN (SELECT value FROM json_each(?)) ORDER BY mf.file_id",
-    )
-    .bind(serde_json::to_string(&ids).expect("ids serialize"))
-    .fetch_all(&state.db.read)
-    .await?;
-    let mut can_view: HashMap<i64, bool> = HashMap::new();
-    let mut tokens = Vec::new();
-    for (file_id, channel_id, channel_token) in attachments {
-        let visible = match can_view.get(&channel_id) {
-            Some(visible) => *visible,
-            None => {
-                let visible = access::has_channel(
-                    &state.db.read,
-                    session.user_id,
-                    channel_id,
-                    ChannelPermission::ViewChannel,
-                )
-                .await?;
-                can_view.insert(channel_id, visible);
-                visible
-            }
-        };
-        if visible {
-            tokens.push(FileAccessToken {
-                file_id,
-                access_token: files::access_token(&state.auth_secret, file_id, &channel_token),
-            });
-        }
-    }
-    Ok(tokens)
+    // Keep the old RPC shape without issuing bearer links to legacy clients.
+    Ok(Vec::new())
 }
 
 #[cfg(test)]

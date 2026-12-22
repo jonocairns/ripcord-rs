@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+bash scripts/preview/check-url.sh
 archive="$RUNNER_TEMP/Preview.xcarchive"
 bundle=io.github.jonocairns.ripcord.preview
 signing=(CODE_SIGNING_ALLOWED=NO)

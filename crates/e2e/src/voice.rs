@@ -10,15 +10,17 @@ use ripcord_client::{
     Auth, Connection, Events,
     protocol::{
         Channel, ChannelKind, ChannelPermission, Empty, ErrorCode, Event, Permission, Ready,
-        VoiceMember,
+        Tokens, VoiceMember, close,
         methods::{
-            ChannelOverrideSubject, CreateChannel, CreateChannelParams, DeleteChannelOverride,
-            KickUser, ModerateUserParams, SetChannelOverride, SetChannelOverrideParams,
-            UpdateChannel, UpdateChannelParams, UpdateRole, UpdateRoleParams,
+            ChangePassword, ChangePasswordParams, ChannelOverrideSubject, CreateChannel,
+            CreateChannelParams, DeleteChannelOverride, KickUser, ModerateUserParams,
+            OwnerResetParams, ResetPasswordParams, ResetUserPassword, SetChannelOverride,
+            SetChannelOverrideParams, SignOutEverywhere, TotpStatus, UpdateChannel,
+            UpdateChannelParams, UpdateRole, UpdateRoleParams,
         },
         voice::{
-            VoiceJoin, VoiceJoinParams, VoiceLeave, VoiceRestoreOrJoin, VoiceSource,
-            VoiceUpdateState, VoiceUpdateStateParams,
+            VoiceJoin, VoiceJoinOutput, VoiceJoinParams, VoiceLeave, VoiceRestoreOrJoin,
+            VoiceSource, VoiceUpdateState, VoiceUpdateStateParams,
         },
     },
 };
@@ -26,7 +28,9 @@ use ripcord_e2e::peer::{Media, Peer};
 
 use crate::{
     Env,
-    support::{connect, ensure, expect_err, login, start_server, stop_server, wait_for},
+    support::{
+        connect, ensure, expect_err, login, start_server, stop_server, wait_closed, wait_for,
+    },
 };
 
 use ChannelPermission::{Join, ShareScreen, Speak, ViewChannel, Webcam};
@@ -40,26 +44,10 @@ const TONE: Media = Media {
     simulcast: false,
 };
 
-/// The voice scenarios' own Owner. Logins are limited per account, so it
-/// signs in once and later connections reuse its access token.
 async fn owner(env: &Env) -> Result<(ripcord_client::protocol::Tokens, Connection, Ready, Events)> {
-    use ripcord_client::protocol::methods::{ClaimOwnership, ClaimOwnershipParams};
-    static TOKENS: tokio::sync::OnceCell<ripcord_client::protocol::Tokens> =
-        tokio::sync::OnceCell::const_new();
     let auth = Auth::new(&env.url);
-    let tokens = TOKENS
-        .get_or_try_init(|| async {
-            let tokens = login(&auth, "voice-owner", &password("voice-owner")).await?;
-            let (conn, _, _) = auth.connect(&tokens.token).await?;
-            conn.request::<ClaimOwnership>(ClaimOwnershipParams {
-                token: env.secret_token.clone(),
-            })
-            .await?;
-            anyhow::Ok(tokens)
-        })
-        .await?;
-    let (conn, ready, events) = auth.connect(&tokens.token).await?;
-    Ok((tokens.clone(), conn, ready, events))
+    let (conn, ready, events) = auth.connect(&env.owner.token).await?;
+    Ok((env.owner.clone(), conn, ready, events))
 }
 
 fn password(identity: &str) -> String {
@@ -1102,19 +1090,13 @@ fn livekit_pid(log: &std::path::Path) -> Option<u32> {
         .map(|pid| pid as u32)
 }
 
-/// The usual CI log tail only shows ListParticipants by the time a wait expires.
-async fn restart_sender(peer: &Peer, source: TrackSource, log: &std::path::Path) -> String {
+/// Check the sender's counters when media doesn't return after a restart.
+async fn restart_sender(peer: &Peer, source: TrackSource) -> String {
     let track = match peer.published_track(source) {
         Ok(track) => track,
         Err(error) => return error.to_string(),
     };
     let sid = track.sid();
-    let published = std::fs::read_to_string(log).map(|text| {
-        text.lines()
-            .rev()
-            .take_while(|l| !l.contains("livekit-server ready"))
-            .any(|l| l.contains("mediaTrack published") && l.contains(sid.as_str()))
-    });
     let sent = match tokio::time::timeout(Duration::from_secs(1), track.get_stats()).await {
         Ok(Ok(stats)) => stats
             .into_iter()
@@ -1125,16 +1107,142 @@ async fn restart_sender(peer: &Peer, source: TrackSource, log: &std::path::Path)
                 _ => None,
             })
             .collect::<Vec<_>>(),
-        Ok(Err(e)) => {
-            return format!("{sid}: stats failed: {e}; SFU logged publication: {published:?}");
-        }
-        Err(_) => return format!("{sid}: stats timed out; SFU logged publication: {published:?}"),
+        Ok(Err(_)) => return format!("{sid}: stats failed"),
+        Err(_) => return format!("{sid}: stats timed out"),
     };
     format!(
-        "user {} {source:?} {sid} muted={} (SSRC, packets sent) {sent:?}; SFU logged publication: {published:?}",
+        "user {} {source:?} {sid} muted={} (SSRC, packets sent) {sent:?}",
         peer.user_id,
         track.is_muted()
     )
+}
+
+async fn refused(auth: &Auth, url: &str, tokens: &Tokens, call: &VoiceJoinOutput) -> Result<()> {
+    ensure(
+        matches!(auth.connect(&tokens.token).await, Err(ripcord_client::Error::Closed(Some(c))) if c.code == close::UNAUTHORIZED),
+        "old chat access refused",
+    )?;
+    expect_err(
+        auth.refresh(&tokens.refresh_token).await,
+        ErrorCode::Unauthorized,
+    )?;
+    let response = reqwest::Client::new()
+        .get(format!("{url}/rtc/validate"))
+        .bearer_auth(&call.token)
+        .send()
+        .await?;
+    ensure(
+        response.status() == 401,
+        "old call token rejected before forwarding",
+    )?;
+    ensure(
+        Peer::connect(url, call, Media::default()).await.is_err(),
+        "old device reconnected to LiveKit",
+    )
+}
+
+/// Both chat devices have received a real call grant. Ripcord allows only
+/// one active seat per account, so the second device holds it at revocation.
+async fn revoke_devices(
+    auth: &Auth,
+    url: &str,
+    voice: i64,
+    control: &Connection,
+    events: &mut Events,
+) -> Result<[(Tokens, VoiceJoinOutput); 2]> {
+    let (first, desktop, ready, mut desktop_events) =
+        connect(auth, "lost", "lost-password").await?;
+    let (other, phone, _, mut phone_events) = connect(auth, "lost", "lost-password").await?;
+    let ordinary = login(auth, "lost", "lost-password").await?;
+    let raced = auth.refresh(&ordinary.refresh_token).await?;
+    auth.logout(&ordinary.refresh_token).await?;
+    expect_err(
+        auth.refresh(&raced.refresh_token).await,
+        ErrorCode::Unauthorized,
+    )?;
+    expect_err(
+        auth.refresh(&ordinary.refresh_token).await,
+        ErrorCode::Unauthorized,
+    )?;
+    let second = auth.refresh(&other.refresh_token).await?;
+    let params = VoiceJoinParams {
+        channel_id: voice,
+        ..Default::default()
+    };
+    let grant = desktop.request::<VoiceJoin>(params).await?;
+    let (peer, active) = Peer::join(&phone, url, voice, TONE).await?;
+    desktop.request::<SignOutEverywhere>(Empty {}).await?;
+    for events in [&mut desktop_events, &mut phone_events] {
+        ensure(
+            wait_closed(events).await?.code == close::KICKED,
+            "both chat connections must stop",
+        )?;
+    }
+    left(events, voice, ready.me.id).await?;
+    peer.wait_disconnected(Duration::from_secs(5)).await?;
+    control.request::<TotpStatus>(Empty {}).await?;
+    expect_err(
+        auth.refresh(&other.refresh_token).await,
+        ErrorCode::Unauthorized,
+    )?;
+    let revoked = [(first, grant), (second, active)];
+    for (tokens, call) in &revoked {
+        refused(auth, url, tokens, call).await?;
+    }
+
+    // A new sign-in and a new seat in the same room must not revive old grants.
+    let (current, member, _, _) = connect(auth, "lost", "lost-password").await?;
+    let (stale, _sibling, _, mut sibling_events) = connect(auth, "lost", "lost-password").await?;
+    let (peer, fresh) = Peer::join(&member, url, voice, TONE).await?;
+    for (tokens, call) in &revoked {
+        refused(auth, url, tokens, call).await?;
+    }
+    let renewed = member
+        .request::<ChangePassword>(ChangePasswordParams {
+            current_password: "lost-password".into(),
+            new_password: "found-password".into(),
+        })
+        .await?;
+    ensure(
+        wait_closed(&mut sibling_events).await?.code == close::KICKED,
+        "password change closes other devices",
+    )?;
+    peer.wait_disconnected(Duration::from_secs(5)).await?;
+    left(events, voice, ready.me.id).await?;
+    for tokens in [&current, &stale] {
+        refused(auth, url, tokens, &fresh).await?;
+    }
+    let (member, _, mut events_member) = auth.connect(&renewed.token).await?;
+    expect_err(
+        member.request::<VoiceRestoreOrJoin>(params).await,
+        ErrorCode::Forbidden,
+    )?;
+    let (peer, call) = Peer::join(&member, url, voice, TONE).await?;
+    let (owner, owner_ready, _) = user_as(auth, "owner", "operator").await?;
+    owner
+        .request::<ResetUserPassword>(ResetPasswordParams {
+            target: OwnerResetParams {
+                user_id: ready.me.id,
+                owner_password: "owner-password".into(),
+                owner_code: String::new(),
+            },
+            new_password: "temporary-password".into(),
+        })
+        .await?;
+    ensure(
+        wait_closed(&mut events_member)
+            .await?
+            .reason
+            .contains(&format!("(#{}) reset your password at ", owner_ready.me.id)),
+        "Owner reset notice",
+    )?;
+    peer.wait_disconnected(Duration::from_secs(5)).await?;
+    left(events, voice, ready.me.id).await?;
+    refused(auth, url, &renewed, &call).await?;
+    println!(
+        "      ordinary logout spared other devices; global logout, password change and Owner reset stopped chat, refresh and media"
+    );
+    Ok(revoked)
 }
 
 /// Starts its own server, kills its `livekit-server` mid-call, and checks the
@@ -1150,6 +1258,7 @@ pub async fn livekit_restart(env: &Env) -> Result<()> {
     let server = start_server(&env.server_bin, &data_dir, port, &log, &[]).await?;
     let url = format!("http://127.0.0.1:{port}");
     let auth = Auth::new(&url);
+    ripcord_e2e::setup::local(&auth, &data_dir, "owner", "owner-password").await?;
     let started = Instant::now();
     let old_pid = loop {
         if let Some(pid) = livekit_pid(&log) {
@@ -1208,6 +1317,11 @@ pub async fn livekit_restart(env: &Env) -> Result<()> {
         flows.push((publisher, watcher, source, sid));
     }
 
+    let revoked = revoke_devices(&auth, &url, voice, &ben, &mut ben_events).await?;
+    ensure(
+        ann_peer.disconnected().is_none() && ben_peer.disconnected().is_none(),
+        "other calls stay connected",
+    )?;
     let killed = Instant::now();
     let status = std::process::Command::new("kill")
         .args(["-KILL", &old_pid.to_string()])
@@ -1246,7 +1360,7 @@ pub async fn livekit_restart(env: &Env) -> Result<()> {
         let received = match result {
             Ok(r) => r,
             Err(error) => {
-                let detail = restart_sender(publisher, source, &log).await;
+                let detail = restart_sender(publisher, source).await;
                 return Err(error).context(format!(
                     "restart: {detail}; publisher events {:?}",
                     publisher.log()
@@ -1275,6 +1389,13 @@ pub async fn livekit_restart(env: &Env) -> Result<()> {
     })
     .await?;
     let (_, after, _) = user(&auth, "vrestart-cy").await?;
+    for (tokens, call) in &revoked {
+        refused(&auth, &url, tokens, call).await?;
+    }
+    ben.request::<TotpStatus>(Empty {}).await?;
+    println!(
+        "      both lost devices still refused after LiveKit restart; controls retained chat and media"
+    );
     ensure(
         after.voice.iter().filter(|m| m.channel_id == voice).count() == 2,
         format!("both seats survive the restart: {:?}", after.voice),

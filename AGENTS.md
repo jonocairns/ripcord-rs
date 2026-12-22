@@ -15,6 +15,7 @@ Ripcord is a self-hosted, Discord-like app: a Rust server that supervises LiveKi
 
 ## Engineering rules
 
+- Before changing or reviewing desktop or iOS UI, read [the theme guide](docs/theme.md). It explains Ripcord’s visual style, which components to reuse and how to check the result.
 - Commit with conventional prefixes (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`).
 - `scripts/check.sh` (fmt, clippy with `-D warnings`, unit tests) and `scripts/e2e.sh` must pass before a chunk merges into `main`. A chunk that adds behaviour adds its e2e scenario to the suite. iOS changes also pass `scripts/e2e-ios.sh`, and Dockerfile or server packaging changes pass `scripts/e2e.sh --docker`.
 - `crates/protocol` is shared by the server, desktop and iOS. Make additive changes; tell the other lanes about any change that breaks them.

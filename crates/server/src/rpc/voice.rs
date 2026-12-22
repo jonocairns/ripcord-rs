@@ -29,6 +29,8 @@ async fn take(
         &format!("user:{}", session.user_id),
         "Too many voice joins. Please slow down.",
     )?;
+    let _visibility = state.visibility.read().await;
+    super::account::require_current((state, session)).await?;
     access::require(
         &state.db.read,
         session.user_id,
@@ -75,8 +77,8 @@ async fn take(
     let token = state
         .voice
         .livekit
-        .token(&identity, &room, &taken.sources)
-        .map_err(ApiError::internal)?;
+        .token(&identity, &room, &taken.sources, taken.incarnation)
+        .map_err(|_| ApiError::internal("signing voice token"))?;
     Ok(VoiceJoinOutput {
         channel_id: p.channel_id,
         token,

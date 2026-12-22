@@ -9,7 +9,8 @@
 //! [`Thumbnails`].
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -225,7 +226,10 @@ pub(crate) fn reaction_chip(
 
 pub struct MessageList {
     client: Arc<Client>,
-    /// The server's HTTP origin, such as `http://127.0.0.1:4991`.
+    dir: PathBuf,
+    playback: VecDeque<tempfile::TempDir>,
+    media_closed: tokio::sync::watch::Sender<bool>,
+    /// The server's HTTPS origin.
     origin: String,
     state: Arc<State>,
     pub channel_id: Option<i64>,
@@ -260,6 +264,7 @@ impl MessageList {
         client: Arc<Client>,
         origin: String,
         thumbnails: Entity<Thumbnails>,
+        dir: PathBuf,
         show_avatars: bool,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -278,6 +283,9 @@ impl MessageList {
             .parser_revision(1);
         Self {
             client,
+            dir,
+            playback: VecDeque::new(),
+            media_closed: tokio::sync::watch::Sender::new(false),
             origin,
             state,
             channel_id: None,
@@ -543,6 +551,51 @@ impl MessageList {
 
     fn url(&self, file: &FileRef) -> String {
         format!("{}{}", self.origin, file.path())
+    }
+
+    pub(crate) fn close_media(&mut self) {
+        self.media_closed.send_replace(true);
+        self.playback.clear();
+    }
+
+    fn open_media(
+        &self,
+        url: String,
+        extension: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui_component::notification::Notification;
+        let mut closed = self.media_closed.subscribe();
+        let download = download_media(self.client.clone(), url, self.dir.clone(), extension);
+        let task = net::spawn(cx, async move {
+            tokio::select! {
+                _ = closed.wait_for(|closed| *closed) => None,
+                result = download => Some(result),
+            }
+        });
+        window.push_notification(Notification::info("Downloading for playback…"), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(result) = task.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if *this.media_closed.borrow() {
+                    return;
+                }
+                let Ok((folder, path)) = result else {
+                    window
+                        .push_notification(Notification::error("Could not download the file."), cx);
+                    return;
+                };
+                // Only completed copies enter the queue. Keep the last two so
+                // overlapping handoffs have time to open their files.
+                this.playback.push_back(folder);
+                if this.playback.len() > 2 {
+                    this.playback.pop_front();
+                }
+                open_in_player(path, window, cx);
+            });
+        })
+        .detach();
     }
 
     pub fn change_reaction(
@@ -935,7 +988,7 @@ impl MessageList {
                     .max_w(ui((240. * ratio).min(360.)))
                     .child(
                         div().relative().w_full().aspect_ratio(ratio).child(
-                            img(url)
+                            img(format!("attachment:{url}"))
                                 .id(SharedString::from(format!("file-{file_id}")))
                                 .role(gpui::Role::Image)
                                 .aria_label(SharedString::from(file.original_name.clone()))
@@ -949,16 +1002,33 @@ impl MessageList {
                     )
                     .into_any_element()
             } else {
-                h_flex()
-                    .id(SharedString::from(format!("file-{}", file.id)))
-                    .role(gpui::Role::Link)
-                    .aria_label(SharedString::from(file.original_name.clone()))
-                    .mt(space::SM)
+                let client = self.client.clone();
+                let name = file.original_name.replace(['/', '\\', ':'], "_");
+                let file_id = file.id;
+                let open = media_extension(&name, &file.mime_type).map(|extension| {
+                    let url = url.clone();
+                    Button::new(("open-media", file_id as u64))
+                        .debug_selector(move || format!("open-media-{file_id}"))
+                        .label("Open")
+                        .small()
+                        .tooltip("Download and open in your media player")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_media(url.clone(), extension.clone(), window, cx)
+                        }))
+                });
+                let save = h_flex()
+                    .id(SharedString::from(format!("file-{file_id}")))
+                    .debug_selector(move || format!("download-{file_id}"))
+                    .role(gpui::Role::Button)
+                    .aria_label(SharedString::from(format!(
+                        "Save {} as…",
+                        file.original_name
+                    )))
                     .px(space::MD)
                     .py(space::SM)
                     .gap(space::SM)
-                    .w(ui(360.))
-                    .max_w_full()
+                    .flex_1()
+                    .min_w_0()
                     .rounded(radius::CONTROL)
                     .type_role(Role::Label)
                     .border_1()
@@ -968,7 +1038,37 @@ impl MessageList {
                     .focus_visible(|el| el.border_color(colors.focus))
                     .hover(|el| el.bg(colors.selected))
                     .cursor_pointer()
-                    .on_click(move |_, _, cx| cx.open_url(&url))
+                    .on_click(move |_, window, cx| {
+                        let path = cx.prompt_for_new_path(
+                            &std::env::home_dir().unwrap_or_default(),
+                            Some(&name),
+                        );
+                        let (client, url) = (client.clone(), url.clone());
+                        window
+                            .spawn(cx, async move |cx| {
+                                use gpui_component::notification::Notification;
+                                let saved = match path.await {
+                                    Ok(Ok(None)) => return,
+                                    Ok(Ok(Some(path))) => {
+                                        let Ok(task) = cx.update(|_, cx| {
+                                            net::spawn(cx, save_file(client, url, path))
+                                        }) else {
+                                            return;
+                                        };
+                                        task.await.is_ok()
+                                    }
+                                    _ => false,
+                                };
+                                let notice = if saved {
+                                    Notification::success("File saved")
+                                } else {
+                                    Notification::error("Could not download the file.")
+                                };
+                                let _ =
+                                    cx.update(|window, cx| window.push_notification(notice, cx));
+                            })
+                            .detach();
+                    })
                     .child(gpui_kit_assets::IconName::FileText)
                     .child(
                         div()
@@ -983,7 +1083,14 @@ impl MessageList {
                             .type_role(Role::Timestamp)
                             .text_color(colors.secondary)
                             .child(human_size(file.size)),
-                    )
+                    );
+                h_flex()
+                    .mt(space::SM)
+                    .w(ui(360.))
+                    .max_w_full()
+                    .gap(space::SM)
+                    .child(save)
+                    .children(open)
                     .into_any_element()
             }
         });
@@ -1679,14 +1786,140 @@ pub fn human_size(bytes: i64) -> String {
     }
 }
 
+/// The OS can execute files by extension. Never pass it a server-supplied
+/// path, even for a file claiming to be a movie.
+fn media_extension(name: &str, mime: &str) -> Option<String> {
+    let extension = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    #[cfg(target_os = "macos")]
+    if !matches!(
+        extension.as_str(),
+        "mp4" | "m4v" | "mov" | "mp3" | "m4a" | "aac" | "wav"
+    ) {
+        return None;
+    }
+    matches!(
+        (extension.as_str(), mime),
+        ("mp4", "video/mp4")
+            | ("m4v", "video/x-m4v" | "video/mp4")
+            | ("mov", "video/quicktime")
+            | ("webm", "video/webm")
+            | ("mkv", "video/x-matroska")
+            | ("mp3", "audio/mpeg")
+            | ("m4a", "audio/mp4" | "audio/m4a" | "audio/x-m4a")
+            | ("aac", "audio/aac")
+            | ("wav", "audio/wav" | "audio/x-wav")
+            | ("ogg" | "opus", "audio/ogg")
+            | ("opus", "audio/opus")
+            | ("flac", "audio/flac" | "audio/x-flac")
+    )
+    .then_some(extension)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open_in_player(path: PathBuf, _: &mut Window, cx: &mut gpui::App) {
+    cx.open_with_system(&path);
+}
+
+#[cfg(target_os = "macos")]
+fn quicktime_command(path: &Path) -> std::process::Command {
+    // The default audio handler may import the recording into Music. Never
+    // fall back to it if QuickTime is unavailable or refuses this file.
+    let mut command = std::process::Command::new("/usr/bin/open");
+    command
+        .args(["-a", "/System/Applications/QuickTime Player.app", "--"])
+        .arg(path);
+    command
+}
+
+#[cfg(target_os = "macos")]
+fn open_in_player(path: PathBuf, window: &mut Window, cx: &mut gpui::App) {
+    // GPUI's headless platform records the handoff without launching an app.
+    if cx.is_test() {
+        cx.open_with_system(&path);
+        return;
+    }
+    let open = cx.background_executor().spawn(async move {
+        quicktime_command(&path)
+            .output()
+            .is_ok_and(|output| output.status.success())
+    });
+    window
+        .spawn(cx, async move |cx| {
+            if !open.await {
+                let _ = cx.update(|window, cx| {
+                    use gpui_component::notification::Notification;
+                    window.push_notification(
+                        Notification::error("Could not open QuickTime Player."),
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+}
+
+/// Retry cleanup of copies left by a crash or held open by another player.
+pub(crate) fn sweep_media(dir: &Path) {
+    let root = dir.join("temporary-media");
+    if root.is_symlink() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with("play-")
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+async fn download_media(
+    client: Arc<Client>,
+    url: String,
+    dir: PathBuf,
+    extension: String,
+) -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
+    let root = dir.join("temporary-media");
+    tokio::fs::create_dir_all(&root).await?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let folder = builder.prefix("play-").tempdir_in(root)?;
+    let path = folder.path().join(format!("media.{extension}"));
+    save_file(client, url, path.clone()).await?;
+    Ok((folder, path))
+}
+
+/// Never replace an existing file on a failed transfer.
+async fn save_file(client: Arc<Client>, url: String, path: PathBuf) -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    let mut response = client.download(&url).await?;
+    let (file, temp) = tempfile::NamedTempFile::new_in(path.parent().unwrap())?.into_parts();
+    let mut file = tokio::fs::File::from_std(file);
+    while let Some(bytes) = response.chunk().await? {
+        file.write_all(&bytes).await?;
+    }
+    file.flush().await?;
+    drop(file);
+    temp.persist(path)?;
+    Ok(())
+}
+
 /// Decoded images, downscaled to display size and evicted least recently
 /// used once they pass [`Thumbnails::BUDGET`] bytes. GPUI keeps every image
 /// it loads without a cache like this.
 pub struct Thumbnails {
     this: WeakEntity<Self>,
+    client: Arc<Client>,
     /// Only stored files and proxied preview images on this server.
     allowed: [String; 2],
-    http: reqwest::Client,
+    http: ripcord_client::Auth,
     entries: HashMap<String, Thumbnail>,
     tick: u64,
 }
@@ -1710,11 +1943,14 @@ impl Load {
     fn failed(error: anyhow::Error, now: Instant) -> Self {
         // The image proxy can be busy. Let a later render retry without
         // starting another fetch on every frame while it is unavailable.
-        let transient = error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
-            e.status().is_none_or(|status| {
-                status.is_server_error() || matches!(status.as_u16(), 408 | 429)
-            })
-        });
+        let transient = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<reqwest::Error>())
+            .is_some_and(|e| {
+                e.status().is_none_or(|status| {
+                    status.is_server_error() || matches!(status.as_u16(), 408 | 429)
+                })
+            });
         Self::Failed {
             error: ImageCacheError::Other(Arc::new(error)),
             retry_at: transient.then(|| now + Duration::from_secs(10)),
@@ -1736,14 +1972,15 @@ impl Thumbnails {
     /// display.
     const MAX: (u32, u32) = (720, 480);
 
-    pub fn new(origin: &str, cx: &mut Context<Self>) -> Self {
+    pub fn new(origin: &str, client: Arc<Client>, cx: &mut Context<Self>) -> Self {
         Self {
             this: cx.entity().downgrade(),
+            client,
             allowed: [
                 format!("{origin}/public/"),
                 format!("{origin}/preview-image?"),
             ],
-            http: reqwest::Client::new(),
+            http: ripcord_client::Auth::new(origin),
             entries: HashMap::new(),
             tick: 0,
         }
@@ -1813,8 +2050,15 @@ impl Thumbnails {
 }
 
 /// Fetches and decodes `url` at most [`Thumbnails::MAX`] pixels.
-async fn fetch_thumbnail(http: reqwest::Client, url: String) -> anyhow::Result<RenderImage> {
-    let response = http.get(&url).send().await?.error_for_status()?;
+async fn fetch_thumbnail(
+    http: ripcord_client::Auth,
+    reader: Option<Arc<Client>>,
+    url: String,
+) -> anyhow::Result<RenderImage> {
+    let response = match reader {
+        Some(client) => client.download(&url).await?,
+        None => http.download(&url).await?,
+    };
     let bytes = response.bytes().await?;
     tokio::task::spawn_blocking(move || {
         let image = image::load_from_memory(&bytes)?;
@@ -1850,7 +2094,10 @@ impl ImageCache for Thumbnails {
                 "only server images load"
             )))));
         };
-        let url = uri.to_string();
+        let (url, reader) = match uri.strip_prefix("attachment:") {
+            Some(url) => (url.to_owned(), Some(self.client.clone())),
+            None => (uri.to_string(), None),
+        };
         if !self.allowed.iter().any(|prefix| url.starts_with(prefix)) {
             return Some(Err(ImageCacheError::Other(Arc::new(anyhow::anyhow!(
                 "only server images load"
@@ -1879,7 +2126,7 @@ impl ImageCache for Thumbnails {
                 used: self.tick,
             },
         );
-        let fetch = net::spawn(cx, fetch_thumbnail(self.http.clone(), url.clone()));
+        let fetch = net::spawn(cx, fetch_thumbnail(self.http.clone(), reader, url.clone()));
         let this = self.this.clone();
         cx.spawn(async move |cx| {
             let result = fetch.await;
@@ -1894,6 +2141,41 @@ impl ImageCache for Thumbnails {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn recordings_bypass_the_default_music_library() {
+        for name in ["media.mp3", "media.m4a", "media.wav", "media.mp4"] {
+            let path = Path::new("/tmp/private recording").join(name);
+            let command = quicktime_command(&path);
+            assert_eq!(command.get_program(), "/usr/bin/open");
+            assert!(command.get_args().eq([
+                "-a",
+                "/System/Applications/QuickTime Player.app",
+                "--",
+                path.to_str().unwrap()
+            ]));
+        }
+        assert!(media_extension("recording.opus", "audio/opus").is_none());
+    }
+
+    #[test]
+    fn system_open_needs_matching_media_type_and_extension() {
+        assert_eq!(
+            media_extension("clip.MP4", "video/mp4").as_deref(),
+            Some("mp4")
+        );
+        for (name, mime) in [
+            ("clip.mp4.exe", "video/mp4"),
+            ("movie.lnk", "video/mp4"),
+            ("clip.mp4", "audio/mpeg"),
+            ("notes.mp3", "text/plain"),
+            ("play.m3u", "audio/x-mpegurl"),
+            ("movie.mp4 ", "video/mp4"),
+        ] {
+            assert!(media_extension(name, mime).is_none());
+        }
+    }
 
     #[test]
     fn temporary_thumbnail_failures_expire_but_missing_images_stay_hidden() {

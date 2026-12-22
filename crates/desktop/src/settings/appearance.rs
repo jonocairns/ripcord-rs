@@ -58,8 +58,7 @@ impl Preview {
             .child(mention_tag("jonosma", colors))
             .child("did you finish the new map?");
         div()
-            .border_1()
-            .border_color(colors.rule)
+            .bg(colors.raised)
             .rounded(radius::PANEL)
             .py(ui(6.))
             .overflow_hidden()
@@ -71,7 +70,7 @@ impl Preview {
 }
 
 impl SettingsView {
-    pub(super) fn render_appearance(&self, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn render_appearance(&self, stacked: bool, cx: &Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let chat = self.chat.upgrade().unwrap();
         let saved = Preview {
@@ -83,100 +82,68 @@ impl SettingsView {
             this.appearance = (next != saved).then_some(next);
             cx.notify();
         };
-        let label = |title, detail| {
-            v_flex()
-                .min_w_0()
-                .child(
-                    div()
-                        .type_role(Type::Title)
-                        .text_color(colors.heading)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .type_role(Type::Caption)
-                        .text_color(colors.secondary)
-                        .child(detail),
-                )
-        };
         v_flex()
-            .gap(space::XL)
+            .child(section_title(
+                "Chat preview",
+                "Changes only affect this preview until you apply them.",
+                cx,
+            ))
+            .child(preview.row(cx))
+            .child(section_break(cx))
+            .child(wide_row(
+                "Interface zoom",
+                "Adjust text size and spacing.",
+                h_flex().when(!stacked, |row| row.justify_end()).child(
+                    segment_group("interface-zoom", "Interface zoom", cx)
+                        .flex_wrap()
+                        .children(store::ZOOM_LEVELS.map(|zoom| {
+                            segment(
+                                format!("zoom-{zoom}"),
+                                format!("{zoom}%"),
+                                preview.zoom == zoom,
+                                cx,
+                            )
+                            .px(space::SM)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| change(this, Preview { zoom, ..preview }, cx),
+                            ))
+                        })),
+                ),
+                stacked,
+                cx,
+            ))
             .child(
-                v_flex()
-                    .gap(space::MD)
-                    .child(
-                        div()
-                            .type_role(Type::Heading)
-                            .text_color(colors.heading)
-                            .child("Chat preview"),
-                    )
-                    .child(preview.row(cx)),
-            )
-            .child(
-                v_flex()
-                    .gap(space::SM)
-                    .child(label(
-                        "Interface zoom",
-                        "Preview text and spacing at a different scale.",
-                    ))
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap(space::XS)
-                            .children(store::ZOOM_LEVELS.map(|zoom| {
-                                let selected = preview.zoom == zoom;
-                                Button::new(("zoom", u64::from(zoom)))
-                                    .label(format!("{zoom}%"))
-                                    .debug_selector(move || format!("zoom-{zoom}"))
-                                    .toggled(selected)
-                                    .when(selected, |b| {
-                                        b.border_1()
-                                            .border_color(colors.accent)
-                                            .text_color(colors.accent)
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        change(this, Preview { zoom, ..preview }, cx)
-                                    }))
+                setting_row(
+                    "Show avatars",
+                    "Switch off to see initials in messages instead.",
+                    cx,
+                )
+                .mt(space::MD)
+                .child(
+                    div().debug_selector(|| "show-avatars".into()).child(
+                        Switch::new("show-avatars")
+                            .checked(preview.avatars)
+                            .color(colors.accent)
+                            .accessibility_label("Show avatars in messages")
+                            .on_change(cx.listener(move |this, avatars: &bool, _, cx| {
+                                change(
+                                    this,
+                                    Preview {
+                                        avatars: *avatars,
+                                        ..preview
+                                    },
+                                    cx,
+                                )
                             })),
                     ),
-            )
-            .child(
-                h_flex()
-                    .gap(space::MD)
-                    .child(
-                        label(
-                            "Show avatars",
-                            "Switch off to see initials in messages instead.",
-                        )
-                        .flex_1(),
-                    )
-                    .child(
-                        div().debug_selector(|| "show-avatars".into()).child(
-                            Switch::new("show-avatars")
-                                .checked(preview.avatars)
-                                .color(colors.accent)
-                                .accessibility_label("Show avatars in messages")
-                                .on_change(cx.listener(move |this, avatars: &bool, _, cx| {
-                                    change(
-                                        this,
-                                        Preview {
-                                            avatars: *avatars,
-                                            ..preview
-                                        },
-                                        cx,
-                                    )
-                                })),
-                        ),
-                    ),
+                ),
             )
             .child(
                 h_flex()
                     .flex_wrap()
                     .justify_end()
                     .gap(space::SM)
-                    .border_t_1()
-                    .border_color(colors.rule)
-                    .pt(space::LG)
+                    .pt(ui(20.))
                     .child(
                         Button::new("restore-defaults")
                             .ghost()

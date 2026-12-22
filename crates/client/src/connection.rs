@@ -117,17 +117,6 @@ impl Events {
     }
 }
 
-fn ws_url(base_url: &str) -> Result<String, Error> {
-    let rest = if let Some(rest) = base_url.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = base_url.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        return Err(Error::Protocol(format!("not an http(s) URL: {base_url}")));
-    };
-    Ok(format!("{rest}/ws"))
-}
-
 fn text(frame: &ClientFrame) -> Message {
     Message::text(serde_json::to_string(frame).expect("frames serialize"))
 }
@@ -146,11 +135,19 @@ pub(crate) async fn connect(
     token: &str,
     instance_id: Option<&str>,
 ) -> Result<(Connection, Ready, Events), Error> {
-    let url = ws_url(base_url)?;
-    let (socket, ready) =
-        tokio::time::timeout(CONNECT_TIMEOUT, handshake(&url, token, instance_id))
-            .await
-            .map_err(|_| Error::Closed(None))??;
+    let origin = crate::signal_origin(base_url)
+        .ok_or_else(|| Error::Protocol("Enter a trusted HTTPS server address.".into()))?;
+    open(&format!("{origin}/ws"), token, instance_id).await
+}
+
+async fn open(
+    url: &str,
+    token: &str,
+    instance_id: Option<&str>,
+) -> Result<(Connection, Ready, Events), Error> {
+    let (socket, ready) = tokio::time::timeout(CONNECT_TIMEOUT, handshake(url, token, instance_id))
+        .await
+        .map_err(|_| Error::Closed(None))??;
 
     let (requests_tx, requests) = mpsc::unbounded_channel();
     let (events_tx, events) = mpsc::unbounded_channel();
@@ -276,19 +273,6 @@ async fn run(
 mod tests {
     use super::*;
 
-    #[test]
-    fn websocket_url_follows_the_http_scheme() {
-        assert_eq!(
-            ws_url("http://127.0.0.1:4991").unwrap(),
-            "ws://127.0.0.1:4991/ws"
-        );
-        assert_eq!(
-            ws_url("https://chat.example.com").unwrap(),
-            "wss://chat.example.com/ws"
-        );
-        assert!(ws_url("chat.example.com").is_err());
-    }
-
     /// A server that sends `ready`, then the given frame, then waits.
     async fn fake_server(after_ready: &'static str) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -310,14 +294,14 @@ mod tests {
             socket.send(Message::text(after_ready)).await.unwrap();
             while socket.next().await.is_some() {}
         });
-        format!("http://{addr}")
+        format!("ws://{addr}/ws")
     }
 
     #[tokio::test]
     async fn an_undecodable_frame_ends_the_connection_with_a_protocol_error() {
         // A known event with a payload of the wrong shape.
         let url = fake_server(r#"{"t":"ev","seq":2,"e":"user.presence","d":{"userId":"x"}}"#).await;
-        let (conn, _, mut events) = connect(&url, "token", None).await.unwrap();
+        let (conn, _, mut events) = open(&url, "token", None).await.unwrap();
         let request =
             conn.request::<ripcord_protocol::methods::TotpStatus>(ripcord_protocol::Empty {});
         assert!(matches!(request.await, Err(Error::Protocol(_))));

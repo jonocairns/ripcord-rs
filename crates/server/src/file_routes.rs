@@ -1,21 +1,19 @@
-//! `POST /upload` and `GET`/`HEAD /public/<name>`, matching
-//! `apps/server/src/http/upload.ts` and `public.ts`. Stored messages link to
-//! `/public`, so its names, the `accessToken` parameter, and its caching stay
-//! as v2.8 has them.
+//! Stored messages keep their `/public` paths. Only profile and branding
+//! assets are public; each attachment request needs a current reader.
 
-use std::{collections::HashMap, io::SeekFrom, time::Duration};
+use std::{io::SeekFrom, time::Duration};
 
 use axum::{
     Json, Router,
     body::{Body, BodyDataStream},
-    extract::{Path, Query, Request, State},
+    extract::{Path, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use futures_util::StreamExt;
 use md5::{Digest, Md5};
-use ripcord_protocol::{ErrorBody, ErrorCode, Permission, TempFile};
+use ripcord_protocol::{ChannelPermission, ErrorBody, ErrorCode, Permission, TempFile};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::{
@@ -60,9 +58,8 @@ const INLINE_TYPES: &[&str] = &[
     "audio/x-ms-wma",
 ];
 
-/// Attachments stay out of shared caches, since a channel can turn private
-/// or rotate its token after an edge cached a link.
-const ATTACHMENT_CACHE_CONTROL: &str = "private, max-age=172800, immutable";
+/// Even a private HTTP cache must not serve a later request after revocation.
+const ATTACHMENT_CACHE_CONTROL: &str = "private, no-store";
 /// Avatars, banners, emoji and the logo are public everywhere.
 const PUBLIC_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 
@@ -132,27 +129,32 @@ async fn upload(State(state): State<SharedState>, request: Request) -> Response 
     response
 }
 
+async fn file_user(state: &SharedState, headers: &HeaderMap) -> ApiResult<i64> {
+    let unauthorized = || ApiError::new(ErrorCode::Unauthorized, "Unauthorized");
+    let claims = header_str(headers, "x-token")
+        .and_then(|token| tokens::verify_access(state, token))
+        .ok_or_else(unauthorized)?;
+    let account: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT banned, must_change_password FROM users WHERE id = ? AND token_version = ?",
+    )
+    .bind(claims.user_id)
+    .bind(claims.token_version)
+    .fetch_optional(&state.db.read)
+    .await?;
+    match account {
+        None => Err(unauthorized()),
+        Some((true, _)) => Err(ApiError::forbidden("User is banned")),
+        Some((_, true)) => Err(ApiError::forbidden("Password change required")),
+        Some((false, false)) => Ok(claims.user_id),
+    }
+}
+
 async fn upload_inner(
     state: &SharedState,
     headers: &HeaderMap,
     body: &mut BodyDataStream,
 ) -> ApiResult<Response> {
-    let unauthorized = || ApiError::new(ErrorCode::Unauthorized, "Unauthorized");
-    let claims = header_str(headers, "x-token")
-        .and_then(|token| tokens::verify_access(state, token))
-        .ok_or_else(unauthorized)?;
-    let account: Option<(bool, i64)> =
-        sqlx::query_as("SELECT banned, token_version FROM users WHERE id = ?")
-            .bind(claims.user_id)
-            .fetch_optional(&state.db.read)
-            .await?;
-    match account {
-        Some((_, version)) if version != claims.token_version => return Err(unauthorized()),
-        None => return Err(unauthorized()),
-        Some((true, _)) => return Err(ApiError::forbidden("User is banned")),
-        Some(_) => {}
-    }
-    let user_id = claims.user_id;
+    let user_id = file_user(state, headers).await?;
     state.limits.upload.check(
         &format!("user:{user_id}"),
         "Too many uploads. Please try again shortly.",
@@ -225,7 +227,7 @@ async fn stream_to(
 ) -> ApiResult<Option<(i64, String)>> {
     let mut file = tokio::fs::File::create(path)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(|e| ApiError::io("creating upload", e))?;
     let mut hash = Md5::new();
     let mut size: i64 = 0;
     while let Some(chunk) = body.next().await {
@@ -235,9 +237,13 @@ async fn stream_to(
             return Ok(None);
         }
         hash.update(&chunk);
-        file.write_all(&chunk).await.map_err(ApiError::internal)?;
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| ApiError::io("writing upload", e))?;
     }
-    file.flush().await.map_err(ApiError::internal)?;
+    file.flush()
+        .await
+        .map_err(|e| ApiError::io("flushing upload", e))?;
     Ok(Some((size, hex::encode(hash.finalize()))))
 }
 
@@ -292,22 +298,23 @@ fn parse_range(value: &str, total: u64) -> Range {
     Range::Bytes(start, end.min(total - 1))
 }
 
+#[derive(sqlx::FromRow)]
 struct StoredFile {
-    id: i64,
     original_name: String,
     md5: String,
     size: i64,
     mime_type: String,
+    attachment: bool,
+    channel_id: Option<i64>,
 }
 
 async fn public(
     State(state): State<SharedState>,
     method: Method,
     Path(name): Path<String>,
-    Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    match serve(&state, &method, &name, &query, &headers).await {
+    match serve(&state, &method, &name, &headers).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
@@ -317,52 +324,38 @@ async fn serve(
     state: &SharedState,
     method: &Method,
     name: &str,
-    query: &HashMap<String, String>,
     headers: &HeaderMap,
 ) -> ApiResult<Response> {
     let not_found = || ApiError::new(ErrorCode::NotFound, "File not found");
+    // Classify in one snapshot. Losing a message between two lookups must
+    // never turn its attachment into a public asset.
+    let visibility = state.visibility.read().await;
     let orphan = files::orphan_condition("f.id");
-    let row: Option<(i64, String, String, i64, String, bool)> =
+    let file: StoredFile =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT f.id, f.original_name, f.md5, f.size, f.mime_type, {orphan} FROM files f WHERE f.name = ?"
+            "SELECT f.original_name, f.md5, f.size, f.mime_type, mf.file_id IS NOT NULL AS attachment, m.channel_id
+             FROM files f LEFT JOIN message_files mf ON mf.file_id = f.id
+             LEFT JOIN messages m ON m.id = mf.message_id
+             WHERE f.name = ? AND NOT ({orphan})"
         )))
         .bind(name)
         .fetch_optional(&state.db.read)
+        .await?.ok_or_else(not_found)?;
+    let cache_control = if file.attachment {
+        let channel_id = file.channel_id.ok_or_else(not_found)?;
+        let user_id = file_user(state, headers).await?;
+        access::require_channel(
+            &state.db.read,
+            user_id,
+            channel_id,
+            ChannelPermission::ViewChannel,
+        )
         .await?;
-    let Some((id, original_name, md5, size, mime_type, orphaned)) = row else {
-        return Err(not_found());
-    };
-    if orphaned {
-        return Err(not_found());
-    }
-    let file = StoredFile {
-        id,
-        original_name,
-        md5,
-        size,
-        mime_type,
-    };
-    // A file is a message attachment, or else an avatar, banner, emoji, or
-    // logo; only attachments are tied to a channel.
-    let channel: Option<(bool, String)> = sqlx::query_as(
-        "SELECT c.private, c.file_access_token FROM message_files mf
-         JOIN messages m ON m.id = mf.message_id JOIN channels c ON c.id = m.channel_id
-         WHERE mf.file_id = ? LIMIT 1",
-    )
-    .bind(file.id)
-    .fetch_optional(&state.db.read)
-    .await?;
-    if let Some((true, channel_token)) = &channel {
-        let given = query.get("accessToken").map_or("", String::as_str);
-        if !files::verify_access_token(&state.auth_secret, file.id, channel_token, given) {
-            return Err(ApiError::forbidden("Forbidden"));
-        }
-    }
-    let cache_control = if channel.is_some() {
         ATTACHMENT_CACHE_CONTROL
     } else {
         PUBLIC_CACHE_CONTROL
     };
+    drop(visibility);
 
     let path = state.files.public_dir.join(name);
     let Ok(mut disk) = tokio::fs::File::open(&path).await else {
@@ -450,12 +443,12 @@ async fn serve(
     } else {
         disk.seek(SeekFrom::Start(start))
             .await
-            .map_err(ApiError::internal)?;
+            .map_err(|e| ApiError::io("seeking file", e))?;
         Body::from_stream(tokio_util::io::ReaderStream::new(disk.take(len)))
     };
     builder
         .body(body)
-        .map_err(|e| ApiError::internal(format!("building the file response: {e}")))
+        .map_err(|_| ApiError::internal("building file response"))
 }
 
 #[cfg(test)]

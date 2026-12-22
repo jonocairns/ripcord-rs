@@ -25,9 +25,15 @@ struct SignInView: View {
                 branding
                 VStack(alignment: .leading, spacing: RipcordTheme.Space.lg) {
                     if verifying {
+                        Text(SessionModel.normalized(session.serverURL) ?? session.serverURL)
+                            .font(RipcordTheme.Typography.label)
                         codeStep
                     } else {
                         credentials
+                        Text(trustNotice())
+                            .font(RipcordTheme.Typography.caption)
+                            .foregroundStyle(RipcordTheme.palette.secondary)
+                            .accessibilityIdentifier("trustNotice")
                     }
                     if let error = session.errorMessage {
                         Label(error, systemImage: "exclamationmark.triangle")
@@ -92,6 +98,7 @@ struct SignInView: View {
                 .textContentType(.URL).keyboardType(.URL)
                 .autocorrectionDisabled().textInputAutocapitalization(.never)
                 .focused($focus, equals: .server).submitLabel(.next)
+                .disabled(session.busy)
                 .onSubmit { focus = .identity }
                 .accessibilityIdentifier("serverURL")
         }

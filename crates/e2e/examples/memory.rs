@@ -44,9 +44,9 @@ use ripcord_client::{
         ChannelKind, ChannelPermission,
         http::{LoginRequest, LoginResponse},
         methods::{
-            ChannelOverrideSubject, ClaimOwnership, ClaimOwnershipParams, CreateChannel,
-            CreateChannelParams, SendMessage, SendMessageParams, SetChannelOverride,
-            SetChannelOverrideParams, UpdateChannel, UpdateChannelParams,
+            ChannelOverrideSubject, CreateChannel, CreateChannelParams, SendMessage,
+            SendMessageParams, SetChannelOverride, SetChannelOverrideParams, UpdateChannel,
+            UpdateChannelParams,
         },
     },
 };
@@ -146,13 +146,19 @@ impl Server {
         Ok(Server::Native { child, data })
     }
 
-    /// Everything the server printed to stdout: the secret token.
-    fn stdout(&self, out: &Path) -> String {
+    fn owner_code(&self) -> String {
         match self {
-            Server::Native { .. } => {
-                std::fs::read_to_string(out.join("server.out")).unwrap_or_default()
+            Server::Native { data, .. } => run(
+                "env",
+                &[
+                    &format!("RIPCORD_DATA_DIR={}", data.display()),
+                    &env("BIN", "ripcord-server"),
+                    "owner-code",
+                ],
+            ),
+            Server::Docker { name } => {
+                run("docker", &["exec", name, "ripcord-server", "owner-code"])
             }
-            Server::Docker { name } => run("docker", &["logs", name]),
         }
     }
 
@@ -551,18 +557,17 @@ async fn measure(server: &Server, out: &Path, url: &str, summary: &mut Value) ->
     if !ready {
         bail!("the server did not answer at {url}");
     }
-    let token = server
-        .stdout(out)
-        .lines()
-        .find_map(|l| l.strip_prefix("Secret token: ").map(str::to_string))
-        .context("no secret token")?;
-
     // A small community: the owner and 9 members, 4 text channels, 300
     // messages, and one private voice channel for the call.
-    let owner = sign_in(&auth, "mem-owner").await?;
-    owner
-        .request::<ClaimOwnership>(ClaimOwnershipParams { token })
-        .await?;
+    let mut tokens = ripcord_e2e::setup::owner(
+        &auth,
+        server.owner_code().trim(),
+        "mem-owner",
+        "mem-owner-password",
+    )
+    .await?;
+    ripcord_e2e::setup::open(&auth, &tokens).await?;
+    let owner = Client::connect(auth.clone(), &mut tokens).await?;
     let mut members = Vec::new();
     for i in 1..=9 {
         members.push(sign_in(&auth, &format!("mem-u{i}")).await?);

@@ -28,23 +28,15 @@ pub struct FileRef {
     pub mime_type: String,
     /// Bytes.
     pub size: i64,
-    /// Set on message attachments. The server checks it in private channels
-    /// and stops accepting it when the channel's token is rotated
-    /// (`channel.fileAccess`); `files.refreshAccessTokens` signs it again.
+    /// Legacy wire field only. Never add credentials to a file link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
 }
 
 impl FileRef {
-    /// The URL path relative to the server's HTTP origin, with the access
-    /// token when there is one.
+    /// The URL path relative to the server's HTTP origin.
     pub fn path(&self) -> String {
-        let mut path = format!("/public/{}", percent_encode(&self.name));
-        if let Some(token) = &self.access_token {
-            path.push_str("?accessToken=");
-            path.push_str(&percent_encode(token));
-        }
-        path
+        format!("/public/{}", percent_encode(&self.name))
     }
 }
 
@@ -171,8 +163,7 @@ pub struct ReadState {
     pub unread_count: i64,
 }
 
-/// A channel's attachment tokens were rotated. Links signed before stop
-/// working in private channels; re-sign them with `files.refreshAccessTokens`.
+/// A legacy channel key was rotated. Readers still need current access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileAccessChanged {
@@ -224,7 +215,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_paths_encode_the_name_and_token() {
+    fn file_paths_encode_the_name_and_ignore_legacy_tokens() {
         let mut file = FileRef {
             id: 1,
             name: "0190-my file é.png".into(),
@@ -235,9 +226,6 @@ mod tests {
         };
         assert_eq!(file.path(), "/public/0190-my%20file%20%C3%A9.png");
         file.access_token = Some("ab12".into());
-        assert_eq!(
-            file.path(),
-            "/public/0190-my%20file%20%C3%A9.png?accessToken=ab12"
-        );
+        assert_eq!(file.path(), "/public/0190-my%20file%20%C3%A9.png");
     }
 }

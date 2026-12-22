@@ -18,8 +18,9 @@ use axum::{
     response::Response,
 };
 use ripcord_protocol::{
-    Event, Me, PROTOCOL_VERSION, PresenceStatus, PresenceUpdate, Ready, close,
+    Event, Me, Method, PROTOCOL_VERSION, PresenceStatus, PresenceUpdate, Ready, close,
     frame::{ClientFrame, EventFrame, Outcome, Response as ResponseFrame, ServerFrame},
+    methods::ChangePassword,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -255,8 +256,8 @@ pub async fn broadcast_presence(state: &AppState, user_id: i64) {
     let status = match store::member(state, user_id).await {
         Ok(Some(member)) => member.status,
         Ok(None) => PresenceStatus::Offline,
-        Err(error) => {
-            tracing::error!(%error, "reading presence");
+        Err(e) => {
+            crate::error::report("reading presence", e);
             return;
         }
     };
@@ -300,7 +301,7 @@ async fn authenticate(state: &AppState, socket: &mut WebSocket) -> Result<Sessio
 
 /// Fails with the close code for a deleted or banned account or a revoked
 /// token. Returns whether the user must change their password.
-async fn check_account(
+pub(crate) async fn check_account(
     state: &AppState,
     user_id: i64,
     token_version: i64,
@@ -331,10 +332,10 @@ async fn serve(
     snapshot: tokio::sync::RwLockReadGuard<'_, ()>,
 ) -> Result<(), (u16, String)> {
     let internal = |e: sqlx::Error| {
-        tracing::error!(error = %e, "building ready");
+        crate::error::report("building ready", e);
         (close::SERVER_SHUTDOWN, "Internal server error".to_string())
     };
-    check_account(
+    let restricted = check_account(
         state,
         session.user_id,
         session.token_version.load(Ordering::SeqCst),
@@ -360,6 +361,7 @@ async fn serve(
     tokio::pin!(idle);
     loop {
         tokio::select! {
+            biased;
             () = &mut idle => return Err((close::SERVER_SHUTDOWN, "Idle timeout".into())),
             changed = registration.close.changed() => {
                 let signal = registration.close.borrow_and_update().clone();
@@ -370,6 +372,7 @@ async fn serve(
             }
             event = registration.events.recv() => {
                 let Some(event) = event else { return Ok(()) };
+                if restricted { continue; }
                 seq += 1;
                 send(socket, &ServerFrame::Ev(EventFrame { seq, event })).await?;
             }
@@ -390,7 +393,9 @@ async fn serve(
                             Ok(value) => Outcome::Ok(value),
                             Err(ApiError(body)) => Outcome::Err(body),
                         };
+                        let changed = m == ChangePassword::NAME && matches!(outcome, Outcome::Ok(_));
                         send(socket, &ServerFrame::Res(ResponseFrame { id, outcome })).await?;
+                        if changed { return Ok(()); }
                     }
                     // Without a request id there is nothing to answer.
                     Ok(ClientFrame::Auth { .. }) | Err(_) => {
@@ -416,6 +421,12 @@ async fn build_ready(state: &AppState, user_id: i64) -> sqlx::Result<Ready> {
         identity,
         must_change_password,
         totp_enabled: totp_secret.is_some(),
+        reset_notices: sqlx::query_scalar(
+            "SELECT notice FROM reset_notices WHERE user_id = ? ORDER BY created_at DESC",
+        )
+        .bind(user_id)
+        .fetch_all(pool)
+        .await?,
     };
     let server = store::server_info(pool).await?;
     if must_change_password {

@@ -23,13 +23,14 @@ macro_rules! method {
 
 method!(
     /// Changes the caller's password. Every earlier token stops working, so
-    /// store the returned tokens: this connection stays open, but the client
-    /// must reconnect with the new access token for a fresh `ready` and use
+    /// store the returned tokens: this connection closes after the response.
+    /// Reconnect with the new access token for a fresh `ready` and use
     /// the new refresh token from now on. The caller's other connections close
     /// with `KICKED`. This is the only method allowed while
     /// `Me::must_change_password` is set.
     ChangePassword, "auth.changePassword", ChangePasswordParams => Tokens
 );
+method!(SignOutEverywhere, "auth.signOutEverywhere", Empty => Empty);
 method!(TotpStatus, "auth.totp.status", Empty => TotpStatusOutput);
 method!(
     /// Starts 2FA enrolment. Nothing changes until `auth.totp.confirm`.
@@ -48,8 +49,7 @@ method!(
     TotpRegenerateRecoveryCodes, "auth.totp.regenerateRecoveryCodes", PasswordAndCodeParams => RecoveryCodesOutput
 );
 method!(
-    /// Grants the caller the Owner role with the secret token printed at the
-    /// server's first start.
+    /// Legacy request. Servers now refuse it; use an Owner code at registration.
     ClaimOwnership, "server.claimOwnership", ClaimOwnershipParams => Empty
 );
 method!(
@@ -183,7 +183,7 @@ method!(
 method!(
     /// Owners only, not on themselves. Turns off the user's 2FA, revokes their
     /// tokens, and closes their connections with `KICKED`.
-    ResetUserTotp, "users.resetTotp", UserIdParams => Empty
+    ResetUserTotp, "users.resetTotp", OwnerResetParams => Empty
 );
 
 method!(
@@ -281,10 +281,10 @@ pub struct CreateInviteParams {
     /// A random code when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
-    /// 0 to 100; 0 or absent means unlimited.
+    /// 0 to 100; defaults to one use. Zero means unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_uses: Option<i64>,
-    /// Epoch milliseconds.
+    /// Epoch milliseconds; defaults to seven days. Zero means no expiry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
 }
@@ -446,12 +446,22 @@ pub struct SetStatusOutput {
     pub status: PresenceStatus,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResetPasswordParams {
-    pub user_id: i64,
+    #[serde(flatten)]
+    pub target: OwnerResetParams,
     /// 8 to 128 characters.
     pub new_password: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerResetParams {
+    pub user_id: i64,
+    pub owner_password: String,
+    #[serde(default)]
+    pub owner_code: String,
 }
 
 // Messages, files, emoji, and read state, kept in their own file so the

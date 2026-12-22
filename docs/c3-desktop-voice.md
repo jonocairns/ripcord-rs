@@ -1,6 +1,49 @@
 # c3: voice in the desktop app
 
-Voice runs in the GPUI desktop app on macOS. Clicking a voice channel joins it with `voice.join`. The app then connects LiveKit through the server's own origin, where `/rtc` proxies signalling. Mic processing runs through libwebrtc's APM. The app also covers mute, deafen, global push-to-talk, speaking rings, device choice, the camera, screen and window share with audio, and watching one share or camera at a time. Each voice channel lists its members with their state. The code is in `crates/desktop/src/voice.rs` (UI and server calls) and `crates/desktop/src/media/` (the LiveKit session, capture, audio and push-to-talk). The rules it follows come from [spike-desktop-media.md](spike-desktop-media.md#what-c3-should-know).
+Clicking a voice channel in the GPUI desktop app joins it with `voice.join`. The app then connects LiveKit through the server's own origin, where `/rtc` proxies signalling. Mic processing runs through libwebrtc's audio processing module (APM). The code is in `crates/desktop/src/voice.rs` (UI and server calls) and `crates/desktop/src/media/` (the LiveKit session, capture, audio and global shortcuts).
+
+## Global shortcuts temporarily override the mic toggle
+
+On Windows and macOS, open **Voice & video → Global shortcuts**. Click **Set shortcut** or an existing binding and press the keys. Escape cancels recording. **Save shortcuts** applies both bindings and the release delay together, so you can swap keys before saving.
+
+Both shortcuts start off. Hold push-to-talk to speak while muted, or hold push-to-mute to silence an open mic. Mute wins if both are down. Neither shortcut overrides deafen or channel permissions. Talk requires an exact combination to start, so binding V won't open the mic when you paste with Ctrl+V. Pressing Shift to sprint during a hold won't release it. After reconnecting, press talk again.
+
+Drag **Release delay** or enter a whole number from 0 to 2000 ms. Both shortcuts stay active for that long after release. The default is 20 ms. If advanced noise suppression cuts off the end of a word, try a longer delay. This also keeps the mic open longer after you release push-to-talk.
+
+## Advanced noise suppression trades CPU and delay for quieter background noise
+
+Voice & video defaults to WebRTC. Advanced noise suppression replaces only the APM's noise suppressor with Electron 2.9's Ceva DPDFNet 8 HR model. Both paths keep echo cancellation, high-pass filtering and gain control. If the model cannot load, Ripcord reports the problem and uses WebRTC.
+
+A dedicated worker processes one 10 ms frame at a time and queues at most five. If it drops at least ten frames in each of two consecutive two-second intervals, Ripcord warns the user and switches to WebRTC for the call. The saved setting stays on. Ripcord opens the devices before loading the model so a missing device doesn't trigger repeated model loads.
+
+Mute invalidates queued frames and inference in flight. WebRTC still processes the local mic and playback to track the echo path, but no muted frames reach the worker. On unmute Ripcord resets the resampler and model and discards the device buffer that may straddle unmute. Before the first non-silent playback it starts a fresh APM, since priming with silence alone can cause excessive gain. From then on it keeps the trained APM even between speakers. It drains delayed mic samples by processing 50 silent mic frames without publishing them, ending with the last 100 ms of playback as the echo reference. This took a median 3.1 ms on WSL.
+
+In a simulated room with four echo paths starting at 30 ms, five seconds of Flite speech trained the canceller before a one-second mute. The first second back measured −73.0 dBFS of residual echo with WebRTC, close to −73.8 on `defe5344`. Rebuilding the APM on each press left −31.2 dBFS. Feeding silence during mute also lost convergence after longer mutes (−31.1 dBFS after five seconds versus −74.9 with the drain). These are digital loopback measurements, not hardware tests.
+
+When playback resumed 500 ms after a quiet unmute, the next second of residual echo measured −79.3 dBFS (−79.2 on `defe5344`, −73.8 with a fresh APM). The bigger difference was local speech. When the other speaker joined at half playback level, a fresh APM suppressed the local voice to −60.2 dBFS 100–300 ms into the overlap. Keeping the trained APM gave −16.7 dBFS (−16.6 on `defe5344`) and Advanced gave −19.1. With playback already active at unmute, ordinary local speech measured −18.8 and −21.5 dBFS respectively over the first second, with no clipped samples.
+
+[sherpa-onnx's streaming API](https://k2-fsa.github.io/sherpa/onnx/speech-enhancement/dpdfnet.html) handles the 48 kHz model's windowing and reads the initial state from its metadata. Its [static Rust builds](https://github.com/k2-fsa/sherpa-onnx/blob/v2.0.4/rust-api-examples/for-advanced-users.md) include ONNX Runtime and match libwebrtc's Windows `/MT` runtime. Cargo fetches native libraries at build time. The app embeds the model and writes it to a private temporary file only while opening the native session. No first-use download or runtime installation is required. The model hash and licenses are in `assets/voice-filter`.
+
+A WSL run on a Ryzen 7 7800X3D replayed the same 1,213 mono frames through both paths, with silent echo reference. The input was Flite speech with white noise, a 180 Hz hum and short noise bursts, padded with two seconds of noise at each end. These are processing measurements, excluding network and playback, not a listening test.
+
+| Path | One core | p99 per frame | Delay by cross-correlation | Speech interval RMS | Noise-only RMS |
+|---|---:|---:|---:|---:|---:|
+| WebRTC | 0.92% | 0.13 ms | 19 ms | −12.6 dBFS | −46.0 dBFS |
+| Advanced | 39.13% | 4.42 ms | 63 ms | −15.0 dBFS | PCM silence |
+
+### Why Advanced runs on the CPU
+
+Ripcord ships CPU-only sherpa-onnx libraries. We tested the same model directly in ONNX Runtime to see whether a different build would be worthwhile. These numbers measure inference alone, not microphone-to-speaker delay or performance during a game.
+
+| Windows, 10 ms audio frames | Mean time | p99 time | Process CPU time per frame |
+|---|---:|---:|---:|
+| Ryzen 7 7800X3D, one thread | 4.17 ms | 5.52 ms | 4.17 ms |
+| RTX 5080, DirectML | 6.98 ms | 7.49 ms | 4.63 ms |
+| Integrated Radeon, DirectML | 6.88 ms | 7.58 ms | 2.66 ms |
+
+After 50 warm-up frames, ONNX Runtime 1.24.4 processed 1,000 frames of synthetic speech and noise at real-time intervals. Both GPUs ran with CPU fallback disabled. All three paths stayed under 10 ms. Only the Radeon saved CPU time, about 15% of one core, and it left less time for other audio work.
+
+On an M4 Pro, Core ML with CPU and GPU enabled preferred the CPU for all 927 operations. It averaged 4.41 ms against 4.21 ms for the CPU provider. Revisit GPU support if a test under game load shows fewer missed audio deadlines or better game frame times.
 
 ## Bitrates follow v2.8, except the screen-share start cap
 
@@ -56,10 +99,10 @@ The test content matters. A first version never restored its noise rows, so afte
 ## Other known gaps
 
 - Each unpublish leaves a transceiver in the publisher's peer connection until the room closes (livekit 0.13). The app unpublishes only on a revoke or a preset change, so this rarely grows.
-- Capture runs on macOS and [Windows](windows-capture.md). Global push-to-talk and the zero-copy video stage are macOS-only; elsewhere watched video is drawn as images. See [c4-desktop-packaging.md](c4-desktop-packaging.md#unproven-on-windows-and-linux).
+- Capture and global shortcuts run on macOS and [Windows](windows-capture.md). The zero-copy video stage is macOS-only; elsewhere watched video is drawn as images. See [c4-desktop-packaging.md](c4-desktop-packaging.md#unproven-on-windows-and-linux).
 
 ## Tests
 
-`scripts/e2e.sh` runs two desktop voice tests. `tests/flows.rs::join_voice_talk_mute_deafen_share_and_watch` drives the real app against the real server and a `ripcord_e2e::peer::Peer`. `tests/media.rs` drives the media session against a bare livekit-server and covers a revoke. Both use a tone for the mic (`RIPCORD_FAKE_AUDIO=1`) and the synthetic share source, so they run headless.
+`scripts/e2e.sh` runs the desktop voice flows in `tests/flows.rs` against a real Ripcord server, including shortcut recording, simultaneous holds and interruptions. `tests/media.rs` drives the media session against a bare livekit-server, including switching suppression during a call. Both use a tone for the mic (`RIPCORD_FAKE_AUDIO=1`) and the synthetic share source, so they run headless. Check physical shortcuts with a game in focus and listen for clipped words or echo with real speakers before switching clients.
 
 To repeat a run, start a server, then run `cargo run --release -p ripcord-desktop --example voice_bench -- <flags>`. The flags are listed in the doc comment of `crates/desktop/examples/voice_bench.rs`. Run it once as the sharer with `--share-window <window id>` and once as the viewer with `--watch`, both with `RUST_LOG=info,ripcord_desktop::stats=debug` to get the 2-second stats lines.

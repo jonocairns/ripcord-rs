@@ -1,12 +1,12 @@
 //! Voice in the chat window. [`Voice`] takes a seat with `voice.join`,
 //! connects the media [`Session`] with the token it returns, and keeps mute,
-//! deafen and push-to-talk in step with the server. It starts and stops the
+//! deafen and global voice keys in step with the server. It starts and stops the
 //! screen share and camera, picks what to watch, takes the seat back with
 //! `voice.restoreOrJoin` after a reconnect, and leaves when the server
 //! removes the seat. [`Stage`] draws the watched video and redraws only on
 //! new frames.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
@@ -41,29 +41,48 @@ use crate::{
         self, Allowed, Cmd, Frame, Join, Preset, Session, ShareSource,
         audio::Devices,
         capture::{self, Source},
-        ptt::{Keybind, PushToTalk},
+        ptt,
     },
     net,
     theme::{Role, TypeStyle as _, palette, radius, space, ui},
 };
 
 /// Voice settings, kept per computer in `voice.json` next to the session.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Prefs {
     pub input: Option<String>,
     pub output: Option<String>,
+    pub advanced_noise_suppression: bool,
     pub camera: Option<String>,
     /// v2.8's keybind format, such as `Control+Space`.
     pub push_to_talk: Option<String>,
+    pub push_to_mute: Option<String>,
+    pub push_release_delay_ms: u64,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            input: None,
+            output: None,
+            advanced_noise_suppression: false,
+            camera: None,
+            push_to_talk: None,
+            push_to_mute: None,
+            push_release_delay_ms: 20,
+        }
+    }
 }
 
 impl Prefs {
     pub fn load(dir: &std::path::Path) -> Prefs {
-        std::fs::read(dir.join("voice.json"))
+        let mut prefs: Self = std::fs::read(dir.join("voice.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        prefs.push_release_delay_ms = prefs.push_release_delay_ms.min(ptt::MAX_DELAY_MS);
+        prefs
     }
 
     fn save(&self, dir: &std::path::Path) {
@@ -80,6 +99,7 @@ impl Prefs {
         Devices {
             input: self.input.clone(),
             output: self.output.clone(),
+            advanced_noise_suppression: self.advanced_noise_suppression,
         }
     }
 }
@@ -119,15 +139,15 @@ pub struct Voice {
     /// Last confirmed screen and camera states, independent of button intent.
     publishing: [bool; 2],
     pending_watch: Option<TrackSid>,
-    ptt_held: bool,
+    held: ptt::Held,
     /// The server has listed the seat in `channel_id` since the last join or
     /// reconnect, so its disappearance means the user was removed.
     seated: bool,
     /// The mute and deafen the server last heard, so it hears each change
     /// once.
     sent: Option<(bool, bool)>,
-    /// What the session last allowed, to notice a revoke.
-    allowed: Allowed,
+    /// Changes even if a fast revoke/regrant coalesces into one notification.
+    mic_epoch: u64,
     /// The client's generation when the session connected.
     generation: u64,
     /// A leave and rejoin of the same channel is a different call.
@@ -136,8 +156,8 @@ pub struct Voice {
     /// The picker's name for what is shared, while the share lasts.
     pub share_name: Option<String>,
     pub stage: Entity<Stage>,
-    ptt: Option<PushToTalk>,
-    _ptt_events: Option<Task<()>>,
+    recording_key: bool,
+    push_keys: Option<(Task<()>, tokio::sync::watch::Sender<Duration>)>,
     _session_events: Option<Task<()>>,
     _quit: gpui::Subscription,
 }
@@ -159,17 +179,17 @@ impl Voice {
             deafened: false,
             publishing: [false; 2],
             pending_watch: None,
-            ptt_held: false,
+            held: ptt::Held::default(),
             seated: false,
             sent: None,
-            allowed: Allowed::default(),
+            mic_epoch: 0,
             generation: 0,
             call_id: 0,
             share_preset: media::P1080_60,
             share_name: None,
             stage: cx.new(|_| Stage::default()),
-            ptt: None,
-            _ptt_events: None,
+            recording_key: false,
+            push_keys: None,
             _session_events: None,
             // Others would see a ghost seat for the 60 s grace period.
             _quit: cx.on_app_quit(Self::leave_on_quit),
@@ -223,11 +243,14 @@ impl Voice {
         cx.emit(Problem(message.into()));
     }
 
-    /// Whether the mic is going out, as v2.8 resolves it: deafen silences it,
-    /// and holding push-to-talk opens it while muted.
+    /// Temporary overrides never change the user's mute toggle.
     pub fn transmitting(&self) -> bool {
-        let allowed = self.read(|s| s.allowed.mic).unwrap_or(false);
-        allowed && !self.deafened && (self.ptt_held || !self.mic_muted)
+        !self.deafened
+            && !self.held.mute
+            && self.read(|s| {
+                s.allowed.mic
+                    && (!self.mic_muted || (self.held.talk && s.mic_epoch == self.mic_epoch))
+            }) == Some(true)
     }
 
     /// Reads the media session's snapshot, while connected.
@@ -345,11 +368,11 @@ impl Voice {
     fn attach(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
         let mut changes = session.subscribe();
         let mut frames = session.subscribe_frames();
-        self.allowed = session.read(|s| s.allowed);
+        self.mic_epoch = session.read(|s| s.mic_epoch);
         self.generation = self.client.generation();
         self.session = Some(session);
+        self.reset_push_keys(cx);
         self.apply_audio(cx);
-        self.start_ptt(window, cx);
         let stage = self.stage.clone();
         self._session_events = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -431,9 +454,10 @@ impl Voice {
             }
             cx.notify();
         });
-        // A revoke changes what the mic may do.
-        let allowed = session.read(|s| s.allowed);
-        if std::mem::replace(&mut self.allowed, allowed) != allowed {
+        let epoch = session.read(|s| s.mic_epoch);
+        if self.mic_epoch != epoch {
+            self.mic_epoch = epoch;
+            self.reset_push_keys(cx);
             self.apply_audio(cx);
         }
         cx.notify();
@@ -445,7 +469,11 @@ impl Voice {
         let Some(session) = &self.session else {
             return;
         };
-        session.send(Cmd::Transmit(transmitting));
+        session.send(if transmitting && self.mic_muted {
+            Cmd::PushToTalk(self.mic_epoch)
+        } else {
+            Cmd::Transmit(transmitting)
+        });
         session.send(Cmd::Deafen(self.deafened));
         let state = (!transmitting, self.deafened);
         if self.sent.replace(state) == Some(state) {
@@ -469,8 +497,9 @@ impl Voice {
         }
         self.mic_muted = muted;
         // Unmuting while deafened undeafens too, as in v2.8.
-        if !muted {
+        if !muted && self.deafened {
             self.deafened = false;
+            self.reset_push_keys(cx);
         }
         self.apply_audio(cx);
         cx.notify();
@@ -486,42 +515,81 @@ impl Voice {
                 },
                 cx,
             );
+            self.deafened = deafened;
+            self.reset_push_keys(cx);
         }
-        self.deafened = deafened;
         self.apply_audio(cx);
         cx.notify();
     }
 
-    pub fn set_ptt_held(&mut self, held: bool, cx: &mut Context<Self>) {
-        self.ptt_held = held;
+    pub(crate) fn set_recording_key(&mut self, recording: bool, cx: &mut Context<Self>) {
+        self.recording_key = recording;
+        self.reset_push_keys(cx);
         self.apply_audio(cx);
         cx.notify();
     }
 
-    /// Watches the push-to-talk key while in voice.
-    fn start_ptt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.ptt = None;
-        self._ptt_events = None;
-        self.ptt_held = false;
-        let Some(keybind) = self.prefs.push_to_talk.as_deref() else {
+    fn can_use_keys(&self) -> bool {
+        !self.recording_key
+            && !self.deafened
+            && !self.joining
+            && self.client.status() == Status::Connected
+            && self.generation == self.client.generation()
+            && self.read(|s| {
+                s.allowed.mic
+                    && !s.reconnecting
+                    && s.ended.is_none()
+                    && self.mic_epoch == s.mic_epoch
+            }) == Some(true)
+    }
+
+    pub fn set_push_held(&mut self, held: ptt::Held, cx: &mut Context<Self>) {
+        if self.can_use_keys() {
+            self.held = held;
+        } else {
+            self.held.talk = false;
+        }
+        self.apply_audio(cx);
+        cx.notify();
+    }
+
+    /// Forget talk immediately. Keep an active mute through recording or
+    /// interruption until we can check its primary before reopening the mic.
+    fn reset_push_keys(&mut self, cx: &mut Context<Self>) {
+        self.push_keys = None;
+        self.held.talk = false;
+        if !ptt::SUPPORTED {
+            self.held.mute = false;
+            return;
+        }
+        if !self.can_use_keys() {
+            return;
+        }
+        let Some(mut keys) = ptt::Keys::new(
+            self.prefs.push_to_talk.as_deref(),
+            self.prefs.push_to_mute.as_deref(),
+            |message| self.problem(message, cx),
+        ) else {
+            self.held.mute = false;
             return;
         };
-        let keybind = match Keybind::parse(keybind) {
-            Ok(keybind) => keybind,
-            Err(message) => return self.problem(format!("Push-to-talk: {message}"), cx),
-        };
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        self.ptt = Some(PushToTalk::start(keybind, move |held| {
-            let _ = tx.send(held);
-        }));
-        self._ptt_events = Some(cx.spawn_in(window, async move |this, cx| {
-            while let Some(held) = rx.recv().await {
-                let alive = this.update(cx, |this, cx| this.set_ptt_held(held, cx));
-                if alive.is_err() {
+        self.held = keys.initial(self.held.mute);
+        let (delay, changes) =
+            tokio::sync::watch::channel(Duration::from_millis(self.prefs.push_release_delay_ms));
+        let (tx, mut rx) = tokio::sync::watch::channel(self.held);
+        drop(net::spawn(cx, keys.watch(changes, tx)));
+        let task = cx.spawn(async move |this, cx| {
+            while rx.changed().await.is_ok() {
+                let held = *rx.borrow_and_update();
+                if this
+                    .update(cx, |this, cx| this.set_push_held(held, cx))
+                    .is_err()
+                {
                     break;
                 }
             }
-        }));
+        });
+        self.push_keys = Some((task, delay));
     }
 
     /// Leaves voice on the server and locally.
@@ -553,9 +621,8 @@ impl Voice {
         self.pending_watch = None;
         self.publishing = [false; 2];
         self.call_id += 1;
-        self.ptt = None;
-        self._ptt_events = None;
-        self.ptt_held = false;
+        self.push_keys = None;
+        self.held = ptt::Held::default();
         self._session_events = None;
         self.seated = false;
         self.sent = None;
@@ -585,6 +652,11 @@ impl Voice {
             && let Some(session) = &self.session
         {
             session.signalling_lost();
+            if self.push_keys.is_some() || self.held.talk {
+                self.reset_push_keys(cx);
+                self.apply_audio(cx);
+                cx.notify();
+            }
         }
         if self.joining {
             return;
@@ -611,6 +683,8 @@ impl Voice {
         let generation = self.client.generation();
         self.joining = true;
         self.seated = false;
+        self.reset_push_keys(cx);
+        self.apply_audio(cx);
         let params = VoiceJoinParams {
             channel_id,
             mic_muted: !self.transmitting(),
@@ -685,6 +759,7 @@ impl Voice {
                 this.seated = true;
                 this.state_changed(&this.client.state(), cx);
                 this.sent = None;
+                this.reset_push_keys(cx);
                 this.apply_audio(cx);
                 if let Some(session) = &this.session {
                     session.resume();
@@ -784,10 +859,11 @@ impl Voice {
         self.read(|s| s.watching.clone()).flatten()
     }
 
-    pub fn set_prefs(&mut self, prefs: Prefs, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn set_prefs(&mut self, prefs: Prefs, cx: &mut Context<Self>) {
         let devices_changed = prefs.devices() != self.prefs.devices();
         let camera_changed = prefs.camera != self.prefs.camera;
-        let ptt_changed = prefs.push_to_talk != self.prefs.push_to_talk;
+        let keys_changed = prefs.push_to_talk != self.prefs.push_to_talk
+            || prefs.push_to_mute != self.prefs.push_to_mute;
         self.prefs = prefs;
         self.prefs.save(&self.dir);
         if let Some(session) = &self.session {
@@ -799,9 +875,11 @@ impl Voice {
                     self.prefs.camera.clone().unwrap_or_default(),
                 ));
             }
-            if ptt_changed {
-                self.start_ptt(window, cx);
+            if keys_changed {
+                self.reset_push_keys(cx);
                 self.apply_audio(cx);
+            } else if let Some((_, delay)) = &self.push_keys {
+                delay.send_replace(Duration::from_millis(self.prefs.push_release_delay_ms));
             }
         }
         cx.notify();

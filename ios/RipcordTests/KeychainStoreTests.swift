@@ -46,12 +46,26 @@ final class KeychainStoreTests: XCTestCase {
 }
 
 final class SessionModelTests: XCTestCase {
-    func testServerAddressesNormalizeToAnHTTPOrigin() {
+    func testServerAddressesNormalizeToAnHTTPSOrigin() {
         XCTAssertEqual(SessionModel.normalized(" https://chat.example/ "), "https://chat.example")
-        XCTAssertEqual(SessionModel.normalized("http://127.0.0.1:4993"), "http://127.0.0.1:4993")
-        XCTAssertNil(SessionModel.normalized("chat.example"))
+        XCTAssertEqual(SessionModel.normalized("chat.example:443"), "https://chat.example")
+        XCTAssertNil(SessionModel.normalized("http://192.168.1.1:4993"))
+        XCTAssertNil(SessionModel.normalized("https://other.example@chat.example"))
         XCTAssertNil(SessionModel.normalized("ftp://chat.example"))
         XCTAssertNil(SessionModel.normalized(""))
+    }
+
+    @MainActor
+    func testAnOldHTTPServerRequiresFreshSignInAndKeepsTheKeychainEntry() async throws {
+        let store = KeychainStore(service: "nz.ripcord.tests.\(UUID().uuidString)")
+        defer { try? store.clear() }
+        let old = SavedSession(serverURL: "http://old.invalid", tokens: Tokens(token: "a", refreshToken: "r"))
+        try store.save(old)
+        let model = SessionModel(store: store)
+        await model.resume()
+        XCTAssertEqual(model.phase, .signedOut)
+        XCTAssertTrue(model.errorMessage?.contains("HTTPS") == true)
+        XCTAssertEqual(try store.load(), old)
     }
 
     func testErrorsReadAsPlainMessages() {
@@ -74,6 +88,9 @@ final class SessionModelTests: XCTestCase {
             "Your session expired. Sign in again.")
         XCTAssertEqual(
             SessionModel.message(for: RipcordError.Network(message: "connection refused")),
-            "Couldn't reach the server. Check the address and your connection.")
+            "Couldn’t connect securely. Check the address, connection and server certificate.")
+        let redirect = "Use the final HTTPS server address instead of a redirect."
+        let error: RipcordError = .Protocol(message: redirect)
+        XCTAssertEqual(SessionModel.message(for: error), redirect)
     }
 }

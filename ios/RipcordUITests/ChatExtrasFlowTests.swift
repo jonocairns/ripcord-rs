@@ -44,8 +44,23 @@ final class ChatExtrasFlowTests: RipcordUITestCase {
 
         image.tap()
         XCTAssertTrue(app.images["fullImage"].waitForExistence(timeout: 10), app.debugDescription)
+        capture("attachment-image")
         app.buttons["closeImage"].tap()
         XCTAssertTrue(app.images["fullImage"].waitForNonExistence(timeout: 5))
+
+        element("attachment-recording.wav").tap()
+        let close = app.buttons["closePlayer"]
+        XCTAssertTrue(close.waitForExistence(timeout: 10), app.debugDescription)
+        try await Task.sleep(for: .seconds(4))
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(app.sliders.firstMatch.waitForExistence(timeout: 5), app.debugDescription)
+        capture("attachment-playback")
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 5))
+
+        file.tap()
+        XCTAssertTrue(app.textViews["Ripcord release notes"].waitForExistence(timeout: 10), app.debugDescription)
+        capture("file-preview")
     }
 
     /// Leaves the reactions as the fixture made them, for the other tests.

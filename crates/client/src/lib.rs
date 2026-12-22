@@ -34,7 +34,7 @@
 //! # async fn demo() -> Result<(), ripcord_client::Error> {
 //! use ripcord_client::{Auth, protocol::{http::{LoginRequest, LoginResponse}, methods::TotpStatus, Empty}};
 //!
-//! let auth = Auth::new("http://127.0.0.1:4991");
+//! let auth = Auth::new("https://chat.example.com");
 //! let LoginResponse::Ok(tokens) = auth
 //!     .login(&LoginRequest { identity: "alice".into(), password: "hunter22".into(), ..Default::default() })
 //!     .await?
@@ -52,16 +52,26 @@
 mod auth;
 mod client;
 mod connection;
+mod origin;
 mod sound;
 mod state;
 
 pub use auth::Auth;
 pub use client::{Client, Status};
 pub use connection::{CloseInfo, Connection, Events};
+pub use origin::{TRUST_NOTICE, server_origin, signal_origin};
 pub use ripcord_protocol as protocol;
 use ripcord_protocol::{ErrorBody, ErrorCode};
 pub use sound::Sound;
 pub use state::State;
+
+/// LiveKit links ring and reqwest links AWS-LC. With both enabled, Rustls
+/// panics on the first WSS handshake unless the process picks a provider.
+pub fn init_tls() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

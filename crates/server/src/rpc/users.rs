@@ -7,7 +7,7 @@ use ripcord_protocol::{
 };
 use serde_json::json;
 
-use super::{Ctx, admin::publish_user, check_len, roles::is_hex_color};
+use super::{Ctx, account, admin::publish_user, check_len, roles::is_hex_color};
 use crate::{
     access,
     auth::{password, tokens},
@@ -118,7 +118,6 @@ pub async fn unban((state, session): Ctx<'_>, p: UserIdParams) -> ApiResult<Empt
         "USER_UNBANNED",
         Some(p.user_id),
         Some(json!({ "unbannedBy": session.user_id })),
-        None,
     )
     .await?;
     tx.commit().await?;
@@ -168,7 +167,6 @@ pub async fn delete(ctx: Ctx<'_>, p: UserIdParams) -> ApiResult<Empty> {
         "USER_DELETED",
         Some(session.user_id),
         Some(json!({ "targetUserId": p.user_id, "deletedBy": session.user_id })),
-        None,
     )
     .await?;
     tx.commit().await?;
@@ -197,73 +195,110 @@ pub async fn delete(ctx: Ctx<'_>, p: UserIdParams) -> ApiResult<Empty> {
 }
 
 pub async fn reset_password(ctx: Ctx<'_>, p: ResetPasswordParams) -> ApiResult<Empty> {
-    let (state, session) = ctx;
-    owner_acting_on_other(ctx, p.user_id, "You cannot reset your own password").await?;
     check_len("newPassword", &p.new_password, 8, 128)?;
-    let hash = password::hash(p.new_password).await?;
+    reset(ctx, p.target, Some(p.new_password)).await
+}
+
+pub async fn reset_totp(ctx: Ctx<'_>, p: OwnerResetParams) -> ApiResult<Empty> {
+    reset(ctx, p, None).await
+}
+
+async fn reset(
+    ctx: Ctx<'_>,
+    p: OwnerResetParams,
+    new_password: Option<String>,
+) -> ApiResult<Empty> {
+    let (state, session) = ctx;
+    owner_acting_on_other(ctx, p.user_id, "You cannot reset your own credentials").await?;
+    account::check_password(ctx, &p.owner_password, "Your password is incorrect").await?;
+    let hash = match new_password {
+        Some(value) => Some(password::hash(value).await?),
+        None => None,
+    };
+
     let _visibility = state.visibility.write().await;
+    account::require_current(ctx).await?;
+    access::require_owner(&state.db.read, session.user_id).await?;
     let mut tx = state.db.write.begin().await?;
-    sqlx::query("UPDATE users SET password = ?, must_change_password = 1 WHERE id = ?")
-        .bind(hash)
+    let (name, enabled, codes): (String, bool, Option<String>) = sqlx::query_as(
+        "SELECT name, totp_secret IS NOT NULL, totp_recovery_codes FROM users WHERE id = ?",
+    )
+    .bind(session.user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if enabled {
+        state.limits.two_factor_account.check(
+            &format!("user:{}", session.user_id),
+            "Too many verification attempts. Please try again later.",
+        )?;
+        if let Some(remaining) =
+            codes.and_then(|stored| crate::auth::totp::use_recovery_code(&stored, &p.owner_code))
+        {
+            sqlx::query("UPDATE users SET totp_recovery_codes = ? WHERE id = ?")
+                .bind(remaining)
+                .bind(session.user_id)
+                .execute(&mut *tx)
+                .await?;
+            activity(
+                &mut tx,
+                "USER_USED_RECOVERY_CODE",
+                Some(session.user_id),
+                None,
+            )
+            .await?;
+        } else {
+            account::check_code(ctx, &p.owner_code).await?;
+        }
+    }
+    let (kind, label) = if let Some(hash) = hash {
+        sqlx::query("UPDATE users SET password = ?, must_change_password = 1 WHERE id = ?")
+            .bind(hash)
+            .bind(p.user_id)
+            .execute(&mut *tx)
+            .await?;
+        ("USER_RESET_PASSWORD", "password")
+    } else {
+        let cleared = sqlx::query(
+            "UPDATE users SET totp_secret = NULL, totp_recovery_codes = NULL
+             WHERE id = ? AND totp_secret IS NOT NULL",
+        )
         .bind(p.user_id)
         .execute(&mut *tx)
         .await?;
+        if cleared.rows_affected() == 0 {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                "Two-factor authentication is not enabled for this user",
+            ));
+        }
+        ("USER_RESET_2FA", "two-factor authentication")
+    };
     tokens::rotate_credentials(&mut tx, p.user_id).await?;
-    activity(
-        &mut tx,
-        "USER_RESET_PASSWORD",
-        Some(session.user_id),
-        Some(json!({ "targetUserId": p.user_id, "resetBy": session.user_id })),
-        None,
-    )
-    .await?;
-    tx.commit().await?;
-    state.hub.close_user(
-        p.user_id,
-        close::KICKED,
-        "Your password was reset by a server owner. Please sign in again.",
-        None,
-    );
-    Ok(Empty {})
-}
-
-pub async fn reset_totp(ctx: Ctx<'_>, p: UserIdParams) -> ApiResult<Empty> {
-    let (state, session) = ctx;
-    owner_acting_on_other(
-        ctx,
-        p.user_id,
-        "You cannot reset your own two-factor authentication",
-    )
-    .await?;
-    let mut tx = state.db.write.begin().await?;
-    let cleared = sqlx::query(
-        "UPDATE users SET totp_secret = NULL, totp_recovery_codes = NULL
-         WHERE id = ? AND totp_secret IS NOT NULL",
+    // Snapshot the public name and ID in case a recovery Owner is later deleted.
+    let notice: String = sqlx::query_scalar(
+        "INSERT OR REPLACE INTO reset_notices(user_id, kind, notice, created_at)
+         VALUES (?, ?, ? || datetime(?4 / 1000, 'unixepoch') || ' UTC.', ?4) RETURNING notice",
     )
     .bind(p.user_id)
-    .execute(&mut *tx)
+    .bind(kind)
+    .bind(format!(
+        "Owner {name} (#{}) reset your {label} at ",
+        session.user_id
+    ))
+    .bind(now_ms())
+    .fetch_one(&mut *tx)
     .await?;
-    if cleared.rows_affected() == 0 {
-        return Err(ApiError::new(
-            ErrorCode::BadRequest,
-            "Two-factor authentication is not enabled for this user",
-        ));
-    }
-    tokens::rotate_credentials(&mut tx, p.user_id).await?;
     activity(
         &mut tx,
-        "USER_RESET_2FA",
+        kind,
         Some(session.user_id),
         Some(json!({ "targetUserId": p.user_id, "resetBy": session.user_id })),
-        None,
     )
     .await?;
     tx.commit().await?;
-    state.hub.close_user(
-        p.user_id,
-        close::KICKED,
-        "Your two-factor authentication was reset by a server owner. Please sign in again.",
-        None,
-    );
+    state
+        .hub
+        .close_user(p.user_id, close::KICKED, &notice, None);
+    crate::voice::evict_locked(state, p.user_id).await;
     Ok(Empty {})
 }

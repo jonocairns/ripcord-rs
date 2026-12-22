@@ -386,6 +386,9 @@ pub struct Snapshot {
     /// The camera's device id while on (empty for the default camera).
     pub camera: Option<String>,
     pub allowed: Allowed,
+    /// A voice key held before an interruption cannot open a new mic.
+    pub(crate) mic_epoch: u64,
+    pub(crate) reconnecting: bool,
     /// The last thing that went wrong, for a notification.
     pub problem: Option<String>,
     /// Set once LiveKit ends the session for good.
@@ -393,8 +396,10 @@ pub struct Snapshot {
 }
 
 pub enum Cmd {
-    /// Sends the mic, as mute, deafen and push-to-talk decide.
+    /// Sets the mic state, cancelling any previous temporary talk override.
     Transmit(bool),
+    /// Opens a muted mic only for the uninterrupted session that saw the press.
+    PushToTalk(u64),
     Deafen(bool),
     /// Starts or switches a screen share, or stops it with `None`.
     Share(Option<(ShareSource, Preset)>),
@@ -465,15 +470,26 @@ fn room_options() -> RoomOptions {
 
 /// The LiveKit URL for a Ripcord server's origin, which proxies signalling.
 pub fn livekit_url(origin: &str) -> String {
-    origin
-        .replacen("https://", "wss://", 1)
-        .replacen("http://", "ws://", 1)
+    ripcord_client::signal_origin(origin).unwrap_or_default()
+}
+
+fn check_signalling(url: &str) -> Result<()> {
+    let origin = url
+        .strip_prefix("ws")
+        .context("Expected a WebSocket address")?;
+    anyhow::ensure!(
+        livekit_url(&format!("http{origin}")) == url,
+        "Invalid call signalling address"
+    );
+    Ok(())
 }
 
 impl Session {
     /// Joins the room and opens the audio devices. Call inside the tokio
     /// runtime.
     pub async fn connect(url: &str, token: &str, join: Join) -> Result<Session> {
+        check_signalling(url)?;
+        ripcord_client::init_tls();
         let (room, events) = Room::connect(url, token, room_options())
             .await
             .context("connecting to the voice server")?;
@@ -500,6 +516,7 @@ impl Session {
             paused: false,
             signalling_lost: false,
             transmit: join.transmitting,
+            talk_epoch: None,
             deafened: join.deafened,
             devices: join.devices,
             watch: None,
@@ -562,6 +579,10 @@ impl Session {
         restored: bool,
     ) -> oneshot::Receiver<Result<()>> {
         let (done, rx) = oneshot::channel();
+        if let Err(error) = check_signalling(&url) {
+            let _ = done.send(Err(error));
+            return rx;
+        }
         let _ = self.cmds.send(Request::Restore {
             url,
             token,
@@ -697,6 +718,7 @@ struct Worker {
     signalling_lost: bool,
     /// What the UI wants: sending the mic, and deafened.
     transmit: bool,
+    talk_epoch: Option<u64>,
     deafened: bool,
     devices: Devices,
     /// Watch the same participant and source even if LiveKit replaces its SID.
@@ -810,7 +832,12 @@ impl Worker {
                 _ = tick.tick() => {
                     self.check_captures().await;
                     self.stats().await;
-                    if self.audio.as_ref().is_some_and(|a| a.default_changed(&self.devices)) {
+                    if self.audio.as_ref().is_some_and(Audio::filter_overloaded) {
+                        // Fall back for this call without changing the saved preference.
+                        self.devices.advanced_noise_suppression = false;
+                        self.problem("Advanced noise suppression couldn't keep up. Switched to standard noise suppression for this call.".into());
+                        self.reopen_devices().await;
+                    } else if self.audio.as_ref().is_some_and(|a| a.default_changed(&self.devices)) {
                         self.reopen_devices().await;
                     }
                 }
@@ -887,7 +914,11 @@ impl Worker {
             anyhow::bail!("the voice channel or caller changed");
         }
         self.room = Arc::new(room);
-        self.shared.update(|s| s.ended = None);
+        self.shared.update(|s| {
+            s.ended = None;
+            s.reconnecting = false;
+            s.mic_epoch += 1;
+        });
         // Publish muted. Voice confirms the call is still current and sends
         // the latest controls after any stops queued during publication.
         self.open_audio().await?;
@@ -929,7 +960,7 @@ impl Worker {
     }
 
     fn problem(&self, message: String) {
-        tracing::warn!(%message, "voice");
+        tracing::warn!(code = "media_error", "voice");
         self.shared.update(|s| s.problem = Some(message));
     }
 
@@ -938,7 +969,7 @@ impl Worker {
     async fn open_audio(&mut self) -> Result<()> {
         if self.allowed.mic && self.mic.is_none() {
             let (track, tx) = audio::pcm_track("microphone");
-            if self.paused || !self.transmit || self.deafened {
+            if !self.transmitting() {
                 track.mute();
             }
             let publication = self
@@ -964,8 +995,7 @@ impl Worker {
             Audio::start(mic, &devices, lost, playback, effects)
         })
         .await??;
-        self.audio = Some(opened);
-        self.apply_audio();
+        self.attach_audio(opened);
         // Tracks subscribed before a reopen play through the new mixer.
         let subscribed: Vec<RemoteAudioTrack> = self
             .room
@@ -983,6 +1013,14 @@ impl Worker {
         Ok(())
     }
 
+    fn attach_audio(&mut self, audio: Audio) {
+        if audio.filter_failed {
+            self.problem("Advanced noise suppression couldn't start. Using standard noise suppression instead.".into());
+        }
+        self.audio = Some(audio);
+        self.apply_audio();
+    }
+
     /// Reopens the devices in place after a change of choice, a lost device,
     /// or a new system default. The mixer, the tracks playing into it, and
     /// the mic publication stay.
@@ -997,7 +1035,7 @@ impl Worker {
         })
         .await
         .expect("reopening the audio devices");
-        self.audio = Some(audio);
+        self.attach_audio(audio);
         // The 2 s tick retries a failed default device, so the problem shows
         // once until a reopen works.
         match reopened {
@@ -1010,9 +1048,21 @@ impl Worker {
         }
     }
 
+    // A regrant can reopen audio before the UI has observed the revoke.
+    // Check the press here too, including commands already in the queue.
+    fn transmitting(&self) -> bool {
+        !self.paused
+            && !self.deafened
+            && self.allowed.mic
+            && self.transmit
+            && self
+                .talk_epoch
+                .is_none_or(|epoch| self.shared.snapshot.lock().unwrap().mic_epoch == epoch)
+    }
+
     /// Applies mute and deafen to the devices and the mic publication.
     fn apply_audio(&self) {
-        let transmitting = !self.paused && self.transmit && !self.deafened && self.allowed.mic;
+        let transmitting = self.transmitting();
         if let Some(audio) = &self.audio {
             audio.set_transmitting(transmitting && self.mic.is_some());
             audio.set_deafened(self.deafened);
@@ -1036,6 +1086,12 @@ impl Worker {
         match cmd {
             Cmd::Transmit(on) => {
                 self.transmit = on;
+                self.talk_epoch = None;
+                self.apply_audio();
+            }
+            Cmd::PushToTalk(epoch) => {
+                self.transmit = true;
+                self.talk_epoch = Some(epoch);
                 self.apply_audio();
             }
             Cmd::Deafen(on) => {
@@ -1256,7 +1312,19 @@ impl Worker {
     async fn event(&mut self, event: RoomEvent) {
         let reconnected = matches!(event, RoomEvent::Reconnected);
         match event {
+            RoomEvent::Reconnecting => {
+                self.shared.update(|s| {
+                    s.reconnecting = true;
+                    s.mic_epoch += 1;
+                });
+                self.apply_audio();
+            }
             RoomEvent::Reconnected => {
+                self.shared.update(|s| {
+                    s.reconnecting = false;
+                    s.mic_epoch += 1;
+                });
+                self.apply_audio();
                 self.check_captures().await;
                 self.reconcile_publications().await;
             }
@@ -1267,11 +1335,9 @@ impl Worker {
             } => {
                 self.check_captures().await;
                 self.last_frames.remove(&previous_sid);
+                let transmitting = self.transmitting();
                 let slot = match publication.source() {
-                    TrackSource::Microphone => self
-                        .mic
-                        .as_mut()
-                        .map(|(p, _)| (p, self.transmit && !self.deafened && self.allowed.mic)),
+                    TrackSource::Microphone => self.mic.as_mut().map(|(p, _)| (p, transmitting)),
                     TrackSource::Camera => self
                         .camera
                         .as_mut()
@@ -1438,7 +1504,12 @@ impl Worker {
         {
             self.problem(format!("Could not open the microphone: {error:#}"));
         }
-        self.shared.update(|s| s.allowed = allowed);
+        self.shared.update(|s| {
+            if s.allowed.mic != allowed.mic {
+                s.mic_epoch += 1;
+            }
+            s.allowed = allowed;
+        });
     }
 
     /// Deafen drains audio through the silent mixer. Unsubscribing and

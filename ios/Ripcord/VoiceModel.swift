@@ -99,7 +99,7 @@ final class VoiceModel {
                 channelId: channelId, micMuted: muteIntent || deafened, soundMuted: deafened)
             try await connect(joined)
         } catch {
-            log.error("joining voice failed: \(String(describing: error))")
+            log.error("joining voice failed: \((error as NSError).code)")
             errorMessage = Self.message(for: error)
             await disconnect()
             try? await client.voiceLeave()
@@ -117,7 +117,7 @@ final class VoiceModel {
         do {
             try await client.voiceLeave()
         } catch {
-            log.error("leaving voice failed: \(String(describing: error))")
+            log.error("leaving voice failed: \((error as NSError).code)")
         }
     }
 
@@ -245,7 +245,7 @@ final class VoiceModel {
             generation = 0
         } catch {
             guard self.channelId == channelId else { return }
-            log.error("restoring the voice seat failed: \(String(describing: error))")
+            log.error("restoring the voice seat failed: \((error as NSError).code)")
             errorMessage = Self.message(for: error)
             InteractionSounds.play(.leave)
             await disconnect()
@@ -272,7 +272,7 @@ final class VoiceModel {
             try AudioManager.shared.set(microphoneMuteMode: .restart)
         } catch {
             Logger(subsystem: "nz.ripcord", category: "voice")
-                .error("setting the mute mode failed: \(String(describing: error))")
+                .error("setting the mute mode failed: \((error as NSError).code)")
         }
         return true
     }()
@@ -354,13 +354,13 @@ final class VoiceModel {
                 try await local.unpublish(publication: mic)
             }
         } catch {
-            log.error("updating the microphone failed: \(String(describing: error))")
+            log.error("updating the microphone failed: \((error as NSError).code)")
             errorMessage = "Couldn't use the microphone."
         }
         do {
             _ = try await client.voiceUpdateState(micMuted: micMuted, soundMuted: deafened)
         } catch {
-            log.error("reporting the voice state failed: \(String(describing: error))")
+            log.error("reporting the voice state failed: \((error as NSError).code)")
         }
     }
 

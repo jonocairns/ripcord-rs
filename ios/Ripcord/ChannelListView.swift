@@ -5,7 +5,7 @@ import SwiftUI
 /// call. The voice bar stays under every screen while in a call.
 struct ChannelListView: View {
     private enum Sheet: Identifiable {
-        case picker, members, blocked
+        case picker, members, blocked, settings
         #if DEBUG
             case componentLibrary
         #endif
@@ -18,6 +18,7 @@ struct ChannelListView: View {
     @State private var inboxOpen = true
     @State private var showAll = false
     @State private var inboxVisit = 0
+    @State private var noticesDismissed = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .body) private var seatSize = RipcordTheme.Size.avatar * 0.6
 
@@ -48,6 +49,15 @@ struct ChannelListView: View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(alignment: .leading, spacing: RipcordTheme.Space.lg) {
+                    if !noticesDismissed, let notices = session.state?.me.resetNotices, !notices.isEmpty {
+                        HStack(alignment: .top) {
+                            Text(notices.joined(separator: "\n"))
+                                .foregroundStyle(RipcordTheme.palette.heading)
+                            Spacer()
+                            Button("Dismiss", systemImage: "xmark") { noticesDismissed = true }
+                                .labelStyle(.iconOnly)
+                        }
+                    }
                     if session.status == .reconnecting {
                         Label("Reconnecting…", systemImage: "arrow.triangle.2.circlepath")
                             .font(RipcordTheme.Typography.label)
@@ -103,6 +113,7 @@ struct ChannelListView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
+                        Button("Settings", systemImage: "gearshape") { sheet = .settings }
                         Button("Members", systemImage: "person.2") { sheet = .members }
                         if session.state?.supportsDirects == true {
                             Button("Blocked members", systemImage: "person.crop.circle.badge.minus") {
@@ -145,6 +156,24 @@ struct ChannelListView: View {
         }
         .sheet(item: $sheet) { route in
             switch route {
+            case .settings:
+                NavigationStack {
+                    List {
+                        Section("Connected server") {
+                            Text(session.clientURL).textSelection(.enabled)
+                            Text(trustNotice()).accessibilityIdentifier("trustNotice")
+                        }
+                        AccountSettings(session: session)
+                    }
+                    .navigationTitle("Settings")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { sheet = nil }
+                        }
+                    }
+                }
+                .presentationDetents([.large])
             case .picker:
                 NavigationStack { DirectPicker(session: session, open: open) }
             case .members, .blocked:

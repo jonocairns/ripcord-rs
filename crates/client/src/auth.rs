@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use reqwest::StatusCode;
+use reqwest::{StatusCode, header::HeaderValue};
 use ripcord_protocol::{
     Empty, ErrorBody, ErrorCode, FileRef, Ready, ServerInfo, TempFile, Tokens,
     http::{LoginRequest, LoginResponse, RefreshRequest, Verify2faRequest},
@@ -23,14 +23,18 @@ pub struct Auth {
 }
 
 impl Auth {
-    /// `base_url` is the server's HTTP origin, such as `https://chat.example.com`.
+    /// Invalid origins produce no URLs and every request fails locally. Keep
+    /// this constructor infallible for existing clients and UniFFI.
     pub fn new(base_url: &str) -> Auth {
+        crate::init_tls();
         Auth {
             http: reqwest::Client::builder()
                 .connect_timeout(CONNECT_TIMEOUT)
+                .https_only(!cfg!(feature = "test-loopback"))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
-                .expect("HTTP client with only timeouts set"),
-            base_url: base_url.trim_end_matches('/').to_string(),
+                .expect("building the Ripcord HTTP client"),
+            base_url: crate::server_origin(base_url).unwrap_or_default(),
         }
     }
 
@@ -83,15 +87,56 @@ impl Auth {
         let request = self
             .http
             .post(self.url("/upload"))
-            .header("x-token", access_token)
+            .header("x-token", sensitive_token(access_token)?)
             .header("x-file-name", name)
             .body(bytes);
         decode(request.send().await?).await
     }
 
-    /// The full URL of a stored file, with its access token if it has one.
+    /// The full URL of a stored file, without credentials.
     pub fn file_url(&self, file: &FileRef) -> String {
         self.url(&file.path())
+    }
+
+    /// Stream only this server's files, never a redirect or its response body.
+    pub async fn download(&self, url: &str) -> Result<reqwest::Response, Error> {
+        if self.base_url.is_empty()
+            || !url
+                .strip_prefix(&self.base_url)
+                .is_some_and(|path| path.starts_with('/'))
+        {
+            return Err(Error::Protocol("Invalid file origin".into()));
+        }
+        let response = self.http.get(url).send().await?.error_for_status()?;
+        if !response.status().is_success() {
+            return Err(Error::Protocol("Unexpected file response".into()));
+        }
+        Ok(response)
+    }
+
+    pub(crate) fn attachment(
+        &self,
+        url: &str,
+        token: &str,
+    ) -> Result<reqwest::RequestBuilder, Error> {
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|_| Error::Protocol("Invalid attachment URL".into()))?;
+        if parsed.origin().ascii_serialization() != self.base_url
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || !parsed
+                .path()
+                .strip_prefix("/public/")
+                .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+        {
+            return Err(Error::Protocol("Invalid attachment URL".into()));
+        }
+        Ok(self
+            .http
+            .get(parsed)
+            .header("x-token", sensitive_token(token)?))
     }
 
     /// Opens the WebSocket and waits for the `ready` snapshot. Fails with
@@ -113,6 +158,9 @@ impl Auth {
     }
 
     fn url(&self, path: &str) -> String {
+        if self.base_url.is_empty() {
+            return String::new();
+        }
         format!("{}{path}", self.base_url)
     }
 
@@ -126,6 +174,13 @@ impl Auth {
     }
 }
 
+fn sensitive_token(token: &str) -> Result<HeaderValue, Error> {
+    let mut header =
+        HeaderValue::from_str(token).map_err(|_| Error::Protocol("Invalid token".into()))?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
 fn refresh_body(refresh_token: &str) -> RefreshRequest {
     RefreshRequest {
         refresh_token: refresh_token.to_string(),
@@ -136,6 +191,11 @@ async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, E
     let status = response.status();
     if status.is_success() {
         return Ok(response.json().await?);
+    }
+    if status.is_redirection() {
+        return Err(Error::Protocol(
+            "Use the final HTTPS server address instead of a redirect.".into(),
+        ));
     }
     let text = response.text().await?;
     Err(Error::Api(serde_json::from_str(&text).unwrap_or_else(
@@ -151,4 +211,29 @@ async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, E
             ErrorBody::new(code, format!("HTTP {status}: {text}"))
         },
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_same_origin_files_receive_a_redacted_header() {
+        let auth = Auth::new("https://chat.example");
+        for url in [
+            "https://chat.example.other/public/movie.mp4",
+            "https://chat.example@other.example/public/movie.mp4",
+            "https://chat.example:8443/public/movie.mp4",
+            "http://chat.example/public/movie.mp4",
+            "https://chat.example/public/%2e%2e/login",
+            "https://chat.example/public/movie.mp4?accessToken=old",
+        ] {
+            assert!(auth.attachment(url, "secret").is_err());
+        }
+        let url = "https://chat.example/public/movie%201.mp4";
+        let request = auth.attachment(url, "secret").unwrap().build().unwrap();
+        assert_eq!(request.url().as_str(), url);
+        assert_eq!(request.headers()["x-token"], "secret");
+        assert!(!format!("{request:?}").contains("secret"));
+    }
 }

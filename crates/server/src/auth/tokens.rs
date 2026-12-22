@@ -29,9 +29,9 @@ pub struct AccessClaims {
 
 pub fn sign<T: Serialize>(state: &AppState, claims: &T) -> ApiResult<String> {
     let key = EncodingKey::from_secret(state.auth_secret.as_bytes())
-        .map_err(|e| ApiError::internal(format!("signing key: {e}")))?;
+        .map_err(|_| ApiError::internal("loading token signing key"))?;
     jsonwebtoken::encode(&Header::new(Algorithm::HS256), claims, &key)
-        .map_err(|e| ApiError::internal(format!("signing token: {e}")))
+        .map_err(|_| ApiError::internal("signing token"))
 }
 
 /// Verifies the signature and expiry. `None` for any invalid token.
@@ -140,26 +140,9 @@ pub async fn refresh(state: &AppState, refresh_token: &str) -> ApiResult<Tokens>
         .fetch_optional(&mut *tx)
         .await?;
         match revoked {
-            Some((Some(revoked_at), _, mut next)) if now - revoked_at > REFRESH_REUSE_GRACE_MS => {
+            Some((Some(revoked_at), _, _)) if now - revoked_at > REFRESH_REUSE_GRACE_MS => {
                 tracing::warn!("refresh token reuse detected; revoking its family");
-                let mut seen = std::collections::HashSet::from([hash.clone()]);
-                while let Some(node) = next.filter(|n| seen.insert(n.clone())) {
-                    next = sqlx::query_scalar(
-                        "SELECT replaced_by_token_hash FROM refresh_tokens WHERE token_hash = ?",
-                    )
-                    .bind(&node)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .flatten();
-                    sqlx::query(
-                        "UPDATE refresh_tokens SET revoked_at = ?, updated_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
-                    )
-                    .bind(now)
-                    .bind(now)
-                    .bind(&node)
-                    .execute(&mut *tx)
-                    .await?;
-                }
+                revoke_family(&mut tx, &hash, now).await?;
                 tx.commit().await?;
                 return Err(ApiError(ErrorBody::new(
                     ErrorCode::Unauthorized,
@@ -237,13 +220,25 @@ pub async fn refresh(state: &AppState, refresh_token: &str) -> ApiResult<Tokens>
 }
 
 pub async fn logout(state: &AppState, refresh_token: &str) -> ApiResult<()> {
-    let now = now_ms();
-    sqlx::query("UPDATE refresh_tokens SET revoked_at = ?, updated_at = ? WHERE token_hash = ? AND revoked_at IS NULL")
-        .bind(now)
-        .bind(now)
-        .bind(sha256_hex(refresh_token))
-        .execute(&state.db.write)
-        .await?;
+    // A refresh may have finished on the server while the device was closing.
+    let mut conn = state.db.write.acquire().await?;
+    revoke_family(&mut conn, &sha256_hex(refresh_token), now_ms()).await
+}
+
+/// Follow only that device's rotation chain, never another login's.
+async fn revoke_family(conn: &mut sqlx::SqliteConnection, hash: &str, now: i64) -> ApiResult<()> {
+    sqlx::query(
+        "WITH RECURSIVE family(hash) AS (
+            VALUES (?) UNION SELECT replaced_by_token_hash FROM refresh_tokens
+            JOIN family ON token_hash = hash WHERE replaced_by_token_hash IS NOT NULL
+         ) UPDATE refresh_tokens SET revoked_at = ?, updated_at = ?
+           WHERE token_hash IN (SELECT hash FROM family) AND revoked_at IS NULL",
+    )
+    .bind(hash)
+    .bind(now)
+    .bind(now)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 

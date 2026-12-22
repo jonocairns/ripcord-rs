@@ -48,12 +48,9 @@ use livekit_api::{
 use livekit_protocol::{ParticipantInfo, ParticipantPermission, TrackSource};
 use ripcord_protocol::VoiceSource;
 use sha2::{Digest, Sha256};
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    sync::{Notify, watch},
-};
+use tokio::sync::{Notify, watch};
 
-use crate::state::SharedState;
+use crate::{config::Setting, state::SharedState};
 
 pub const VERSION: &str = "1.14.0";
 
@@ -129,10 +126,11 @@ pub struct LiveKit {
     restart: Notify,
 }
 
-fn env_var(names: &[&str]) -> Option<String> {
-    names
-        .iter()
-        .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+fn env_var(names: &[&'static str]) -> Option<(Setting, String)> {
+    names.iter().find_map(|&name| {
+        let value = std::env::var(name).ok()?;
+        (!value.is_empty()).then_some((Setting(name), value))
+    })
 }
 
 fn random(len: usize) -> String {
@@ -165,15 +163,14 @@ fn announced_ip(value: &str) -> Result<IpAddr> {
     if let Ok(ip) = value.parse() {
         return Ok(ip);
     }
-    let ips: Vec<IpAddr> = std::net::ToSocketAddrs::to_socket_addrs(&(value, 0))
-        .with_context(|| format!("RIPCORD_RTC_IP: cannot resolve {value}"))?
+    let ips: Vec<IpAddr> = std::net::ToSocketAddrs::to_socket_addrs(&(value, 0))?
         .map(|a| a.ip())
         .collect();
     ips.iter()
         .find(|ip| ip.is_ipv4())
         .or(ips.first())
         .copied()
-        .with_context(|| format!("RIPCORD_RTC_IP: {value} has no address"))
+        .context("no address found")
 }
 
 /// A port free for both TCP and UDP on every interface.
@@ -197,11 +194,11 @@ fn loopback_port() -> Result<u16> {
 impl LiveKit {
     pub fn new(data_dir: &Path) -> Result<LiveKit> {
         let rtc_port = match env_var(&["RIPCORD_RTC_PORT", "SHARKORD_WEBRTC_PORT"]) {
-            Some(port) => port.parse().context("RIPCORD_RTC_PORT")?,
+            Some((setting, port)) => port.parse().context(setting)?,
             None => 40000,
         };
         let rtc_port = if rtc_port == 0 {
-            free_rtc_port()?
+            free_rtc_port().context(Setting("RIPCORD_RTC_PORT"))?
         } else {
             rtc_port
         };
@@ -210,15 +207,15 @@ impl LiveKit {
             "SHARKORD_WEBRTC_IPV4_ANNOUNCED_ADDRESS",
             "SHARKORD_WEBRTC_ANNOUNCED_ADDRESS",
         ]) {
-            Some(ip) => announced_ip(&ip)?,
+            Some((setting, ip)) => announced_ip(&ip).context(setting)?,
             None => {
-                let ip = lan_ip()?;
+                let ip = lan_ip().context(Setting("RIPCORD_RTC_IP"))?;
                 if is_private(ip) {
                     // v2.8 looked up its public address at start; we do not,
                     // so an upgrade that only swaps the image lands here.
                     tracing::warn!(
                         "RIPCORD_RTC_IP is not set, so voice announces this host's private \
-                         address {ip}; clients outside its network (or outside the \
+                         address; clients outside its network (or outside the \
                          container) cannot reach it. Set RIPCORD_RTC_IP to the address \
                          clients reach this server on"
                     );
@@ -227,14 +224,14 @@ impl LiveKit {
             }
         };
         let debug_port = match env_var(&["RIPCORD_LIVEKIT_DEBUG_PORT"]) {
-            Some(port) => match port.parse().context("RIPCORD_LIVEKIT_DEBUG_PORT")? {
+            Some((setting, port)) => match port.parse().context(setting)? {
                 0 => Some(loopback_port()?),
                 port => Some(port),
             },
             None => None,
         };
         let binary = env_var(&["RIPCORD_LIVEKIT_BIN"])
-            .map(PathBuf::from)
+            .map(|(_, path)| PathBuf::from(path))
             .unwrap_or_else(|| data_dir.join(format!("livekit-server-{VERSION}")));
         let http_port = loopback_port()?;
         let api_key = format!("API{}", random(12));
@@ -300,9 +297,16 @@ logging:
     }
 
     /// A token for one room that allows publishing only `sources`.
-    pub fn token(&self, identity: &str, room: &str, sources: &[VoiceSource]) -> Result<String> {
+    pub fn token(
+        &self,
+        identity: &str,
+        room: &str,
+        sources: &[VoiceSource],
+        incarnation: u64,
+    ) -> Result<String> {
         Ok(AccessToken::with_api_key(&self.api_key, &self.api_secret)
             .with_identity(identity)
+            .with_metadata(&incarnation.to_string())
             .with_ttl(TOKEN_TTL)
             .with_grants(VideoGrants {
                 room_join: true,
@@ -332,28 +336,33 @@ logging:
             permission: Some(permission),
             ..Default::default()
         };
-        if let Err(error) = self.rooms.update_participant(room, identity, options).await {
+        if self
+            .rooms
+            .update_participant(room, identity, options)
+            .await
+            .is_err()
+        {
             // Not connected to the room: the next join reconciles the grant.
-            tracing::debug!(%error, room, identity, "updating a participant's grant");
+            tracing::debug!(code = "livekit_error", "updating a participant's grant");
         }
     }
 
     /// Removes a participant. A rejoin with a token issued earlier is not
-    /// refused by LiveKit: 1.14.0 does not enforce `revoke_token_ts`. What
-    /// keeps a removed user out is [`super::webhook`], which removes any
-    /// participant that joins without a seat.
+    /// refused by LiveKit: 1.14.0 does not enforce `revoke_token_ts`. The
+    /// signalling proxy checks the signed seat before forwarding a join.
     pub async fn remove(&self, room: &str, identity: &str) {
         // livekit-server 1.14.0 takes Unix seconds here, though the crate's
         // docs say milliseconds; it refuses times more than 60 s off.
         let options = RemoveParticipantOptions {
             revoke_token_ts: crate::db::now_ms() / 1000,
         };
-        if let Err(error) = self
+        if self
             .rooms
             .remove_participant_with_options(room, identity, options)
             .await
+            .is_err()
         {
-            tracing::warn!(%error, room, identity, "removing a participant");
+            tracing::warn!(code = "livekit_error", "removing a participant");
         }
     }
 
@@ -363,7 +372,7 @@ logging:
         self.rooms
             .list_participants(room)
             .await
-            .inspect_err(|error| tracing::debug!(%error, room, "listing participants"))
+            .inspect_err(|_| tracing::debug!(code = "livekit_error", "listing participants"))
             .ok()
     }
 
@@ -425,7 +434,7 @@ async fn ensure_binary(binary: &Path) -> Result<()> {
     if file_sha256(binary).is_ok_and(|hash| hash == pin.binary_sha256) {
         return Ok(());
     }
-    tracing::info!(url = pin.url, path = %binary.display(), "downloading livekit-server {VERSION}");
+    tracing::info!("downloading livekit-server {VERSION}");
     let archive = reqwest::Client::new()
         .get(pin.url)
         // ghcr serves public Homebrew blobs to this anonymous token; GitHub
@@ -520,8 +529,11 @@ pub async fn supervise(state: SharedState, listen: SocketAddr, mut stop: watch::
     loop {
         match ensure_binary(&lk.binary).await {
             Ok(()) => break,
-            Err(error) => {
-                tracing::error!(error = %format!("{error:#}"), "voice is unavailable until livekit-server is installed; retrying in 30 s");
+            Err(_) => {
+                tracing::error!(
+                    code = "install_failed",
+                    "voice is unavailable until livekit-server is installed; retrying in 30 s"
+                );
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(30)) => {}
                     _ = stop.changed() => return,
@@ -532,7 +544,6 @@ pub async fn supervise(state: SharedState, listen: SocketAddr, mut stop: watch::
     kill_orphan(&lk.pid_file);
     tracing::info!(
         rtc_port = lk.rtc_port,
-        node_ip = %lk.node_ip,
         http_port = lk.http_port,
         debug_port = lk.debug_port,
         "starting livekit-server {VERSION}"
@@ -543,44 +554,21 @@ pub async fn supervise(state: SharedState, listen: SocketAddr, mut stop: watch::
             // The config holds the API secret, so it never touches disk.
             .env("LIVEKIT_CONFIG", &config)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            // Even info-level child logs contain peer addresses and URLs.
+            // Report readiness, exits and restarts from the supervisor only.
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn();
         let mut child = match spawned {
             Ok(child) => child,
             Err(error) => {
-                tracing::error!(%error, "spawning livekit-server");
+                tracing::error!(code = ?error.kind(), "spawning livekit-server");
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
         };
         let pid = child.id().unwrap_or(0);
-        for pipe in [
-            child
-                .stdout
-                .take()
-                .map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
-            child
-                .stderr
-                .take()
-                .map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            // Read to EOF whatever the bytes are: if this stops early, the
-            // child's next log write dies of SIGPIPE.
-            tokio::spawn(async move {
-                let mut pipe = BufReader::new(pipe);
-                let mut line = Vec::new();
-                while pipe.read_until(b'\n', &mut line).await.is_ok_and(|n| n > 0) {
-                    let text = String::from_utf8_lossy(&line);
-                    tracing::info!(target: "livekit", "{}", text.trim_end());
-                    line.clear();
-                }
-            });
-        }
         std::fs::write(&lk.pid_file, pid.to_string()).ok();
         // A bad config makes the child exit at once; never report it ready.
         let ready = tokio::select! {
@@ -679,9 +667,48 @@ async fn wait_ready(port: u16) -> bool {
     false
 }
 
+/// LiveKit keeps participant metadata in its refreshed reconnect tokens.
+/// A new seat for the same user and room must not revive the old device.
+fn current_seat(state: &SharedState, req: &Request) -> bool {
+    let mut tokens = req
+        .headers()
+        .get_all("authorization")
+        .iter()
+        .map(|h| {
+            std::borrow::Cow::Borrowed(
+                h.to_str()
+                    .ok()
+                    .and_then(|s| s.strip_prefix("Bearer "))
+                    .unwrap_or_default(),
+            )
+        })
+        .chain(
+            url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
+                .filter_map(|(k, v)| (k == "access_token").then_some(v)),
+        );
+    let (Some(token), None) = (tokens.next(), tokens.next()) else {
+        return false;
+    };
+    let lk = &state.voice.livekit;
+    let Ok(claims) = TokenVerifier::with_api_key(&lk.api_key, &lk.api_secret).verify(&token) else {
+        return false;
+    };
+    let Some(user_id) = super::parse_id(&claims.sub, "user-") else {
+        return false;
+    };
+    state.voice.seats().get(&user_id).is_some_and(|seat| {
+        claims.video.room_join
+            && claims.video.room == super::room(seat.channel_id)
+            && claims.metadata == seat.incarnation.to_string()
+    })
+}
+
 /// Forwards signalling (`/rtc`, `/rtc/v1`, `/rtc/validate`) to LiveKit,
 /// including the WebSocket upgrade.
 pub async fn proxy(State(state): State<SharedState>, mut req: Request) -> Response {
+    if req.method() != axum::http::Method::GET || !current_seat(&state, &req) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     let lk = &state.voice.livekit;
     let path = req
         .uri()

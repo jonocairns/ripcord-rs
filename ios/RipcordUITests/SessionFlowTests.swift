@@ -6,6 +6,7 @@ final class SessionFlowTests: RipcordUITestCase {
     func testSignInShowsTheServerAndItsChannels() throws {
         try launchFresh()
         XCTAssertTrue(app.textFields["identity"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["trustNotice"].label.contains("including DMs"))
         capture("sign-in")
         signIn()
 
@@ -19,6 +20,12 @@ final class SessionFlowTests: RipcordUITestCase {
         XCTAssertTrue(app.staticTexts["Text Channels"].exists)
         XCTAssertTrue(app.staticTexts["Voice Channels"].exists)
 
+        app.buttons["serverMenu"].tap()
+        app.buttons["Settings"].tap()
+        XCTAssertTrue(app.staticTexts[try fixture("RIPCORD_SERVER_URL")].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["trustNotice"].label.contains("end-to-end encryption"))
+        capture("server-settings")
+        app.buttons["Done"].tap()
         openChannel("General Text")
         XCTAssertTrue(app.descendants(matching: .any)["chatTitle"].exists)
     }
@@ -47,6 +54,26 @@ final class SessionFlowTests: RipcordUITestCase {
         XCTAssertTrue(
             app.buttons["channel-General Text"].waitForExistence(timeout: 20), app.debugDescription)
         XCTAssertFalse(app.textFields["identity"].exists)
+    }
+
+    @MainActor
+    func testSignOutEverywhereRequiresConfirmationAndClearsKeychain() throws {
+        try launchFresh()
+        signIn()
+        app.buttons["serverMenu"].tap()
+        app.buttons["Settings"].tap()
+        let revoke = app.buttons["signOutEverywhere"]
+        XCTAssertTrue(revoke.waitForExistence(timeout: 5))
+        revoke.tap()
+        let confirm = app.buttons["Sign out on all devices"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        capture("sign-out-everywhere")
+        confirm.tap()
+        XCTAssertTrue(app.textFields["identity"].waitForExistence(timeout: 10))
+        app.terminate()
+        app.launchEnvironment["RIPCORD_RESET_SESSION"] = nil
+        app.launch()
+        XCTAssertTrue(app.textFields["identity"].waitForExistence(timeout: 15))
     }
 
     @MainActor

@@ -66,8 +66,7 @@ pub async fn create_category(
         &mut tx,
         "CREATED_CATEGORY",
         Some(session.user_id),
-        Some(json!({ "categoryId": id, "categoryName": p.name })),
-        None,
+        Some(json!({ "categoryId": id })),
     )
     .await?;
     tx.commit().await?;
@@ -103,8 +102,7 @@ pub async fn update_category(
         &mut tx,
         "UPDATED_CATEGORY",
         Some(session.user_id),
-        Some(json!({ "categoryId": p.category_id, "values": { "name": p.name } })),
-        None,
+        Some(json!({ "categoryId": p.category_id })),
     )
     .await?;
     tx.commit().await?;
@@ -157,8 +155,7 @@ pub async fn delete_category(ctx: Ctx<'_>, p: CategoryIdParams) -> ApiResult<Emp
         &mut tx,
         "DELETED_CATEGORY",
         Some(session.user_id),
-        Some(json!({ "categoryId": category.id, "categoryName": category.name })),
-        None,
+        Some(json!({ "categoryId": category.id })),
     )
     .await?;
     tx.commit().await?;
@@ -195,8 +192,7 @@ pub async fn reorder_categories(
             &mut tx,
             "UPDATED_CATEGORY",
             Some(session.user_id),
-            Some(json!({ "categoryId": first, "values": { "position": p.category_ids.len() } })),
-            None,
+            Some(json!({ "categoryId": first })),
         )
         .await?;
     }
@@ -247,8 +243,7 @@ pub async fn create_channel(
         &mut tx,
         "CREATED_CHANNEL",
         Some(session.user_id),
-        Some(json!({ "channelId": id, "channelName": p.name, "type": kind })),
-        None,
+        Some(json!({ "channelId": id })),
     )
     .await?;
     tx.commit().await?;
@@ -301,8 +296,7 @@ pub async fn update_channel(ctx: Ctx<'_>, p: UpdateChannelParams) -> ApiResult<C
         &mut tx,
         "UPDATED_CHANNEL",
         Some(session.user_id),
-        Some(json!({ "channelId": old.id, "values": p })),
-        None,
+        Some(json!({ "channelId": old.id })),
     )
     .await?;
     tx.commit().await?;
@@ -326,8 +320,7 @@ pub async fn delete_channel(ctx: Ctx<'_>, p: ChannelIdParams) -> ApiResult<Empty
         &mut tx,
         "DELETED_CHANNEL",
         Some(session.user_id),
-        Some(json!({ "channelId": channel.id, "channelName": channel.name })),
-        None,
+        Some(json!({ "channelId": channel.id })),
     )
     .await?;
     tx.commit().await?;
@@ -397,8 +390,7 @@ pub async fn reorder_channels(
             &mut tx,
             "UPDATED_CHANNEL",
             Some(session.user_id),
-            Some(json!({ "channelId": first, "values": { "position": p.channel_ids.len() } })),
-            None,
+            Some(json!({ "channelId": first })),
         )
         .await?;
     }
@@ -509,9 +501,7 @@ pub async fn set_override(ctx: Ctx<'_>, p: SetChannelOverrideParams) -> ApiResul
             "channelId": p.subject.channel_id,
             "targetUserId": p.subject.user_id,
             "targetRoleId": p.subject.role_id,
-            "permissions": p.permissions,
         })),
-        None,
     )
     .await?;
     tx.commit().await?;
@@ -538,7 +528,6 @@ pub async fn delete_override(ctx: Ctx<'_>, p: ChannelOverrideSubject) -> ApiResu
             "targetUserId": p.user_id,
             "targetRoleId": p.role_id,
         })),
-        None,
     )
     .await?;
     tx.commit().await?;

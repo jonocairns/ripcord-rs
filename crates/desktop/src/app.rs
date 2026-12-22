@@ -20,12 +20,16 @@ use gpui_component::{
     spinner::Spinner,
     v_flex,
 };
-use ripcord_client::{Error, protocol::close};
+use ripcord_client::{
+    Auth, Client, Error,
+    protocol::{Tokens, close},
+};
 
 use crate::{
     chat::{ChatView, SignedOut},
-    connect::{self, ConnectView, Connected},
-    store,
+    connect::{self, Authenticated, ConnectView, Connected},
+    net,
+    store::{self, Session, Store},
     theme::{Role, TypeStyle as _, palette, radius, resolve, size, space, ui},
 };
 
@@ -277,6 +281,7 @@ impl Render for WindowsFrame {
 }
 
 pub enum Screen {
+    Storage,
     /// Connecting to `server_url` with the saved tokens, retrying with
     /// backoff while the server cannot be reached. `failed` says why the
     /// last attempt failed.
@@ -288,8 +293,16 @@ pub enum Screen {
     Chat(Entity<ChatView>),
 }
 
+enum Pending {
+    Restore,
+    Save(Session, Tokens),
+    Rotate(Session, Tokens),
+    Clear(Session, Option<String>),
+}
+
 pub struct RipcordApp {
-    dir: PathBuf,
+    store: Store,
+    pending: Option<Pending>,
     pub screen: Screen,
     _subscription: Option<Subscription>,
     _resume: Option<Task<()>>,
@@ -298,66 +311,163 @@ pub struct RipcordApp {
 impl RipcordApp {
     /// Opens the session saved in `dir`, or the sign-in screen.
     pub fn new(dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        crate::apply_zoom(store::zoom(&dir), cx);
-        let saved = store::load(&dir);
+        Self::with_store(Store::new(dir), window, cx)
+    }
+
+    pub fn with_store(store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::messages::sweep_media(&store.dir);
+        crate::apply_zoom(store::zoom(&store.dir), cx);
         let mut this = Self {
-            dir,
-            // Replaced below, before the first frame.
-            screen: Screen::Resuming {
-                server_url: String::new(),
-                failed: None,
-            },
+            store,
+            pending: None,
+            screen: Screen::Storage,
             _subscription: None,
             _resume: None,
         };
-        match (saved.server_url, saved.tokens) {
-            (Some(server_url), Some(_)) => this.resume(server_url, window, cx),
-            (server_url, _) => {
-                this.show_connect(server_url.or_else(store::initial_server), None, window, cx)
-            }
-        }
+        this.persist(Pending::Restore, window, cx);
         this
+    }
+
+    /// The voice benchmark already signed in and never needs a saved login.
+    pub fn temporary(
+        dir: PathBuf,
+        server_url: String,
+        tokens: Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self {
+            store: Store::new(dir),
+            pending: None,
+            screen: Screen::Storage,
+            _subscription: None,
+            _resume: None,
+        };
+        this.resume(Session::new(None, server_url), tokens, window, cx);
+        this
+    }
+
+    fn persist(&mut self, op: Pending, window: &mut Window, cx: &mut Context<Self>) {
+        self.screen = Screen::Storage;
+        self.pending = None;
+        cx.notify();
+        let store = self.store.clone();
+        let task = cx.background_executor().spawn(async move {
+            let result = match &op {
+                Pending::Restore => store.restore(),
+                Pending::Save(session, tokens) => session
+                    .save(tokens)
+                    .map(|_| Some((session.clone(), tokens.clone()))),
+                Pending::Rotate(session, tokens) => session
+                    .rotate(tokens)
+                    .map(|_| Some((session.clone(), tokens.clone()))),
+                Pending::Clear(session, _) => {
+                    crate::messages::sweep_media(&store.dir);
+                    session.clear().map(|_| None)
+                }
+            };
+            (op, result)
+        });
+        self._resume = Some(cx.spawn_in(window, async move |this, cx| {
+            let (op, result) = task.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(Some((session, tokens))) => this.resume(session, tokens, window, cx),
+                Ok(None) => {
+                    let (url, error) = match op {
+                        Pending::Clear(session, error) => (Some(session.server_url), error),
+                        _ => (this.store.address().or_else(store::initial_server), None),
+                    };
+                    this.show_connect(url, error, false, window, cx);
+                }
+                Err(_) => {
+                    this.pending = Some(op);
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// Reconnects with the saved tokens until it works. Only a refused
     /// session or a ban sends the user back to sign-in; an unreachable
     /// server (offline, Wi-Fi not up yet, a restart) is retried.
-    fn resume(&mut self, server_url: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn resume(
+        &mut self,
+        session: Session,
+        mut tokens: Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Keep the vault entry, but never retry or repoint old HTTP tokens.
+        if ripcord_client::server_origin(&session.server_url).is_none() {
+            self.show_connect(
+                Some(session.server_url),
+                Some(connect::ADDRESS_ERROR.into()),
+                false,
+                window,
+                cx,
+            );
+            return;
+        }
         self.screen = Screen::Resuming {
-            server_url: server_url.clone(),
+            server_url: session.server_url.clone(),
             failed: None,
         };
         self._resume = Some(cx.spawn_in(window, async move |this, cx| {
             let mut delay = Duration::from_millis(500);
             loop {
-                // Each attempt reads the saved tokens again, since a failed
-                // attempt may have refreshed and saved them.
-                let Ok(attempt) = this.update(cx, |this, cx| {
-                    let tokens = store::load(&this.dir).tokens?;
-                    let auth = ripcord_client::Auth::new(&server_url);
-                    Some(connect::connect(auth, tokens, this.dir.clone(), cx))
+                let auth = Auth::new(&session.server_url);
+                let slot = session.clone();
+                let Ok(attempt) = this.update(cx, |_, cx| {
+                    net::spawn(cx, async move {
+                        let mut current = tokens.clone();
+                        let result = Client::connect(auth, &mut current).await;
+                        // Even a failed handshake can spend a refresh token. Keep
+                        // the write in the network task: Sign in instead drops
+                        // the UI waiter, but the network task keeps running.
+                        let saved = if current != tokens {
+                            let fresh = current.clone();
+                            tokio::task::spawn_blocking(move || slot.rotate(&fresh))
+                                .await
+                                .expect("saving credentials panicked")
+                        } else {
+                            Ok(())
+                        };
+                        (result, current, saved)
+                    })
                 }) else {
                     return;
                 };
-                let result = match attempt {
-                    Some(attempt) => attempt.await,
-                    None => Err(Error::Closed(None)),
-                };
-                let server_url = server_url.clone();
+                let (result, current, saved) = attempt.await;
+                tokens = current;
+                if saved.is_err() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.screen = Screen::Storage;
+                        this.pending = Some(Pending::Rotate(session, tokens));
+                        cx.notify();
+                    });
+                    return;
+                }
                 let retry = this.update_in(cx, |this, window, cx| match result {
                     Ok(client) => {
-                        this.show_chat(Connected { client, server_url }, window, cx);
+                        this.show_chat(
+                            Connected {
+                                client: Arc::new(client),
+                                session: session.clone(),
+                                saved_tokens: tokens.clone(),
+                            },
+                            window,
+                            cx,
+                        );
                         false
                     }
                     Err(Error::Closed(info))
-                        if info.as_ref().is_none_or(|i| {
+                        if info.as_ref().is_some_and(|i| {
                             matches!(i.code, close::UNAUTHORIZED | close::BANNED)
                         }) =>
                     {
                         let error = Error::Closed(info);
-                        this.show_connect(
-                            Some(server_url),
-                            Some(connect::describe(&error)),
+                        this.persist(
+                            Pending::Clear(session.clone(), Some(connect::describe(&error))),
                             window,
                             cx,
                         );
@@ -385,24 +495,26 @@ impl RipcordApp {
         &mut self,
         server_url: Option<String>,
         error: Option<String>,
+        temporary: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self._resume = None;
-        let dir = self.dir.clone();
-        let view = cx.new(|cx| ConnectView::new(dir, server_url, error, window, cx));
+        let server_url = server_url.map(|url| {
+            ripcord_client::server_origin(&url)
+                .or_else(store::initial_server)
+                .unwrap_or(url)
+        });
+        let view = cx.new(|cx| ConnectView::new(server_url, error, window, cx));
         self._subscription = Some(cx.subscribe_in(
             &view,
             window,
-            |this, _, connected: &Connected, window, cx| {
-                this.show_chat(
-                    Connected {
-                        client: connected.client.clone(),
-                        server_url: connected.server_url.clone(),
-                    },
-                    window,
-                    cx,
-                )
+            move |this, _, login: &Authenticated, window, cx| {
+                let session = Session::new(
+                    (!temporary).then(|| this.store.clone()),
+                    login.server_url.clone(),
+                );
+                this.persist(Pending::Save(session, login.tokens.clone()), window, cx);
             },
         ));
         self.screen = Screen::Connect(view);
@@ -410,17 +522,21 @@ impl RipcordApp {
     }
 
     fn show_chat(&mut self, connected: Connected, window: &mut Window, cx: &mut Context<Self>) {
-        let dir = self.dir.clone();
-        let server_url = connected.server_url.clone();
+        let dir = self.store.dir.clone();
+        let session = connected.session.clone();
         let view = cx.new(|cx| ChatView::new(connected, dir, window, cx));
         self._subscription = Some(cx.subscribe_in(
             &view,
             window,
             move |this, _, signed_out: &SignedOut, window, cx| {
                 // A profile dialog or members sheet would outlive its session.
-                window.close_dialog(cx);
+                window.close_all_dialogs(cx);
                 window.close_sheet(cx);
-                this.show_connect(Some(server_url.clone()), signed_out.0.clone(), window, cx)
+                this.persist(
+                    Pending::Clear(session.clone(), signed_out.0.clone()),
+                    window,
+                    cx,
+                )
             },
         ));
         self.screen = Screen::Chat(view);
@@ -433,6 +549,46 @@ impl Render for RipcordApp {
         use crate::theme::{Role, TypeStyle as _, space};
 
         match &self.screen {
+            Screen::Storage => {
+                let Some(op) = &self.pending else {
+                    return div()
+                        .size_full()
+                        .bg(cx.theme().background)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Spinner::new())
+                        .into_any_element();
+                };
+                let message = match op {
+                    Pending::Restore => {
+                        "Unlock your device’s credential store and try again. You can also sign in until you close Ripcord. Your previous session will stay where it is."
+                    }
+                    Pending::Save(..) | Pending::Rotate(..) => {
+                        "Unlock your device’s credential store and try again, or continue without saving this sign-in."
+                    }
+                    Pending::Clear(..) => {
+                        "Ripcord couldn’t remove the saved sign-in. Unlock your device’s credential store and try again."
+                    }
+                };
+                let retry = cx.listener(|this, _, window, cx| {
+                    if let Some(op) = this.pending.take() {
+                        this.persist(op, window, cx);
+                    }
+                });
+                let temporary = (!matches!(op, Pending::Clear(..))).then(|| {
+                    cx.listener(|this, _, window, cx| match this.pending.take() {
+                        Some(Pending::Save(session, tokens) | Pending::Rotate(session, tokens)) => {
+                            this.resume(Session::new(None, session.server_url), tokens, window, cx)
+                        }
+                        Some(Pending::Restore) => {
+                            this.show_connect(this.store.address(), None, true, window, cx)
+                        }
+                        _ => {}
+                    })
+                });
+                connect::storage_prompt(message, retry, temporary, cx).into_any_element()
+            }
             Screen::Resuming { server_url, failed } => div()
                 .size_full()
                 .flex()
@@ -457,6 +613,7 @@ impl Render for RipcordApp {
                         }))
                         .child(
                             Button::new("sign-in-instead")
+                                .debug_selector(|| "sign-in-instead".into())
                                 .ghost()
                                 .label("Sign in instead")
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -466,7 +623,7 @@ impl Render for RipcordApp {
                                         }
                                         _ => None,
                                     };
-                                    this.show_connect(server_url, None, window, cx)
+                                    this.show_connect(server_url, None, false, window, cx)
                                 })),
                         ),
                 )

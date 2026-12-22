@@ -1,4 +1,4 @@
-//! The client address that rate limits and the activity log use. Behind a
+//! The client address used only for in-memory rate limits. Behind a
 //! reverse proxy every request arrives from the proxy, so a request whose TCP
 //! peer is a trusted proxy ([`Config::trusted_proxies`]) is attributed to the
 //! address the proxies recorded in `X-Forwarded-For`. The header is ignored

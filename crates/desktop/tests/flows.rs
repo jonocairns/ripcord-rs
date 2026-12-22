@@ -1,11 +1,14 @@
 //! Headless GPUI flows against a real server. `scripts/e2e.sh` runs them with
-//! `RIPCORD_E2E_URL` and `RIPCORD_E2E_SECRET_TOKEN` set; without them they
+//! `RIPCORD_E2E_URL` and `RIPCORD_E2E_SERVER_BIN` set; without them they
 //! are ignored. Each flow opens the real `RipcordApp` in a test window, drives
 //! it through its views, and lets every change draw a frame.
 
+#[path = "support/vault.rs"]
+mod vault;
+
 use std::{
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
 
@@ -18,12 +21,12 @@ use ripcord_client::{
         ChannelKind, ErrorCode, Event, LinkPreview, Message, Permission, PresenceStatus, Tokens,
         http::{LoginMode, LoginRequest, LoginResponse},
         methods::{
-            BanUser, ChannelIdParams, ClaimOwnership, ClaimOwnershipParams, CreateGroup,
-            CreateGroupParams, DeleteChannel, DeleteUser, LeaveGroup, LeaveGroupParams,
-            ModerateUserParams, PasswordParams, SendDirect, SendDirectParams, SendMessage,
-            SendMessageParams, SetDirectBlock, SetDirectBlockParams, SignalTyping, ToggleReaction,
-            ToggleReactionParams, TotpConfirm, TotpConfirmParams, TotpSetup, TypingParams,
-            UpdateProfile, UpdateProfileParams, UpdateRole, UpdateRoleParams, UserIdParams,
+            BanUser, ChannelIdParams, CreateGroup, CreateGroupParams, DeleteChannel, DeleteUser,
+            LeaveGroup, LeaveGroupParams, ModerateUserParams, PasswordParams, SendDirect,
+            SendDirectParams, SendMessage, SendMessageParams, SetDirectBlock, SetDirectBlockParams,
+            SignalTyping, ToggleReaction, ToggleReactionParams, TotpConfirm, TotpConfirmParams,
+            TotpSetup, TypingParams, UpdateProfile, UpdateProfileParams, UpdateRole,
+            UpdateRoleParams, UserIdParams,
         },
         voice::{VoiceJoin, VoiceJoinParams, VoiceSource, VoiceWatch, VoiceWatchParams},
     },
@@ -32,12 +35,14 @@ use ripcord_desktop::{
     app::{RipcordApp, Screen},
     chat::{Action, ChatView},
     connect::ConnectView,
-    media::{ShareSource, capture::Source},
+    media::{ShareSource, capture::Source, ptt::Held},
     messages::MessageError,
     settings::Page,
+    store::{Store, Vault},
     voice::open_picker,
 };
 use ripcord_e2e::peer::{Media, Peer};
+use vault::TestVault;
 
 const WAIT: Duration = Duration::from_secs(15);
 const PASSWORD: &str = "desktop-flows-1";
@@ -63,7 +68,8 @@ fn tokio() -> tokio::runtime::Runtime {
 struct Harness {
     cx: &'static mut VisualTestContext,
     app: Entity<RipcordApp>,
-    _dir: TempDir,
+    _dir: Arc<TempDir>,
+    vault: Arc<TestVault>,
 }
 
 struct TempDir(PathBuf);
@@ -76,22 +82,23 @@ impl Drop for TempDir {
 
 /// Opens the app in a test window with an empty session dir.
 fn open_app() -> Harness {
-    open_app_in(std::env::temp_dir().join(unique("ripcord-desktop-flows-")))
+    let dir = TempDir(std::env::temp_dir().join(unique("ripcord-desktop-flows-")));
+    open_app_in(Arc::new(dir), Arc::new(TestVault::default()))
 }
 
 /// Opens the app on the session saved in `dir`, as a relaunch does. The
 /// network runs on real threads, so the test scheduler may park while it
 /// waits.
-fn open_app_in(dir: PathBuf) -> Harness {
+fn open_app_in(dir: Arc<TempDir>, vault: Arc<TestVault>) -> Harness {
     let dispatcher = TestDispatcher::new(0);
     dispatcher.allow_parking();
     let cx = Box::leak(Box::new(TestAppContext::build(dispatcher, None)));
     cx.update(ripcord_desktop::init);
     // Flows act on settled layouts unless they explicitly advance the animation clock.
     cx.update(|cx| cx.set_reduce_motion(true));
-    let session = dir.clone();
+    let session = Store::with_vault(dir.0.clone(), vault.clone());
     let (root, cx) = cx.add_window_view(move |window, cx| {
-        let view = cx.new(|cx| RipcordApp::new(session, window, cx));
+        let view = cx.new(|cx| RipcordApp::with_store(session, window, cx));
         Root::new(view, window, cx)
     });
     let app = cx
@@ -101,11 +108,20 @@ fn open_app_in(dir: PathBuf) -> Harness {
     Harness {
         cx,
         app,
-        _dir: TempDir(dir),
+        _dir: dir,
+        vault,
     }
 }
 
 impl Harness {
+    fn relaunch(&self) -> Self {
+        open_app_in(self._dir.clone(), self.vault.clone())
+    }
+
+    fn store(&self) -> Store {
+        Store::with_vault(self._dir.0.clone(), self.vault.clone())
+    }
+
     fn accessible(&mut self, role: &str, expected: &str) {
         self.cx.update(|window, _| window.refresh());
         self.cx.run_until_parked();
@@ -241,6 +257,12 @@ impl Harness {
     }
 
     fn enter(&mut self, server: &str, identity: &str, register: bool) -> Entity<ConnectView> {
+        let view = self.credentials(server, identity, register);
+        self.submit(&view);
+        view
+    }
+
+    fn credentials(&mut self, server: &str, identity: &str, register: bool) -> Entity<ConnectView> {
         let view = self.connect_view();
         self.type_into(|v| &v.url, &view, server);
         self.submit(&view);
@@ -252,7 +274,6 @@ impl Harness {
             .update(|_, cx| view.update(cx, |view, cx| view.set_register(register, cx)));
         self.type_into(|v| &v.identity, &view, identity);
         self.type_into(|v| &v.password, &view, PASSWORD);
-        self.submit(&view);
         view
     }
 }
@@ -288,6 +309,49 @@ fn register(
     }
 }
 
+// Exercise the desktop dependency graph: LiveKit and HTTP bring different
+// Rustls providers. An ambiguous provider used to panic on the first WSS dial.
+#[tokio::test]
+async fn chat_starts_with_tls_and_rejects_a_plaintext_peer() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let auth = Auth::new(&listener.local_addr().unwrap().to_string());
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 0x16); // TLS handshake
+        stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+    });
+    assert!(matches!(
+        auth.connect("fixture").await,
+        Err(ripcord_client::Error::WebSocket(_))
+    ));
+    tokio::time::timeout(WAIT, peer).await.unwrap().unwrap();
+}
+
+#[test]
+fn an_old_http_session_returns_to_sign_in_without_retargeting_the_tokens() {
+    let dir = Arc::new(TempDir(
+        std::env::temp_dir().join(unique("ripcord-insecure-")),
+    ));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let address = "http://old.invalid:4992";
+    let tokens = Tokens {
+        token: "dummy-access".into(),
+        refresh_token: "dummy-refresh".into(),
+    };
+    std::fs::write(
+        dir.0.join("session.json"),
+        serde_json::to_vec(&serde_json::json!({"serverUrl": address, "tokens": tokens})).unwrap(),
+    )
+    .unwrap();
+    let mut h = open_app_in(dir, Arc::new(TestVault::default()));
+    let view = h.connect_view();
+    h.cx.update(|_, cx| assert!(view.read(cx).error().unwrap().contains("HTTPS")));
+    let (saved, pair) = h.store().restore().unwrap().unwrap();
+    assert_eq!(saved.server_url, address);
+    assert_eq!(pair, tokens);
+}
+
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn sign_in_and_create_account_are_separate_choices() {
@@ -310,6 +374,9 @@ fn sign_in_and_create_account_are_separate_choices() {
     // Sign in with an unknown username is refused without creating it.
     let view = h.sign_in_again(&identity);
     failed(&mut h, &view, "the unknown-username error");
+    h.cx.simulate_accessibility_activation();
+    h.accessible("Label", ripcord_client::TRUST_NOTICE);
+    h.accessible("Label", &url());
     assert!(h.cx.update(|_, cx| view.read(cx).has_choice()));
     let rt = tokio();
     let sign_in = LoginRequest {
@@ -340,6 +407,7 @@ fn sign_in_and_create_account_are_separate_choices() {
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn sign_in_pick_a_channel_and_see_presence() {
+    let host = OwnServer::start();
     let mut h = open_app();
 
     // A wrong server address shows an error and stays on the server step.
@@ -353,13 +421,13 @@ fn sign_in_pick_a_channel_and_see_presence() {
     assert_eq!(h.cx.update(|_, cx| view.read(cx).step()), "server");
 
     let identity = unique("alice");
-    h.sign_in(&identity);
+    h.sign_in_at(&host.url(), &identity);
     let chat = h.chat_view();
 
     // The session is saved, so the tokens can be reused at the next launch.
-    let saved = ripcord_desktop::store::load(&h._dir.0);
-    assert_eq!(saved.server_url.as_deref(), Some(url().as_str()));
-    assert!(saved.tokens.is_some());
+    let (saved, tokens) = h.store().restore().unwrap().unwrap();
+    assert_eq!(saved.server_url, host.url());
+    assert!(h.cx.update(|_, cx| chat.read(cx).client.tokens() == tokens));
 
     // The first text channel opens; picking another one moves the selection.
     let text_channels: Vec<i64> = h.cx.update(|_, cx| {
@@ -388,7 +456,7 @@ fn sign_in_pick_a_channel_and_see_presence() {
 
     // Another member coming online shows in the member list.
     let rt = tokio();
-    let auth = Auth::new(&url());
+    let auth = Auth::new(&host.url());
     let bob = unique("bob");
     let mut tokens = register(&auth, &rt, &bob);
     let bob_client = rt.block_on(Client::connect(auth, &mut tokens)).unwrap();
@@ -478,9 +546,7 @@ fn sign_in_pick_a_channel_and_see_presence() {
     );
     assert!(h.cx.debug_bounds("page-Roles").is_none());
 
-    // Voice & video shows each chosen device as a menu and keeps the
-    // push-to-talk editor behind Change. Cancel drops an unsaved key; Save
-    // key applies it and closes the editor.
+    // Device changes are live. Shortcuts and the delay form one draft.
     let click = |cx: &mut VisualTestContext, selector| {
         let target = cx.debug_bounds(selector).unwrap().center();
         cx.simulate_click(target, Default::default());
@@ -490,27 +556,111 @@ fn sign_in_pick_a_channel_and_see_presence() {
     h.wait_until("the device menus", |cx| {
         cx.debug_bounds("voice-input").is_some() && cx.debug_bounds("voice-output").is_some()
     });
-    // Push to talk exists only where the platform has a global key.
+    let voice = h.cx.update(|_, cx| chat.read(cx).voice.clone());
+    let advanced = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| voice.read(cx).prefs.advanced_noise_suppression)
+    };
+    assert!(!advanced(h.cx));
+    let toggle_suppression = |cx: &mut VisualTestContext, enabled| {
+        click(cx, "advanced-noise-suppression");
+        assert_eq!(advanced(cx), enabled);
+        assert_eq!(
+            ripcord_desktop::voice::Prefs::load(&h._dir.0).advanced_noise_suppression,
+            enabled
+        );
+    };
+    toggle_suppression(h.cx, true);
     if ripcord_desktop::media::ptt::SUPPORTED {
-        let voice = h.cx.update(|_, cx| chat.read(cx).voice.clone());
-        let ptt = |cx: &mut VisualTestContext| {
-            cx.update(|_, cx| voice.read(cx).prefs.push_to_talk.clone())
+        let record = |cx: &mut VisualTestContext, selector, chord: &str| {
+            click(cx, selector);
+            cx.simulate_keystrokes(chord);
+            cx.run_until_parked();
         };
-        let key =
-            h.cx.update(|_, cx| settings.read(cx).inputs.push_to_talk.clone());
-        assert!(h.cx.debug_bounds("save-push-to-talk").is_none());
-        click(h.cx, "change-push-to-talk");
-        h.cx.update(|w, cx| key.update(cx, |i, cx| i.set_value("F13", w, cx)));
-        click(h.cx, "change-push-to-talk");
-        assert!(h.cx.debug_bounds("save-push-to-talk").is_none());
-        assert_eq!(h.cx.update(|_, cx| key.read(cx).value().to_string()), "");
-        assert_eq!(ptt(h.cx), None);
-        click(h.cx, "change-push-to-talk");
-        h.cx.update(|w, cx| key.update(cx, |i, cx| i.set_value("Control+F13", w, cx)));
-        click(h.cx, "save-push-to-talk");
-        assert_eq!(ptt(h.cx).as_deref(), Some("Control+F13"));
-        assert!(h.cx.debug_bounds("save-push-to-talk").is_none());
+        let delay = |cx: &mut VisualTestContext, delay: &str| {
+            cx.update(|w, cx| {
+                let input = settings.read(cx).inputs.push_release_delay.clone();
+                input.update(cx, |i, cx| i.set_value(delay.to_owned(), w, cx));
+            });
+        };
+        assert!(h.cx.debug_bounds("save-voice-keys").is_none());
+        let number = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                settings
+                    .read(cx)
+                    .inputs
+                    .push_release_delay
+                    .read(cx)
+                    .value()
+                    .to_string()
+            })
+        };
+        click(h.cx, "delay-slider");
+        assert_eq!(number(h.cx), "500");
+        for (key, expected) in [
+            ("home", "0"),
+            ("right", "1"),
+            ("pageup", "101"),
+            ("end", "2000"),
+            ("pagedown", "1900"),
+        ] {
+            h.cx.simulate_keystrokes(key);
+            h.cx.run_until_parked();
+            assert_eq!(number(h.cx), expected, "{key}");
+        }
+        click(h.cx, "delay-number");
+        delay(h.cx, "27");
+        h.cx.simulate_keystrokes("enter");
+        h.cx.run_until_parked();
+        delay(h.cx, "2001");
+        h.cx.simulate_keystrokes("enter");
+        h.cx.run_until_parked();
+        assert_eq!(number(h.cx), "27");
+        assert!(h.cx.debug_bounds("delay-error").is_some());
+        click(h.cx, "page-Appearance");
+        click(h.cx, "page-Voice & video");
+        assert!(h.cx.debug_bounds("delay-error").is_none());
+        assert_eq!(number(h.cx), "27");
+        click(h.cx, "delay-number");
+        delay(h.cx, "42");
+        h.cx.simulate_keystrokes("escape");
+        h.cx.run_until_parked();
+        assert_eq!(number(h.cx), "27");
+        assert!(h.cx.debug_bounds("delay-error").is_none());
+        record(h.cx, "record-talk", "f13");
+        delay(h.cx, "0");
+        click(h.cx, "cancel-voice-keys");
+        assert!(h.cx.debug_bounds("save-voice-keys").is_none());
+        h.cx.update(|_, cx| {
+            let inputs = &settings.read(cx).inputs;
+            assert_eq!(inputs.push_release_delay.read(cx).value().as_str(), "20");
+        });
+        record(h.cx, "record-talk", "ctrl-shift-v");
+        for (mute, ms) in [("ctrl-shift-v", "125"), ("f14", "2001")] {
+            record(h.cx, "record-mute", mute);
+            click(h.cx, "delay-number");
+            delay(h.cx, ms);
+            click(h.cx, "save-voice-keys");
+            assert!(h.cx.debug_bounds("save-voice-keys").is_some());
+            assert!(h.cx.update(|_, cx| voice.read(cx).prefs.push_to_talk.is_none()));
+        }
+        record(h.cx, "record-talk", "escape");
+        delay(h.cx, "125");
+        click(h.cx, "save-voice-keys");
+        assert!(h.cx.debug_bounds("save-voice-keys").is_none());
+        let saved = ripcord_desktop::voice::Prefs::load(&h._dir.0);
+        assert_eq!(saved.push_to_talk.as_deref(), Some("Control+Shift+KeyV"));
+        assert_eq!(saved.push_to_mute.as_deref(), Some("F14"));
+        assert_eq!(saved.push_release_delay_ms, 125);
+        click(h.cx, "clear-talk");
+        delay(h.cx, "0");
+        click(h.cx, "save-voice-keys");
+        let saved = ripcord_desktop::voice::Prefs::load(&h._dir.0);
+        assert_eq!(saved.push_to_talk, None);
+        assert_eq!(saved.push_to_mute.as_deref(), Some("F14"));
+        assert_eq!(saved.push_release_delay_ms, 0);
+        assert!(saved.advanced_noise_suppression);
     }
+    toggle_suppression(h.cx, false);
 
     // Escape still works after switching away from a focused field.
     let name = h.cx.update(|_, cx| settings.read(cx).inputs.name.clone());
@@ -531,7 +681,8 @@ fn sign_in_pick_a_channel_and_see_presence() {
     // Signing out forgets the session and returns to sign-in.
     h.cx.update(|_, cx| chat.update(cx, |chat, cx| chat.sign_out(cx)));
     h.connect_view();
-    assert_eq!(ripcord_desktop::store::load(&h._dir.0).tokens, None);
+    assert!(h.store().restore().unwrap().is_none());
+    assert!(h.vault.entries.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -836,7 +987,7 @@ fn resizing_navigation_preserves_chat_space_and_survives_relaunch() {
     h.click("members-button");
     assert!(h.cx.update(|window, cx| window.has_active_sheet(cx)));
     assert!(h.cx.debug_bounds("my-member-row").is_some());
-    let mut relaunched = open_app_in(h._dir.0.clone());
+    let mut relaunched = h.relaunch();
     relaunched.chat_view();
     layout(&mut relaunched, 1016., 352., 440.);
     layout(&mut relaunched, 1200., 352., 548.);
@@ -1132,7 +1283,7 @@ fn zoom_scales_settings_and_chat_and_survives_relaunch() {
     assert!(h.cx.debug_bounds("members-rail").is_none());
     assert_eq!(h.cx.update(|window, _| window.scale_factor()), dpi);
 
-    let mut reopened = open_app_in(h._dir.0.clone());
+    let mut reopened = h.relaunch();
     reopened.chat_view();
     reopened.cx.simulate_resize(size(px(1000.), px(700.)));
     reopened.cx.run_until_parked();
@@ -1225,30 +1376,13 @@ fn two_factor_sign_in_with_a_code_and_a_recovery_code() {
     h.chat_view();
 }
 
-/// Clears the server password and restores registration when a flow ends,
-/// even on failure, since every other flow signs in to the same server.
-struct RestoreAccess(Arc<Client>, bool);
-
-impl Drop for RestoreAccess {
-    fn drop(&mut self) {
-        use ripcord_client::protocol::methods::{UpdateServerSettings, UpdateServerSettingsParams};
-        let params = UpdateServerSettingsParams {
-            password: Some(String::new()),
-            allow_new_users: Some(self.1),
-            ..Default::default()
-        };
-        let _ = tokio().block_on(self.0.request::<UpdateServerSettings>(params));
-    }
-}
-
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn an_owner_sets_the_server_password_and_registration_from_access() {
+    let host = OwnServer::start();
     let mut h = open_app();
-    let identity = unique("oscar");
-    h.sign_in(&identity);
+    h.enter(&host.url(), "owner", false);
     let chat = h.chat_view();
-    let client: Arc<Client> = h.cx.update(|_, cx| chat.read(cx).client.clone());
     h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
     h.cx.run_until_parked();
     let settings = h.cx.update(|_, cx| chat.read(cx).settings.clone()).unwrap();
@@ -1261,27 +1395,12 @@ fn an_owner_sets_the_server_password_and_registration_from_access() {
     };
     let server = |h: &mut Harness| h.cx.update(|_, cx| chat.read(cx).state.server.clone());
 
-    // Typing the token enables Claim, which makes this member an owner.
-    let token = std::env::var("RIPCORD_E2E_SECRET_TOKEN").expect("RIPCORD_E2E_SECRET_TOKEN");
-    let claim_token =
-        h.cx.update(|_, cx| settings.read(cx).inputs.claim_token.clone());
-    h.cx.update(|w, cx| claim_token.update(cx, |i, cx| i.focus(w, cx)));
-    h.cx.simulate_input(&token);
-    h.cx.run_until_parked();
-    click(h.cx, "claim");
-    let c = chat.clone();
-    h.wait_until("the owner role", |cx| {
-        cx.update(|_, cx| c.read(cx).state.is_owner())
-    });
     let open =
         h.cx.update(|_, cx| chat.read(cx).state.server.allow_new_users);
-    let _restore = RestoreAccess(client.clone(), open);
 
-    // Details and access are separate: the password is not part of Save.
+    // Details and access share a page, but the password is not part of Save.
     assert!(h.cx.debug_bounds("save-server").is_some());
-    assert!(h.cx.debug_bounds("change-server-password").is_none());
-    click(h.cx, "overview-access");
-    assert!(h.cx.debug_bounds("save-server").is_none());
+    assert!(h.cx.debug_bounds("change-server-password").is_some());
     assert!(!server(&mut h).has_password);
 
     // Setting a password makes every sign-in ask for it, existing members
@@ -1294,13 +1413,11 @@ fn an_owner_sets_the_server_password_and_registration_from_access() {
     let server_name =
         h.cx.update(|_, cx| settings.read(cx).inputs.server_name.clone());
     h.cx.update(|w, cx| server_name.update(cx, |i, cx| i.set_value("Draft name", w, cx)));
-    click(h.cx, "overview-details");
     click(h.cx, "cancel-server");
     assert_eq!(
         h.cx.update(|_, cx| server_name.read(cx).value().to_string()),
         server(&mut h).name
     );
-    click(h.cx, "overview-access");
     assert_eq!(h.cx.update(|_, cx| input.read(cx).value()), "shared-secret");
     click(h.cx, "set-server-password");
     h.wait_until("the server password", |cx| {
@@ -1309,8 +1426,8 @@ fn an_owner_sets_the_server_password_and_registration_from_access() {
     assert!(h.cx.debug_bounds("set-server-password").is_none());
     let rt = tokio();
     let login = |server_password: Option<&str>| {
-        rt.block_on(Auth::new(&url()).login(&LoginRequest {
-            identity: identity.clone(),
+        rt.block_on(Auth::new(&host.url()).login(&LoginRequest {
+            identity: "owner".into(),
             password: PASSWORD.into(),
             server_password: server_password.map(Into::into),
             ..Default::default()
@@ -1347,21 +1464,10 @@ fn an_owner_sets_the_server_password_and_registration_from_access() {
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn an_owner_opens_every_admin_page() {
+    let host = OwnServer::start();
     let mut h = open_app();
-    let identity = unique("olivia");
-    h.sign_in(&identity);
+    h.enter(&host.url(), "owner", false);
     let chat = h.chat_view();
-
-    // Claim ownership through the app's own client.
-    let token = std::env::var("RIPCORD_E2E_SECRET_TOKEN").expect("RIPCORD_E2E_SECRET_TOKEN");
-    let client: Arc<Client> = h.cx.update(|_, cx| chat.read(cx).client.clone());
-    tokio()
-        .block_on(client.request::<ClaimOwnership>(ClaimOwnershipParams { token }))
-        .unwrap();
-    let c = chat.clone();
-    h.wait_until("the owner role", |cx| {
-        cx.update(|_, cx| c.read(cx).state.is_owner())
-    });
 
     h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
     h.cx.run_until_parked();
@@ -1437,6 +1543,7 @@ fn an_owner_opens_every_admin_page() {
     h.cx.update(|w, cx| topic.update(cx, |i, cx| i.set_value("Plans", w, cx)));
     h.cx.run_until_parked();
     click(h.cx, "admin-channel-2");
+    assert!(h.cx.debug_bounds("draft-channel-1").is_some());
     assert_eq!(h.cx.update(|_, cx| settings.read(cx).channel), Some(2));
     assert_ne!(h.cx.update(|_, cx| topic.read(cx).value()), "Plans");
     // Back also protects drafts in collapsed rows on other pages. The
@@ -1455,6 +1562,7 @@ fn an_owner_opens_every_admin_page() {
     assert_eq!(h.cx.update(|_, cx| settings.read(cx).page), Page::Channels);
     click(h.cx, "page-Channels");
     click(h.cx, "admin-channel-1");
+    assert!(h.cx.debug_bounds("draft-channel-1").is_none());
     assert_eq!(h.cx.update(|_, cx| topic.read(cx).value()), "Plans");
     click(h.cx, "cancel-edit");
     assert_eq!(h.cx.update(|_, cx| topic.read(cx).value()), original);
@@ -1478,6 +1586,12 @@ fn an_owner_opens_every_admin_page() {
     );
     h.cx.run_until_parked();
     click(h.cx, "group-Messages");
+    let role_row: &'static str = format!("admin-role-{id}").leak();
+    let marker: &'static str = format!("draft-role-{id}").leak();
+    click(h.cx, role_row);
+    assert!(h.cx.debug_bounds(marker).is_some());
+    click(h.cx, role_row);
+    assert!(h.cx.debug_bounds(marker).is_none());
     click(h.cx, "save-edit");
     h.wait_until("saved role permissions", |cx| {
         cx.update(|_, cx| chat.read(cx).state.roles[&id].permissions == [Permission::SendMessages])
@@ -1487,9 +1601,12 @@ fn an_owner_opens_every_admin_page() {
     // brings him back.
     let rt = tokio();
     let bob = unique("bob");
-    let bob_tokens = register(&Auth::new(&url()), &rt, &bob);
+    let bob_tokens = register(&Auth::new(&host.url()), &rt, &bob);
     let bob_id = rt
-        .block_on(Client::connect(Auth::new(&url()), &mut bob_tokens.clone()))
+        .block_on(Client::connect(
+            Auth::new(&host.url()),
+            &mut bob_tokens.clone(),
+        ))
         .unwrap()
         .state()
         .me
@@ -1512,7 +1629,7 @@ fn an_owner_opens_every_admin_page() {
     ] {
         h.cx.update(|window, cx| {
             chat.update(cx, |chat, cx| {
-                chat.moderate(bob_id, action, None, String::new(), window, cx)
+                chat.moderate(bob_id, action, None, Default::default(), window, cx)
             })
         });
         banned(&mut h, want, what);
@@ -1565,18 +1682,18 @@ fn an_owner_opens_every_admin_page() {
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn an_owner_copies_and_revokes_an_invite() {
+    let host = OwnServer::fresh();
     let mut h = open_app();
-    h.sign_in(&unique("ingrid"));
+    let view = h.credentials(&host.url(), "owner", true);
+    h.type_into(
+        |v| &v.invite,
+        &view,
+        &ripcord_e2e::setup::code(&host.data.0).unwrap(),
+    );
+    h.submit(&view);
     let chat = h.chat_view();
-    let token = std::env::var("RIPCORD_E2E_SECRET_TOKEN").expect("RIPCORD_E2E_SECRET_TOKEN");
+    assert!(h.cx.update(|_, cx| chat.read(cx).state.is_owner()));
     let client: Arc<Client> = h.cx.update(|_, cx| chat.read(cx).client.clone());
-    tokio()
-        .block_on(client.request::<ClaimOwnership>(ClaimOwnershipParams { token }))
-        .unwrap();
-    let c = chat.clone();
-    h.wait_until("the owner role", |cx| {
-        cx.update(|_, cx| c.read(cx).state.is_owner())
-    });
     h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
     h.cx.run_until_parked();
     let settings = h.cx.update(|_, cx| chat.read(cx).settings.clone()).unwrap();
@@ -1593,7 +1710,7 @@ fn an_owner_copies_and_revokes_an_invite() {
         h.cx.update(|_, cx| settings.read(cx).inputs.invite_uses.clone());
     h.cx.update(|w, cx| uses.update(cx, |i, cx| i.set_value("2", w, cx)));
     click(h.cx, "create-invite");
-    // Other flows share the server, so find this owner's new invite.
+    // Find this owner's new invite.
     let me = h.cx.update(|_, cx| chat.read(cx).state.me.id);
     let s = settings.clone();
     let mine = |cx: &mut VisualTestContext| {
@@ -1646,13 +1763,11 @@ fn a_saved_session_resumes_and_survives_two_factor_enrolment() {
     let identity = unique("dana");
     h.sign_in(&identity);
     let chat = h.chat_view();
-    let dir = h._dir.0.clone();
-
-    // Only the user can read the saved session.
+    // Only the user can read the non-secret session metadata.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(dir.join("session.json"))
+        let mode = std::fs::metadata(h._dir.0.join("session.json"))
             .unwrap()
             .permissions()
             .mode();
@@ -1660,7 +1775,8 @@ fn a_saved_session_resumes_and_survives_two_factor_enrolment() {
     }
 
     // Turning on 2FA in settings renews the tokens, and the app saves them.
-    let before = ripcord_desktop::store::load(&dir).tokens.unwrap();
+    let store = h.store();
+    let before = store.restore().unwrap().unwrap().1;
     h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
     h.cx.run_until_parked();
     let settings = h.cx.update(|_, cx| chat.read(cx).settings.clone()).unwrap();
@@ -1709,22 +1825,246 @@ fn a_saved_session_resumes_and_survives_two_factor_enrolment() {
     h.cx.update(|w, cx| name.update(cx, |i, cx| i.set_value("Draft", w, cx)));
     click(h.cx, "account-security");
     assert!(h.cx.debug_bounds("toggle-two-factor").is_some());
+    h.cx.simulate_accessibility_activation();
+    h.accessible("Label", ripcord_client::TRUST_NOTICE);
+    h.accessible("Label", &url());
     click(h.cx, "account-profile");
     assert_eq!(
         h.cx.update(|_, cx| name.read(cx).value().to_string()),
         "Draft"
     );
     h.wait_until("the renewed tokens saved", |_| {
-        ripcord_desktop::store::load(&dir).tokens.as_ref() != Some(&before)
+        store.restore().unwrap().unwrap().1 != before
     });
 
     // Relaunching on the same dir lands in chat without signing in.
-    let mut relaunched = open_app_in(dir);
+    let mut relaunched = h.relaunch();
     let chat = relaunched.chat_view();
     let me = relaunched
         .cx
         .update(|_, cx| chat.read(cx).state.me.identity.clone());
     assert_eq!(me, identity);
+
+    relaunched
+        .cx
+        .update(|w, cx| chat.update(cx, |chat, cx| chat.open_settings(w, cx)));
+    relaunched.click("account-security");
+    relaunched.click("sign-out-everywhere");
+    assert!(relaunched.cx.update(|w, cx| w.has_active_dialog(cx)));
+    relaunched.cx.simulate_keystrokes("escape");
+    relaunched.cx.run_until_parked();
+    let saved = relaunched.store().restore().unwrap().unwrap().1;
+    relaunched.click("sign-out-everywhere");
+    relaunched.cx.simulate_keystrokes("tab enter");
+    relaunched.connect_view();
+    assert!(relaunched.store().restore().unwrap().is_none());
+    assert!(relaunched.vault.entries.lock().unwrap().is_empty());
+    assert!(
+        matches!(tokio().block_on(Auth::new(&url()).refresh(&saved.refresh_token)),
+        Err(ripcord_client::Error::Api(body)) if body.code == ErrorCode::Unauthorized)
+    );
+}
+
+/// Pass the expired access token and the HTTP refresh through to the server,
+/// then hold the WebSocket upgrade that uses the new pair. Forward retries.
+fn stalled_resume(
+    server: &OwnServer,
+    rt: &tokio::runtime::Runtime,
+) -> (Harness, tokio::net::TcpStream) {
+    use tokio::net::{TcpListener, TcpStream};
+
+    let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let port = server.port;
+    let (tx, rx) = std::sync::mpsc::channel();
+    rt.spawn(async move {
+        let mut attempts = 0;
+        while let Ok((mut client, _)) = listener.accept().await {
+            attempts += 1;
+            if attempts == 3 {
+                tx.send(client).unwrap();
+                continue;
+            }
+            tokio::spawn(async move {
+                let mut server = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    let mut tokens = register(&Auth::new(&server.url()), rt, "alex");
+    tokens.token = "expired-access-token".into();
+    let dir = Arc::new(TempDir(
+        std::env::temp_dir().join(unique("ripcord-stalled-")),
+    ));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    std::fs::write(
+        dir.0.join("session.json"),
+        serde_json::to_vec(&serde_json::json!({"serverUrl": url, "tokens": tokens})).unwrap(),
+    )
+    .unwrap();
+    let h = open_app_in(dir, Arc::new(TestVault::default()));
+    h.cx.run_until_parked();
+    let socket = rx.recv_timeout(WAIT).unwrap();
+    assert!(h.store().restore().unwrap().unwrap().1 == tokens);
+    (h, socket)
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn credentials_survive_handshake_timeout_and_retry() {
+    use tokio::io::AsyncReadExt as _;
+    let server = OwnServer::start();
+    let rt = tokio();
+    let (mut h, mut socket) = stalled_resume(&server, &rt);
+    // Let the client's real handshake timeout close the socket without a frame.
+    let mut request = Vec::new();
+    rt.block_on(async {
+        tokio::time::timeout(WAIT * 2, socket.read_to_end(&mut request))
+            .await
+            .unwrap()
+            .unwrap();
+    });
+    assert!(request.starts_with(b"GET /ws "));
+    let app = h.app.clone();
+    h.wait_until("retry after timeout", |cx| {
+        cx.update(|_, cx| match &app.read(cx).screen {
+            Screen::Resuming { failed, .. } => failed.is_some(),
+            Screen::Connect(_) => panic!("handshake timeout signed the user out"),
+            _ => false,
+        })
+    });
+    let saved = h.store().restore().unwrap().unwrap().1;
+    assert!(saved.token != "expired-access-token");
+    h.cx.executor().advance_clock(Duration::from_millis(500));
+    let chat = h.chat_view();
+    assert!(h.cx.update(|_, cx| chat.read(cx).client.tokens() == saved));
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn credentials_survive_sign_in_instead_during_refresh() {
+    let server = OwnServer::start();
+    let rt = tokio();
+    let (mut h, socket) = stalled_resume(&server, &rt);
+    h.click("sign-in-instead");
+    h.connect_view();
+    drop(socket);
+    let store = h.store();
+    h.wait_until("rotation after leaving resume", |_| {
+        store.restore().unwrap().unwrap().1.token != "expired-access-token"
+    });
+    h.connect_view();
+    h.relaunch().chat_view();
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn credentials_migrate_refresh_retry_and_sign_out() {
+    let server = OwnServer::start();
+    let rt = tokio();
+    let mut tokens = register(&Auth::new(&server.url()), &rt, "alex");
+    tokens.token = "expired-access-token".into();
+    let dir = Arc::new(TempDir(
+        std::env::temp_dir().join(unique("ripcord-migrate-")),
+    ));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let file = dir.0.join("session.json");
+    let legacy =
+        serde_json::to_vec(&serde_json::json!({"serverUrl": server.url(), "tokens": tokens}))
+            .unwrap();
+    std::fs::write(&file, &legacy).unwrap();
+    let vault = Arc::new(TestVault::default());
+    vault.locked.store(true, Relaxed);
+    let mut h = open_app_in(dir, vault.clone());
+    h.wait_until("locked storage", |cx| {
+        cx.debug_bounds("retry-storage").is_some()
+    });
+    assert!(std::fs::read(&file).unwrap() == legacy);
+    vault.locked.store(false, Relaxed);
+    h.click("retry-storage");
+    let chat = h.chat_view();
+    let client = h.cx.update(|_, cx| chat.read(cx).client.clone());
+    let store = h.store();
+    assert!(client.tokens() == store.restore().unwrap().unwrap().1);
+    assert!(tokens.refresh_token != client.tokens().refresh_token);
+    let metadata = std::fs::read_to_string(&file).unwrap();
+    assert!(!metadata.contains("tokens") && !metadata.contains(&tokens.refresh_token));
+
+    vault.locked.store(true, Relaxed);
+    let fresh = rt.block_on(client.refresh_tokens()).unwrap();
+    h.wait_until("retry after rotation", |cx| {
+        cx.debug_bounds("retry-storage").is_some()
+    });
+    vault.locked.store(false, Relaxed);
+    h.click("retry-storage");
+    h.wait_until("current tokens", |_| {
+        store.restore().unwrap().unwrap().1 == fresh
+    });
+    assert_eq!(std::fs::read_to_string(file).unwrap(), metadata);
+
+    vault.locked.store(true, Relaxed);
+    let mut restarted = h.relaunch();
+    restarted.wait_until("locked at launch", |cx| {
+        cx.debug_bounds("retry-storage").is_some()
+    });
+    vault.locked.store(false, Relaxed);
+    restarted.click("retry-storage");
+    let chat = restarted.chat_view();
+    vault.locked.store(true, Relaxed);
+    restarted
+        .cx
+        .update(|_, cx| chat.update(cx, |chat, cx| chat.sign_out(cx)));
+    restarted.wait_until("retry removal", |cx| {
+        cx.debug_bounds("retry-storage").is_some()
+    });
+    vault.locked.store(false, Relaxed);
+    restarted.click("retry-storage");
+    restarted.connect_view();
+    assert!(vault.entries.lock().unwrap().is_empty());
+    restarted.relaunch().connect_view();
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn credentials_unavailable_temporary_sign_in_never_persists() {
+    let server = OwnServer::start();
+    let mut h = open_app();
+    h.vault.locked.store(true, Relaxed);
+    h.sign_in_at(&server.url(), "alex");
+    h.wait_until("temporary sign-in", |cx| {
+        cx.debug_bounds("temporary-session").is_some()
+    });
+    h.click("temporary-session");
+    let chat = h.chat_view();
+    h.vault.locked.store(false, Relaxed);
+    let client = h.cx.update(|_, cx| chat.read(cx).client.clone());
+    tokio().block_on(client.refresh_tokens()).unwrap();
+    h.cx.run_until_parked();
+    assert!(!h._dir.0.join("session.json").exists());
+    assert!(h.vault.entries.lock().unwrap().is_empty());
+    h.relaunch().connect_view();
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn credentials_temporary_after_failed_rotation_does_not_resume() {
+    let server = OwnServer::start();
+    let mut h = open_app();
+    h.sign_in_at(&server.url(), "alex");
+    let chat = h.chat_view();
+    let client = h.cx.update(|_, cx| chat.read(cx).client.clone());
+    h.vault.locked.store(true, Relaxed);
+    let rt = tokio();
+    rt.block_on(client.refresh_tokens()).unwrap();
+    h.wait_until("temporary session after rotation", |cx| {
+        cx.debug_bounds("temporary-session").is_some()
+    });
+    h.click("temporary-session");
+    h.vault.locked.store(false, Relaxed);
+    rt.block_on(client.refresh_tokens()).unwrap();
+    h.cx.run_until_parked();
+    h.relaunch().connect_view();
+    assert!(h.vault.entries.lock().unwrap().is_empty());
 }
 
 /// A server this flow can stop and restart on the same port and data.
@@ -1737,6 +2077,23 @@ struct OwnServer {
 
 impl OwnServer {
     fn start() -> OwnServer {
+        Self::with_owner("owner")
+    }
+
+    fn with_owner(identity: &str) -> OwnServer {
+        let server = Self::fresh();
+        tokio()
+            .block_on(ripcord_e2e::setup::local(
+                &Auth::new(&server.url()),
+                &server.data.0,
+                identity,
+                PASSWORD,
+            ))
+            .unwrap();
+        server
+    }
+
+    fn fresh() -> OwnServer {
         let bin = std::env::var("RIPCORD_E2E_SERVER_BIN").expect("RIPCORD_E2E_SERVER_BIN");
         let data = TempDir(std::env::temp_dir().join(unique("ripcord-desktop-server-")));
         let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -1756,17 +2113,6 @@ impl OwnServer {
 
     fn url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
-    }
-
-    fn claim(&self, client: &Client, rt: &tokio::runtime::Runtime) {
-        let token = std::fs::read_to_string(self.data.0.join("startup"))
-            .unwrap()
-            .lines()
-            .find_map(|line| line.strip_prefix("Secret token: "))
-            .unwrap()
-            .to_owned();
-        rt.block_on(client.request::<ClaimOwnership>(ClaimOwnershipParams { token }))
-            .unwrap();
     }
 
     fn run(&mut self) {
@@ -1790,13 +2136,23 @@ impl OwnServer {
         }
     }
 
-    /// SIGTERM, so it closes sockets as a restart does.
     fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
+            // Unix lets the supervisor stop LiveKit. Windows has no SIGTERM,
+            // so terminate the fixture's whole process tree there.
+            #[cfg(unix)]
             std::process::Command::new("kill")
                 .args(["-TERM", &child.id().to_string()])
                 .status()
                 .unwrap();
+            #[cfg(windows)]
+            if child.try_wait().unwrap().is_none() {
+                let status = std::process::Command::new("taskkill")
+                    .args(["/pid", &child.id().to_string(), "/t", "/f"])
+                    .status()
+                    .unwrap();
+                assert!(status.success() || child.try_wait().unwrap().is_some());
+            }
             child.wait().unwrap();
         }
     }
@@ -1812,17 +2168,15 @@ impl Drop for OwnServer {
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn an_owner_renames_an_emoji_in_its_row_and_deletes_it() {
     use ripcord_client::protocol::methods::{CreateEmoji, CreateEmojiParams};
+    let host = OwnServer::start();
     let mut h = open_app();
-    h.sign_in(&unique("emma"));
+    h.enter(&host.url(), "owner", false);
     let chat = h.chat_view();
-    let token = std::env::var("RIPCORD_E2E_SECRET_TOKEN").expect("RIPCORD_E2E_SECRET_TOKEN");
     let client: Arc<Client> = h.cx.update(|_, cx| chat.read(cx).client.clone());
     let rt = tokio();
-    rt.block_on(client.request::<ClaimOwnership>(ClaimOwnershipParams { token }))
-        .unwrap();
     let png = include_bytes!("../../../spikes/desktop-chat/assets/emoji/cat.png");
     let file = rt
-        .block_on(Auth::new(&url()).upload(&client.tokens().token, "cat.png", png.to_vec()))
+        .block_on(Auth::new(&host.url()).upload(&client.tokens().token, "cat.png", png.to_vec()))
         .unwrap();
     let name = unique("cat");
     let emoji = rt
@@ -2057,18 +2411,10 @@ fn messages_arrive_send_and_survive_a_restart() {
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn an_owner_picks_a_role_colour_from_a_swatch() {
+    let host = OwnServer::start();
     let mut h = open_app();
-    h.sign_in(&unique("rhea"));
+    h.enter(&host.url(), "owner", false);
     let chat = h.chat_view();
-    let token = std::env::var("RIPCORD_E2E_SECRET_TOKEN").expect("RIPCORD_E2E_SECRET_TOKEN");
-    let client: Arc<Client> = h.cx.update(|_, cx| chat.read(cx).client.clone());
-    tokio()
-        .block_on(client.request::<ClaimOwnership>(ClaimOwnershipParams { token }))
-        .unwrap();
-    let c = chat.clone();
-    h.wait_until("the owner role", |cx| {
-        cx.update(|_, cx| c.read(cx).state.is_owner())
-    });
     h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
     h.cx.run_until_parked();
     let settings = h.cx.update(|_, cx| chat.read(cx).settings.clone()).unwrap();
@@ -2100,7 +2446,7 @@ fn an_owner_picks_a_role_colour_from_a_swatch() {
     click(h.cx, "save-edit");
     h.wait_until("the saved colour", |cx| {
         cx.update(|_, cx| {
-            let role = &c.read(cx).state.roles[&id];
+            let role = &chat.read(cx).state.roles[&id];
             role.color == "#70d7aa" && role.name == crew
         })
     });
@@ -2174,6 +2520,86 @@ fn preview_opens_the_link_and_leaves_the_message_on_removal() {
 
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
+fn attachment_open_hands_only_a_completed_local_copy_to_the_player() {
+    let mut h = open_app();
+    h.sign_in(&unique("listener"));
+    let chat = h.chat_view();
+    let (client, list) = h.cx.update(|_, cx| {
+        let chat = chat.read(cx);
+        (chat.client.clone(), chat.messages.clone())
+    });
+    let auth = Auth::new(&url());
+    let audio = include_bytes!("../../../assets/sounds/message1.mp3");
+    let post = tokio().block_on(async {
+        let track = auth
+            .upload(&client.tokens().token, "demo.MP3", audio.to_vec())
+            .await
+            .unwrap();
+        let note = auth
+            .upload(&client.tokens().token, "note.txt", vec![1])
+            .await
+            .unwrap();
+        client
+            .request::<SendMessage>(SendMessageParams {
+                channel_id: h.cx.update(|_, cx| list.read(cx).channel_id.unwrap()),
+                content: "Audio sample".into(),
+                files: vec![track.id, note.id],
+            })
+            .await
+            .unwrap()
+    });
+    let selector = format!("open-media-{}", post.files[0].id).leak();
+    h.wait_until("Open for audio", |cx| cx.debug_bounds(selector).is_some());
+    assert!(
+        h.cx.debug_bounds(format!("open-media-{}", post.files[1].id).leak())
+            .is_none()
+    );
+    let before = client.tokens();
+    client.set_tokens(Tokens {
+        token: "expired-for-testing".into(),
+        ..before.clone()
+    });
+    h.click(selector);
+    h.wait_until("local media handoff", |cx| cx.opened_path().is_some());
+    let path = h.cx.opened_path().unwrap();
+    assert!(path.starts_with(h._dir.0.join("temporary-media")));
+    assert_eq!(path.file_name().unwrap(), "media.mp3");
+    assert_eq!(std::fs::read(&path).unwrap(), audio.as_slice());
+    assert!(h.cx.opened_url().is_none());
+    assert_ne!(client.tokens().refresh_token, before.refresh_token);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = path.parent().unwrap().metadata().unwrap();
+        assert_eq!(folder.permissions().mode() & 0o777, 0o700);
+    }
+    let root = h._dir.0.join("temporary-media");
+    let saved = root.join("saved.mp3");
+    std::fs::write(&saved, audio).unwrap();
+    // A concurrent transfer has its own folder. It must not be swept
+    // when completed copies age out of the session.
+    let partial = root.join("play-pending");
+    std::fs::create_dir(&partial).unwrap();
+    std::fs::write(partial.join("partial"), b"in progress").unwrap();
+    h.click(selector);
+    h.wait_until("second handoff", |cx| cx.opened_path().unwrap() != path);
+    let second = h.cx.opened_path().unwrap();
+    h.click(selector);
+    h.wait_until("third handoff", |cx| cx.opened_path().unwrap() != second);
+    let third = h.cx.opened_path().unwrap();
+    assert!(!path.exists());
+    assert!(second.exists() && third.exists() && partial.join("partial").exists());
+    h.cx.update(|_, cx| chat.update(cx, |chat, cx| chat.sign_out(cx)));
+    h.connect_view();
+    assert!(!second.exists() && !third.exists() && !partial.exists());
+    std::fs::create_dir(&partial).unwrap();
+    let _next_launch = h.relaunch();
+    assert!(!partial.exists());
+    assert!(saved.exists());
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
 fn attach_edit_react_delete_page_back_and_read() {
     let rt = tokio();
     let auth = Auth::new(&url());
@@ -2234,13 +2660,20 @@ fn attach_edit_react_delete_page_back_and_read() {
         cx.update(|_, cx| c.read(cx).draft.pending.len() == 1)
     });
     assert_ne!(client.tokens().refresh_token, before.refresh_token);
+    let note = h._dir.0.join("note.txt");
+    let bytes = b"A note with two lines.\r\nSecond line.\n";
+    std::fs::write(&note, bytes).unwrap();
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.attach(note, window, cx)));
+    h.wait_until("the note upload", |cx| {
+        cx.update(|_, cx| c.read(cx).draft.pending.len() == 2)
+    });
     let wide = h._dir.0.join("wide.png");
     image::RgbaImage::from_pixel(8, 2, image::Rgba([0, 0, 255, 255]))
         .save(&wide)
         .unwrap();
     h.cx.update(|window, cx| chat.update(cx, |c, cx| c.attach(wide, window, cx)));
     h.wait_until("the landscape upload", |cx| {
-        cx.update(|_, cx| c.read(cx).draft.pending.len() == 2)
+        cx.update(|_, cx| c.read(cx).draft.pending.len() == 3)
     });
     // After the text field and the emoji button, Send sends both the draft
     // and the files.
@@ -2268,18 +2701,19 @@ fn attach_edit_react_delete_page_back_and_read() {
             l.read(cx)
                 .messages
                 .iter()
-                .any(|m| m.content == "look" && m.files.len() == 2)
+                .any(|m| m.content == "look" && m.files.len() == 3)
         })
     });
     assert!(h.cx.update(|_, cx| chat.read(cx).draft.pending.is_empty()));
-    let (id, file_url, portrait, landscape) = h.cx.update(|_, cx| {
+    let (id, file_url, portrait, landscape, download) = h.cx.update(|_, cx| {
         let l = list.read(cx);
         let msg = l.messages.iter().find(|m| m.content == "look").unwrap();
         (
             msg.id,
             format!("{}{}", url(), msg.files[0].path()),
             format!("thumbnail-{}", msg.files[0].id).leak(),
-            format!("thumbnail-{}", msg.files[1].id).leak(),
+            format!("thumbnail-{}", msg.files[2].id).leak(),
+            format!("download-{}", msg.files[1].id).leak(),
         )
     });
     let t = thumbnails.clone();
@@ -2303,6 +2737,16 @@ fn attach_edit_react_delete_page_back_and_read() {
     let wide = h.cx.debug_bounds(landscape).unwrap();
     assert_eq!(wide.size, gpui::size(gpui::px(360.), gpui::px(90.)));
     assert_eq!(wide.origin.x, bounds.origin.x);
+    h.cx.update(|window, cx| window.clear_notifications(cx));
+    h.click(download);
+    h.cx.simulate_new_path_selection(|_| None);
+    h.cx.run_until_parked();
+    assert!(h.cx.update(|window, cx| window.notifications(cx).is_empty()));
+    let saved = h._dir.0.join("saved.txt");
+    h.click(download);
+    h.cx.simulate_new_path_selection(|_| Some(saved.clone()));
+    h.wait_until("the saved note", |_| saved.exists());
+    assert_eq!(std::fs::read(saved).unwrap(), bytes);
     let message = |h: &mut Harness| {
         h.cx.update(|_, cx| list.read(cx).messages.iter().find(|m| m.id == id).cloned())
     };
@@ -2461,18 +2905,12 @@ fn an_owner_confirms_channel_privacy_and_keeps_its_overrides() {
             SetChannelOverride, SetChannelOverrideParams,
         },
     };
+    let host = OwnServer::start();
     let mut h = open_app();
-    h.sign_in(&unique("priya"));
+    h.enter(&host.url(), "owner", false);
     let chat = h.chat_view();
-    let token = std::env::var("RIPCORD_E2E_SECRET_TOKEN").expect("RIPCORD_E2E_SECRET_TOKEN");
     let client: Arc<Client> = h.cx.update(|_, cx| chat.read(cx).client.clone());
     let rt = tokio();
-    rt.block_on(client.request::<ClaimOwnership>(ClaimOwnershipParams { token }))
-        .unwrap();
-    let c = chat.clone();
-    h.wait_until("the owner role", |cx| {
-        cx.update(|_, cx| c.read(cx).state.is_owner())
-    });
 
     // A channel of its own, with a View-only override for this owner.
     let (category_id, me) = h.cx.update(|_, cx| {
@@ -2858,34 +3296,42 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
         })
     });
 
-    // Holding push-to-talk opens the mic, but the button still unmutes it.
+    // Overrides are silent and independent of the button's resting state.
     h.cx.simulate_accessibility_activation();
-    for (held, action) in [
-        (true, "Unmute and stay live after key release"),
-        (false, "Unmute"),
-    ] {
-        h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_ptt_held(held, cx)));
-        h.wait_until("push-to-talk state on the server", |cx| {
+    let hold = |h: &mut Harness, talk, mute, live, action: &str| {
+        h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_push_held(Held { talk, mute }, cx)));
+        assert_eq!(h.cx.update(|_, cx| voice.read(cx).transmitting()), live);
+        h.wait_until("effective mute on the server", |cx| {
             cx.update(|_, cx| {
                 c.read(cx)
                     .state
                     .my_voice()
-                    .is_some_and(|v| v.state.mic_muted != held)
+                    .is_some_and(|v| v.state.mic_muted != live)
             })
         });
-        h.cx.run_until_parked();
-        let tree: serde_json::Value = h.cx.update(|window, _| {
-            serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap()
-        });
-        assert!(
-            tree["nodes"]
-                .as_object()
-                .unwrap()
-                .values()
-                .any(|node| node["aria"]["label"] == action)
-        );
-    }
+        h.accessible("Button", action);
+    };
+    let talking = "Unmute and stay live after key release";
+    hold(&mut h, true, false, true, talking);
+    hold(&mut h, true, true, false, "Unmute");
+    hold(&mut h, true, false, true, talking);
+    hold(&mut h, false, false, false, "Unmute");
     h.click("voice-mute");
+    hold(
+        &mut h,
+        false,
+        true,
+        false,
+        "Mute and stay muted after key release",
+    );
+    hold(&mut h, false, false, true, "Mute");
+    hold(
+        &mut h,
+        false,
+        true,
+        false,
+        "Mute and stay muted after key release",
+    );
     h.click("voice-deafen");
     h.wait_until("deafened on the server", |cx| {
         cx.update(|_, cx| {
@@ -3096,6 +3542,175 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     rt.block_on(walt.close());
 }
 
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn voice_keys_need_a_fresh_press_after_interruption() {
+    use ripcord_client::protocol::{
+        ChannelPermission::{Join, Speak, ViewChannel},
+        methods::{
+            ChannelOverrideSubject, CreateChannel, CreateChannelParams, SetChannelOverride,
+            SetChannelOverrideParams, UpdateChannel, UpdateChannelParams,
+        },
+    };
+    assert_eq!(std::env::var("RIPCORD_FAKE_AUDIO").as_deref(), Ok("1"));
+    let rt = tokio();
+    let host = OwnServer::fresh();
+    let auth = Auth::new(&host.url());
+    let tokens = rt
+        .block_on(ripcord_e2e::setup::local(
+            &auth,
+            &host.data.0,
+            "owner",
+            PASSWORD,
+        ))
+        .unwrap();
+    let (owner, ready, _events) = rt.block_on(auth.connect(&tokens.token)).unwrap();
+    let (proxy, online) = rt.block_on(signalling_proxy(host.port));
+    let mut h = open_app();
+    h.sign_in_at(&proxy, &unique("speaker"));
+    let chat = h.chat_view();
+    let (voice, client) = h.cx.update(|_, cx| {
+        let c = chat.read(cx);
+        (c.voice.clone(), c.client.clone())
+    });
+    let channel_id = rt
+        .block_on(owner.request::<CreateChannel>(CreateChannelParams {
+            kind: ChannelKind::Voice,
+            name: unique("keys"),
+            category_id: ready.categories[0].id,
+        }))
+        .unwrap()
+        .id;
+    let permissions = |permissions| {
+        rt.block_on(
+            owner.request::<SetChannelOverride>(SetChannelOverrideParams {
+                subject: ChannelOverrideSubject {
+                    channel_id,
+                    user_id: Some(client.state().me.id),
+                    role_id: None,
+                },
+                permissions,
+            }),
+        )
+        .unwrap();
+    };
+    permissions(vec![ViewChannel, Join, Speak]);
+    rt.block_on(owner.request::<UpdateChannel>(UpdateChannelParams {
+        channel_id,
+        private: Some(true),
+        ..Default::default()
+    }))
+    .unwrap();
+    h.cx.update(|w, cx| {
+        voice.update(cx, |v, cx| {
+            v.set_muted(true, cx);
+            v.join(channel_id, w, cx);
+        })
+    });
+    let allowed = |h: &mut Harness, expected| {
+        h.wait_until("microphone permission", |cx| {
+            cx.update(|_, cx| voice.read(cx).read(|s| s.allowed.mic) == Some(expected))
+        });
+    };
+    let talk = |h: &mut Harness| {
+        h.cx.update(|_, cx| {
+            voice.update(cx, |v, cx| {
+                v.set_push_held(
+                    Held {
+                        talk: true,
+                        mute: false,
+                    },
+                    cx,
+                );
+            })
+        })
+    };
+    let live = |h: &mut Harness, expected| {
+        h.wait_until("temporary override and seat agree", |cx| {
+            cx.update(|_, cx| voice.read(cx).transmitting() == expected && voice.read(cx).mic_muted)
+                && client
+                    .state()
+                    .my_voice()
+                    .is_some_and(|s| s.state.mic_muted != expected)
+        });
+    };
+    allowed(&mut h, true);
+    talk(&mut h);
+    live(&mut h, true);
+    h.cx.update(|_, cx| {
+        voice.update(cx, |v, cx| {
+            let mut prefs = v.prefs.clone();
+            prefs.push_to_talk = Some("Ctrl+F17".into());
+            v.set_prefs(prefs, cx);
+        })
+    });
+    live(&mut h, false);
+    if ripcord_desktop::media::ptt::SUPPORTED {
+        h.cx.update(|w, cx| chat.update(cx, |c, cx| c.open_settings(w, cx)));
+        h.click("page-Voice & video");
+        h.wait_until("shortcut editor", |cx| {
+            cx.debug_bounds("record-talk").is_some()
+        });
+        h.click("record-talk");
+        // A global press already queued when the recorder opened must be ignored.
+        talk(&mut h);
+        assert!(!h.cx.update(|_, cx| voice.read(cx).transmitting()));
+        h.cx.simulate_keystrokes("ctrl-f17");
+        live(&mut h, false);
+        // Starting a recording must also preserve an existing temporary mute.
+        h.cx.update(|_, cx| {
+            voice.update(cx, |v, cx| {
+                v.set_push_held(
+                    Held {
+                        talk: false,
+                        mute: true,
+                    },
+                    cx,
+                );
+                v.set_muted(false, cx);
+            })
+        });
+        h.click("record-mute");
+        assert!(!h.cx.update(|_, cx| voice.read(cx).transmitting()));
+        h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_muted(true, cx)));
+        h.click("cancel-voice-keys");
+        h.cx.simulate_keystrokes("escape");
+        h.wait_until("back in voice", |cx| {
+            cx.update(|_, cx| chat.read(cx).settings.is_none())
+        });
+    }
+    talk(&mut h);
+    live(&mut h, true);
+    h.click("voice-deafen");
+    talk(&mut h);
+    h.click("voice-deafen");
+    live(&mut h, false);
+    talk(&mut h);
+    live(&mut h, true);
+    permissions(vec![ViewChannel, Join]);
+    allowed(&mut h, false);
+    talk(&mut h);
+    permissions(vec![ViewChannel, Join, Speak]);
+    allowed(&mut h, true);
+    live(&mut h, false);
+    talk(&mut h);
+    live(&mut h, true);
+    let generation = client.generation();
+    online.send_replace(false);
+    h.wait_until("voice keys stopped offline", |cx| {
+        client.status() != Status::Connected && cx.update(|_, cx| !voice.read(cx).transmitting())
+    });
+    online.send_replace(true);
+    h.wait_until("restored seat", |cx| {
+        client.generation() != generation && cx.update(|_, cx| !voice.read(cx).joining)
+    });
+    live(&mut h, false);
+    h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
+    h.wait_until("seat released", |_| client.state().my_voice().is_none());
+    rt.block_on(owner.request::<DeleteChannel>(ChannelIdParams { channel_id }))
+        .unwrap();
+}
+
 /// Cut only the desktop's WebSocket and LiveKit signalling. The other peer
 /// stays on the server directly; no host network settings change.
 async fn signalling_proxy(port: u16) -> (String, tokio::sync::watch::Sender<bool>) {
@@ -3124,22 +3739,84 @@ async fn signalling_proxy(port: u16) -> (String, tokio::sync::watch::Sender<bool
 
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
-fn an_owner_manages_a_member_with_named_confirmations() {
-    let mut h = open_app();
-    h.sign_in(&unique("nadia"));
-    let chat = h.chat_view();
-    let token = std::env::var("RIPCORD_E2E_SECRET_TOKEN").expect("RIPCORD_E2E_SECRET_TOKEN");
-    let client: Arc<Client> = h.cx.update(|_, cx| chat.read(cx).client.clone());
+fn an_owner_resets_a_password_with_fresh_proof() {
+    let host = OwnServer::with_owner("private-login");
+    let mut owner = open_app();
+    owner.enter(&host.url(), "private-login", false);
+    let chat = owner.chat_view();
+    let client = owner.cx.update(|_, cx| chat.read(cx).client.clone());
     let rt = tokio();
-    rt.block_on(client.request::<ClaimOwnership>(ClaimOwnershipParams { token }))
+    let public = rt
+        .block_on(client.request::<UpdateProfile>(UpdateProfileParams {
+            name: Some("Community Lead".into()),
+            ..Default::default()
+        }))
         .unwrap();
-    let c = chat.clone();
-    h.wait_until("the owner role", |cx| {
-        cx.update(|_, cx| c.read(cx).state.is_owner())
+    let setup = rt
+        .block_on(client.request::<TotpSetup>(PasswordParams {
+            password: PASSWORD.into(),
+        }))
+        .unwrap();
+    rt.block_on(client.request_renewing::<TotpConfirm>(TotpConfirmParams {
+        setup_token: setup.setup_token,
+        code: totp_code(&setup.secret, 0),
+    }))
+    .unwrap();
+
+    let mut member = open_app();
+    member.sign_in_at(&host.url(), "member");
+    let target = member.chat_view();
+    let id = member.cx.update(|_, cx| target.read(cx).state.me.id);
+    let old = member.store().restore().unwrap().unwrap().1;
+    owner.wait_until("the new member", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.members.contains_key(&id))
     });
-    let bob_tokens = register(&Auth::new(&url()), &rt, &unique("bob"));
+    owner
+        .cx
+        .update(|w, cx| chat.update(cx, |c, cx| c.open_management(id, w, cx)));
+    owner.click("owner-actions");
+    owner.click("temporary-password");
+    owner.cx.simulate_input("temporary-password-1");
+    owner.click("moderate-reset-password");
+    owner.cx.simulate_input(PASSWORD);
+    owner.cx.simulate_keystrokes("tab");
+    owner.cx.simulate_input(&setup.recovery_codes[0]);
+    owner.click("confirm-moderation");
+
+    member.connect_view();
+    assert!(matches!(
+        rt.block_on(Auth::new(&host.url()).refresh(&old.refresh_token)),
+        Err(ripcord_client::Error::Api(body)) if body.code == ErrorCode::Unauthorized
+    ));
+    let login = member.credentials(&host.url(), "member", false);
+    member.type_into(|v| &v.password, &login, "temporary-password-1");
+    member.submit(&login);
+    member.chat_view();
+    member.cx.simulate_accessibility_activation();
+    member.accessible("Label", "Replace your temporary password to continue.");
+    member.accessible(
+        "Label",
+        &format!(
+            "Owner Community Lead (#{}) reset your password at ",
+            public.id
+        ),
+    );
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn an_owner_manages_a_member_with_named_confirmations() {
+    let host = OwnServer::start();
+    let mut h = open_app();
+    h.enter(&host.url(), "owner", false);
+    let chat = h.chat_view();
+    let rt = tokio();
+    let bob_tokens = register(&Auth::new(&host.url()), &rt, &unique("bob"));
     let bob = rt
-        .block_on(Client::connect(Auth::new(&url()), &mut bob_tokens.clone()))
+        .block_on(Client::connect(
+            Auth::new(&host.url()),
+            &mut bob_tokens.clone(),
+        ))
         .unwrap()
         .state()
         .me
@@ -3668,12 +4345,11 @@ fn chat_feedback_history_failure_and_upload_retry() {
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn direct_block_leaves_only_my_reaction_clickable() {
-    let server = OwnServer::start();
+    let server = OwnServer::with_owner("bob");
     let rt = tokio();
     let auth = Auth::new(&server.url());
     let mut tokens = register(&auth, &rt, "bob");
     let bob = rt.block_on(Client::connect(auth, &mut tokens)).unwrap();
-    server.claim(&bob, &rt);
     let mut h = open_app();
     h.cx.simulate_accessibility_activation();
     h.sign_in_at(&server.url(), "alice");
@@ -4512,7 +5188,6 @@ fn deleting_a_former_reactor_refreshes_the_open_group() {
             .unwrap()
     };
     let owner = connect("owner");
-    server.claim(&owner, &rt);
     let peer = connect("olive");
     let user_id = peer.state().me.id;
     let mut h = open_app();
@@ -4590,7 +5265,6 @@ fn direct_inbox_keeps_older_unread_and_explains_read_only_history() {
             .unwrap()
     };
     let owner = connect("owner");
-    server.claim(&owner, &rt);
     let peer = connect("olive");
     let other = peer.state().me.id;
     let mut h = open_app();
@@ -4733,7 +5407,7 @@ fn direct_inbox_keeps_older_unread_and_explains_read_only_history() {
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn direct_search_keyboard_limit_and_members_without_channels() {
-    let server = OwnServer::start();
+    let server = OwnServer::with_owner("olive");
     let rt = tokio();
     let auth = Auth::new(&server.url());
     let mut tokens = register(&auth, &rt, "olive");
@@ -4741,7 +5415,6 @@ fn direct_search_keyboard_limit_and_members_without_channels() {
         .block_on(Client::connect(auth.clone(), &mut tokens))
         .unwrap();
     let peer = olive.state().me.id;
-    server.claim(&olive, &rt);
     rt.block_on(olive.request::<UpdateProfile>(UpdateProfileParams {
         name: Some("Olive".into()),
         bio: None,

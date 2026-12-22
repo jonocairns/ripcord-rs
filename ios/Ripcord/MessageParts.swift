@@ -160,10 +160,8 @@ struct EmojiImage: View {
     let size: CGFloat
 
     var body: some View {
-        AsyncImage(url: url) { image in
-            image.resizable().scaledToFit()
-        } placeholder: {
-            Color.clear
+        ServerImage(url: url) { phase in
+            if let image = phase.image { image.resizable().scaledToFit() } else { Color.clear }
         }
         .frame(width: size, height: size)
     }
@@ -226,16 +224,17 @@ struct ReactionPicker: View {
 /// An image attachment, full screen.
 struct ImageViewer: View {
     let url: URL
-    let name: String
+    let client: Client
+    let file: FileRef
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
             RipcordTheme.palette.mediaBackdrop.ignoresSafeArea()
-            AsyncImage(url: url) { phase in
+            ServerImage(url: url, attachment: (client, file)) { phase in
                 if let image = phase.image {
                     image.resizable().scaledToFit()
-                        .accessibilityLabel(name)
+                        .accessibilityLabel(file.originalName)
                         .accessibilityIdentifier("fullImage")
                 } else if phase.error != nil {
                     Label("Couldn't load the image", systemImage: "photo")

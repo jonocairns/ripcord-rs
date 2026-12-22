@@ -38,10 +38,10 @@ use ripcord_client::{
         methods::{
             AddUserRole, BanUser, ChangePassword, ChangePasswordParams, DeleteUser, KickUser,
             MarkChannelRead, MarkDirectRead, MarkDirectReadParams, MarkReadParams,
-            ModerateUserParams, RemoveUserRole, ResetPasswordParams, ResetUserPassword,
-            ResetUserTotp, SendDirect, SendDirectParams, SendMessage, SendMessageParams,
-            SetDirectBlock, SetDirectBlockParams, SignalTyping, TypingParams, UnbanUser,
-            UserIdParams, UserRoleParams,
+            ModerateUserParams, OwnerResetParams, RemoveUserRole, ResetPasswordParams,
+            ResetUserPassword, ResetUserTotp, SendDirect, SendDirectParams, SendMessage,
+            SendMessageParams, SetDirectBlock, SetDirectBlockParams, SignalTyping, TypingParams,
+            UnbanUser, UserIdParams, UserRoleParams,
         },
     },
 };
@@ -115,7 +115,11 @@ pub struct ChatView {
     status: Status,
     /// The client's generation the open channel's history was loaded at.
     generation: u64,
+    session: store::Session,
     saved_tokens: Tokens,
+    saving: Option<Task<()>>,
+    save_failed: bool,
+    signing_out: bool,
     /// History id. None for a new one-to-one draft or no selection.
     pub selected: Option<i64>,
     destination: Option<Destination>,
@@ -188,11 +192,10 @@ pub fn call_renewing<M, V>(
     V: 'static,
 {
     let client = client.clone();
-    let response = net::spawn(cx, async move {
-        let tokens = client.request::<M>(params).await?;
-        client.set_tokens(tokens);
-        Ok(())
-    });
+    let response = net::spawn(
+        cx,
+        async move { client.request_renewing::<M>(params).await },
+    );
     finish(response, window, cx, |this, (), window, cx| {
         then(this, window, cx)
     });
@@ -285,13 +288,14 @@ pub(crate) async fn upload_bytes(
     bytes: Vec<u8>,
 ) -> Result<TempFile, String> {
     let auth = Auth::new(origin);
-    let result = match auth
-        .upload(&client.tokens().token, name, bytes.clone())
-        .await
-    {
+    let used = client.tokens();
+    let result = match auth.upload(&used.token, name, bytes.clone()).await {
         Err(ripcord_client::Error::Api(body)) if body.code == ErrorCode::Unauthorized => {
-            client.refresh_tokens().await.map_err(|e| describe(&e))?;
-            auth.upload(&client.tokens().token, name, bytes).await
+            let current = client
+                .refresh_if_current(&used)
+                .await
+                .map_err(|e| describe(&e))?;
+            auth.upload(&current.token, name, bytes).await
         }
         other => other,
     };
@@ -728,8 +732,19 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let Connected { client, server_url } = connected;
+        let Connected {
+            client,
+            session,
+            saved_tokens,
+        } = connected;
+        let server_url =
+            ripcord_client::server_origin(&session.server_url).expect("connected origin");
         let state = client.state();
+        if !state.me.must_change_password {
+            for notice in &state.me.reset_notices {
+                window.push_notification(Notification::info(notice.clone()), cx);
+            }
+        }
         let composer =
             cx.new(|cx| Composer::new(state.clone(), server_url.clone(), window, cx).inline());
         let mut changes = client.subscribe();
@@ -764,12 +779,13 @@ impl ChatView {
                 }
             }
         });
-        let thumbnails = cx.new(|cx| Thumbnails::new(&server_url, cx));
+        let thumbnails = cx.new(|cx| Thumbnails::new(&server_url, client.clone(), cx));
         let messages = cx.new(|cx| {
             MessageList::new(
                 client.clone(),
                 server_url.clone(),
                 thumbnails.clone(),
+                dir.clone(),
                 store::show_avatars(&dir),
                 cx,
             )
@@ -823,7 +839,11 @@ impl ChatView {
             })
         };
         let mut this = Self {
-            saved_tokens: client.tokens(),
+            session,
+            saved_tokens,
+            saving: None,
+            save_failed: false,
+            signing_out: false,
             status: client.status(),
             generation: client.generation(),
             client,
@@ -861,8 +881,7 @@ impl ChatView {
             _events,
             _subscriptions,
         };
-        // Tokens refreshed before `subscribe()` would never wake `refresh`.
-        store::save(&this.dir, &this.saved(Some(this.saved_tokens.clone())));
+        // Also catch rotations between the first connection and subscribe().
         this.refresh(window, cx);
         this
     }
@@ -894,17 +913,12 @@ impl ChatView {
         self.state = state;
         self.status = self.client.status();
         self.voice.update(cx, |voice, cx| voice.play_pending(cx));
-        let tokens = self.client.tokens();
         if let Status::Stopped(close) = &self.status {
-            store::save(&self.dir, &self.saved(None));
             let reason = describe(&ripcord_client::Error::Closed(Some(close.clone())));
-            cx.emit(SignedOut(Some(reason)));
+            self.end_session(Some(reason), cx);
             return;
         }
-        if tokens != self.saved_tokens {
-            store::save(&self.dir, &self.saved(Some(tokens.clone())));
-            self.saved_tokens = tokens;
-        }
+        self.save_rotation(cx);
         let state = self.state.clone();
         self.parked.retain(|target, _| target.available(&state));
         let previous = self.selected;
@@ -962,10 +976,51 @@ impl ChatView {
         cx.notify();
     }
 
-    fn saved(&self, tokens: Option<Tokens>) -> store::Saved {
-        store::Saved {
-            server_url: Some(self.server_url.clone()),
-            tokens,
+    fn save_rotation(&mut self, cx: &mut Context<Self>) {
+        if self.signing_out || self.save_failed || self.saving.is_some() {
+            return;
+        }
+        let tokens = self.client.tokens();
+        if tokens == self.saved_tokens {
+            return;
+        }
+        let session = self.session.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { session.rotate(&tokens).map(|_| tokens) });
+        self.saving = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.saving = None;
+                match result {
+                    Ok(tokens) => {
+                        this.saved_tokens = tokens;
+                        // A later rotation may have arrived while the vault was open.
+                        this.save_rotation(cx);
+                    }
+                    Err(_) => this.save_failed = true,
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn end_session(&mut self, reason: Option<String>, cx: &mut Context<Self>) {
+        if self.signing_out {
+            return;
+        }
+        self.signing_out = true;
+        self.messages
+            .update(cx, |messages, _| messages.close_media());
+        if let Some(saving) = self.saving.take() {
+            // An in-flight write must not resurrect a session after deletion.
+            cx.spawn(async move |this, cx| {
+                saving.await;
+                let _ = this.update(cx, |_, cx| cx.emit(SignedOut(reason)));
+            })
+            .detach();
+        } else {
+            cx.emit(SignedOut(reason));
         }
     }
 
@@ -1364,17 +1419,18 @@ impl ChatView {
 
     /// Revokes the refresh token and forgets the session.
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
-        let refresh_token = self.client.tokens().refresh_token;
+        let client = self.client.clone();
         let auth = Auth::new(&self.server_url);
         // Leaves voice first: logout could close the socket before
         // voice.leave reaches the server, leaving a ghost seat for 60 s.
         let left = self.voice.update(cx, |voice, cx| voice.leave(cx));
         drop(net::spawn(cx, async move {
-            left.await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), left).await;
+            let refresh_token = client.tokens().refresh_token;
+            drop(client);
             auth.logout(&refresh_token).await
         }));
-        store::save(&self.dir, &self.saved(None));
-        cx.emit(SignedOut(None));
+        self.end_session(None, cx);
     }
 
     fn change_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1618,9 +1674,12 @@ impl ChatView {
                     let reason =
                         Some(reason.read(cx).value().trim().to_string()).filter(|r| !r.is_empty());
                     let password = new_password.read(cx).value().to_string();
+                    if matches!(run, Action::ResetPassword) {
+                        new_password.update(cx, |i, cx| i.set_value("", window, cx));
+                    }
                     chat.update(cx, |this, cx| match run {
                         Action::Kick | Action::Unban => {
-                            this.moderate(user_id, run, reason, password, window, cx)
+                            this.moderate(user_id, run, reason, Default::default(), window, cx)
                         }
                         _ => this.confirm_moderation(user_id, run, reason, password, window, cx),
                     })
@@ -1752,6 +1811,7 @@ impl ChatView {
                             .gap(space::SM)
                             .child(
                                 div()
+                                    .debug_selector(|| "temporary-password".into())
                                     .flex_1()
                                     .min_w_0()
                                     .child(Input::new(new_password).aria_label("New password")),
@@ -1817,6 +1877,9 @@ impl ChatView {
         if let (Action::Ban, Some(reason)) = (action, &reason) {
             detail = format!("{detail} Reason: {reason}");
         }
+        let reset = matches!(action, Action::ResetPassword | Action::ResetTotp);
+        let owner_password = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let owner_code = cx.new(|cx| InputState::new(window, cx).masked(true));
         let chat = cx.entity().downgrade();
         crate::app::open_dialog(window, cx, move |dialog, _, cx| {
             let chat = chat.clone();
@@ -1833,6 +1896,13 @@ impl ChatView {
                                 .text_color(palette(cx).body)
                                 .child(detail.clone()),
                         )
+                        .when(reset, |body| {
+                            body.child(crate::connect::field("Your password", &owner_password))
+                                .child(crate::connect::field(
+                                    "Your authenticator or recovery code (if 2FA is on)",
+                                    &owner_code,
+                                ))
+                        })
                         .child(
                             h_flex()
                                 .gap(space::SM)
@@ -1851,6 +1921,8 @@ impl ChatView {
                                         .on_click({
                                             let reason = reason.clone();
                                             let new_password = new_password.clone();
+                                            let password = owner_password.clone();
+                                            let code = owner_code.clone();
                                             move |_, window, cx| {
                                                 window.close_dialog(cx);
                                                 chat.update(cx, |this, cx| {
@@ -1858,7 +1930,18 @@ impl ChatView {
                                                         user_id,
                                                         action,
                                                         reason.clone(),
-                                                        new_password.clone(),
+                                                        ResetCredentials {
+                                                            new_password: new_password.clone(),
+                                                            owner_password: password
+                                                                .read(cx)
+                                                                .value()
+                                                                .to_string(),
+                                                            owner_code: code
+                                                                .read(cx)
+                                                                .value()
+                                                                .trim()
+                                                                .into(),
+                                                        },
                                                         window,
                                                         cx,
                                                     )
@@ -1911,7 +1994,7 @@ impl ChatView {
         user_id: i64,
         action: Action,
         reason: Option<String>,
-        new_password: String,
+        credentials: ResetCredentials,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1922,6 +2005,11 @@ impl ChatView {
         };
         let moderate = ModerateUserParams { user_id, reason };
         let user = UserIdParams { user_id };
+        let target = OwnerResetParams {
+            user_id,
+            owner_password: credentials.owner_password,
+            owner_code: credentials.owner_code,
+        };
         let client = self.client.clone();
         match action {
             Action::Kick => call::<KickUser, _>(&client, moderate, window, cx, done("Kicked")),
@@ -1930,15 +2018,15 @@ impl ChatView {
             Action::ResetPassword => call::<ResetUserPassword, _>(
                 &client,
                 ResetPasswordParams {
-                    user_id,
-                    new_password,
+                    target,
+                    new_password: credentials.new_password,
                 },
                 window,
                 cx,
                 done("Password reset. They must change it at next sign-in."),
             ),
             Action::ResetTotp => {
-                call::<ResetUserTotp, _>(&client, user, window, cx, done("2FA turned off"))
+                call::<ResetUserTotp, _>(&client, target, window, cx, done("2FA turned off"))
             }
             Action::Delete => {
                 call::<DeleteUser, _>(&client, user, window, cx, |_, _, window, cx| {
@@ -2168,8 +2256,6 @@ impl ChatView {
         let allowed = voice.read(|s| s.allowed).unwrap_or_default();
         let deafened = voice.deafened;
         let muted = voice.mic_muted || deafened;
-        // Push-to-talk temporarily opens the mic without changing the toggle.
-        let talking_on_hold = muted && voice.transmitting();
         let presence = me.map_or(PresenceStatus::Online, |m| m.status);
         let (status, color) = if !connected {
             (presence_label(presence), colors.secondary)
@@ -2177,8 +2263,10 @@ impl ChatView {
             ("Deafened", colors.silenced)
         } else if !allowed.mic {
             ("Listen only", colors.secondary)
-        } else if talking_on_hold {
+        } else if muted && voice.transmitting() {
             ("Live · key held", colors.online)
+        } else if !muted && !voice.transmitting() {
+            ("Muted · key held", colors.silenced)
         } else {
             ("In voice", colors.secondary)
         };
@@ -3021,6 +3109,7 @@ impl ChatView {
     fn render_must_change_password(&self, cx: &Context<Self>) -> impl IntoElement {
         let body = v_flex()
             .gap(space::LG)
+            .children(reset_notices(&self.state.me.reset_notices, cx))
             .child(crate::connect::field(
                 "Current password",
                 &self.current_password,
@@ -3046,11 +3135,35 @@ impl ChatView {
             );
         crate::connect::auth_screen(
             "Choose a new password".into(),
-            Some("An owner reset your password. Set your own to continue.".into()),
+            Some("Replace your temporary password to continue.".into()),
             body,
             cx,
         )
     }
+}
+
+pub(crate) fn reset_notices(
+    notices: &[String],
+    cx: &gpui::App,
+) -> impl Iterator<Item = impl IntoElement> {
+    let color = palette(cx).body;
+    notices.iter().enumerate().map(move |(index, notice)| {
+        let notice = SharedString::from(notice.clone());
+        div()
+            .id(("reset-notice", index))
+            .role(gpui::Role::Label)
+            .aria_label(notice.clone())
+            .type_role(Role::Label)
+            .text_color(color)
+            .child(notice)
+    })
+}
+
+#[derive(Default)]
+pub struct ResetCredentials {
+    new_password: String,
+    owner_password: String,
+    owner_code: String,
 }
 
 #[derive(Clone, Copy)]
@@ -3232,6 +3345,23 @@ impl Panel {
 
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.save_failed && !self.signing_out {
+            return crate::connect::storage_prompt(
+                "Ripcord couldn’t save your renewed sign-in. Unlock your device’s credential store and try again, or sign in again next time.",
+                cx.listener(|this, _, _, cx| {
+                    this.save_failed = false;
+                    this.save_rotation(cx);
+                    cx.notify();
+                }),
+                Some(cx.listener(|this, _, _, cx| {
+                    this.session = store::Session::new(None, this.server_url.clone());
+                    this.save_failed = false;
+                    cx.notify();
+                })),
+                cx,
+            )
+            .into_any_element();
+        }
         if self.state.me.must_change_password {
             return self.render_must_change_password(cx).into_any_element();
         }

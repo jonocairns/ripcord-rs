@@ -1,4 +1,4 @@
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail};
 use ripcord_client::{
@@ -138,6 +138,7 @@ pub async fn start_server(
         .create(true)
         .append(true)
         .open(log)?;
+    let stdout = log.try_clone()?;
     let child = Command::new(bin)
         .env("RIPCORD_DATA_DIR", data_dir)
         .env("RIPCORD_HOST", "127.0.0.1")
@@ -145,7 +146,7 @@ pub async fn start_server(
         .env("RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE", "1000")
         .env("RUST_LOG", "info")
         .envs(env.iter().copied())
-        .stdout(Stdio::null())
+        .stdout(stdout)
         .stderr(log)
         .kill_on_drop(true)
         .spawn()

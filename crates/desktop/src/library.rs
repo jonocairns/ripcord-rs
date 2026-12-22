@@ -33,7 +33,7 @@ use crate::{
     },
     composer::{Composer, ComposerBar, Submit},
     messages::{MessageRow, history_error, mention_tag, reaction_chip, unavailable_notice},
-    settings::{labelled_input, status_control, with_banner_colour},
+    settings::{ReleaseDelay, labelled_input, status_control, wide_row, with_banner_colour},
     theme::{Role, TypeStyle as _, palette, radius, size, space},
     ui, ui_px,
 };
@@ -66,6 +66,7 @@ struct Library {
     status: PresenceStatus,
     show_avatar: bool,
     show_errors: bool,
+    delay: Entity<ReleaseDelay>,
     inputs: [Entity<InputState>; 3],
     action: Option<&'static str>,
     composer: Entity<Composer>,
@@ -125,6 +126,10 @@ impl Library {
             status: PresenceStatus::Online,
             show_avatar: true,
             show_errors: true,
+            delay: cx.new(|cx| {
+                let input = cx.new(|cx| InputState::new(window, cx).default_value("20"));
+                ReleaseDelay::new(input, window, cx)
+            }),
             inputs: [
                 cx.new(|cx| InputState::new(window, cx).placeholder("Your name")),
                 colour,
@@ -468,6 +473,14 @@ impl Library {
                             })),
                     ),
             )
+            .child(section("Settings · slider and precise input", cx))
+            .child(wide_row(
+                "Release delay",
+                "How long the shortcut stays active after you let go.",
+                self.delay.clone(),
+                false,
+                cx,
+            ))
             .child(section("Notifications · tooltip and popup menu", cx))
             .child(h_flex().child(notifications))
             .when(self.show_errors, |el| {

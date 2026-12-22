@@ -6,9 +6,24 @@ The GitHub branch ruleset restricts creating, updating and deleting `refs/heads/
 
 After the builds pass, the deploy job connects to Tycho over Tailscale and streams three Actions artifacts. GitHub retains them for one day. No release mirror, registry login, SSH key or polling job is required. The image is generic. Both desktop clients include `server.txt`, so the runners encrypt them with Tycho's public certificate before uploading. The signed iOS app goes only to internal TestFlight. Never publish the decrypted downloads, archive, server address or private keys.
 
+## Prepare private HTTPS before pushing to main
+
+Get approval before changing Tycho, DNS, certificates or GitHub. A push cannot update the installed receiver. Rehearse with disposable data and a temporary backend name first. Keep the service LAN-only, including when the proxy also serves public sites. Private DNS alone does not restrict access.
+
+1. Point private DNS at **Nginx Proxy Manager (NPM)**. Use a publicly trusted certificate with the full chain, issued via DNS validation. Confirm Tycho can resolve and reach the proxy on 443, even if the proxy has its own LAN address.
+2. Create a dedicated Docker bridge named `ripcord-preview` with a non-overlapping `--subnet` and a smaller `--ip-range` for dynamic addresses. Attach NPM **in addition to** its existing network, with a static `--ip` inside the subnet but outside the dynamic range. Keep NPM’s current default route. Only NPM and Preview should join this bridge. On Unraid preserve user-defined networks and persist the second attachment in the container setup. Verify it survives a restart and container replacement.
+3. In NPM forward `/` to `http://ripcord-preview:4991` (use the rehearsal container name during staging). Enable WebSockets for `/ws` and `/rtc`. Restrict access to LAN clients including Tycho. Turn **Cache Assets** off, even for images: private attachments must pass through Ripcord on every request. Disable request logging because voice URLs may contain credentials. Allow 2 GiB uploads plus multipart overhead, disable request buffering and follow the [proxy timeouts](self-hosting.md#put-a-reverse-proxy-with-tls-in-front). Check that NPM resolves the container name through Docker DNS after a replacement. `127.0.0.1` inside NPM refers to NPM itself.
+4. Preview trusts only NPM’s static bridge address. Configure NPM to use the connecting address as the last entry in `X-Forwarded-For`. Do not trust LAN clients to set `X-Real-IP`. Check the effective configuration for this host, including inherited real-IP and logging rules.
+
+On the disposable instance, verify that changing client-supplied address headers does not reset the login limit and that a second client still gets its own limit. Download a private image while signed in, then request the same URL without credentials and confirm it returns no image. Check login, chat, uploads, downloads, a call and reconnect on desktop and iOS. Check that a bad certificate blocks clients and renewal restores access. Stop on failure.
+
+For cutover, stop and back up the old server and recreate it with its existing image and data bind on the `ripcord-preview` network only. Remove the HTTP port publication. Keep `RIPCORD_RTC_IP` set to **Tycho’s LAN IPv4** and publish port 41000 (TCP and UDP) on that address for media. The swap refuses a published HTTP port. Confirm `/healthz` over HTTPS from Tycho and both clients before and after the swap. Install the reviewed receiver and configuration below before updating the GitHub secret or pushing to `main`.
+
+Schedule the server and client updates together. Keep a separate pre-upgrade backup: first startup expires old activity and sign-ins and clears the legacy Owner token. A container rollback cannot undo those changes. Check **Overview → Access**: upgrading preserves open registration. Tell testers that HTTP stops working and everyone needs to sign in again. Older clients also lack authenticated downloads and the new Owner reset flow. TestFlight processing can outlast the server deployment. Wait for matching builds and check that an updated client can open an existing attachment. Do not re-enable link-only downloads during the gap.
+
 ## Configure GitHub
 
-Restrict the `preview` environment to the `main` branch. Set secret `RIPCORD_PREVIEW_URL` to the LAN HTTP URL including port 4992, variable `PREVIEW_RECIPIENT` to the PEM certificate from Tycho, and variable `APPLE_TEAM_ID` to the signing team ID.
+Restrict the `preview` environment to the `main` branch. Set secret `RIPCORD_PREVIEW_URL` to the exact private HTTPS origin (lowercase DNS name, no port, path or trailing slash), variable `PREVIEW_RECIPIENT` to the PEM certificate from Tycho, and variable `APPLE_TEAM_ID` to the signing team ID.
 
 For TestFlight, add environment secrets `ASC_PRIVATE_KEY` (the complete .p8 file), `ASC_KEY_ID` and `ASC_ISSUER_ID` for an App Store Connect team key with upload and tester group access. Apple team keys apply across apps. The key authenticates uploads. It does not sign the app.
 
@@ -35,7 +50,7 @@ The `ios` job uploads only `io.github.jonocairns.ripcord.preview` for internal t
 
 ## Configure Tycho once
 
-Keep reviewed copies of `receive.sh` and `tycho.sh` in `/boot/config/ripcord-preview/` with the private LAN IPv4 in `ip` and the dedicated RSA key and certificate (`recipient.key` and `recipient.pem`). Keep the key on Tycho. A push cannot replace the installed scripts. The existing Preview bridge container and data bind must be present.
+Keep reviewed copies of `receive.sh`, `check-url.sh` and `tycho.sh` in `/boot/config/ripcord-preview/` with the exact expected HTTPS origin in `url`, Tycho’s LAN IPv4 in `ip`, the NPM container name in `proxy` and the dedicated RSA key and certificate (`recipient.key` and `recipient.pem`). Keep the key on Tycho. The receiver compares the sealed Windows package with this local origin and tests HTTPS through private DNS without following redirects. The existing Preview container and data bind must be present.
 
 On Unraid, add this loopback entry to `/etc/inetd.conf` at boot via `/boot/config/go`. Reload `inetd` with `kill -HUP "$(cat /run/inetd.pid)"` after adding it. Enable Tailscale Serve once with `tailscale serve --bg --tcp=9492 --proxy-protocol=1 tcp://127.0.0.1:9492`. Never enable Funnel.
 

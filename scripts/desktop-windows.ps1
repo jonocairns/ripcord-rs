@@ -13,6 +13,11 @@ $rust = Split-Path -Parent $PSScriptRoot
 Push-Location $rust
 try {
     $name = if ($Preview) { "Ripcord Preview" } else { "Ripcord" }
+    if ($Preview -and $env:RIPCORD_PREVIEW_URL) {
+        # Use Git Bash on Windows runners, not the WSL launcher.
+        & "$env:ProgramFiles\Git\bin\bash.exe" scripts/preview/check-url.sh
+        if ($LASTEXITCODE -ne 0) { throw 'Invalid Preview HTTPS origin' }
+    }
     if (!$Prebuilt) {
         $flags = if ($Preview) { @("--features", "preview") } else { @() }
         cargo build --release --locked -p ripcord-desktop --bin ripcord-desktop @flags
@@ -30,6 +35,7 @@ try {
     New-Item -ItemType Directory $stage | Out-Null
     Copy-Item (Join-Path $out "ripcord-desktop.exe") (Join-Path $stage "$name.exe")
     Copy-Item "assets/fonts/figtree/OFL.txt" (Join-Path $stage "Figtree-LICENSE.txt")
+    Copy-Item "assets/voice-filter/*.txt" $stage
     if ($Preview -and $env:RIPCORD_PREVIEW_URL) {
         [IO.File]::WriteAllText((Join-Path $stage "server.txt"), $env:RIPCORD_PREVIEW_URL)
     }

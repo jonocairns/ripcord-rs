@@ -419,6 +419,7 @@ mod tests {
                 id: ME,
                 identity: "me".into(),
                 must_change_password: false,
+                reset_notices: vec![],
                 totp_enabled: false,
             },
             roles: vec![

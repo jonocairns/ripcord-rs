@@ -426,6 +426,40 @@ fn frame_width(frame: &Frame) -> usize {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs livekit-server; run by scripts/e2e.sh"]
+async fn advanced_noise_suppression_switches_on_the_live_mic() {
+    let (_livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
+    wait_until("the desktop's mic to sound at the viewer", || {
+        viewer.received(TrackSource::Microphone).loud > 50
+    })
+    .await;
+    let mic = viewer.publication(TrackSource::Microphone).unwrap();
+    let before = viewer.received(TrackSource::Microphone).frames;
+    session.send(Cmd::Devices(Devices {
+        advanced_noise_suppression: true,
+        ..Default::default()
+    }));
+    assert!(
+        loud_in_a_second(&viewer).await < 10,
+        "steady tone suppressed"
+    );
+    assert!(
+        viewer.received(TrackSource::Microphone).frames - before > 50,
+        "the viewer still receives filtered frames"
+    );
+    assert_eq!(
+        viewer.publication(TrackSource::Microphone),
+        Some(mic.clone())
+    );
+    assert!(session.take_problem().is_none());
+    session.send(Cmd::Devices(Devices::default()));
+    assert!(loud_in_a_second(&viewer).await > 50, "the mic is back");
+    assert_eq!(viewer.publication(TrackSource::Microphone), Some(mic));
+    session.leave().await;
+    viewer.room.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs livekit-server; run by scripts/e2e.sh"]
 async fn mic_mute_deafen_share_watch_and_revoke() {
     let (livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
 

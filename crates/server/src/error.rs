@@ -11,6 +11,26 @@ pub struct ApiError(pub ErrorBody);
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
+// Never format the error or its chain: they can contain paths, values and SQL.
+pub fn report(operation: &'static str, error: impl Into<anyhow::Error>) -> &'static str {
+    let error = error.into();
+    let setting = error.downcast_ref::<crate::config::Setting>().map(|s| s.0);
+    let database = error.downcast_ref::<sqlx::Error>();
+    let sqlite_code = database
+        .and_then(sqlx::Error::as_database_error)
+        .and_then(|e| e.code()?.parse::<i32>().ok());
+    let code = match (error.downcast_ref::<std::io::Error>(), database) {
+        (Some(e), _) | (_, Some(sqlx::Error::Io(e))) => format!("{:?}", e.kind()),
+        (_, Some(sqlx::Error::PoolTimedOut)) => "pool_timeout".into(),
+        (_, Some(sqlx::Error::RowNotFound)) => "row_not_found".into(),
+        (_, Some(_)) => "database_error".into(),
+        _ if setting.is_some() => "invalid_config".into(),
+        _ => "internal".into(),
+    };
+    tracing::error!(operation, setting, code, sqlite_code, "operation failed");
+    operation
+}
+
 impl ApiError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         ApiError(ErrorBody::new(code, message))
@@ -34,22 +54,27 @@ impl ApiError {
         ApiError(body)
     }
 
-    /// Logs the cause and hides it from the client.
-    pub fn internal(cause: impl std::fmt::Display) -> Self {
-        tracing::error!(error = %cause, "internal error");
+    pub fn internal(operation: &'static str) -> Self {
+        tracing::error!(operation, "internal error");
+        Self::new(ErrorCode::Internal, "Internal server error")
+    }
+
+    pub fn io(operation: &'static str, error: std::io::Error) -> Self {
+        report(operation, error);
         Self::new(ErrorCode::Internal, "Internal server error")
     }
 }
 
 impl From<sqlx::Error> for ApiError {
     fn from(error: sqlx::Error) -> Self {
-        ApiError::internal(error)
+        Self::from(anyhow::Error::from(error))
     }
 }
 
 impl From<anyhow::Error> for ApiError {
     fn from(error: anyhow::Error) -> Self {
-        ApiError::internal(format!("{error:#}"))
+        report("processing request", error);
+        Self::new(ErrorCode::Internal, "Internal server error")
     }
 }
 

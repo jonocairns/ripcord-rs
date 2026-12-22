@@ -92,8 +92,7 @@ pub async fn create_emoji((state, session): Ctx<'_>, p: CreateEmojiParams) -> Ap
         &mut tx,
         "CREATED_EMOJI",
         Some(session.user_id),
-        Some(json!({ "name": p.name })),
-        None,
+        Some(json!({ "emojiId": id })),
     )
     .await?;
     tx.commit().await?;
@@ -128,8 +127,7 @@ pub async fn rename_emoji((state, session): Ctx<'_>, p: RenameEmojiParams) -> Ap
         &mut tx,
         "UPDATED_EMOJI",
         Some(session.user_id),
-        Some(json!({ "fromName": before.name, "toName": p.name })),
-        None,
+        Some(json!({ "emojiId": p.emoji_id })),
     )
     .await?;
     tx.commit().await?;
@@ -141,20 +139,19 @@ pub async fn rename_emoji((state, session): Ctx<'_>, p: RenameEmojiParams) -> Ap
 pub async fn delete_emoji((state, session): Ctx<'_>, p: EmojiIdParams) -> ApiResult<Empty> {
     access::require(&state.db.read, session.user_id, Permission::ManageEmojis).await?;
     let mut tx = state.db.write.begin().await?;
-    let removed: Option<(String, i64)> =
-        sqlx::query_as("DELETE FROM emojis WHERE id = ? RETURNING name, file_id")
+    let removed: Option<i64> =
+        sqlx::query_scalar("DELETE FROM emojis WHERE id = ? RETURNING file_id")
             .bind(p.emoji_id)
             .fetch_optional(&mut *tx)
             .await?;
-    let Some((name, file_id)) = removed else {
+    let Some(file_id) = removed else {
         return Err(ApiError::new(ErrorCode::NotFound, "Emoji not found"));
     };
     activity(
         &mut tx,
         "DELETED_EMOJI",
         Some(session.user_id),
-        Some(json!({ "name": name })),
-        None,
+        Some(json!({ "emojiId": p.emoji_id })),
     )
     .await?;
     tx.commit().await?;
@@ -321,14 +318,7 @@ pub async fn update_storage(
     .bind(p.overflow_action.map(files::overflow_action_to_db))
     .execute(&mut *tx)
     .await?;
-    activity(
-        &mut tx,
-        "EDIT_SERVER_SETTINGS",
-        Some(session.user_id),
-        Some(json!({ "values": p })),
-        None,
-    )
-    .await?;
+    activity(&mut tx, "EDIT_SERVER_SETTINGS", Some(session.user_id), None).await?;
     tx.commit().await?;
     Ok(files::storage_settings(&state.db.read).await?)
 }
