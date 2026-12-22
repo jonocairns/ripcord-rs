@@ -31,6 +31,48 @@ final class SessionFlowTests: RipcordUITestCase {
     }
 
     @MainActor
+    func testReturningDuringAnOutageGivesReconnectTimeBeforeWarning() async throws {
+        try launchFresh(serverURL: fixture("RIPCORD_PROXY_URL"))
+        signIn()
+        let down = URL(fileURLWithPath: try fixture("RIPCORD_CONTROL_DIR"))
+            .appendingPathComponent("proxy-down")
+        addTeardownBlock { try? FileManager.default.removeItem(at: down) }
+        let banner = app.descendants(matching: .any)["reconnecting"]
+        let account = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label ENDSWITH 'Online'")).firstMatch
+        XCTAssertTrue(account.exists)
+
+        XCUIDevice.shared.press(.home)
+        try Data().write(to: down)
+        // Time spent in the background must not exhaust the grace period.
+        try await Task.sleep(for: .seconds(3))
+        app.activate()
+        // Let the Home Screen zoom finish before checking the visible list.
+        try await Task.sleep(for: .milliseconds(700))
+        XCTAssertFalse(banner.exists)
+        XCTAssertTrue(account.exists)
+        capture("reconnect-return")
+
+        XCTAssertTrue(banner.waitForExistence(timeout: 4))
+        XCTAssertFalse(account.exists)
+        capture("reconnect-outage")
+        app.buttons["newMessage"].tap()
+        let warning = app.staticTexts["pickerReconnecting"]
+        XCTAssertTrue(warning.waitForExistence(timeout: 5))
+        app.buttons["recipient-Ava"].tap()
+        let confirm = app.buttons["confirmRecipients"]
+        XCTAssertFalse(confirm.isEnabled)
+        capture("reconnect-picker")
+
+        try FileManager.default.removeItem(at: down)
+        XCTAssertTrue(confirm.wait(for: \.isEnabled, toEqual: true, timeout: 30))
+        XCTAssertFalse(warning.exists)
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(account.waitForExistence(timeout: 5))
+        XCTAssertFalse(banner.exists)
+    }
+
+    @MainActor
     func testRelaunchRefreshesAndSavesTheSession() throws {
         try launchFresh()
         signIn()

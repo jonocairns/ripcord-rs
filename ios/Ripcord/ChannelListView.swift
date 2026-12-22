@@ -58,7 +58,7 @@ struct ChannelListView: View {
                                 .labelStyle(.iconOnly)
                         }
                     }
-                    if session.status == .reconnecting {
+                    if session.showsReconnectWarning {
                         Label("Reconnecting…", systemImage: "arrow.triangle.2.circlepath")
                             .font(RipcordTheme.Typography.label)
                             .foregroundStyle(RipcordTheme.palette.danger)
@@ -386,17 +386,17 @@ struct ChannelListView: View {
         if let me = session.state?.me {
             let name = session.directory.profileNames[me.id] ?? me.identity
             let avatar = session.directory.byId[me.id]?.avatar
-            let connected = session.status == .connected
+            let reconnecting = session.showsReconnectWarning
             HStack(spacing: RipcordTheme.Space.md) {
                 MemberAvatar(name: name, userId: me.id, imageURL: avatar.flatMap(session.url(of:)))
                     .overlay(alignment: .bottomTrailing) {
-                        PresenceDot(color: connected ? RipcordTheme.palette.online : RipcordTheme.palette.away,
+                        PresenceDot(color: reconnecting ? RipcordTheme.palette.away : RipcordTheme.palette.online,
                                     background: RipcordTheme.palette.raised)
                     }
                 VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
                     Text(name).font(RipcordTheme.Typography.navigation).fontWeight(.semibold)
                         .foregroundStyle(RipcordTheme.palette.heading).lineLimit(1).truncationMode(.middle)
-                    Text(connected ? "Online" : "Reconnecting")
+                    Text(reconnecting ? "Reconnecting" : "Online")
                         .font(RipcordTheme.Typography.timestamp).foregroundStyle(RipcordTheme.palette.secondary)
                 }
                 Spacer(minLength: 0)

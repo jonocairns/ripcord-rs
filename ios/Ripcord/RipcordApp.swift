@@ -23,7 +23,10 @@ struct RipcordApp: App {
                 // A session that could not connect tries again when the user
                 // comes back to the app.
                 .onChange(of: scenePhase) { _, phase in
-                    if phase == .active {
+                    if phase == .background {
+                        session.backgrounded = true
+                    } else if phase == .active {
+                        session.backgrounded = false
                         session.voice?.activity.startIfNeeded()
                         Task { await session.retry() }
                     }

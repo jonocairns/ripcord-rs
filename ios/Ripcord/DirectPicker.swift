@@ -194,8 +194,9 @@ struct DirectPicker: View {
                     Text("Use up to 64 characters for the group name.")
                 } else if let failure {
                     Text(failure)
-                } else if session.status == .reconnecting {
+                } else if session.showsReconnectWarning {
                     Text("Reconnecting…")
+                        .accessibilityIdentifier("pickerReconnecting")
                 }
             }
             .font(RipcordTheme.Typography.caption).foregroundStyle(RipcordTheme.palette.danger)

@@ -626,7 +626,7 @@ struct ChatView: View {
 
     @ViewBuilder private func bottomBar(_ channel: ChatRoom, proxy: ScrollViewProxy) -> some View {
         VStack(spacing: 0) {
-            if session.status == .reconnecting {
+            if session.showsReconnectWarning {
                 Label("Reconnecting…", systemImage: "arrow.triangle.2.circlepath")
                     .font(RipcordTheme.Typography.label)
                     .foregroundStyle(RipcordTheme.palette.danger)
