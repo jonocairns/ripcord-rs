@@ -419,7 +419,7 @@
             VStack(spacing: RipcordTheme.Space.lg) {
                 VStack(spacing: RipcordTheme.Space.lg) {
                     sample(.name) {
-                        CredentialField(title: "Display name") {
+                        CredentialField(title: "Display name", focused: naming) {
                             TextField("Display name", text: $name).focused($naming).submitLabel(.done)
                         }
                         .disabled(saving)
