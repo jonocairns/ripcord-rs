@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 
 /// Sign-in, resuming, and signing out. Each test signs in a new user.
@@ -46,6 +47,101 @@ final class SessionFlowTests: RipcordUITestCase {
         app.buttons["tabChannels"].tap()
         openChannel("General Text")
         XCTAssertTrue(app.descendants(matching: .any)["chatTitle"].exists)
+    }
+
+    @MainActor
+    func testTwoFactorSetupKeepsContextUntilCodesAreSaved() throws {
+        let identity = "ios-2fa-\(UUID().uuidString.prefix(8).lowercased())"
+        try launchFresh()
+        signIn(identity)
+        app.buttons["tabYou"].tap()
+        let link = app.buttons["twoFactor"]
+        link.tap()
+        let password = app.secureTextFields["Current password"]
+        XCTAssertTrue(password.waitForExistence(timeout: 5))
+        let next = app.buttons["Continue"]
+        XCTAssertFalse(next.isEnabled)
+        let warning = app.staticTexts["Changing two-factor sign-in ends calls and signs out other devices."]
+        XCTAssertTrue(warning.exists)
+        checkSteps(current: 1)
+        capture("two-factor-start")
+        password.tap()
+        password.typeText(identity)
+        XCTAssertTrue(app.keyboards.firstMatch.exists)
+        XCTAssertTrue(next.isEnabled)
+        capture("two-factor-typing")
+        next.tap()
+        let error = app.descendants(matching: .any)["twoFactorError"]
+        XCTAssertTrue(error.waitForExistence(timeout: 5))
+        capture("two-factor-password-error")
+        password.tap()
+        password.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: identity.count))
+        password.typeText("\(identity)-password\n")
+
+        let key = app.descendants(matching: .any)["authenticatorKey"]
+        XCTAssertTrue(key.waitForExistence(timeout: 10))
+        XCTAssertFalse(password.exists)
+        XCTAssertTrue(warning.exists)
+        checkSteps(current: 2)
+        let code = app.secureTextFields["Authenticator code"]
+        let enable = app.buttons["Turn on two-factor sign-in"]
+        XCTAssertFalse(enable.isEnabled)
+        code.tap()
+        code.typeText("1")
+        enable.tap()
+        XCTAssertTrue(error.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["I saved my codes"].exists)
+        code.tap()
+        code.typeText(XCUIKeyboardKey.delete.rawValue)
+        code.typeText(try authenticatorCode(key.label))
+        enable.tap()
+
+        let codes = app.descendants(matching: .any)["recoveryCodes"]
+        XCTAssertTrue(codes.waitForExistence(timeout: 10))
+        XCTAssertFalse(key.exists)
+        XCTAssertFalse(code.exists)
+        checkSteps(current: 3)
+        XCTAssertEqual(codes.label.split(separator: "\n").count, 8)
+        XCTAssertFalse(app.navigationBars.buttons.firstMatch.exists)
+        app.buttons["I saved my codes"].tap()
+        XCTAssertTrue(link.waitForExistence(timeout: 5))
+        link.tap()
+        XCTAssertTrue(app.buttons["Replace recovery codes"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Turn off two-factor sign-in"].exists)
+    }
+
+    @MainActor
+    private func checkSteps(current: Int) {
+        for number in 1...3 {
+            let step = app.staticTexts["setupStep\(number)"]
+            XCTAssertTrue(step.exists)
+            if number <= current {
+                XCTAssertEqual(step.value as? String, number == current ? "Current" : "Completed")
+            }
+        }
+    }
+
+    // Act as an authenticator for the disposable account, using the displayed
+    // Base32 key. Never write the key or the recovery codes to a test attachment.
+    private func authenticatorCode(_ key: String) throws -> String {
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+        var bytes = Data()
+        var bits = 0, buffer = 0
+        for character in key {
+            buffer = (buffer << 5) | (try XCTUnwrap(alphabet.firstIndex(of: character)))
+            bits += 5
+            if bits >= 8 {
+                bits -= 8
+                bytes.append(UInt8(truncatingIfNeeded: buffer >> bits))
+            }
+        }
+        var counter = (UInt64(Date().timeIntervalSince1970) / 30).bigEndian
+        let digest = withUnsafeBytes(of: &counter) {
+            Array(HMAC<Insecure.SHA1>.authenticationCode(for: Data($0), using: SymmetricKey(data: bytes)))
+        }
+        let offset = Int(digest[19] & 15)
+        let value = digest[offset..<(offset + 4)].reduce(0) { ($0 << 8) | Int($1) }
+        return String(format: "%06d", (value & 0x7fff_ffff) % 1_000_000)
     }
 
     @MainActor

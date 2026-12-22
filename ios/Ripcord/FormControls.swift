@@ -2,6 +2,7 @@ import SwiftUI
 
 struct CredentialField<Content: View>: View {
     let title: String
+    var focused = false
     @ViewBuilder let content: Content
 
     var body: some View {
@@ -16,7 +17,8 @@ struct CredentialField<Content: View>: View {
                 .padding(RipcordTheme.Space.md)
                 .frame(minHeight: RipcordTheme.Size.touch)
                 .background(RipcordTheme.palette.raised, in: outline)
-                .overlay(outline.strokeBorder(RipcordTheme.palette.border))
+                .overlay(outline.strokeBorder(focused ? RipcordTheme.palette.focus : RipcordTheme.palette.border,
+                                              lineWidth: focused ? 2 : 1))
         }
     }
 }
