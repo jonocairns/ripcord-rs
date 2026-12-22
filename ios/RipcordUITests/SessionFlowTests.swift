@@ -38,9 +38,8 @@ final class SessionFlowTests: RipcordUITestCase {
             .appendingPathComponent("proxy-down")
         addTeardownBlock { try? FileManager.default.removeItem(at: down) }
         let banner = app.descendants(matching: .any)["reconnecting"]
-        let account = app.descendants(matching: .any).matching(
-            NSPredicate(format: "label ENDSWITH 'Online'")).firstMatch
-        XCTAssertTrue(account.exists)
+        let account = app.buttons["accountSettings"]
+        XCTAssertTrue(account.label.hasSuffix("Online"))
 
         XCUIDevice.shared.press(.home)
         try Data().write(to: down)
@@ -50,11 +49,11 @@ final class SessionFlowTests: RipcordUITestCase {
         // Let the Home Screen zoom finish before checking the visible list.
         try await Task.sleep(for: .milliseconds(700))
         XCTAssertFalse(banner.exists)
-        XCTAssertTrue(account.exists)
+        XCTAssertTrue(account.label.hasSuffix("Online"))
         capture("reconnect-return")
 
         XCTAssertTrue(banner.waitForExistence(timeout: 4))
-        XCTAssertFalse(account.exists)
+        XCTAssertTrue(account.label.hasSuffix("Reconnecting"))
         capture("reconnect-outage")
         app.buttons["newMessage"].tap()
         let warning = app.staticTexts["pickerReconnecting"]
@@ -69,6 +68,7 @@ final class SessionFlowTests: RipcordUITestCase {
         XCTAssertFalse(warning.exists)
         app.buttons["Cancel"].tap()
         XCTAssertTrue(account.waitForExistence(timeout: 5))
+        XCTAssertTrue(account.label.hasSuffix("Online"))
         XCTAssertFalse(banner.exists)
     }
 
@@ -102,8 +102,7 @@ final class SessionFlowTests: RipcordUITestCase {
     func testSignOutEverywhereRequiresConfirmationAndClearsKeychain() throws {
         try launchFresh()
         signIn()
-        app.buttons["serverMenu"].tap()
-        app.buttons["Settings"].tap()
+        app.buttons["accountSettings"].tap()
         let revoke = app.buttons["signOutEverywhere"]
         XCTAssertTrue(revoke.waitForExistence(timeout: 5))
         revoke.tap()

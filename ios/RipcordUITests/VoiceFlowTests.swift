@@ -163,6 +163,11 @@ final class VoiceFlowTests: RipcordUITestCase {
         await waitUntil(mine, NSPredicate(format: "label CONTAINS 'Muted'"))
         await waitForValue(peer, "Speaking", timeout: 20)
         capture("channels-in-call")
+        XCTAssertFalse(app.buttons["accountSettings"].exists)
+        app.buttons["serverMenu"].tap()
+        app.buttons["Settings"].tap()
+        XCTAssertTrue(app.buttons["signOutEverywhere"].waitForExistence(timeout: 5))
+        app.buttons["Done"].tap()
         microphone.tap()
         await waitForValue(microphone, "Unmuted")
         await waitUntil(mine, NSPredicate(format: "NOT (label CONTAINS 'Muted')"))
@@ -203,6 +208,7 @@ final class VoiceFlowTests: RipcordUITestCase {
         app.navigationBars.buttons.firstMatch.tap()
         XCTAssertTrue(peer.waitForExistence(timeout: 10))
         XCTAssertTrue(mine.waitForNonExistence(timeout: 10), "My seat remained after leaving voice")
+        XCTAssertTrue(app.buttons["accountSettings"].isHittable)
         XCTAssertNotEqual(current.value as? String, "In call")
     }
 

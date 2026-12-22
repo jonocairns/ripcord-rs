@@ -239,6 +239,19 @@ final class DirectFlowTests: RipcordUITestCase {
             XCTAssertTrue(app.buttons["direct-\(group.id)"].label.contains("Last activity"))
         }
         XCTAssertEqual(app.buttons["showAllDirects"].label, "Show all (9)")
+        let inbox = app.buttons["toggleDirects"]
+        XCTAssertGreaterThan(inbox.frame.minY, app.buttons["channel-General Voice 2"].frame.maxY)
+        XCTAssertFalse(unread.isHittable)
+        openChannel("General Text")
+        tap("unreadDirects")
+        // Check before tapping: XCTest can otherwise scroll a hidden row into view.
+        XCTAssertTrue(unread.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(inbox.isHittable)
+        let inboxY = inbox.frame.minY
+        tap("direct-\(recent[6].id)")
+        XCTAssertTrue(app.buttons["chatTitle"].waitForExistence(timeout: 5))
+        back()
+        XCTAssertEqual(inbox.frame.minY, inboxY, accuracy: 1)
         capture("direct-compact")
         tap("showAllDirects")
         XCTAssertTrue(hidden.exists)
