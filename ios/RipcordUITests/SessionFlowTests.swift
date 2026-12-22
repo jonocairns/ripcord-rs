@@ -90,6 +90,7 @@ final class SessionFlowTests: RipcordUITestCase {
         code.typeText("1")
         enable.tap()
         XCTAssertTrue(error.waitForExistence(timeout: 5))
+        checkSteps(current: 2)
         XCTAssertFalse(app.buttons["I saved my codes"].exists)
         code.tap()
         code.typeText(XCUIKeyboardKey.delete.rawValue)

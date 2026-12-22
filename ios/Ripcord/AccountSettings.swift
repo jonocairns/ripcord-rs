@@ -234,7 +234,13 @@ struct TwoFactorView: View {
                 try await action(client)
                 password = ""
                 code = ""
-            } catch { failure = SessionModel.message(for: error) }
+            } catch {
+                if case RipcordError.Api(_, _, "setupToken"?, _) = error {
+                    stage = .credentials
+                    code = ""
+                }
+                failure = SessionModel.message(for: error)
+            }
         }
     }
 }
