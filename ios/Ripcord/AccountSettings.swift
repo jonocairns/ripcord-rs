@@ -1,19 +1,35 @@
 import SwiftUI
 
+struct SettingsSection<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        Section {
+            content
+        } header: {
+            Text(title).font(RipcordTheme.Typography.section).foregroundStyle(RipcordTheme.palette.secondary)
+        }
+        .listRowBackground(RipcordTheme.palette.raised)
+    }
+}
+
 struct AccountSettings: View {
     let session: SessionModel
     @State private var confirming = false
 
     var body: some View {
-        Section("Account") {
+        SettingsSection(title: "Account") {
             NavigationLink("Change password", value: HomeRoute.password)
             NavigationLink(value: HomeRoute.twoFactor) {
-                LabeledContent("Two-factor sign-in", value: session.state?.me.totpEnabled == true ? "On" : "Off")
+                LabeledContent("Two-factor sign-in") {
+                    Text(session.state?.me.totpEnabled == true ? "On" : "Off")
+                        .foregroundStyle(RipcordTheme.palette.secondary)
+                }
             }
             ForEach(session.state?.me.resetNotices ?? [], id: \.self) { Text($0) }
         }
-        .listRowBackground(RipcordTheme.palette.raised)
-        Section("Sessions") {
+        SettingsSection(title: "Sessions") {
             Button("Sign out on this device", role: .destructive) { Task { await session.signOut() } }
                 .foregroundStyle(RipcordTheme.palette.danger)
             Button("Sign out everywhere", role: .destructive) { confirming = true }
@@ -26,7 +42,6 @@ struct AccountSettings: View {
                 }
             if let error = session.errorMessage { Text(error).foregroundStyle(RipcordTheme.palette.danger) }
         }
-        .listRowBackground(RipcordTheme.palette.raised)
         .disabled(session.busy)
     }
 }

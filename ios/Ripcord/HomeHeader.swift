@@ -17,7 +17,7 @@ struct HomeHeader: View {
             case .channels:
                 Button(action: serverMenu) {
                     HStack(spacing: RipcordTheme.Space.sm) {
-                        Text(server).lineLimit(2).minimumScaleFactor(0.7).multilineTextAlignment(.leading)
+                        Text(server).lineLimit(2).minimumScaleFactor(0.6).multilineTextAlignment(.leading)
                         Image(systemName: "chevron.right").font(RipcordTheme.Typography.title)
                             .foregroundStyle(p.body).accessibilityHidden(true)
                     }
@@ -36,7 +36,7 @@ struct HomeHeader: View {
                 avatar.overlay(alignment: .bottomTrailing) {
                     PresenceDot(color: reconnecting ? p.away : p.online, background: p.homeStart)
                 }
-                VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
+                VStack(alignment: .leading, spacing: 0) {
                     Text(avatar.name).font(.title2.bold()).lineLimit(2).truncationMode(.middle)
                     Text(reconnecting ? "Reconnecting" : "Online")
                         .font(RipcordTheme.Typography.section).foregroundStyle(p.body)
@@ -66,6 +66,7 @@ struct ServerSheet: View {
     let members: () -> Void
     let blocked: () -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .body) private var iconWidth = RipcordTheme.Space.xl
 
     var body: some View {
         let p = RipcordTheme.palette
@@ -83,34 +84,37 @@ struct ServerSheet: View {
                     row("Members", icon: "person.2", action: members)
                         .accessibilityIdentifier("serverMembers")
                     if session.state?.supportsDirects == true {
-                        Divider().padding(.leading, RipcordTheme.Size.touch)
+                        Divider().padding(.leading, RipcordTheme.Space.lg + iconWidth + RipcordTheme.Space.md)
                         row("Blocked members", icon: "person.crop.circle.badge.minus", action: blocked)
                     }
                 }
                 .background(p.raised, in: RoundedRectangle(cornerRadius: RipcordTheme.Radius.home))
-                Button(role: .destructive) { Task { await session.signOut() } } label: {
-                    Label("Sign out", systemImage: "rectangle.portrait.and.arrow.right")
-                        .frame(maxWidth: .infinity, minHeight: RipcordTheme.Size.touch, alignment: .leading)
-                        .padding(.horizontal, RipcordTheme.Space.lg).padding(.vertical, RipcordTheme.Space.xs)
-                        .foregroundStyle(p.danger).background(p.raised, in: Capsule())
+                row("Sign out", icon: "rectangle.portrait.and.arrow.right", role: .destructive) {
+                    Task { await session.signOut() }
                 }
+                .background(p.raised, in: RoundedRectangle(cornerRadius: RipcordTheme.Radius.home))
                 .accessibilityIdentifier("signOut").disabled(session.busy)
             }
-            .font(RipcordTheme.Typography.navigation).buttonStyle(.plain)
+            .font(RipcordTheme.Typography.message.weight(.medium)).buttonStyle(.plain)
             .padding(.horizontal, RipcordTheme.Space.lg).padding(.top, RipcordTheme.Space.xl)
         }
         .presentationBackground(p.chat).presentationDragIndicator(.visible)
-        .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.height(288), .large])
+        .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.height(312), .large])
     }
 
-    private func row(_ label: String, icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack {
-                Label(label, systemImage: icon)
-                Spacer()
-                Image(systemName: "chevron.right").foregroundStyle(RipcordTheme.palette.secondary).accessibilityHidden(true)
+    private func row(_ label: String, icon: String, role: ButtonRole? = nil, action: @escaping () -> Void) -> some View {
+        Button(role: role, action: action) {
+            HStack(spacing: RipcordTheme.Space.md) {
+                Image(systemName: icon).frame(width: iconWidth).accessibilityHidden(true)
+                Text(label)
+                Spacer(minLength: 0)
+                if role == nil {
+                    Image(systemName: "chevron.right").font(RipcordTheme.Typography.section)
+                        .foregroundStyle(RipcordTheme.palette.secondary).accessibilityHidden(true)
+                }
             }
-            .frame(minHeight: RipcordTheme.Size.touch).foregroundStyle(RipcordTheme.palette.body)
+            .frame(minHeight: RipcordTheme.Size.touch)
+            .foregroundStyle(role == .destructive ? RipcordTheme.palette.danger : RipcordTheme.palette.body)
             .padding(.horizontal, RipcordTheme.Space.lg).padding(.vertical, RipcordTheme.Space.xs)
             .contentShape(Rectangle())
         }

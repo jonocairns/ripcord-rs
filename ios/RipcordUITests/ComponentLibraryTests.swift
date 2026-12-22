@@ -21,8 +21,9 @@
             let mic = app.buttons["toggleMicrophone"]
             mic.tap()
             XCTAssertEqual(mic.value as? String, "Unmuted")
-            app.buttons["tabMessages"].tap()
-            XCTAssertTrue(app.buttons["tabMessages"].isSelected)
+            let messages = app.scrollViews.buttons["tabMessages"]
+            messages.tap()
+            XCTAssertTrue(messages.isSelected)
             capture("component-library-interactions")
             app.buttons["leaveVoice"].tap()
             XCTAssertFalse(mic.exists)

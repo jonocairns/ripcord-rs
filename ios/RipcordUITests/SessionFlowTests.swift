@@ -45,7 +45,7 @@ final class SessionFlowTests: RipcordUITestCase {
         let down = URL(fileURLWithPath: try fixture("RIPCORD_CONTROL_DIR"))
             .appendingPathComponent("proxy-down")
         addTeardownBlock { try? FileManager.default.removeItem(at: down) }
-        let banner = app.descendants(matching: .any)["reconnecting"]
+        let banner = app.staticTexts["reconnecting"]
         let account = app.buttons["tabYou"]
         XCTAssertEqual(account.value as? String, "Online")
 
@@ -64,6 +64,10 @@ final class SessionFlowTests: RipcordUITestCase {
         XCTAssertEqual(account.value as? String, "Reconnecting")
         capture("reconnect-outage")
         app.buttons["tabMessages"].tap()
+        capture("reconnect-messages")
+        XCTAssertTrue(app.buttons["tabMessages"].isSelected)
+        XCTAssertEqual(banner.label, "Reconnecting…")
+        XCTAssertTrue(app.frame.contains(banner.frame))
         app.buttons["newMessage"].tap()
         let warning = app.staticTexts["pickerReconnecting"]
         XCTAssertTrue(warning.waitForExistence(timeout: 5))
@@ -78,6 +82,7 @@ final class SessionFlowTests: RipcordUITestCase {
         app.buttons["Cancel"].tap()
         XCTAssertTrue(account.waitForExistence(timeout: 5))
         XCTAssertEqual(account.value as? String, "Online")
+        XCTAssertFalse(banner.exists)
         app.buttons["tabChannels"].tap()
         XCTAssertFalse(banner.exists)
     }

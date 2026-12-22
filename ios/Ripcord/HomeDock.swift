@@ -54,16 +54,17 @@ struct HomeDock: View {
                 }
                 .font(RipcordTheme.Typography.heading)
                 .frame(width: RipcordTheme.Space.xl, height: RipcordTheme.Space.xl)
-                .overlay(alignment: .topTrailing) {
+                .overlay(alignment: .topLeading) {
                     if unread > 0 {
                         Text(unread > 99 ? "99+" : "\(unread)")
                             .font(RipcordTheme.Typography.tab).monospacedDigit()
                             .padding(.horizontal, RipcordTheme.Space.xs)
                             .frame(minWidth: 18, minHeight: 18)
                             .foregroundStyle(colors.onBadge).background(colors.badge, in: Capsule())
-                            .fixedSize().offset(x: RipcordTheme.Space.lg, y: -RipcordTheme.Space.xs)
+                            .fixedSize().offset(x: RipcordTheme.Space.xl, y: -RipcordTheme.Space.xs)
                     }
                 }
+                .dynamicTypeSize(...DynamicTypeSize.xLarge)
                 Text(item.rawValue).font(RipcordTheme.Typography.tab).lineLimit(1).minimumScaleFactor(0.75)
             }
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)

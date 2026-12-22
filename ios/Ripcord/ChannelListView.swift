@@ -117,35 +117,30 @@ struct ChannelListView: View {
             HomeHeader(tab: tab, server: state.server.name, avatar: avatar, reconnecting: session.showsReconnectWarning,
                        canSend: canSend, serverMenu: { sheet = .server }, members: { sheet = .members },
                        newMessage: { sheet = .picker })
-            Group {
-                switch tab {
-                case .channels: channelList
-                case .messages:
-                    ScrollViewReader { proxy in
-                        ScrollView { inbox(state).padding(RipcordTheme.Space.lg) }
-                            .onAppear {
-                                guard revealUnread else { return }
-                                revealUnread = false
-                                let unread = state.directUnread
-                                if let first = state.directs.first(where: { unread[$0.id] != nil }) {
-                                    proxy.scrollTo(first.id, anchor: .top)
-                                }
-                            }
-                    }
-                case .you: settings
+            VStack(spacing: 0) {
+                if session.showsReconnectWarning && tab != .you {
+                    Label("Reconnecting…", systemImage: "arrow.triangle.2.circlepath")
+                        .font(RipcordTheme.Typography.label)
+                        .foregroundStyle(p.danger)
+                        .padding(RipcordTheme.Space.md)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(p.dangerSurface, in: RoundedRectangle(cornerRadius: RipcordTheme.Radius.control))
+                        .padding(.horizontal, RipcordTheme.Space.lg).padding(.top, RipcordTheme.Space.md)
+                        .accessibilityIdentifier("reconnecting")
                 }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
+                // End the scrollable hit area above the dock, including its side gutters.
+                content(state)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .overlay(alignment: .bottom) {
+                        LinearGradient(colors: [.clear, p.navigation], startPoint: .top, endPoint: .bottom)
+                            .frame(height: RipcordTheme.Space.xl).allowsHitTesting(false)
+                    }
                 HomeDock(selection: $tab, avatar: avatar, reconnecting: session.showsReconnectWarning,
                          channelUnread: unread, directUnread: state.supportsDirects ? state.directUnread.values.reduce(0, +) : nil,
                          call: voiceBar)
                     .padding(.horizontal, RipcordTheme.Space.xl)
                     .padding(.vertical, RipcordTheme.Space.xs)
-                    .background {
-                        LinearGradient(colors: [.clear, p.navigation], startPoint: .top, endPoint: .bottom)
-                            .ignoresSafeArea(edges: .bottom).allowsHitTesting(false)
-                    }
             }
             .background(p.navigation)
             .clipShape(UnevenRoundedRectangle(topLeadingRadius: RipcordTheme.Radius.home,
@@ -156,20 +151,38 @@ struct ChannelListView: View {
         .background(p.navigation.ignoresSafeArea())
     }
 
+    @ViewBuilder private func content(_ state: ClientState) -> some View {
+        switch tab {
+        case .channels: channelList
+        case .messages:
+            ScrollViewReader { proxy in
+                ScrollView { inbox(state).padding(RipcordTheme.Space.lg) }
+                    .onAppear {
+                        guard revealUnread else { return }
+                        revealUnread = false
+                        let unread = state.directUnread
+                        if let first = state.directs.first(where: { unread[$0.id] != nil }) {
+                            proxy.scrollTo(first.id, anchor: .top)
+                        }
+                    }
+            }
+        case .you: settings
+        }
+    }
+
     private var settings: some View {
         let p = RipcordTheme.palette
         return List {
-            Section("Connected server") {
+            SettingsSection(title: "Connected server") {
                 Text(session.clientURL).textSelection(.enabled)
                 Text(trustNotice()).font(RipcordTheme.Typography.caption).foregroundStyle(p.secondary)
                     .accessibilityIdentifier("trustNotice")
             }
-            .listRowBackground(p.raised)
             AccountSettings(session: session)
             #if DEBUG
-                Section("Developer") {
+                SettingsSection(title: "Developer") {
                     Button("Component library", systemImage: "square.grid.2x2") { sheet = .componentLibrary }
-                }.listRowBackground(p.raised)
+                }
             #endif
         }
         .font(RipcordTheme.Typography.navigation)
@@ -203,16 +216,6 @@ struct ChannelListView: View {
                         Button("Dismiss", systemImage: "xmark") { noticesDismissed = true }
                             .labelStyle(.iconOnly)
                     }
-                }
-                if session.showsReconnectWarning {
-                    Label("Reconnecting…", systemImage: "arrow.triangle.2.circlepath")
-                        .font(RipcordTheme.Typography.label)
-                        .foregroundStyle(RipcordTheme.palette.danger)
-                        .padding(RipcordTheme.Space.md)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RipcordTheme.palette.dangerSurface,
-                                    in: RoundedRectangle(cornerRadius: RipcordTheme.Radius.control))
-                        .accessibilityIdentifier("reconnecting")
                 }
                 if session.state?.channels.isEmpty == true {
                     Text("No channels available.")
