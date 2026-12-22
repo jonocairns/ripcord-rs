@@ -125,6 +125,7 @@ final class ChatExtrasFlowTests: RipcordUITestCase {
         // Leave as soon as the picker returns. The upload (or its result)
         // belongs to General Text, never the direct draft opened next.
         app.navigationBars.buttons.firstMatch.tap()
+        app.buttons["tabMessages"].tap()
         app.buttons["newMessage"].tap()
         XCTAssertTrue(app.buttons["recipient-Ava"].waitForExistence(timeout: 10))
         app.buttons["recipient-Ava"].tap()
@@ -133,6 +134,7 @@ final class ChatExtrasFlowTests: RipcordUITestCase {
         XCTAssertFalse(pending.exists)
         XCTAssertFalse(app.buttons["attachPhoto"].exists)
         app.navigationBars.buttons.firstMatch.tap()
+        app.buttons["tabChannels"].tap()
         openChannel("General Text")
         XCTAssertTrue(pending.waitForExistence(timeout: 20), app.debugDescription)
         await waitUntil(send, NSPredicate(format: "isEnabled == true"), timeout: 20)

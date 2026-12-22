@@ -10,6 +10,9 @@
         @State private var watching = true
         @State private var fire = false
         @State private var muted = true
+        @State private var deafened = false
+        @State private var inCall = true
+        @State private var tab = HomeTab.channels
 
         var body: some View {
             let p = RipcordTheme.palette
@@ -95,12 +98,10 @@
                     draft = ""
                     composing = false
                 }
-                HStack(spacing: RipcordTheme.Space.md) {
-                    VoiceControl(kind: .microphone(muted: muted)) { muted.toggle() }
-                    Text(muted ? "Muted" : "Unmuted")
-                        .font(RipcordTheme.Typography.label)
-                        .foregroundStyle(RipcordTheme.palette.body)
-                }
+                Toggle("Preview a call", isOn: $inCall)
+                    .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.body)
+                HomeDock(selection: $tab, avatar: MemberAvatar(name: "River", userId: 2),
+                         channelUnread: 2, directUnread: 103, call: inCall ? previewCall : nil)
                 Button("Reset examples") {
                     composing = false
                     draft = ""
@@ -108,11 +109,24 @@
                     watching = true
                     fire = false
                     muted = true
+                    deafened = false
+                    inCall = true
+                    tab = .channels
                 }
                 .buttonStyle(PrimaryButtonStyle())
-                .disabled(draft.isEmpty && reply.isEmpty && watching && !fire && muted)
+                .disabled(draft.isEmpty && reply.isEmpty && watching && !fire && muted && !deafened && inCall && tab == .channels)
             }
             .padding(RipcordTheme.Space.lg)
+        }
+
+        private var previewCall: VoiceBar {
+            VoiceBar(channelName: "General Voice", reconnecting: false, micMuted: muted || deafened, deafened: deafened,
+                     onOpen: { tab = .channels },
+                     toggleMute: {
+                         muted = !(muted || deafened)
+                         deafened = false
+                     },
+                     toggleDeafen: { deafened.toggle() }, leave: { inCall = false })
         }
     }
 #endif

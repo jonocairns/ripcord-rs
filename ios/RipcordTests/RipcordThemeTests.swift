@@ -21,7 +21,7 @@ final class RipcordThemeTests: XCTestCase {
     private func surfaces(_ p: RipcordTheme.Palette) -> [(String, Color)] {
         [
             ("navigation", p.navigation), ("chat", p.chat), ("raised", p.raised),
-            ("selected", p.selected), ("control highlight", p.controlHighlight),
+            ("selected", p.selected), ("control highlight", p.controlHighlight), ("dock", p.dock),
         ]
     }
 
@@ -105,6 +105,9 @@ final class RipcordThemeTests: XCTestCase {
                 ("muted mic", p.silenced, p.dangerSurface),
                 ("blocked member", p.silenced, p.raised),
                 ("unread badge", p.onBadge, p.badge),
+                ("home title", p.heading, p.homeStart), ("home title", p.heading, p.homeEnd),
+                ("home status", p.body, p.homeStart), ("home status", p.body, p.homeEnd),
+                ("home action", p.heading, p.headerAction),
                 ("media", p.mediaInk, p.mediaBackdrop), ("stage", p.mediaInk, p.stage),
             ]
             for (appearance, style, contrast) in appearances {

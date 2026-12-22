@@ -10,7 +10,8 @@ final class SessionFlowTests: RipcordUITestCase {
         capture("sign-in")
         signIn()
 
-        XCTAssertTrue(app.navigationBars["ripcord"].exists)
+        XCTAssertEqual(app.buttons["serverMenu"].label, "ripcord")
+        XCTAssertTrue(app.buttons["tabChannels"].isSelected)
         for name in ["General Text", "General Text 2"] {
             XCTAssertTrue(app.buttons["channel-\(name)"].exists, name)
         }
@@ -20,12 +21,19 @@ final class SessionFlowTests: RipcordUITestCase {
         XCTAssertTrue(app.staticTexts["Text Channels"].exists)
         XCTAssertTrue(app.staticTexts["Voice Channels"].exists)
 
-        app.buttons["serverMenu"].tap()
-        app.buttons["Settings"].tap()
+        app.buttons["showMembers"].tap()
+        XCTAssertTrue(app.buttons["closeMembers"].waitForExistence(timeout: 5))
+        app.buttons["closeMembers"].tap()
+        app.buttons["tabYou"].tap()
         XCTAssertTrue(app.staticTexts[try fixture("RIPCORD_SERVER_URL")].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["trustNotice"].label.contains("end-to-end encryption"))
         capture("server-settings")
-        app.buttons["Done"].tap()
+        app.buttons["Change password"].tap()
+        XCTAssertTrue(app.secureTextFields["currentPassword"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["tabChannels"].exists)
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(app.buttons["tabYou"].isSelected)
+        app.buttons["tabChannels"].tap()
         openChannel("General Text")
         XCTAssertTrue(app.descendants(matching: .any)["chatTitle"].exists)
     }
@@ -38,8 +46,8 @@ final class SessionFlowTests: RipcordUITestCase {
             .appendingPathComponent("proxy-down")
         addTeardownBlock { try? FileManager.default.removeItem(at: down) }
         let banner = app.descendants(matching: .any)["reconnecting"]
-        let account = app.buttons["accountSettings"]
-        XCTAssertTrue(account.label.hasSuffix("Online"))
+        let account = app.buttons["tabYou"]
+        XCTAssertEqual(account.value as? String, "Online")
 
         XCUIDevice.shared.press(.home)
         try Data().write(to: down)
@@ -49,12 +57,13 @@ final class SessionFlowTests: RipcordUITestCase {
         // Let the Home Screen zoom finish before checking the visible list.
         try await Task.sleep(for: .milliseconds(700))
         XCTAssertFalse(banner.exists)
-        XCTAssertTrue(account.label.hasSuffix("Online"))
+        XCTAssertEqual(account.value as? String, "Online")
         capture("reconnect-return")
 
         XCTAssertTrue(banner.waitForExistence(timeout: 4))
-        XCTAssertTrue(account.label.hasSuffix("Reconnecting"))
+        XCTAssertEqual(account.value as? String, "Reconnecting")
         capture("reconnect-outage")
+        app.buttons["tabMessages"].tap()
         app.buttons["newMessage"].tap()
         let warning = app.staticTexts["pickerReconnecting"]
         XCTAssertTrue(warning.waitForExistence(timeout: 5))
@@ -68,7 +77,8 @@ final class SessionFlowTests: RipcordUITestCase {
         XCTAssertFalse(warning.exists)
         app.buttons["Cancel"].tap()
         XCTAssertTrue(account.waitForExistence(timeout: 5))
-        XCTAssertTrue(account.label.hasSuffix("Online"))
+        XCTAssertEqual(account.value as? String, "Online")
+        app.buttons["tabChannels"].tap()
         XCTAssertFalse(banner.exists)
     }
 
@@ -102,7 +112,7 @@ final class SessionFlowTests: RipcordUITestCase {
     func testSignOutEverywhereRequiresConfirmationAndClearsKeychain() throws {
         try launchFresh()
         signIn()
-        app.buttons["accountSettings"].tap()
+        app.buttons["tabYou"].tap()
         let revoke = app.buttons["signOutEverywhere"]
         XCTAssertTrue(revoke.waitForExistence(timeout: 5))
         revoke.tap()

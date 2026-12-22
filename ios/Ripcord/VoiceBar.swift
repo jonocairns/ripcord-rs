@@ -3,14 +3,19 @@ import SwiftUI
 /// The call's controls, shown under every screen while in voice: which
 /// channel, mute, deafen, and leave.
 struct VoiceBar: View {
-    let voice: VoiceModel
     let channelName: String
+    let reconnecting: Bool
+    let micMuted: Bool
+    let deafened: Bool
+    var publishing = false
     let onOpen: () -> Void
+    let toggleMute: (() -> Void)?
+    let toggleDeafen: () -> Void
+    let leave: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         let colors = RipcordTheme.palette
-        let reconnecting = voice.showsReconnecting
         let ink = reconnecting ? colors.away : colors.online
         HStack(spacing: RipcordTheme.Space.sm) {
             Button(action: onOpen) {
@@ -20,15 +25,13 @@ struct VoiceBar: View {
                             .font(RipcordTheme.Typography.section).foregroundStyle(ink)
                             .lineLimit(1).minimumScaleFactor(0.75)
                     } else {
-                        Image(systemName: reconnecting ? "arrow.triangle.2.circlepath" : "waveform")
-                            .font(RipcordTheme.Typography.heading)
-                            .foregroundStyle(ink)
-                            .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
-                            Text(reconnecting ? "Reconnecting" : "Voice connected")
-                                .font(RipcordTheme.Typography.section).foregroundStyle(ink)
-                            Text(channelName).font(RipcordTheme.Typography.caption)
-                                .foregroundStyle(colors.body).lineLimit(1).truncationMode(.middle)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: RipcordTheme.Space.sm) {
+                                Image(systemName: reconnecting ? "arrow.triangle.2.circlepath" : "waveform")
+                                    .font(RipcordTheme.Typography.heading).foregroundStyle(ink)
+                                status(ink)
+                            }
+                            status(ink)
                         }
                     }
                     Spacer(minLength: 0)
@@ -41,8 +44,8 @@ struct VoiceBar: View {
             .accessibilityIdentifier("openVoice")
 
             HStack(spacing: RipcordTheme.Space.sm) {
-                if voice.canSpeak {
-                    VoiceControl(kind: .microphone(muted: voice.micMuted)) { voice.toggleMute() }
+                if let toggleMute {
+                    VoiceControl(kind: .microphone(muted: micMuted), action: toggleMute)
                 } else {
                     // Listen-only: the token has no microphone.
                     Image(systemName: "mic.slash")
@@ -50,18 +53,26 @@ struct VoiceBar: View {
                         .foregroundStyle(colors.silenced)
                         .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
                         .accessibilityLabel("Listen only")
-                        .accessibilityValue(voice.publishing ? "Publishing" : "Not publishing")
+                        .accessibilityValue(publishing ? "Publishing" : "Not publishing")
                         .accessibilityIdentifier("listenOnly")
                 }
-                VoiceControl(kind: .headphones(deafened: voice.deafened)) { voice.toggleDeafen() }
-                VoiceControl(kind: .leave) { Task { await voice.leave() } }
+                VoiceControl(kind: .headphones(deafened: deafened), action: toggleDeafen)
+                VoiceControl(kind: .leave, action: leave)
             }
         }
-        .padding(.horizontal, RipcordTheme.Space.lg).padding(.vertical, RipcordTheme.Space.sm)
-        .background(colors.navigation)
-        .overlay(alignment: .top) { colors.rule.frame(height: 1) }
-        .sensoryFeedback(.selection, trigger: voice.micMuted)
-        .sensoryFeedback(.selection, trigger: voice.deafened)
+        .padding(.leading, RipcordTheme.Space.lg).padding(.trailing, RipcordTheme.Space.md)
+        .padding(.vertical, RipcordTheme.Space.sm)
+        .sensoryFeedback(.selection, trigger: micMuted)
+        .sensoryFeedback(.selection, trigger: deafened)
+    }
+
+    private func status(_ ink: Color) -> some View {
+        VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
+            Text(reconnecting ? "Reconnecting" : "Voice connected")
+                .font(RipcordTheme.Typography.section).foregroundStyle(ink)
+            Text(channelName).font(RipcordTheme.Typography.caption)
+                .foregroundStyle(RipcordTheme.palette.body).lineLimit(1).truncationMode(.middle)
+        }
     }
 }
 

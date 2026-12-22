@@ -21,7 +21,12 @@
             let mic = app.buttons["toggleMicrophone"]
             mic.tap()
             XCTAssertEqual(mic.value as? String, "Unmuted")
+            app.buttons["tabMessages"].tap()
+            XCTAssertTrue(app.buttons["tabMessages"].isSelected)
             capture("component-library-interactions")
+            app.buttons["leaveVoice"].tap()
+            XCTAssertFalse(mic.exists)
+            capture("component-library-tabs")
             app.buttons["Reset examples"].tap()
             XCTAssertFalse(message(containing: reply).exists)
             XCTAssertEqual(mic.value as? String, "Muted")
@@ -40,10 +45,9 @@
 
         @MainActor
         private func openLibrary() {
-            let menu = app.buttons["serverMenu"]
-            XCTAssertTrue(menu.waitForExistence(timeout: 20))
-            menu.tap()
-            app.buttons["Developer"].tap()
+            let you = app.buttons["tabYou"]
+            XCTAssertTrue(you.waitForExistence(timeout: 20))
+            you.tap()
             app.buttons["Component library"].tap()
             XCTAssertTrue(message(containing: "@River").waitForExistence(timeout: 5))
             XCTAssertTrue(composer.exists)
@@ -54,7 +58,7 @@
         private func closeLibrary() {
             app.buttons["Done"].tap()
             XCTAssertTrue(composer.waitForNonExistence(timeout: 5))
-            XCTAssertTrue(app.buttons["serverMenu"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["tabYou"].waitForExistence(timeout: 5))
         }
     }
 #endif

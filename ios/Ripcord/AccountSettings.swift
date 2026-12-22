@@ -6,15 +6,18 @@ struct AccountSettings: View {
 
     var body: some View {
         Section("Account") {
-            NavigationLink("Change password") { ChangePasswordView(session: session) }
-            NavigationLink { TwoFactorView(session: session) } label: {
+            NavigationLink("Change password", value: HomeRoute.password)
+            NavigationLink(value: HomeRoute.twoFactor) {
                 LabeledContent("Two-factor sign-in", value: session.state?.me.totpEnabled == true ? "On" : "Off")
             }
             ForEach(session.state?.me.resetNotices ?? [], id: \.self) { Text($0) }
         }
+        .listRowBackground(RipcordTheme.palette.raised)
         Section("Sessions") {
             Button("Sign out on this device", role: .destructive) { Task { await session.signOut() } }
+                .foregroundStyle(RipcordTheme.palette.danger)
             Button("Sign out everywhere", role: .destructive) { confirming = true }
+                .foregroundStyle(RipcordTheme.palette.danger)
                 .accessibilityIdentifier("signOutEverywhere")
                 .confirmationDialog("Sign out everywhere?", isPresented: $confirming, titleVisibility: .visible) {
                     Button("Sign out on all devices", role: .destructive) { Task { await session.signOutEverywhere() } }
@@ -23,11 +26,12 @@ struct AccountSettings: View {
                 }
             if let error = session.errorMessage { Text(error).foregroundStyle(RipcordTheme.palette.danger) }
         }
+        .listRowBackground(RipcordTheme.palette.raised)
         .disabled(session.busy)
     }
 }
 
-private struct TwoFactorView: View {
+struct TwoFactorView: View {
     let session: SessionModel
     @Environment(\.dismiss) private var dismiss
     @State private var password = ""

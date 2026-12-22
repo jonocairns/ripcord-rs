@@ -113,6 +113,8 @@ final class VoiceFlowTests: RipcordUITestCase {
         signIn()
         // The list shows who sits in a voice channel before joining.
         XCTAssertTrue(element("voiceSeat-Tone").waitForExistence(timeout: 10), app.debugDescription)
+        let channels = app.buttons["tabChannels"]
+        let tabsY = channels.frame.minY
 
         app.buttons["channel-General Voice"].tap()
         tapJoin(capturePreview: true)
@@ -163,11 +165,12 @@ final class VoiceFlowTests: RipcordUITestCase {
         await waitUntil(mine, NSPredicate(format: "label CONTAINS 'Muted'"))
         await waitForValue(peer, "Speaking", timeout: 20)
         capture("channels-in-call")
-        XCTAssertFalse(app.buttons["accountSettings"].exists)
-        app.buttons["serverMenu"].tap()
-        app.buttons["Settings"].tap()
+        XCTAssertEqual(channels.frame.minY, tabsY, accuracy: 1)
+        XCTAssertLessThan(microphone.frame.maxY, tabsY)
+        app.buttons["tabYou"].tap()
         XCTAssertTrue(app.buttons["signOutEverywhere"].waitForExistence(timeout: 5))
-        app.buttons["Done"].tap()
+        XCTAssertTrue(microphone.isHittable)
+        channels.tap()
         microphone.tap()
         await waitForValue(microphone, "Unmuted")
         await waitUntil(mine, NSPredicate(format: "NOT (label CONTAINS 'Muted')"))
@@ -187,15 +190,19 @@ final class VoiceFlowTests: RipcordUITestCase {
 
         // Both bars must remain usable while typing in a call.
         openChannel("General Text")
+        XCTAssertFalse(channels.exists)
         XCTAssertLessThanOrEqual(composer.frame.maxY, microphone.frame.minY)
         composer.tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
         composer.typeText("Still here")
         XCTAssertTrue(microphone.isHittable)
         XCTAssertLessThanOrEqual(app.buttons["sendMessage"].frame.maxY, microphone.frame.minY)
+        capture("composer-in-call")
         app.buttons["dismissKeyboard"].tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
         app.navigationBars.buttons.firstMatch.tap()
+        app.buttons["tabMessages"].tap()
+        XCTAssertTrue(app.buttons["openVoice"].isHittable)
         app.buttons["newMessage"].tap()
         XCTAssertTrue(app.buttons["recipient-Ava"].waitForExistence(timeout: 10))
         app.buttons["recipient-Ava"].tap()
@@ -206,9 +213,11 @@ final class VoiceFlowTests: RipcordUITestCase {
         app.buttons["leaveVoice"].tap()
         XCTAssertTrue(app.buttons["toggleMicrophone"].waitForNonExistence(timeout: 10))
         app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(app.buttons["tabMessages"].isSelected)
+        channels.tap()
         XCTAssertTrue(peer.waitForExistence(timeout: 10))
         XCTAssertTrue(mine.waitForNonExistence(timeout: 10), "My seat remained after leaving voice")
-        XCTAssertTrue(app.buttons["accountSettings"].isHittable)
+        XCTAssertEqual(channels.frame.minY, tabsY, accuracy: 1)
         XCTAssertNotEqual(current.value as? String, "In call")
     }
 
