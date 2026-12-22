@@ -4,13 +4,13 @@ import XCTest
 
 final class ReconnectTests: XCTestCase {
     @MainActor
-    func testQuickRecoveryCancelsTheWarningAndDisconnectCue() async throws {
+    private func signInThroughProxy() async throws -> (SessionModel, Client, URL) {
         let environment = ProcessInfo.processInfo.environment
         let control = URL(fileURLWithPath: try XCTUnwrap(environment["RIPCORD_CONTROL_DIR"]))
         let down = control.appendingPathComponent("proxy-down")
         let store = KeychainStore(service: UUID().uuidString)
         let session = SessionModel(store: store)
-        defer {
+        addTeardownBlock { @MainActor in
             InteractionSounds.onPlay = nil
             try? FileManager.default.removeItem(at: down)
             session.client?.close()
@@ -21,6 +21,12 @@ final class ReconnectTests: XCTestCase {
         session.password = "\(session.identity)-password"
         await session.signIn()
         let client = try XCTUnwrap(session.client, session.errorMessage ?? "sign-in failed")
+        return (session, client, down)
+    }
+
+    @MainActor
+    func testQuickRecoveryCancelsTheWarningAndDisconnectCue() async throws {
+        let (session, client, down) = try await signInThroughProxy()
         let generation = client.generation()
         var disconnects = 0
         InteractionSounds.onPlay = { if $0 == .disconnect { disconnects += 1 } }
@@ -39,5 +45,49 @@ final class ReconnectTests: XCTestCase {
         XCTAssertEqual(session.status, .connected)
         XCTAssertFalse(session.showsReconnectWarning)
         XCTAssertEqual(disconnects, 0)
+    }
+
+    @MainActor
+    func testServerKickPlaysOneDisconnectWithoutRetrying() async throws {
+        let (session, client, _) = try await signInThroughProxy()
+        var disconnects = 0
+        InteractionSounds.onPlay = { if $0 == .disconnect { disconnects += 1 } }
+
+        try await client.signOutEverywhere()
+        for _ in 0..<100 where session.phase == .signedIn {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(session.phase, .signedOut)
+        XCTAssertEqual(session.errorMessage, "Signed out on all devices.")
+        XCTAssertEqual(disconnects, 1)
+    }
+
+    @MainActor
+    func testRevocationOnRetryPlaysOneDisconnectBeforeOrAfterTheWarning() async throws {
+        for waitForWarning in [false, true] {
+            let (session, client, down) = try await signInThroughProxy()
+            var disconnects = 0
+            InteractionSounds.onPlay = { if $0 == .disconnect { disconnects += 1 } }
+
+            // Revoke the refresh token without kicking the live socket. Only
+            // the retry will find out that the session has ended.
+            try await Auth(baseUrl: session.serverURL).logout(refreshToken: client.tokens().refreshToken)
+            client.expireAccessTokenForTesting()
+            try Data().write(to: down)
+            for _ in 0..<200 where session.status == .connected || (waitForWarning && !session.showsReconnectWarning) {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(session.status, .reconnecting)
+            XCTAssertEqual(session.showsReconnectWarning, waitForWarning)
+            XCTAssertEqual(disconnects, waitForWarning ? 1 : 0)
+            try FileManager.default.removeItem(at: down)
+
+            for _ in 0..<300 where session.phase == .signedIn {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(session.phase, .signedOut)
+            XCTAssertEqual(session.errorMessage, "Your session expired. Sign in again.")
+            XCTAssertEqual(disconnects, 1, "warning already played: \(waitForWarning)")
+        }
     }
 }

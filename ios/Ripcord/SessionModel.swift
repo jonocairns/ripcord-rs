@@ -350,7 +350,10 @@ final class SessionModel {
         }
         let status = client.status()
         if case .stopped(let code, let reason) = status {
-            if sounds.contains(.disconnect) { InteractionSounds.play(.disconnect) }
+            // A refused retry stops without queuing another disconnect.
+            if sounds.contains(.disconnect) || (self.status == .reconnecting && !showsReconnectWarning) {
+                InteractionSounds.play(.disconnect)
+            }
             if let me = state?.me { identity = me.identity }
             end(reason: Self.message(for: RipcordError.Closed(code: code, reason: reason)))
             return
