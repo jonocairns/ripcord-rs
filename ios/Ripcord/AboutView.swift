@@ -4,7 +4,7 @@ struct RipcordMark: View {
     var width = RipcordTheme.Size.mark
 
     var body: some View {
-        Image(decorative: "RipcordLogo").resizable().scaledToFit()
+        Image(decorative: "RipcordLogo").resizable().interpolation(.high).scaledToFit()
             .frame(width: width).foregroundStyle(RipcordTheme.palette.accent)
     }
 }

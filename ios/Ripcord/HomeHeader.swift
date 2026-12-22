@@ -9,6 +9,7 @@ struct HomeHeader: View {
     let serverMenu: () -> Void
     let members: () -> Void
     let newMessage: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         let p = RipcordTheme.palette
@@ -18,6 +19,7 @@ struct HomeHeader: View {
                 Button(action: serverMenu) {
                     HStack(spacing: RipcordTheme.Space.sm) {
                         Text(server).lineLimit(2).minimumScaleFactor(0.6).multilineTextAlignment(.leading)
+                            .frame(maxHeight: typeSize.isAccessibilitySize ? nil : RipcordTheme.Size.touch)
                         Image(systemName: "chevron.right").font(RipcordTheme.Typography.title)
                             .foregroundStyle(p.body).accessibilityHidden(true)
                     }
@@ -37,7 +39,8 @@ struct HomeHeader: View {
                     PresenceDot(color: reconnecting ? p.away : p.online, background: p.homeStart)
                 }
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(avatar.name).lineLimit(2).minimumScaleFactor(0.6).truncationMode(.middle)
+                    Text(avatar.name).lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
+                        .minimumScaleFactor(0.6).truncationMode(.middle)
                     Text(reconnecting ? "Reconnecting" : "Online")
                         .font(RipcordTheme.Typography.section).foregroundStyle(p.body)
                 }
