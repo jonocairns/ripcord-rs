@@ -123,8 +123,8 @@ final class VoiceFlowTests: RipcordUITestCase {
         // comes from the tone's decoded audio level.
         let tone = element("voiceMember-Tone")
         XCTAssertTrue(tone.waitForExistence(timeout: 20), "No peer after 20s: \(joinState())")
-        XCTAssertTrue(
-            element("voiceMember-RipcordUser").waitForExistence(timeout: 10), "No seat after 10s: \(joinState())")
+        let local = element("voiceMember-RipcordUser")
+        XCTAssertTrue(local.waitForExistence(timeout: 10), "No seat after 10s: \(joinState())")
         let microphone = app.buttons["toggleMicrophone"]
         XCTAssertTrue(microphone.waitForExistence(timeout: 20), "No mic after 20s: \(joinState())")
         await waitForValue(tone, "Speaking", timeout: 20)
@@ -134,8 +134,13 @@ final class VoiceFlowTests: RipcordUITestCase {
         // Watching the share decodes frames that keep coming.
         let watch = app.buttons["watch-Tone"]
         XCTAssertTrue(watch.waitForExistence(timeout: 10), "Initial watch: \(watchState())")
+        XCTAssertTrue(tone.label.contains("Sharing screen"))
+        XCTAssertGreaterThanOrEqual(watch.frame.height, 44)
+        XCTAssertLessThan(watch.frame.maxY, tone.frame.minY)
+        XCTAssertFalse(app.staticTexts["Listening"].exists)
         watch.tap()
         try await assertVideoFlowing("Initial watch")
+        XCTAssertFalse(watch.exists)
         capture("screen-share")
         app.buttons["expandScreen"].tap()
         let expanded = element("expandedScreenVideo")
@@ -151,8 +156,17 @@ final class VoiceFlowTests: RipcordUITestCase {
         XCTAssertTrue(element("screenVideo").waitForNonExistence(timeout: 10), "Stop watch: \(watchState())")
 
         await waitForValue(microphone, "Unmuted")
+        let position = local.frame.origin
         microphone.tap()
         await waitForValue(microphone, "Muted")
+        await waitUntil(local, NSPredicate(format: "label CONTAINS 'Muted'"))
+        XCTAssertEqual(local.frame.origin, position)
+        app.buttons["toggleDeafen"].tap()
+        await waitUntil(local, NSPredicate(format: "label CONTAINS 'Deafened'"))
+        XCTAssertEqual(local.frame.origin, position)
+        capture("voice-deafened")
+        app.buttons["toggleDeafen"].tap()
+        await waitUntil(local, NSPredicate(format: "label CONTAINS 'Muted'"))
 
         // The channel list reflects the active call and the local controls.
         app.navigationBars.buttons.firstMatch.tap()
@@ -239,6 +253,9 @@ final class VoiceFlowTests: RipcordUITestCase {
         XCTAssertTrue(listenOnly.waitForExistence(timeout: 20), "No listen-only control: \(joinState())")
         XCTAssertFalse(app.buttons["toggleMicrophone"].exists)
         XCTAssertTrue(app.buttons["toggleDeafen"].exists)
+        let face = element("voiceMember-RipcordUser")
+        await waitUntil(face, NSPredicate(format: "label CONTAINS 'Listen only' AND NOT (label CONTAINS 'Muted')"))
+        capture("voice-listen-only")
         // Nothing of ours reaches the room, and the server shows the seat
         // muted.
         try await Task.sleep(for: .seconds(2))
@@ -341,16 +358,13 @@ final class VoiceFlowTests: RipcordUITestCase {
         try peer.write(contentsOf: mute)
         XCTAssertTrue(video.waitForNonExistence(timeout: 5), "Publisher mute: \(watchState())")
         try peer.write(contentsOf: unmute)
-        // The same identifier also belongs to Stop watching. Tap only Watch.
-        let rewatch = app.buttons.matching(identifier: "watch-Tone")
-            .matching(NSPredicate(format: "label == %@", "Watch Tone’s screen")).firstMatch
         waitForWatchState(
-            rewatch, NSPredicate(format: "exists == true AND isEnabled == true AND isHittable == true"),
+            watch, NSPredicate(format: "exists == true AND isEnabled == true AND isHittable == true"),
             timeout: 10, phase: "Re-watch action")
         XCTAssertFalse(video.exists, "Panel returned before re-watch: \(watchState())")
 
         // An explicit stop during the outage wins over recovery.
-        rewatch.tap()
+        watch.tap()
         try await assertVideoFlowing("Manual re-watch")
         try Data().write(to: down)
         try await Task.sleep(for: .seconds(3))
