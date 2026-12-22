@@ -535,10 +535,7 @@ struct ChatView: View {
                     viewing = file
                 } label: {
                     Thumbnail(file: file, url: url, chat: chat)
-                        .frame(minWidth: RipcordTheme.Size.touch, maxWidth: 260,
-                               minHeight: RipcordTheme.Size.touch, maxHeight: 220, alignment: .leading)
-                        .clipShape(RoundedRectangle(cornerRadius: RipcordTheme.Radius.control))
-                        .contentShape(Rectangle())
+                        .attachmentImage()
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(file.originalName)
@@ -549,21 +546,8 @@ struct ChatView: View {
                 Button {
                     if file.isPlayable { viewing = file } else { downloading = file }
                 } label: {
-                    HStack(spacing: RipcordTheme.Space.md) {
-                        if downloading?.id == file.id { ProgressView() }
-                        Image(systemName: file.isPlayable ? "play.circle" : "doc.text").font(RipcordTheme.Typography.heading)
-                            .foregroundStyle(RipcordTheme.palette.secondary)
-                            .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
-                            Text(file.originalName).font(RipcordTheme.Typography.label)
-                                .foregroundStyle(RipcordTheme.palette.accent)
-                                .lineLimit(1).truncationMode(.middle)
-                            Text(ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file))
-                                .font(RipcordTheme.Typography.timestamp).foregroundStyle(RipcordTheme.palette.secondary)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .attachmentCard()
+                    FileCard(name: file.originalName, size: file.size, playable: file.isPlayable,
+                             downloading: downloading?.id == file.id)
                 }
                 .disabled(downloading != nil)
                 .accessibilityElement(children: .combine)
@@ -852,8 +836,15 @@ private struct Directory {
     }
 }
 
-private extension View {
-    func attachmentCard() -> some View {
+extension View {
+    func attachmentImage() -> some View {
+        frame(minWidth: RipcordTheme.Size.touch, maxWidth: 260,
+              minHeight: RipcordTheme.Size.touch, maxHeight: 220, alignment: .leading)
+            .clipShape(RoundedRectangle(cornerRadius: RipcordTheme.Radius.control))
+            .contentShape(Rectangle())
+    }
+
+    fileprivate func attachmentCard() -> some View {
         let shape = RoundedRectangle(cornerRadius: RipcordTheme.Radius.control)
         return padding(RipcordTheme.Space.md)
             .frame(maxWidth: 260, minHeight: RipcordTheme.Size.touch, alignment: .leading)
@@ -863,7 +854,30 @@ private extension View {
     }
 }
 
-private struct PreviewCard: View {
+struct FileCard: View {
+    let name: String
+    let size: Int64
+    var playable = false
+    var downloading = false
+
+    var body: some View {
+        HStack(spacing: RipcordTheme.Space.md) {
+            if downloading { ProgressView() }
+            Image(systemName: playable ? "play.circle" : "doc.text").font(RipcordTheme.Typography.heading)
+                .foregroundStyle(RipcordTheme.palette.secondary).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
+                Text(name).font(RipcordTheme.Typography.label)
+                    .foregroundStyle(RipcordTheme.palette.accent).lineLimit(1).truncationMode(.middle)
+                Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+                    .font(RipcordTheme.Typography.timestamp).foregroundStyle(RipcordTheme.palette.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .attachmentCard()
+    }
+}
+
+struct PreviewCard: View {
     let preview: LinkPreview
     let imageURL: URL?
     let chat: ChatModel?
