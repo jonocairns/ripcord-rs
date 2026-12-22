@@ -13,6 +13,8 @@
         @State private var deafened = false
         @State private var inCall = true
         @State private var tab = HomeTab.channels
+        @State private var showMembers = false
+        private let avatar = MemberAvatar(name: "River", userId: 2)
 
         var body: some View {
             let p = RipcordTheme.palette
@@ -100,8 +102,30 @@
                 }
                 Toggle("Preview a call", isOn: $inCall)
                     .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.body)
-                HomeDock(selection: $tab, avatar: MemberAvatar(name: "River", userId: 2),
-                         channelUnread: 2, directUnread: 103, call: inCall ? previewCall : nil)
+                VStack(spacing: 0) {
+                    HomeHeader(tab: tab, server: "Game night", avatar: avatar, reconnecting: false, canSend: true,
+                               serverMenu: { showMembers = true }, members: { showMembers = true },
+                               newMessage: { composing = true })
+                        .popover(isPresented: $showMembers) {
+                            Text("Game night: Ben, Maya and River").padding().presentationCompactAdaptation(.popover)
+                        }
+                    HomeDock(selection: $tab, avatar: avatar, channelUnread: 2, directUnread: 103,
+                             call: inCall ? previewCall : nil)
+                        .padding(RipcordTheme.Space.md)
+                        .background(RipcordTheme.palette.navigation, in: RoundedRectangle(cornerRadius: RipcordTheme.Radius.home))
+                }
+                .clipShape(RoundedRectangle(cornerRadius: RipcordTheme.Radius.home))
+                VStack(alignment: .leading, spacing: 0) {
+                    NavigationLink { ConnectingView() } label: {
+                        Label("Connecting screen", systemImage: "arrow.triangle.2.circlepath")
+                            .frame(minHeight: RipcordTheme.Size.touch)
+                    }
+                    NavigationLink { AboutView() } label: {
+                        Label("About Ripcord", systemImage: "info.circle")
+                            .frame(minHeight: RipcordTheme.Size.touch)
+                    }
+                }
+                .font(RipcordTheme.Typography.navigation).foregroundStyle(RipcordTheme.palette.accent)
                 Button("Reset examples") {
                     composing = false
                     draft = ""

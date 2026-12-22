@@ -37,7 +37,7 @@ struct HomeHeader: View {
                     PresenceDot(color: reconnecting ? p.away : p.online, background: p.homeStart)
                 }
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(avatar.name).font(.title2.bold()).lineLimit(2).truncationMode(.middle)
+                    Text(avatar.name).lineLimit(2).minimumScaleFactor(0.6).truncationMode(.middle)
                     Text(reconnecting ? "Reconnecting" : "Online")
                         .font(RipcordTheme.Typography.section).foregroundStyle(p.body)
                 }
@@ -47,8 +47,11 @@ struct HomeHeader: View {
         }
         .buttonStyle(.plain)
         .font(RipcordTheme.Typography.home).foregroundStyle(p.heading)
-        .frame(minHeight: RipcordTheme.Size.touch)
-        .padding(.horizontal, RipcordTheme.Space.xl).padding(.vertical, RipcordTheme.Space.md)
+        .padding(.horizontal, RipcordTheme.Space.xl).padding(.vertical, RipcordTheme.Space.sm)
+        .frame(minHeight: RipcordTheme.Size.touch + 2 * RipcordTheme.Space.md)
+        .background {
+            DuskBackdrop().padding(.bottom, -RipcordTheme.Radius.home).ignoresSafeArea(edges: .top)
+        }
     }
 
     private func action(_ label: String, icon: String, perform: @escaping () -> Void) -> some View {
@@ -58,6 +61,43 @@ struct HomeHeader: View {
                 .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
                 .background(RipcordTheme.palette.headerAction, in: Circle())
         }.accessibilityLabel(label)
+    }
+}
+
+private struct DuskBackdrop: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        let p = RipcordTheme.palette
+        let dark = scheme == .dark
+        let fade = dark ? p.duskShade : p.duskVeil
+        LinearGradient(colors: [p.homeStart, p.homeEnd], startPoint: .leading, endPoint: .trailing)
+            .overlay {
+                // The shared PNG is a bundle resource, not an asset catalogue entry.
+                if contrast == .standard, let dusk = UIImage(named: "dusk.png") {
+                    GeometryReader { geometry in
+                        // Start at x=40 on the left ridge. Stop before the sun on wider displays.
+                        // Anchor the waterline (y=170) six points below the rounded panel's top.
+                        let horizon = geometry.size.height - RipcordTheme.Radius.home + 6
+                        let scale = max(0.85, geometry.size.width / 620, horizon / 170)
+                        Image(uiImage: dusk).resizable().interpolation(.high)
+                            .frame(width: dusk.size.width * scale, height: dusk.size.height * scale)
+                            .offset(x: -40 * scale, y: horizon - 170 * scale)
+                            .overlay {
+                                if dark { p.duskMultiply.blendMode(.multiply) }
+                                else { p.duskVeil.opacity(0.7) }
+                            }
+                            // Fade across the full ridge before cropping to the phone width.
+                            .overlay(LinearGradient(colors: [fade.opacity(dark ? 0.5 : 0.3), fade.opacity(0)],
+                                                    startPoint: .leading, endPoint: .trailing))
+                            .accessibilityHidden(true)
+                    }
+                    .clipped()
+                    .compositingGroup()
+                }
+            }
+            .allowsHitTesting(false)
     }
 }
 

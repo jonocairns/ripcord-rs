@@ -28,6 +28,16 @@ final class SessionFlowTests: RipcordUITestCase {
         XCTAssertTrue(app.staticTexts[try fixture("RIPCORD_SERVER_URL")].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["trustNotice"].label.contains("end-to-end encryption"))
         capture("server-settings")
+        app.buttons["About Ripcord"].tap()
+        XCTAssertTrue(app.navigationBars["About"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Ripcord"].exists)
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Version '")).firstMatch.exists)
+        for title in ["Source code", "Run your own server", "Report a problem", "MIT License"] {
+            XCTAssertTrue(app.links[title].isHittable, title)
+        }
+        capture("about")
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(app.buttons["tabYou"].isSelected)
         app.buttons["Change password"].tap()
         XCTAssertTrue(app.secureTextFields["currentPassword"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["tabChannels"].exists)
@@ -36,6 +46,25 @@ final class SessionFlowTests: RipcordUITestCase {
         app.buttons["tabChannels"].tap()
         openChannel("General Text")
         XCTAssertTrue(app.descendants(matching: .any)["chatTitle"].exists)
+    }
+
+    @MainActor
+    func testOfflineRelaunchKeepsTheSavedSession() throws {
+        try launchFresh(serverURL: fixture("RIPCORD_PROXY_URL"))
+        signIn()
+        app.terminate()
+        let down = URL(fileURLWithPath: try fixture("RIPCORD_CONTROL_DIR")).appendingPathComponent("proxy-down")
+        try Data().write(to: down)
+        addTeardownBlock { try? FileManager.default.removeItem(at: down) }
+        app.launchEnvironment["RIPCORD_RESET_SESSION"] = nil
+        app.launch()
+        XCTAssertTrue(app.buttons["Try again"].waitForExistence(timeout: 20))
+        XCTAssertTrue(app.buttons["Sign out"].isHittable)
+        capture("offline")
+        try FileManager.default.removeItem(at: down)
+        app.buttons["Try again"].tap()
+        XCTAssertTrue(app.buttons["tabChannels"].waitForExistence(timeout: 20))
+        XCTAssertFalse(app.textFields["identity"].exists)
     }
 
     @MainActor

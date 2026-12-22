@@ -24,6 +24,7 @@
             let messages = app.scrollViews.buttons["tabMessages"]
             messages.tap()
             XCTAssertTrue(messages.isSelected)
+            XCTAssertTrue(app.scrollViews.buttons["newMessage"].exists)
             capture("component-library-interactions")
             app.buttons["leaveVoice"].tap()
             XCTAssertFalse(mic.exists)
@@ -40,7 +41,11 @@
             app.launchEnvironment["RIPCORD_TEST_PALETTE"] = nil
             app.launch()
             openLibrary()
+            app.swipeUp()
             capture("component-library-quiet")
+            app.buttons["Connecting screen"].tap()
+            XCTAssertTrue(app.staticTexts["Connecting…"].waitForExistence(timeout: 5))
+            app.navigationBars.buttons.firstMatch.tap()
             closeLibrary()
         }
 
@@ -49,6 +54,7 @@
             let you = app.buttons["tabYou"]
             XCTAssertTrue(you.waitForExistence(timeout: 20))
             you.tap()
+            app.swipeUp()
             app.buttons["Component library"].tap()
             XCTAssertTrue(message(containing: "@River").waitForExistence(timeout: 5))
             XCTAssertTrue(composer.exists)

@@ -10,9 +10,9 @@ struct ContentView: View {
             case .signedOut:
                 SignInView(session: session)
             case .resuming:
-                ResumeView(session: session, problem: nil)
+                ConnectingView()
             case .offline(let problem):
-                ResumeView(session: session, problem: problem)
+                OfflineView(session: session, problem: problem)
             case .signedIn:
                 if session.state?.me.mustChangePassword == true {
                     ChangePasswordView(session: session)
@@ -25,34 +25,42 @@ struct ContentView: View {
     }
 }
 
-/// Shown while the saved session connects, and when it could not.
-private struct ResumeView: View {
+struct ConnectingView: View {
+    var body: some View {
+        ZStack {
+            RipcordTheme.palette.navigation
+            RipcordMark()
+            HStack(spacing: RipcordTheme.Space.sm) {
+                ProgressView().tint(RipcordTheme.palette.secondary).accessibilityHidden(true)
+                Text("Connecting…")
+            }
+            .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.secondary)
+            .offset(y: RipcordTheme.Size.mark + RipcordTheme.Space.sm)
+        }
+        .ignoresSafeArea()
+    }
+}
+
+private struct OfflineView: View {
     let session: SessionModel
-    let problem: String?
+    let problem: String
 
     var body: some View {
         ScrollView {
             VStack(spacing: RipcordTheme.Space.lg) {
-                Image("RipcordLogo").resizable().scaledToFit().frame(width: 76, height: 60)
-                    .foregroundStyle(RipcordTheme.palette.accent)
-                    .accessibilityHidden(true)
-                if let problem {
-                    Label(problem, systemImage: "wifi.exclamationmark")
-                        .multilineTextAlignment(.center)
-                        .foregroundStyle(RipcordTheme.palette.danger)
-                        .accessibilityIdentifier("resumeError")
-                    Button("Try again") { Task { await session.retry() } }
-                        .buttonStyle(PrimaryButtonStyle())
-                        .disabled(session.busy)
-                    Button(role: .destructive) { Task { await session.signOut() } } label: {
-                        Text("Sign out").frame(minHeight: RipcordTheme.Size.touch)
-                            .foregroundStyle(RipcordTheme.palette.danger)
-                    }
+                RipcordMark()
+                Label(problem, systemImage: "wifi.exclamationmark")
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(RipcordTheme.palette.danger)
+                    .accessibilityIdentifier("resumeError")
+                Button("Try again") { Task { await session.retry() } }
+                    .buttonStyle(PrimaryButtonStyle())
                     .disabled(session.busy)
-                } else {
-                    ProgressView("Connecting…")
-                        .foregroundStyle(RipcordTheme.palette.secondary)
+                Button(role: .destructive) { Task { await session.signOut() } } label: {
+                    Text("Sign out").frame(minHeight: RipcordTheme.Size.touch)
+                        .foregroundStyle(RipcordTheme.palette.danger)
                 }
+                .disabled(session.busy)
             }
             .font(RipcordTheme.Typography.label)
             .padding(RipcordTheme.Space.xl)

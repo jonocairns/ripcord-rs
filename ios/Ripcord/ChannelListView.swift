@@ -2,7 +2,7 @@ import SwiftUI
 
 enum HomeRoute: Hashable {
     case room(ChatDestination)
-    case password, twoFactor
+    case password, twoFactor, about
 }
 
 struct ChannelListView: View {
@@ -35,6 +35,7 @@ struct ChannelListView: View {
                     switch route {
                     case .password: ChangePasswordView(session: session)
                     case .twoFactor: TwoFactorView(session: session)
+                    case .about: AboutView()
                     case .room(let destination): room(destination)
                     }
                 }
@@ -146,8 +147,6 @@ struct ChannelListView: View {
             .clipShape(UnevenRoundedRectangle(topLeadingRadius: RipcordTheme.Radius.home,
                                               topTrailingRadius: RipcordTheme.Radius.home))
         }
-        .background(LinearGradient(colors: [p.homeStart, p.homeEnd], startPoint: .leading, endPoint: .trailing)
-            .ignoresSafeArea(edges: .top))
         .background(p.navigation.ignoresSafeArea())
     }
 
@@ -179,6 +178,15 @@ struct ChannelListView: View {
                     .accessibilityIdentifier("trustNotice")
             }
             AccountSettings(session: session)
+            Section {
+                NavigationLink(value: HomeRoute.about) {
+                    HStack(spacing: RipcordTheme.Space.md) {
+                        RipcordMark(width: RipcordTheme.Size.rowMark)
+                        Text("About Ripcord")
+                    }
+                }
+            }
+            .listRowBackground(p.raised)
             #if DEBUG
                 SettingsSection(title: "Developer") {
                     Button("Component library", systemImage: "square.grid.2x2") { sheet = .componentLibrary }
