@@ -155,12 +155,16 @@ final class SessionFlowTests: RipcordUITestCase {
         addTeardownBlock { try? FileManager.default.removeItem(at: down) }
         app.launchEnvironment["RIPCORD_RESET_SESSION"] = nil
         app.launch()
-        XCTAssertTrue(app.buttons["Try again"].waitForExistence(timeout: 20))
+        let retry = app.buttons["Try again"]
+        XCTAssertTrue(retry.wait(for: \.isHittable, toEqual: true, timeout: 20))
         XCTAssertTrue(app.buttons["Sign out"].isHittable)
         capture("offline")
         try FileManager.default.removeItem(at: down)
-        app.buttons["Try again"].tap()
-        XCTAssertTrue(app.buttons["tabChannels"].waitForExistence(timeout: 20))
+        // Give the one automatic retry (after 3s) priority. It may have already run while offline.
+        let channel = app.buttons["channel-General Text"]
+        if !channel.waitForExistence(timeout: 5), retry.isHittable { retry.tap() }
+        XCTAssertTrue(channel.waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertTrue(app.buttons["tabChannels"].isSelected)
         XCTAssertFalse(app.textFields["identity"].exists)
     }
 

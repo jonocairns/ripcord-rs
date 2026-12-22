@@ -159,12 +159,8 @@ final class ChatExtrasFlowTests: RipcordUITestCase {
     private func pickPhoto() {
         app.buttons["attachPhoto"].tap()
         let photo = app.images.matching(NSPredicate(format: "label BEGINSWITH 'Photo'")).firstMatch
-        XCTAssertTrue(photo.waitForExistence(timeout: 15), app.debugDescription)
-        // The picker runs in another process and slides in after its
-        // photos exist.
-        let hittable = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "isHittable == true"), object: photo)
-        XCTWaiter().wait(for: [hittable], timeout: 10)
+        // The system picker can spend tens of seconds loading its library before the grid slides in.
+        XCTAssertTrue(photo.wait(for: \.isHittable, toEqual: true, timeout: 45), app.debugDescription)
         photo.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
     }
 
