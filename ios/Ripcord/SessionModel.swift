@@ -59,7 +59,7 @@ final class SessionModel {
         didSet { if status != oldValue { updateReconnectWarning() } }
     }
     private(set) var showsReconnectWarning = false
-    @ObservationIgnored private var reconnectWarning: Task<Void, Never>?
+    private let reconnectDelay = ReconnectDelay()
     @ObservationIgnored var backgrounded = false {
         didSet { if backgrounded != oldValue { updateReconnectWarning() } }
     }
@@ -323,16 +323,19 @@ final class SessionModel {
     /// Give the core time for its first retries, starting on return if iOS
     /// suspended the socket. Only the warning and its sound wait.
     private func updateReconnectWarning() {
-        reconnectWarning?.cancel()
-        reconnectWarning = nil
         guard status == .reconnecting else {
+            reconnectDelay.reset()
             showsReconnectWarning = false
             return
         }
-        guard !backgrounded, !showsReconnectWarning else { return }
-        reconnectWarning = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2))
-            guard !Task.isCancelled, let self, client?.status() == .reconnecting else { return }
+        // Audio keeps an active call running even with the screen locked.
+        if backgrounded && voice?.channelId == nil {
+            reconnectDelay.reset()
+            return
+        }
+        guard !showsReconnectWarning else { return }
+        reconnectDelay.start { [weak self] in
+            guard let self, client?.status() == .reconnecting else { return }
             showsReconnectWarning = true
             InteractionSounds.play(.disconnect)
         }

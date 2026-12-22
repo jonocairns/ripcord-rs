@@ -24,6 +24,8 @@ final class VoiceModel {
 
     /// The channel the call is in, once LiveKit connected.
     private(set) var channelId: Int64?
+    private(set) var showsReconnecting = false
+    private let reconnectDelay = ReconnectDelay()
     /// The channel being joined.
     private(set) var joiningChannel: Int64?
     /// What the token lets this user publish.
@@ -312,6 +314,8 @@ final class VoiceModel {
     /// End the call before suspending so an in-flight restore can't resume it.
     private func clearCall() {
         channelId = nil
+        reconnectDelay.reset()
+        showsReconnecting = false
         activity.end()
         sources = []
         pendingWatch.publisher = nil
@@ -364,11 +368,28 @@ final class VoiceModel {
         }
     }
 
+    private var reconnecting: Bool {
+        restoring || room?.connectionState != .connected
+            || client.status() != .connected || client.generation() != generation
+    }
+
     private func updateActivity() {
         guard channelId != nil else { return }
-        let reconnecting = restoring || room?.connectionState != .connected
-            || client.status() != .connected || client.generation() != generation
-        activity.show(.init(channel: channelName, reconnecting: reconnecting, muted: micMuted))
+        if reconnecting {
+            reconnectDelay.start { [weak self] in
+                guard let self, reconnecting else { return }
+                showsReconnecting = true
+                publishActivity()
+            }
+        } else {
+            reconnectDelay.reset()
+            showsReconnecting = false
+        }
+        publishActivity()
+    }
+
+    private func publishActivity() {
+        activity.show(.init(channel: channelName, reconnecting: showsReconnecting, muted: micMuted))
     }
 
     /// Reads the room again: who shares, what to subscribe to, and the

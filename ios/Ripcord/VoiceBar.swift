@@ -10,19 +10,23 @@ struct VoiceBar: View {
 
     var body: some View {
         let colors = RipcordTheme.palette
+        let reconnecting = voice.showsReconnecting
+        let ink = reconnecting ? colors.away : colors.online
         HStack(spacing: RipcordTheme.Space.sm) {
             Button(action: onOpen) {
                 HStack(spacing: RipcordTheme.Space.sm) {
                     if dynamicTypeSize.isAccessibilitySize {
-                        Text("In call").font(RipcordTheme.Typography.section).foregroundStyle(colors.online)
+                        Text(reconnecting ? "Retrying" : "In call")
+                            .font(RipcordTheme.Typography.section).foregroundStyle(ink)
+                            .lineLimit(1).minimumScaleFactor(0.75)
                     } else {
-                        Image(systemName: "waveform")
+                        Image(systemName: reconnecting ? "arrow.triangle.2.circlepath" : "waveform")
                             .font(RipcordTheme.Typography.heading)
-                            .foregroundStyle(colors.online)
+                            .foregroundStyle(ink)
                             .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
-                            Text("Voice connected")
-                                .font(RipcordTheme.Typography.section).foregroundStyle(colors.online)
+                            Text(reconnecting ? "Reconnecting" : "Voice connected")
+                                .font(RipcordTheme.Typography.section).foregroundStyle(ink)
                             Text(channelName).font(RipcordTheme.Typography.caption)
                                 .foregroundStyle(colors.body).lineLimit(1).truncationMode(.middle)
                         }
@@ -33,7 +37,7 @@ struct VoiceBar: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Voice connected to \(channelName)")
+            .accessibilityLabel(reconnecting ? "Reconnecting to \(channelName)" : "Voice connected to \(channelName)")
             .accessibilityIdentifier("openVoice")
 
             HStack(spacing: RipcordTheme.Space.sm) {

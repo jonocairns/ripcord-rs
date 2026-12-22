@@ -126,6 +126,7 @@ final class VoiceFlowTests: RipcordUITestCase {
         let microphone = app.buttons["toggleMicrophone"]
         XCTAssertTrue(microphone.waitForExistence(timeout: 20), "No mic after 20s: \(joinState())")
         await waitForValue(tone, "Speaking", timeout: 20)
+        XCTAssertEqual(app.buttons["openVoice"].label, "Voice connected to General Voice")
         capture("voice-channel")
 
         // Watching the share decodes frames that keep coming.
@@ -263,27 +264,40 @@ final class VoiceFlowTests: RipcordUITestCase {
                 + "proxyDownFlag=\(FileManager.default.fileExists(atPath: down.path))"
         }
 
+        let bar = app.buttons["openVoice"]
+        let connected = "Voice connected to General Voice"
         func resumeCall(_ phase: String) async throws {
-            app.navigationBars.buttons.firstMatch.tap()
+            let back = app.navigationBars.buttons.firstMatch
+            XCTAssertTrue(back.wait(for: \.isHittable, toEqual: true, timeout: 5), phase)
+            back.tap()
             let reconnecting = element("reconnecting")
             XCTAssertTrue(
                 reconnecting.waitForExistence(timeout: 10),
                 "\(phase): no reconnecting banner after 10s: \(bannerState())")
+            XCTAssertEqual(bar.label, "Reconnecting to General Voice", phase)
+            capture("voice-reconnecting")
             try FileManager.default.removeItem(at: down)
             XCTAssertTrue(
                 reconnecting.waitForNonExistence(timeout: 40),
                 "\(phase): reconnecting banner still visible after 40s: \(bannerState())")
-            app.buttons["openVoice"].tap()
+            bar.tap()
             await waitForValue(tone, "Speaking", timeout: 30)
+            XCTAssertTrue(bar.wait(for: \.label, toEqual: connected, timeout: 30), phase)
         }
 
         try Data().write(to: down)
-        try await Task.sleep(for: .seconds(3))
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(bar.label, connected, "The bar flashed before the first retries")
+        XCUIDevice.shared.press(.home)
+        try await Task.sleep(for: .milliseconds(2500))
+        app.activate()
+        XCTAssertEqual(bar.label, "Reconnecting to General Voice", "Returning restarted the call’s grace period")
         try await resumeCall("Short outage")
         let mine = app.descendants(matching: .any).matching(identifier: "voiceMember-RipcordUser")
         XCTAssertTrue(mine.firstMatch.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertEqual(mine.count, 1, app.debugDescription)
         try await assertVideoFlowing("Short reconnect")
+        capture("voice-recovered")
         XCTAssertTrue(app.buttons["toggleMicrophone"].exists, "the call ended after the reconnect")
 
         // Outlast the server's 60-second seat grace. Our new room sees
