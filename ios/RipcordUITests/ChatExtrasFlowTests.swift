@@ -59,7 +59,8 @@ final class ChatExtrasFlowTests: RipcordUITestCase {
         XCTAssertTrue(close.waitForNonExistence(timeout: 5))
 
         file.tap()
-        XCTAssertTrue(app.textViews["Ripcord release notes"].waitForExistence(timeout: 10), app.debugDescription)
+        // Quick Look can show its toolbar for over 10s on a cold simulator before rendering the file.
+        XCTAssertTrue(app.textViews["Ripcord release notes"].waitForExistence(timeout: 20), app.debugDescription)
         capture("file-preview")
     }
 
