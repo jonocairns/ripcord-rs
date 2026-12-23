@@ -63,6 +63,7 @@ struct Library {
     selected: i64,
     reacted: [bool; 2],
     voice: VoiceState,
+    output: Entity<crate::mixer::Output>,
     status: PresenceStatus,
     show_avatar: bool,
     show_errors: bool,
@@ -123,6 +124,7 @@ impl Library {
             selected: 1,
             reacted: [true, false],
             voice: VoiceState::default(),
+            output: cx.new(|_| crate::mixer::Output::default()),
             status: PresenceStatus::Online,
             show_avatar: true,
             show_errors: true,
@@ -326,6 +328,17 @@ impl Library {
                                     this.voice.mic_muted = !this.voice.mic_muted;
                                     cx.notify();
                                 }),
+                            ))
+                            .child(crate::mixer::popover(
+                                call_control(
+                                    "sample-mixer",
+                                    "Audio mixer",
+                                    IconName::SlidersHorizontal,
+                                    CallTone::Normal,
+                                    cx,
+                                ),
+                                self.output.clone(),
+                                vec![(3, "Maya".into(), true)],
                             ))
                             .child(
                                 call_control(

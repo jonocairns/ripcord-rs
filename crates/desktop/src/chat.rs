@@ -2324,6 +2324,7 @@ impl ChatView {
                                                 .child(channel.to_owned()),
                                         ),
                                 )
+                                .child(self.audio_mixer(id, true, cx))
                                 .child(HoverButton("leave", buttons.leave)),
                         )
                         .when(!self.stage_open || settings.is_none(), |panel| {

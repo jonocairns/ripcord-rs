@@ -331,6 +331,23 @@ impl Peer {
         .await
     }
 
+    /// A second tone from the same publisher, independent of their mic.
+    pub async fn publish_screen_audio(&self, hz: f64) -> Result<()> {
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 1000);
+        spawn_tone(source.clone(), hz, self.stop.clone());
+        let track =
+            LocalAudioTrack::create_audio_track("screen-audio", RtcAudioSource::Native(source));
+        publish(
+            &self.room.local_participant(),
+            LocalTrack::Audio(track),
+            TrackPublishOptions {
+                source: TrackSource::ScreenshareAudio,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
     pub async fn publish_camera(&self) -> Result<()> {
         let source = self.camera.clone().context("this peer has no camera")?;
         let track = LocalVideoTrack::create_video_track("camera", RtcVideoSource::Native(source));

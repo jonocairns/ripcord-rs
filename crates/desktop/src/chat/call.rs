@@ -261,9 +261,43 @@ impl ChatView {
                     .child(buttons.camera)
                     .child(buttons.mic)
                     .child(buttons.sound)
+                    .child(self.audio_mixer(id, false, cx))
                     .child(buttons.share)
                     .child(buttons.leave),
             )
+    }
+
+    pub(super) fn audio_mixer(&self, room: i64, compact: bool, cx: &App) -> impl IntoElement {
+        let mut members: Vec<_> = self
+            .state
+            .voice_members(room)
+            .into_iter()
+            .filter(|seat| seat.user_id != self.state.me.id)
+            .map(|seat| {
+                (
+                    seat.user_id,
+                    self.member_name(seat.user_id),
+                    seat.state.sharing_screen,
+                )
+            })
+            .collect();
+        members.sort_by_cached_key(|(_, name, _)| name.to_lowercase());
+        let trigger = call_control(
+            "mixer",
+            "Audio mixer",
+            IconName::SlidersHorizontal,
+            CallTone::Normal,
+            cx,
+        )
+        .debug_selector(move || {
+            if compact {
+                "mixer".into()
+            } else {
+                "stage-mixer".into()
+            }
+        })
+        .when(compact, |b| account_control(b, cx));
+        crate::mixer::popover(trigger, self.voice.read(cx).output.clone(), members)
     }
 
     pub(super) fn watch_actions(
