@@ -37,6 +37,15 @@ impl Client {
         Ok(())
     }
 
+    pub fn attachment_stream_started(&self) {
+        use ripcord_client::diagnostics::{Reason, Stage};
+        if let Ok(client) = self.open() {
+            client
+                .action("/public/{name}", None)
+                .stage(Stage::Transfer, Reason::Ok);
+        }
+    }
+
     pub async fn read_attachment_range(
         &self,
         file: FileRef,

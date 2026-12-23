@@ -1,17 +1,16 @@
 //! One outbox per signed-in Client. No global sender, persistent spool, or
 //! background request tasks: the existing socket drains at most one batch
-//! per tick and never waits for a telemetry acknowledgement.
+//! per tick. A subsequent WebSocket pong confirms transport, not acceptance.
 use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU16, Ordering},
     },
+    time::Instant,
 };
 
-use ripcord_protocol::diagnostics::{
-    BATCH_SIZE, Batch, BatchTag, MAX_AGE_MS, Record, Trace, client_operation, now_ms,
-};
+use ripcord_protocol::diagnostics::{BATCH_SIZE, Batch, BatchTag, Record, Trace, client_operation};
 pub use ripcord_protocol::diagnostics::{Reason, Stage};
 
 use crate::Error;
@@ -26,8 +25,16 @@ struct Queue {
     // In-memory boundary only. Neither id is a diagnostic field.
     owner: Option<(String, i64)>,
     closed: bool,
-    pending: VecDeque<Record>,
+    pending: VecDeque<Queued>,
+    in_flight: usize,
     full: u16,
+    interrupted: u16,
+}
+
+struct Queued {
+    event: Record,
+    queued: Instant,
+    attempts: u8,
 }
 
 impl Outbox {
@@ -45,6 +52,7 @@ impl Outbox {
             return false;
         }
         q.owner = Some((server.into(), account));
+        q.in_flight = 0;
         true
     }
 
@@ -62,32 +70,57 @@ impl Outbox {
         }
         if q.pending.len() == CAPACITY {
             q.full = q.full.saturating_add(1);
-            if record.reason == Reason::Ok {
+            if record.reason.success() {
                 return;
             }
             let index = q
                 .pending
                 .iter()
-                .position(|old| old.reason == Reason::Ok)
-                .unwrap_or(0);
+                .enumerate()
+                .skip(q.in_flight)
+                .find(|(_, old)| old.event.reason.success())
+                .map_or(q.in_flight, |(i, _)| i);
             q.pending.remove(index);
         }
-        q.pending.push_back(record);
+        q.pending.push_back(Queued {
+            event: record,
+            queued: Instant::now(),
+            attempts: 0,
+        });
+    }
+
+    pub fn finish(&self, delivered: bool) {
+        let mut q = self.0.lock().unwrap();
+        let n = std::mem::take(&mut q.in_flight);
+        if delivered {
+            q.pending.drain(..n);
+        } else {
+            // Keep the original span IDs for one retry. Never recursively
+            // enqueue a failed delivery of a drop summary.
+            let before = q.pending.len();
+            q.pending.retain(|e| e.attempts < 2);
+            q.interrupted = q
+                .interrupted
+                .saturating_add((before - q.pending.len()) as u16);
+        }
     }
 
     pub fn batch(&self) -> Option<String> {
         let mut q = self.0.lock().unwrap();
-        if q.pending.is_empty() {
+        if q.in_flight != 0 || (q.pending.is_empty() && q.interrupted == 0) {
             return None;
         }
-        let now = now_ms();
         let before = q.pending.len();
-        q.pending.retain(|r| r.event_ms.abs_diff(now) <= MAX_AGE_MS);
+        q.pending.retain_mut(|r| {
+            r.event.age_ms = r.queued.elapsed().as_millis() as u64;
+            !r.event.expired()
+        });
         let expired = (before - q.pending.len()) as u16;
         let mut events = Vec::with_capacity(BATCH_SIZE);
         for (reason, count) in [
             (Reason::Expired, expired),
             (Reason::QueueFull, std::mem::take(&mut q.full)),
+            (Reason::Interrupted, std::mem::take(&mut q.interrupted)),
         ] {
             if count > 0 {
                 let mut summary =
@@ -98,7 +131,11 @@ impl Outbox {
             }
         }
         let n = (BATCH_SIZE - events.len()).min(q.pending.len());
-        events.extend(q.pending.drain(..n));
+        q.in_flight = n;
+        for item in q.pending.iter_mut().take(n) {
+            item.attempts += 1;
+            events.push(item.event.clone());
+        }
         drop(q);
         Some(
             serde_json::to_string(&Batch {
@@ -192,6 +229,7 @@ pub(crate) fn reason(error: &Error) -> Reason {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn record(reason: Reason) -> Record {
         Trace::new("voice.join", Some(2), None).record(Stage::Permission, reason, 0)
@@ -226,10 +264,11 @@ mod tests {
         {
             let mut q = outbox.0.lock().unwrap();
             assert_eq!(q.pending.len(), CAPACITY);
-            q.pending[1].event_ms -= MAX_AGE_MS + 1;
+            q.pending[1].queued -= Duration::from_secs(90);
         }
         let mut counts = [0usize; 4];
         while let Some(json) = outbox.batch() {
+            outbox.finish(true);
             assert!(json.len() <= ripcord_protocol::diagnostics::MAX_BYTES);
             let batch: Batch = serde_json::from_str(&json).unwrap();
             assert!(batch.events.len() <= BATCH_SIZE);
@@ -245,5 +284,27 @@ mod tests {
             }
         }
         assert_eq!(counts, [CAPACITY - 2, 1, 1, CAPACITY * 9 + 1]);
+    }
+
+    #[test]
+    fn failures_survive_an_outage_without_using_the_client_clock() {
+        let q = Outbox::default();
+        q.bind("server", 1);
+        q.push(record(Reason::Timeout));
+        let first: serde_json::Value = serde_json::from_str(&q.batch().unwrap()).unwrap();
+        assert!(q.batch().is_none());
+        q.finish(false);
+        q.0.lock().unwrap().pending[0].queued -= Duration::from_secs(90);
+        q.bind("server", 1);
+        let retry: serde_json::Value = serde_json::from_str(&q.batch().unwrap()).unwrap();
+        assert_eq!(first["events"][0]["span_id"], retry["events"][0]["span_id"]);
+        assert!(retry["events"][0]["age_ms"].as_u64().unwrap() >= 90_000);
+        assert!(retry["events"][0].get("event_ms").is_none());
+        q.finish(false);
+        let drops: Batch = serde_json::from_str(&q.batch().unwrap()).unwrap();
+        assert_eq!(drops.events[0].reason, Reason::Interrupted);
+        assert_eq!(drops.events[0].count, 1);
+        q.finish(false);
+        assert!(q.batch().is_none());
     }
 }

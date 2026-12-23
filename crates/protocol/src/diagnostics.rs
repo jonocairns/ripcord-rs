@@ -24,6 +24,7 @@ use crate::{ErrorCode, Method, methods::*, voice::*};
 pub const BATCH_SIZE: usize = 12;
 pub const MAX_BYTES: usize = 8192;
 pub const MAX_AGE_MS: u64 = 60_000;
+pub const FAILURE_AGE_MS: u64 = 600_000;
 
 /// Return a compiled-in name, never a string supplied by the peer.
 pub fn rpc_name(name: &str) -> &'static str {
@@ -159,6 +160,7 @@ pub enum Stage {
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
     Ok,
+    Muted,
     BadRequest,
     Unauthorized,
     Forbidden,
@@ -216,6 +218,10 @@ impl From<ErrorCode> for Reason {
 }
 
 impl Reason {
+    pub fn success(self) -> bool {
+        matches!(self, Self::Ok | Self::Muted)
+    }
+
     pub fn http(code: u16) -> Self {
         match code {
             100..=399 => Self::Ok,
@@ -256,10 +262,11 @@ pub enum BatchTag {
     Diagnostics,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
-    pub event_ms: u64,
+    // Only elapsed time crosses the wire. Never trust a device clock.
+    pub age_ms: u64,
     trace_id: String,
     span_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -301,6 +308,7 @@ pub fn client_operation(op: &str) -> bool {
                 | "voice.input"
                 | "voice.output"
                 | "voice.mix"
+                | "voice.subscribe"
                 | "voice.microphone"
                 | "voice.camera"
                 | "voice.screen"
@@ -311,8 +319,17 @@ pub fn client_operation(op: &str) -> bool {
 }
 
 impl Record {
-    pub fn validate_client(&self, now: u64) -> Result<(), Reason> {
-        if self.event_ms.abs_diff(now) > MAX_AGE_MS {
+    pub fn expired(&self) -> bool {
+        self.age_ms
+            > if self.reason.success() {
+                MAX_AGE_MS
+            } else {
+                FAILURE_AGE_MS
+            }
+    }
+
+    pub fn validate_client(&self) -> Result<(), Reason> {
+        if self.expired() {
             return Err(Reason::Expired);
         }
         if !valid_id(&self.trace_id, 32)
@@ -328,6 +345,7 @@ impl Record {
             || self.channel_id.is_some_and(|id| id <= 0)
             || self.duration_ms > self.elapsed_ms
             || self.count == 0
+            || (self.count > 1 && self.operation != "diagnostics.drop")
             || !client_operation(&self.operation)
         {
             return Err(Reason::Malformed);
@@ -344,6 +362,7 @@ impl Record {
                     && matches!(
                         self.stage,
                         Stage::Acknowledge
+                            | Stage::MediaConnect
                             | Stage::InitialState
                             | Stage::Transfer
                             | Stage::Playback
@@ -355,7 +374,7 @@ impl Record {
             {
                 ("INFO", "recovered")
             }
-            Reason::Ok => ("INFO", "success"),
+            Reason::Ok | Reason::Muted => ("INFO", "success"),
             Reason::DeviceFallback | Reason::Slow | Reason::RestartRequested => {
                 ("WARN", "degraded")
             }
@@ -365,11 +384,19 @@ impl Record {
             _ => ("WARN", "failed"),
         };
         let mut fields = serde_json::to_value(self).expect("diagnostic serializes");
+        fields.as_object_mut().unwrap().remove("age_ms");
+        let received = now_ms();
+        fields["event_ms"] = received.saturating_sub(self.age_ms).into();
+        if self.operation == "diagnostics.drop" {
+            fields["count_unit"] = if server { "batches" } else { "events" }.into();
+        }
         fields["source"] = if server { "server" } else { "client" }.into();
         fields["outcome"] = outcome.into();
-        fields["received_ms"] = now_ms().into();
-        if let Some(name) = username {
-            fields["username"] = name.into();
+        fields["received_ms"] = received.into();
+        match username {
+            Some("") => fields["username_omitted"] = true.into(),
+            Some(name) => fields["username"] = name.into(),
+            None => {}
         }
         if let Some(code) = code {
             fields["code"] = code.into();
@@ -475,7 +502,7 @@ impl Trace {
         });
         span.set_attribute(KeyValue::new("stage", format!("{stage:?}")));
         span.set_attribute(KeyValue::new("retries", i64::from(retries)));
-        span.set_status(if reason == Reason::Ok {
+        span.set_status(if reason.success() {
             Status::Ok
         } else {
             Status::error(format!("{reason:?}"))
@@ -486,7 +513,7 @@ impl Trace {
         span.end();
         let millis = |d: std::time::Duration| d.as_millis().min(u32::MAX as u128) as u32;
         Record {
-            event_ms: now_ms(),
+            age_ms: 0,
             trace_id: data.span_context.trace_id().to_string(),
             span_id: data.span_context.span_id().to_string(),
             parent_span_id: (data.parent_span_id != SpanId::INVALID)
@@ -538,13 +565,18 @@ mod tests {
     #[test]
     fn only_typed_bounded_client_records_are_accepted() {
         let r = Trace::new(VoiceJoin::NAME, Some(2), None).record(Stage::Playback, Reason::Ok, 0);
-        assert_eq!(r.validate_client(r.event_ms), Ok(()));
+        assert_eq!(r.validate_client(), Ok(()));
         assert_eq!(
-            r.validate_client(r.event_ms + MAX_AGE_MS + 1),
+            Record {
+                age_ms: MAX_AGE_MS + 1,
+                ..r.clone()
+            }
+            .validate_client(),
             Err(Reason::Expired)
         );
         for (field, value) in [
             ("username", json!("iris")),
+            ("event_ms", json!(now_ms() + 300_000)),
             ("source", json!("server")),
             ("user_id", json!(1)),
             ("trace_id", json!("00000000000000000000000000000000")),
@@ -560,7 +592,7 @@ mod tests {
             candidate[field] = value;
             assert!(
                 !serde_json::from_value::<Record>(candidate)
-                    .is_ok_and(|record| record.validate_client(r.event_ms).is_ok()),
+                    .is_ok_and(|record| record.validate_client().is_ok()),
                 "{field}"
             );
         }

@@ -94,8 +94,8 @@ pub fn list_devices() -> (Vec<String>, Vec<String>) {
 struct Jitter {
     buf: VecDeque<i16>,
     playing: bool,
-    // Samples queued before the most recent connection are not proof of recovery.
-    previous: usize,
+    decoded: u64,
+    played: u64,
 }
 
 /// The (input, output) device names a set of streams opened.
@@ -127,8 +127,7 @@ impl Effects {
 #[derive(Default)]
 struct Flags {
     effects: Effects,
-    received: AtomicBool,
-    played: AtomicBool,
+    input_lost: AtomicBool,
     /// Silences remote tracks, not local effects.
     deafened: AtomicBool,
 }
@@ -248,20 +247,16 @@ impl Audio {
         self.gate.lock().unwrap().overloaded()
     }
 
-    pub(super) fn reset_progress(&self) {
-        let mut mixer = self.mixer.lock().unwrap();
-        for queue in mixer.values_mut() {
-            queue.previous = queue.buf.len();
-        }
-        self.flags.received.store(false, Ordering::Relaxed);
-        self.flags.played.store(false, Ordering::Relaxed);
+    pub(super) fn input_lost(&self) -> bool {
+        self.flags.input_lost.swap(false, Ordering::Relaxed)
     }
 
-    pub(super) fn progress(&self) -> (bool, bool) {
-        (
-            self.flags.received.load(Ordering::Relaxed),
-            self.flags.played.load(Ordering::Relaxed),
-        )
+    pub(super) fn progress(&self, sid: &TrackSid) -> (u64, u64) {
+        self.mixer
+            .lock()
+            .unwrap()
+            .get(sid)
+            .map_or((0, 0), |j| (j.decoded, j.played))
     }
 
     pub(super) fn device_result(&self, devices: &Devices, input: bool) -> Reason {
@@ -333,7 +328,6 @@ impl Audio {
     /// handle aborts it.
     pub fn play(&self, track: RemoteAudioTrack) -> tokio::task::AbortHandle {
         let mixer = self.mixer.clone();
-        let flags = self.flags.clone();
         let task = tokio::spawn(async move {
             let sid = track.sid();
             let mut stream = NativeAudioStream::new(track.rtc_track(), RATE as i32, 1);
@@ -342,12 +336,11 @@ impl Audio {
                 let jitter = mixer.entry(sid.clone()).or_default();
                 let queue = &mut jitter.buf;
                 queue.extend(frame.data.iter());
-                flags.received.store(true, Ordering::Relaxed);
+                jitter.decoded += frame.data.len() as u64;
                 // Bound latency: keep at most 100 ms queued.
                 if queue.len() > RATE as usize / 10 {
                     let excess = queue.len() - RATE as usize / 25;
                     queue.drain(..excess);
-                    jitter.previous = jitter.previous.saturating_sub(excess);
                 }
             }
             mixer.lock().unwrap().remove(&sid);
@@ -463,8 +456,7 @@ fn mix(mixer: &Mixer, flags: &Flags) -> Vec<i16> {
     let mut mixer = mixer.lock().unwrap();
     let deafened = flags.deafened.load(Ordering::Relaxed);
     let mut effects = flags.effects.0.lock().unwrap();
-    let mut played = false;
-    let chunk = (0..CHUNK)
+    (0..CHUNK)
         .map(|_| {
             let mut sum = 0i32;
             for jitter in mixer.values_mut() {
@@ -473,8 +465,9 @@ fn mix(mixer: &Mixer, flags: &Flags) -> Vec<i16> {
                 jitter.playing = jitter.playing || jitter.buf.len() >= 960;
                 match jitter.buf.pop_front() {
                     Some(sample) if jitter.playing => {
-                        played |= jitter.previous == 0;
-                        jitter.previous = jitter.previous.saturating_sub(1);
+                        if !deafened {
+                            jitter.played = jitter.decoded - jitter.buf.len() as u64;
+                        }
                         sum += sample as i32;
                     }
                     Some(sample) => jitter.buf.push_front(sample),
@@ -487,11 +480,7 @@ fn mix(mixer: &Mixer, flags: &Flags) -> Vec<i16> {
             sum += i32::from(effects.pop_front().unwrap_or_default());
             sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16
         })
-        .collect();
-    if played && !deafened {
-        flags.played.store(true, Ordering::Relaxed);
-    }
-    chunk
+        .collect()
 }
 
 /// The device called `name`, or the default when it is unset or gone.
@@ -570,6 +559,7 @@ fn run_devices(
             );
             let output_delay_ms = output_delay_ms.clone();
             let lost = lost.clone();
+            let flags = flags.clone();
             let stream = input.build_input_stream(
                 &in_config,
                 move |data: &[f32], info: &cpal::InputCallbackInfo| {
@@ -579,8 +569,8 @@ fn run_devices(
                         input_delay.as_millis() as i32 + output_delay_ms.load(Ordering::Relaxed);
                     capture(data, delay_ms);
                 },
-                move |error| {
-                    tracing::warn!(%error, "microphone stream");
+                move |_| {
+                    flags.input_lost.store(true, Ordering::Relaxed);
                     lost.notify_one();
                 },
                 None,
@@ -596,6 +586,7 @@ fn run_devices(
     let mut from_48k = Resample::new(RATE, out_config.sample_rate.0);
     // Mixed audio at the device's rate, waiting to be played.
     let mut ready: VecDeque<i16> = VecDeque::with_capacity(CHUNK * 2);
+    let output_flags = flags.clone();
     let stream = output.build_output_stream(
         &out_config,
         move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
@@ -612,8 +603,8 @@ fn run_devices(
                 frame.fill(sample as f32 / i16::MAX as f32);
             }
         },
-        move |error| {
-            tracing::warn!(%error, "speaker stream");
+        move |_| {
+            output_flags.input_lost.store(false, Ordering::Relaxed);
             lost.notify_one();
         },
         None,

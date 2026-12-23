@@ -86,7 +86,9 @@ async fn log_request(request: Request, next: Next) -> Response {
         .await;
     let code = response.status().as_u16();
     let reason = cause.unwrap_or_else(|| Reason::http(code));
-    if operation != "/healthz" || reason != Reason::Ok {
+    if reason != Reason::Ok
+        || !(operation == "/healthz" || (operation == "/public/{name}" && code == 206))
+    {
         let stage = match operation {
             "/login" | "/verify-2fa" | "/refresh" => Stage::Authenticate,
             "/upload" => Stage::Transfer,

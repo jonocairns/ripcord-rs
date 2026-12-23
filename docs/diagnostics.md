@@ -14,18 +14,23 @@ For example, with `jq` installed, find recent joins for an account and channel:
 docker logs --since 15m ripcord 2>&1 | jq -c '.fields | select(.operation == "voice.join" and .username == "iris" and .channel_id == 2) | {trace_id,source,stage,reason,duration_ms,elapsed_ms,retries,outcome}'
 ```
 
-The API may receive a batch after the server response. Compare `duration_ms` (time since the previous step) and `elapsed_ms` (total so far) within each source. Do not subtract a device's `event_ms` from the API's `received_ms` to estimate network delay. A successful step only confirms that step.
+The API may receive a batch after the server response. Compare `duration_ms` (time since the previous step) and `elapsed_ms` (total so far) within each source. The API estimates `event_ms` from `received_ms` and time in the device queue, so a wrong device clock cannot invalidate a batch. This estimate excludes transit time. A successful step only confirms that step.
 
 | Last evidence on a join | What to check |
 | --- | --- |
 | `permission` failed with `forbidden` | Check channel and role permissions. The server refused admission. |
+| `subscribe` succeeded, then `first_audio` failed with `no_audio` | Check the media path. An unmuted microphone was expected, but fresh packets and decoded samples did not both arrive. |
 | `first_audio` succeeded, then `playback` failed with `output_unavailable` | The client received audio. Check its output device. |
 | `media_connect` timed out, then `playback` recovered with `retries=1` | The second attempt started playback. The timeout and delay remain visible. |
 | Admission succeeded, no client evidence followed | Check disconnects and `diagnostics.drop`. The log cannot identify the cause. |
 
-Clients only send typed records over their authenticated socket. Sign-in attempts stay local on the client. The API reports its own authentication results without the submitted name. It adds the signed-in username where safe, never a name from a batch. Treat the output as personal data. Client observations are reports from a device, not audit evidence. Direct conversations have no channel ID in these logs.
+Desktop playback confirms that the output callback consumed new samples. iOS checks decoded buffers, the running engine and output route, or the simulator's manual rendering mode. Neither proves audibility. A successful `muted` result means an intentional mute or deafen. The audio deadline pauses while deafened or when every publisher is muted. `first_video` confirms decoding only. Neither client can confirm that the display presented a frame. Streaming attachments report one first transfer per playback plus failures, rather than every successful range request.
 
-Each session holds up to 96 records in memory. Failures displace routine successes. A client sends at most 12 records per 350 ms without replaying unacknowledged batches. The API accepts up to 8 KiB per batch and 20 batches per five seconds per account. Records outside a one-minute window expire. Check device clocks if `expired` rises. Sign-out and account or server changes discard queued records.
+Clients only send typed records over their authenticated socket. Sign-in attempts stay local on the client. The API reports its own authentication results without the submitted name. It adds the signed-in username, never a name from a batch. It writes `username_omitted: true` for names over 64 bytes or containing anything except letters, digits, `_` and `-`. Treat the output as personal data. Client observations are reports from a device, not audit evidence. Direct conversations have no channel ID in these logs.
+
+Each session holds up to 96 records in memory, including one batch in flight. Successes expire after one minute and failures after ten minutes. Failures displace routine successes. Sign-out and account or server changes discard queued records. The client sends up to 12 records every 350 ms and retries unconfirmed records once. A WebSocket pong confirms transport only. Deduplicate retries by `span_id`.
+
+The API accepts up to 8 KiB per batch and 20 batches per five seconds per account. A malformed or expired record invalidates the entire batch. For `diagnostics.drop`, check `count_unit`: clients count events and the API counts batches because it cannot trust a rejected batch's contents.
 
 ## When calls fail
 

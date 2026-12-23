@@ -9,7 +9,7 @@ from pathlib import Path
 
 work = Path(sys.argv[1]).resolve()
 allowed = set("event_ms received_ms trace_id span_id parent_span_id operation platform channel_id "
-              "stage reason duration_ms elapsed_ms retries count source outcome username code".split())
+              "stage reason duration_ms elapsed_ms retries count count_unit source outcome username username_omitted code".split())
 private = re.compile(
     r"rc-owner-|rc-canary|Secret token:|New password:|forgotten-join-password|"
     r"e2e-expired|eyJ[\w-]+\.|accessToken=|otpauth://|\b(?:\d{1,3}\.){3}\d{1,3}\b|::1\b"
@@ -84,7 +84,12 @@ if expected.exists():
                 ("voice.join", "output"), ("voice.join", "recovered")}
     if required - confirmed:
         sys.exit(f"missing diagnostic evidence: {required - confirmed}")
-    drops = {e["reason"] for e in events if e.get("operation") == "diagnostics.drop" and e["source"] == "server"}
+    if not any(e.get("username_omitted") and "username" not in e and e.get("stage") == "initial_state" for e in events):
+        sys.exit("missing legacy username omission marker")
+    if not any(e.get("username") == "iris" and e.get("operation") == "disconnect" and e.get("reason") == "interrupted" for e in events):
+        sys.exit("missing abrupt disconnect diagnostic")
+    drops = {e["reason"] for e in events if e.get("operation") == "diagnostics.drop" and e["source"] == "server"
+             and e.get("username") == "iris" and e.get("count_unit") == "batches"}
     if not {"too_large", "malformed", "rate_limited"} <= drops:
         sys.exit("missing diagnostic drop reasons")
     if any(e.get("operation") == "voice.output" and e.get("username") in (None, "iris") for e in events):

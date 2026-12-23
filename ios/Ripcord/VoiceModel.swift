@@ -165,7 +165,7 @@ final class VoiceModel {
         InteractionSounds.play(muteIntent ? .mute : .unmute)
         updateActivity()
         let trace = client.beginVoice(operation: .mute, channelId: channelId)
-        Task { await applyMicrophone(change: trace) }
+        Task { await applyMicrophone(change: trace, silenced: micMuted) }
     }
 
     /// Deafening stops all incoming audio and the microphone.
@@ -175,7 +175,7 @@ final class VoiceModel {
         InteractionSounds.play(deafened ? .deafen : .undeafen)
         sync()
         let trace = client.beginVoice(operation: .deafen, channelId: channelId)
-        Task { await applyMicrophone(change: trace) }
+        Task { await applyMicrophone(change: trace, silenced: deafened) }
     }
 
     func watch(_ userId: Int64) {
@@ -249,8 +249,14 @@ final class VoiceModel {
             let joined = try await client.voiceRestoreOrJoin(
                 channelId: channelId, micMuted: micMuted, soundMuted: deafened, trace: trace)
             guard self.channelId == channelId else { return }
-            if joined.restored, room != nil {
+            if joined.restored, let room, room.connectionState != .disconnected {
                 sources = joined.sources
+                if room.connectionState == .connected {
+                    mediaRestored(trace)
+                } else {
+                    reconnectTrace = trace
+                }
+                sync()
                 await applyMicrophone()
             } else {
                 await dropMedia()?.disconnect()
@@ -309,7 +315,8 @@ final class VoiceModel {
             delegate: events,
             connectOptions: ConnectOptions(autoSubscribe: false),
             roomOptions: RoomOptions(
-                dataStreamOptions: DataStreamOptions(), singlePeerConnection: false))
+                dataStreamOptions: DataStreamOptions(), reportRemoteTrackStatistics: true,
+                singlePeerConnection: false))
         self.room = room
         self.events = events
         sources = joined.sources
@@ -323,9 +330,7 @@ final class VoiceModel {
         }
         // Left while connecting.
         guard self.room === room else { trace?.record(step: .cancelled); return }
-        trace?.record(step: .connected)
-        audioProbe = PlaybackProbe(trace)
-        if watching != nil { videoProbe = PlaybackProbe(trace) }
+        mediaRestored(trace)
         channelId = joined.channelId
         channelName = client.state().channels.first { $0.id == joined.channelId }?.name ?? "Voice"
         startTicker()
@@ -377,7 +382,7 @@ final class VoiceModel {
 
     /// Publishes, mutes, or unpublishes the microphone as the intent and
     /// the token allow, then tells the server.
-    private func applyMicrophone(change: VoiceTrace? = nil) async {
+    private func applyMicrophone(change: VoiceTrace? = nil, silenced: Bool = false) async {
         guard let room else { return }
         let local = room.localParticipant
         let trace = change ?? client.beginVoice(operation: .microphone, channelId: channelId)
@@ -398,7 +403,7 @@ final class VoiceModel {
             }) as? LocalTrackPublication {
                 try await local.unpublish(publication: mic)
             }
-            change?.record(step: .applied)
+            change?.record(step: silenced ? .muted : .applied)
         } catch {
             if change != nil {
                 trace?.record(step: .applyFailed)
@@ -443,6 +448,16 @@ final class VoiceModel {
         activity.show(.init(channel: channelName, reconnecting: showsReconnecting, muted: micMuted))
     }
 
+    private func mediaRestored(_ trace: VoiceTrace?) {
+        reconnectTrace = nil
+        trace?.record(step: .connected)
+        audioProbe = PlaybackProbe(trace)
+        if watching != nil {
+            videoProbe = PlaybackProbe(trace)
+            videoProbe?.expectMedia()
+        }
+    }
+
     /// Reads the room again: who shares, what to subscribe to, and the
     /// meters and frame counter on what arrives.
     fileprivate func sync() {
@@ -453,10 +468,7 @@ final class VoiceModel {
             reconnectTrace?.record(step: .disconnected)
             reconnectTrace?.retry()
         } else if room.connectionState == .connected, let trace = reconnectTrace {
-            trace.record(step: .connected)
-            reconnectTrace = nil
-            audioProbe = PlaybackProbe(trace)
-            if watching != nil { videoProbe = PlaybackProbe(trace) }
+            mediaRestored(trace)
         }
         var remotes: [(userId: Int64, publication: RemoteTrackPublication)] = []
         for participant in room.remoteParticipants.values {
@@ -588,8 +600,19 @@ final class VoiceModel {
         let published = !room.localParticipant.trackPublications.isEmpty
         if published != publishing { publishing = published }
         let video = frameCounter.snapshot()
-        if !deafened, let probe = audioProbe {
-            probe.check(received: meters.values.contains { $0.meter.received(after: probe.start) }, video: false)
+        if let probe = audioProbe, !probe.finished {
+            var active = Set<ObjectIdentifier>()
+            var received = false
+            var expected = false
+            if !deafened, room.connectionState == .connected {
+                for (publication, wanted) in subscriptions.values where wanted && publication.source == .microphone && !publication.isMuted {
+                    expected = true
+                    guard let entry = meters[publication.sid.stringValue] else { continue }
+                    active.insert(ObjectIdentifier(entry.track))
+                    if probe.receivedAudio(entry.track, meter: entry.meter) { received = true }
+                }
+            }
+            probe.checkAudio(active: active, expected: expected, received: received)
         }
         if watching != nil, let probe = videoProbe {
             probe.check(received: frameCounter.received(after: probe.start), video: true)
@@ -615,7 +638,13 @@ final class VoiceModel {
     /// server still holds the seat, the media reconnects.
     fileprivate func roomDisconnected(_ room: Room, reason: LiveKitErrorType?) {
         guard room === self.room, let channelId else { return }
-        reconnectTrace?.record(step: reason == .serverPingTimedOut ? .timedOut : .disconnected)
+        let trace = reconnectTrace ?? client.beginVoice(operation: .reconnect, channelId: channelId)
+        switch reason {
+        case .participantRemoved?: trace?.record(step: .removed)
+        case .duplicateIdentity?: trace?.record(step: .replaced)
+        case .serverPingTimedOut?, .timedOut?: trace?.record(step: .disconnectTimeout)
+        default: trace?.record(step: .disconnected)
+        }
         _ = dropMedia()
         switch reason {
         case .participantRemoved?, .duplicateIdentity?:
@@ -700,8 +729,8 @@ private final class RoomEvents: NSObject, RoomDelegate, Sendable {
     }
 }
 
-/// Observe the first decoded buffer, including silence. Only expect media
-/// once there's a wanted publication. A quiet room isn't a failed join.
+/// A decoder can synthesize silence. Require fresh packets and PCM from
+/// the same microphone, and forget both while muted or disconnected.
 @MainActor
 private final class PlaybackProbe {
     let trace: VoiceTrace?
@@ -709,14 +738,14 @@ private final class PlaybackProbe {
     private var deadline: ContinuousClock.Instant?
     private var subscribedOnce = false
     private var timedOut = false
-    private var finished = false
+    private(set) var finished = false
+    private var baselines: [ObjectIdentifier: (packets: UInt64, start: ContinuousClock.Instant)] = [:]
 
     init(_ trace: VoiceTrace?) { self.trace = trace }
     func expectMedia() {
         if deadline == nil { deadline = .now + .seconds(10) }
     }
     func failedSubscription() {
-        guard !finished else { return }
         trace?.record(step: .subscribeFailed)
         trace?.retry()
     }
@@ -725,16 +754,41 @@ private final class PlaybackProbe {
         subscribedOnce = true
         trace?.record(step: .subscribed)
     }
+    func receivedAudio(_ track: RemoteAudioTrack, meter: LevelMeter) -> Bool {
+        guard let packets = track.statistics?.inboundRtpStream.first?.packetsReceived else { return false }
+        let id = ObjectIdentifier(track)
+        guard let baseline = baselines[id], packets >= baseline.packets else {
+            baselines[id] = (packets, .now)
+            return false
+        }
+        return packets > baseline.packets && meter.received(after: baseline.start)
+    }
+
+    func checkAudio(active: Set<ObjectIdentifier>, expected: Bool, received: Bool) {
+        baselines = baselines.filter { active.contains($0.key) }
+        guard expected else { deadline = nil; return }
+        expectMedia()
+        check(received: received, video: false)
+    }
+
     func check(received: Bool, video: Bool) {
         guard !finished, let deadline else { return }
+        if !video, subscribedOnce, received || .now >= deadline {
+            let audio = AudioManager.shared
+            guard audio.isManualRenderingMode || (audio.isEngineRunning && !AVAudioSession.sharedInstance().currentRoute.outputs.isEmpty) else {
+                if !timedOut {
+                    trace?.record(step: .outputUnavailable)
+                    timedOut = true
+                }
+                return
+            }
+        }
         if received {
             trace?.record(step: video ? .firstVideo : .firstAudio)
-            let audio = AudioManager.shared
-            let playing = video || audio.isManualRenderingMode || (audio.isEngineRunning && !AVAudioSession.sharedInstance().currentRoute.outputs.isEmpty)
-            trace?.record(step: playing ? .playing : .outputUnavailable)
+            if !video { trace?.record(step: .playing) }
             finished = true
         } else if !timedOut, .now >= deadline {
-            trace?.record(step: video ? .noVideo : .noAudio)
+            trace?.record(step: subscribedOnce ? (video ? .noVideo : .noAudio) : .subscribeFailed)
             timedOut = true
         }
     }

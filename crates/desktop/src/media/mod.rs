@@ -470,6 +470,7 @@ pub struct Session {
 /// Room options for every connection; see the module docs.
 fn room_options() -> RoomOptions {
     let mut options = RoomOptions::default();
+    options.join_retries = 0;
     options.single_peer_connection = false;
     options.auto_subscribe = false;
     options
@@ -507,13 +508,9 @@ impl Session {
         check_signalling(url)
             .inspect_err(|_| action.stage(Stage::MediaConnect, Reason::Protocol))?;
         ripcord_client::init_tls();
-        let (room, events) = result(
-            &action,
-            Stage::MediaConnect,
-            Reason::ConnectionFailed,
-            Room::connect(url, token, room_options()).await,
-        )
-        .context("connecting to the voice server")?;
+        let (room, events) = diagnostics::connect(url, token, &action)
+            .await
+            .context("connecting to the voice server")?;
         let room = Arc::new(room);
         let identity = room.local_participant().identity().to_string();
         let shared = Arc::new(Shared {
@@ -792,7 +789,7 @@ impl Worker {
         mut ended: mpsc::UnboundedReceiver<Kind>,
     ) {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
-        let mut progress = tokio::time::interval(Duration::from_millis(100));
+        let mut progress = tokio::time::interval(Duration::from_millis(400));
         progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut replacement = JoinSet::new();
         loop {
@@ -802,10 +799,13 @@ impl Worker {
                     Some(Request::Control(cmd, stop)) => self.command(cmd, stop).await,
                     Some(Request::SignallingLost) => self.signalling_lost = true,
                     Some(Request::Restore { url, token, allowed, restored, action, done }) => {
-                        self.hearing = Probe::new(action, None);
+                        self.hearing = Probe::new(action.clone(), None);
                         self.check_captures().await;
                         if restored && self.room.connection_state() != ConnectionState::Disconnected {
-                            self.media_restored();
+                            if self.room.connection_state() == ConnectionState::Connected {
+                                self.media_restored();
+                                self.sync_remote(false);
+                            }
                             if allowed != self.allowed {
                                 self.permissions_changed(allowed).await;
                             }
@@ -817,7 +817,7 @@ impl Worker {
                             let old = self.room.clone();
                             replacement.spawn(async move {
                                 let _ = old.close().await;
-                                let connected = Room::connect(&url, &token, room_options()).await;
+                                let connected = diagnostics::connect(&url, &token, &action).await;
                                 (connected, done)
                             });
                         }
@@ -841,13 +841,9 @@ impl Worker {
                     let result = match connected {
                         Ok((room, new_events)) => {
                             events = new_events;
-                            self.hearing.action.stage(Stage::MediaConnect, Reason::Ok);
                             self.replace_room(room).await
                         }
-                        Err(error) => {
-                            self.hearing.action.stage(Stage::MediaConnect, Reason::ConnectionFailed);
-                            Err(error.into())
-                        },
+                        Err(error) => Err(error.into()),
                     };
                     let _ = done.send(result);
                 }
@@ -868,13 +864,24 @@ impl Worker {
                 }
                 _ = progress.tick(), if self.hearing.waiting() || self.viewing.as_ref().is_some_and(Probe::waiting) => {
                     if let Some(audio) = &self.audio {
-                        self.hearing.check(audio.progress(), self.deafened);
+                        self.hearing.audio(&self.room, audio, self.deafened).await;
                     }
                     if let Some(viewing) = &mut self.viewing {
-                        viewing.check((false, false), false);
+                        viewing.check((false, false));
                     }
                 }
-                _ = self.lost.notified() => self.reopen_devices("voice.output").await,
+                _ = self.lost.notified() => {
+                    let (operation, stage, reason) = if self.audio.as_ref().is_some_and(Audio::input_lost) {
+                        ("voice.input", Stage::Input, Reason::InputUnavailable)
+                    } else {
+                        ("voice.output", Stage::Output, Reason::OutputUnavailable)
+                    };
+                    let action = self.hearing.action.fresh(operation);
+                    action.stage(stage, reason);
+                    action.retry();
+                    self.device_retry = Some(action);
+                    self.reopen_devices(operation).await;
+                },
                 _ = tick.tick() => {
                     self.check_captures().await;
                     self.stats().await;
@@ -969,6 +976,7 @@ impl Worker {
         // Publish muted. Voice confirms the call is still current and sends
         // the latest controls after any stops queued during publication.
         self.open_audio().await?;
+        self.watch_probe();
         self.sync_remote(false);
         self.check_captures().await;
         for kind in [Kind::Screen, Kind::Camera] {
@@ -994,16 +1002,6 @@ impl Worker {
 
     fn media_restored(&mut self) {
         self.hearing.action.stage(Stage::MediaConnect, Reason::Ok);
-        if let Some(audio) = &self.audio {
-            audio.reset_progress();
-            if self.room.remote_participants().values().any(|p| {
-                p.track_publications()
-                    .values()
-                    .any(|t| matches!(t.track(), Some(RemoteTrack::Audio(_))))
-            }) {
-                self.hearing.subscribed();
-            }
-        }
         self.watch_probe();
     }
 
@@ -1196,7 +1194,9 @@ impl Worker {
         }
         match cmd {
             Cmd::CommitMute(muted) => {
-                let reason = if !muted && self.mic.is_none() {
+                let reason = if muted {
+                    Reason::Muted
+                } else if self.mic.is_none() || self.audio_failed {
                     Reason::InputUnavailable
                 } else {
                     Reason::Ok
@@ -1221,7 +1221,9 @@ impl Worker {
                 self.deafened = on;
                 self.apply_audio();
                 if changed {
-                    let reason = if self.audio_failed || self.audio.is_none() {
+                    let reason = if on {
+                        Reason::Muted
+                    } else if self.audio_failed || self.audio.is_none() {
                         Reason::OutputUnavailable
                     } else {
                         Reason::Ok
@@ -1635,10 +1637,24 @@ impl Worker {
                 self.permissions_changed(allowed).await;
             }
             RoomEvent::Disconnected { reason } => {
-                self.hearing
-                    .action
-                    .fresh("voice.reconnect")
-                    .stage(Stage::Disconnect, Reason::Closed);
+                use livekit::DisconnectReason as D;
+                let action = if self.shared.snapshot.lock().unwrap().reconnecting {
+                    self.hearing.action.clone()
+                } else {
+                    self.hearing.action.fresh("voice.reconnect")
+                };
+                action.stage(
+                    Stage::Disconnect,
+                    match reason {
+                        D::ConnectionTimeout => Reason::Timeout,
+                        D::ParticipantRemoved => Reason::Kicked,
+                        D::DuplicateIdentity => Reason::Conflict,
+                        D::ServerShutdown => Reason::Shutdown,
+                        D::JoinFailure | D::MediaFailure => Reason::ConnectionFailed,
+                        D::SignalClose => Reason::Interrupted,
+                        _ => Reason::Closed,
+                    },
+                );
                 let reason = format!("{reason:?}");
                 self.shared.update(|s| s.ended = Some(reason));
             }
@@ -1725,6 +1741,7 @@ impl Worker {
     /// immediately resubscribing can lose the receiver in LiveKit.
     fn sync_remote(&mut self, reconnected: bool) {
         let mut watching = None;
+        let mut expect_audio = false;
         let mut videos = Vec::new();
         let participants = self.room.remote_participants();
         for participant in participants.values() {
@@ -1753,7 +1770,10 @@ impl Worker {
                 });
             for publication in participant.track_publications().values() {
                 let wanted = match publication.source() {
-                    TrackSource::Microphone => true,
+                    TrackSource::Microphone => {
+                        expect_audio |= !publication.is_muted();
+                        true
+                    }
                     TrackSource::ScreenshareAudio => watched_screen,
                     _ => watching.as_ref() == Some(&publication.sid()),
                 };
@@ -1764,6 +1784,7 @@ impl Worker {
                 }
             }
         }
+        self.hearing.expect_audio(expect_audio);
         videos.sort_by(|a, b| (&a.identity, a.sid.as_str()).cmp(&(&b.identity, b.sid.as_str())));
         let watched_live = watching
             .as_ref()

@@ -639,6 +639,10 @@ pub async fn trusted_proxy_rate_limits(env: &Env) -> Result<()> {
 pub async fn private_diagnostics(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
     let (owner, _, _) = auth.connect(&env.owner.token).await?;
+    // Authenticated legacy names can contain free text. They get an
+    // omission marker, not the text or a substitute identifier.
+    let legacy = login(&auth, "rc-canary@example.org", "rc-canary-password").await?;
+    drop(auth.connect(&legacy.token).await?);
     let mut tokens = login(&auth, "iris", "rc-canary-password").await?;
     let client = Client::connect(auth.clone(), &mut tokens).await?;
     let mut wrong = login_request("rc-canary-member", "rc-canary-wrong");
@@ -854,6 +858,8 @@ async fn reject_batches(env: &Env, token: &str) -> Result<()> {
     socket.send(Message::text(r#"{"t":"ping"}"#)).await?;
     while let Some(Ok(Message::Text(text))) = socket.next().await {
         if serde_json::from_str::<serde_json::Value>(&text)?["t"] == "pong" {
+            // Drop the TCP stream without sending a WebSocket close frame.
+            drop(socket);
             return Ok(());
         }
     }

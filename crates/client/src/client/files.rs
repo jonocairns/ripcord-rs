@@ -96,7 +96,9 @@ impl Client {
         let response = self
             .fetch(&url, Some(&format!("bytes={offset}-{end}")), &action)
             .await;
-        action.result(Stage::Headers, &response);
+        if response.is_err() {
+            action.result(Stage::Headers, &response);
+        }
         let response = response?;
         let expected = format!("bytes {offset}-{end}/{}", file.size);
         if response.content_length() != Some(u64::from(count))
@@ -110,7 +112,11 @@ impl Client {
             return Err(Error::Protocol("Unexpected attachment range".into()));
         }
         let result = response.bytes().await.map_err(Error::from);
-        action.result(Stage::Transfer, &result);
+        // AVFoundation can request thousands of ranges. The loader reports
+        // the first successful read once, regardless of concurrent seeks.
+        if result.is_err() {
+            action.result(Stage::Transfer, &result);
+        }
         Ok(result?.to_vec())
     }
 }

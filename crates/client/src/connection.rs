@@ -91,7 +91,7 @@ impl Connection {
         params: Value,
         action: &Action,
     ) -> Result<M::Output, Error> {
-        let quiet = M::NAME == "messages.typing";
+        let quiet = matches!(M::NAME, "messages.typing" | "voice.updateState");
         if !quiet {
             action.stage(Stage::Request, Reason::Ok);
         }
@@ -275,7 +275,7 @@ async fn handshake(
 /// Owns the socket: writes requests and pings, routes responses to their
 /// callers and events to [`Events`].
 async fn run(
-    mut socket: Socket,
+    mut socket: WebSocketStream<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>,
     mut requests: mpsc::UnboundedReceiver<Request>,
     events: mpsc::UnboundedSender<EventFrame>,
     shared: Shared,
@@ -287,6 +287,8 @@ async fn run(
         tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
     let silence = tokio::time::sleep(SILENCE_TIMEOUT);
     let period = Duration::from_millis(350);
+    let mut batch_id = 0u64;
+    let mut waiting = None;
     let mut flush = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tokio::pin!(silence);
@@ -309,10 +311,25 @@ async fn run(
                 pending.insert(id, request.reply);
             }
             _ = flush.tick() => {
-                if let Some(batch) = outbox.batch()
-                    && !matches!(tokio::time::timeout(Duration::from_secs(2), socket.send(Message::text(batch))).await, Ok(Ok(()))) {
-                    Action::new(&outbox, "diagnostics.drop", None).stage(Stage::Deliver, Reason::Interrupted);
-                    break Ended::Closed(None);
+                if let Some(deadline) = waiting {
+                    if tokio::time::Instant::now() < deadline { continue; }
+                    outbox.finish(false);
+                    waiting = None;
+                }
+                if let Some(batch) = outbox.batch() {
+                    batch_id += 1;
+                    // The control frame follows the batch on the same stream.
+                    // Only a matching pong retires it. Backpressure must never
+                    // end a chat session or block reading for another tick.
+                    let attempt = async {
+                        socket.feed(Message::text(batch)).await?;
+                        socket.send(Message::Ping(batch_id.to_be_bytes().to_vec().into())).await
+                    };
+                    match tokio::time::timeout(Duration::from_millis(25), attempt).await {
+                        Ok(Ok(())) => waiting = Some(tokio::time::Instant::now() + SILENCE_TIMEOUT),
+                        Ok(Err(_)) => break Ended::Closed(None),
+                        Err(_) => outbox.finish(false),
+                    }
                 }
             }
             _ = ping.tick() => {
@@ -344,12 +361,17 @@ async fn run(
                         }
                     },
                     Some(Ok(Message::Close(frame))) => break Ended::Closed(frame.map(close_info)),
+                    Some(Ok(Message::Pong(data))) if waiting.is_some() && data[..] == batch_id.to_be_bytes() => {
+                        outbox.finish(true);
+                        waiting = None;
+                    }
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => break Ended::Closed(None),
                     }
             }
         }
     };
+    outbox.finish(false);
     for (_, reply) in pending.drain() {
         let _ = reply.send(Err(ended.error()));
     }
@@ -359,6 +381,56 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn diagnostic_backpressure_does_not_disconnect_chat() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let (client, peer) = tokio::io::duplex(64);
+        let socket = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (events, _incoming) = mpsc::unbounded_channel();
+        let outbox = Outbox::default();
+        assert!(outbox.bind("server", 1));
+        let action = Action::new(&outbox, "messages.send", Some(3));
+        action.stage(Stage::Request, Reason::Ok);
+        let task = tokio::spawn(run(socket, rx, events, Shared::default(), outbox));
+
+        // Block the first batch for longer than the old two-second write
+        // timeout, then let the same connection send and acknowledge chat.
+        tokio::time::sleep(Duration::from_millis(2600)).await;
+        let (reply, response) = oneshot::channel();
+        tx.send(Request {
+            method: "messages.send",
+            traceparent: action.traceparent(),
+            params: serde_json::json!({"channelId":3,"content":"test","files":[]}),
+            reply,
+        })
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut stalled = false;
+            while let Some(message) = server.next().await {
+                let Message::Text(text) = message.unwrap() else {
+                    continue;
+                };
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                if frame["t"] == "diagnostics" {
+                    stalled = true;
+                    continue;
+                }
+                assert!(stalled);
+                assert_eq!(frame["m"], "messages.send");
+                let ack = serde_json::json!({"t":"res","id":frame["id"],"ok":true});
+                server.send(Message::text(ack.to_string())).await.unwrap();
+                break;
+            }
+            assert_eq!(response.await.unwrap().unwrap(), Value::Bool(true));
+        })
+        .await
+        .unwrap();
+        drop(server);
+        task.await.unwrap();
+    }
 
     /// A server that sends `ready`, then the given frame, then waits.
     async fn fake_server(after_ready: &'static str) -> String {
