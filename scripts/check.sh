@@ -14,7 +14,7 @@ cd "$rust_dir"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$rust_dir")}"
 
 # RIPCORD_SKIP_DESKTOP=1 skips the GPUI desktop crate, which takes about
-# 10 GB and many minutes to build. Merges into main run it in full.
+# 10 GB and many minutes to build. Leave it unset for desktop checks.
 exclude=()
 [ "${RIPCORD_SKIP_DESKTOP:-}" = 1 ] && exclude=(--exclude ripcord-desktop)
 

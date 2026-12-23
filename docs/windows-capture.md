@@ -12,7 +12,7 @@ If software misses the targets, first compare `source` to `encoded`. For a sourc
 
 ## What CI catches
 
-From a pushed test branch, run `gh workflow run ci.yml --ref BRANCH -f windows_only=true`. This dispatch skips the Linux and macOS jobs and never invokes packaging or deployment. Regular CI still runs all three jobs.
+From a pushed test branch, run `gh workflow run ci.yml --ref BRANCH -f windows_only=true`. This runs only the Windows checks and never invokes packaging or deployment. Automatic CI selects Windows by changed path. The [manual full regression](../README.md#development) always includes it.
 
 The job uses x64 MSVC on `windows-2025`, the repository's Rust pin and static CRT settings, and the pinned `webrtc-win-x64-release.zip` from SDK tag `webrtc-a6e4448`. It runs the desktop library tests, then starts LiveKit 1.14.0 on loopback for the ignored `media` tests. The tests cover mic controls, share audio, camera, watch, revocation, source failure and reconnect. Full-size samples require fresh decoded frames at each requested resolution and at least half as many loud share-audio chunks as loud mic chunks over the same three seconds. This catches a stalled stream, silent downscale or video starving audio without requiring a VM to sustain 60 or 30 fps. The job logs observed rates; it can't validate capture drivers, game frame times or hardware acceleration.
 
