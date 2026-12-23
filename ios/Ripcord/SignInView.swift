@@ -1,11 +1,28 @@
 import SwiftUI
 
+struct ErrorBanner: View {
+    let message: String
+
+    var body: some View {
+        Label(message, systemImage: "exclamationmark.triangle")
+            .font(RipcordTheme.Typography.label)
+            .foregroundStyle(RipcordTheme.palette.danger)
+            .padding(RipcordTheme.Space.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RipcordTheme.palette.dangerSurface,
+                        in: RoundedRectangle(cornerRadius: RipcordTheme.Radius.panel))
+    }
+}
+
 /// The sign-in form: server, identity, and password, with an optional invite,
 /// the join password when the server has one, and then the 2FA code step.
 struct SignInView: View {
     @Bindable var session: SessionModel
     @FocusState private var focus: Field?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    #if DEBUG
+        @State private var showLibrary = false
+    #endif
 
     private enum Field: Hashable {
         case server, identity, password, invite, joinPassword, code
@@ -36,16 +53,7 @@ struct SignInView: View {
                             .accessibilityIdentifier("trustNotice")
                     }
                     if let error = session.errorMessage {
-                        Label(error, systemImage: "exclamationmark.triangle")
-                            .font(RipcordTheme.Typography.label)
-                            .foregroundStyle(RipcordTheme.palette.danger)
-                            .padding(RipcordTheme.Space.md)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(
-                                RipcordTheme.palette.dangerSurface,
-                                in: RoundedRectangle(cornerRadius: RipcordTheme.Radius.panel)
-                            )
-                            .accessibilityIdentifier("signInError")
+                        ErrorBanner(message: error).accessibilityIdentifier("signInError")
                     }
                     Button(action: submit) {
                         HStack {
@@ -56,6 +64,17 @@ struct SignInView: View {
                     .buttonStyle(PrimaryButtonStyle())
                     .disabled(!canSubmit)
                     .accessibilityIdentifier("signIn")
+                    #if DEBUG
+                        Menu("Developer", systemImage: "hammer") {
+                            Button("Component library", systemImage: "square.grid.2x2") {
+                                focus = nil
+                                showLibrary = true
+                            }
+                        }
+                        .font(RipcordTheme.Typography.label)
+                        .frame(minHeight: RipcordTheme.Size.touch)
+                        .sheet(isPresented: $showLibrary) { ComponentLibrary() }
+                    #endif
                 }
             }
             .padding(RipcordTheme.Space.xl)

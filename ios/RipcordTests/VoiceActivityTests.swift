@@ -16,7 +16,10 @@ final class VoiceActivityTests: XCTestCase {
         session.password = "\(session.identity)-password"
         await session.signIn()
         let voice = try XCTUnwrap(session.voice, session.errorMessage ?? "sign-in failed")
+        var disconnects = 0
+        InteractionSounds.onPlay = { if $0 == .disconnect { disconnects += 1 } }
         defer {
+            InteractionSounds.onPlay = nil
             try? FileManager.default.removeItem(at: down)
             voice.close()
         }
@@ -40,11 +43,44 @@ final class VoiceActivityTests: XCTestCase {
         let id = try XCTUnwrap(Call.activities.first?.id)
         voice.toggleMute()
         try await expect(muted)
+
+        // Audio keeps the call running while locked. The cue and Live Activity
+        // must not wait for the user to return to the app.
+        session.backgrounded = true
         try Data().write(to: down)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(session.status, .reconnecting)
+        XCTAssertFalse(voice.showsReconnecting)
+        XCTAssertEqual(Call.activities.first?.content.state, muted)
+        XCTAssertEqual(disconnects, 0)
         try await expect(.init(channel: channel.name, reconnecting: true, muted: true))
+        XCTAssertTrue(voice.showsReconnecting)
+        XCTAssertTrue(session.showsReconnectWarning)
+        XCTAssertEqual(disconnects, 1)
+        session.backgrounded = false
+        XCTAssertTrue(session.showsReconnectWarning)
+        XCTAssertTrue(voice.showsReconnecting)
+
+        // Recover offscreen. The next interruption has its own grace period.
+        session.backgrounded = true
         try FileManager.default.removeItem(at: down)
         try await expect(muted)
         XCTAssertEqual(Call.activities.first?.id, id)
+        XCTAssertFalse(voice.showsReconnecting)
+        session.backgrounded = false
+        try Data().write(to: down)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(session.status, .reconnecting)
+        XCTAssertFalse(voice.showsReconnecting)
+        XCTAssertFalse(session.showsReconnectWarning)
+        XCTAssertEqual(disconnects, 1)
+        try FileManager.default.removeItem(at: down)
+        let deadline = ContinuousClock.now + .seconds(15)
+        while session.status != .connected, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertEqual(session.status, .connected)
+        try await expect(muted)
         voice.toggleMute()
         try await expect(connected)
         voice.toggleDeafen()

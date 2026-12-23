@@ -55,7 +55,14 @@ final class SessionModel {
     /// The latest snapshot of the signed-in session.
     private(set) var state: ClientState?
     private(set) var directory = MemberDirectory([])
-    private(set) var status = ConnectionStatus.connected
+    private(set) var status = ConnectionStatus.connected {
+        didSet { if status != oldValue { updateReconnectWarning() } }
+    }
+    private(set) var showsReconnectWarning = false
+    private let reconnectDelay = ReconnectDelay()
+    @ObservationIgnored var backgrounded = false {
+        didSet { if backgrounded != oldValue { updateReconnectWarning() } }
+    }
     /// The voice call of the signed-in session.
     private(set) var voice: VoiceModel?
 
@@ -313,14 +320,40 @@ final class SessionModel {
         return URL(string: clientURL + path)
     }
 
+    /// Give the core time for its first retries, starting on return if iOS
+    /// suspended the socket. Only the warning and its sound wait.
+    private func updateReconnectWarning() {
+        guard status == .reconnecting else {
+            reconnectDelay.reset()
+            showsReconnectWarning = false
+            return
+        }
+        // Audio keeps an active call running even with the screen locked.
+        if backgrounded && voice?.channelId == nil {
+            reconnectDelay.reset()
+            return
+        }
+        guard !showsReconnectWarning else { return }
+        reconnectDelay.start { [weak self] in
+            guard let self, client?.status() == .reconnecting else { return }
+            showsReconnectWarning = true
+            InteractionSounds.play(.disconnect)
+        }
+    }
+
     /// Reads the client again after a change notification.
     fileprivate func refresh() {
         guard let client else { return }
-        for sound in client.takeSounds(channel: voice?.channelId) {
+        let sounds = client.takeSounds(channel: voice?.channelId)
+        for sound in sounds where sound != .disconnect {
             InteractionSounds.play(sound)
         }
         let status = client.status()
         if case .stopped(let code, let reason) = status {
+            // A refused retry stops without queuing another disconnect.
+            if sounds.contains(.disconnect) || (self.status == .reconnecting && !showsReconnectWarning) {
+                InteractionSounds.play(.disconnect)
+            }
             if let me = state?.me { identity = me.identity }
             end(reason: Self.message(for: RipcordError.Closed(code: code, reason: reason)))
             return

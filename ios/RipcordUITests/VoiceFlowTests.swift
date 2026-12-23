@@ -113,6 +113,8 @@ final class VoiceFlowTests: RipcordUITestCase {
         signIn()
         // The list shows who sits in a voice channel before joining.
         XCTAssertTrue(element("voiceSeat-Tone").waitForExistence(timeout: 10), app.debugDescription)
+        let channels = app.buttons["tabChannels"]
+        let tabsY = channels.frame.minY
 
         app.buttons["channel-General Voice"].tap()
         tapJoin(capturePreview: true)
@@ -121,18 +123,24 @@ final class VoiceFlowTests: RipcordUITestCase {
         // comes from the tone's decoded audio level.
         let tone = element("voiceMember-Tone")
         XCTAssertTrue(tone.waitForExistence(timeout: 20), "No peer after 20s: \(joinState())")
-        XCTAssertTrue(
-            element("voiceMember-RipcordUser").waitForExistence(timeout: 10), "No seat after 10s: \(joinState())")
+        let local = element("voiceMember-RipcordUser")
+        XCTAssertTrue(local.waitForExistence(timeout: 10), "No seat after 10s: \(joinState())")
         let microphone = app.buttons["toggleMicrophone"]
         XCTAssertTrue(microphone.waitForExistence(timeout: 20), "No mic after 20s: \(joinState())")
         await waitForValue(tone, "Speaking", timeout: 20)
+        XCTAssertEqual(app.buttons["openVoice"].label, "Voice connected to General Voice")
         capture("voice-channel")
 
         // Watching the share decodes frames that keep coming.
         let watch = app.buttons["watch-Tone"]
         XCTAssertTrue(watch.waitForExistence(timeout: 10), "Initial watch: \(watchState())")
+        XCTAssertTrue(tone.label.contains("Sharing screen"))
+        XCTAssertGreaterThanOrEqual(watch.frame.height, 44)
+        XCTAssertLessThan(watch.frame.maxY, tone.frame.minY)
+        XCTAssertFalse(app.staticTexts["Listening"].exists)
         watch.tap()
         try await assertVideoFlowing("Initial watch")
+        XCTAssertFalse(watch.exists)
         capture("screen-share")
         app.buttons["expandScreen"].tap()
         let expanded = element("expandedScreenVideo")
@@ -148,8 +156,17 @@ final class VoiceFlowTests: RipcordUITestCase {
         XCTAssertTrue(element("screenVideo").waitForNonExistence(timeout: 10), "Stop watch: \(watchState())")
 
         await waitForValue(microphone, "Unmuted")
+        let position = local.frame.origin
         microphone.tap()
         await waitForValue(microphone, "Muted")
+        await waitUntil(local, NSPredicate(format: "label CONTAINS 'Muted'"))
+        XCTAssertEqual(local.frame.origin, position)
+        app.buttons["toggleDeafen"].tap()
+        await waitUntil(local, NSPredicate(format: "label CONTAINS 'Deafened'"))
+        XCTAssertEqual(local.frame.origin, position)
+        capture("voice-deafened")
+        app.buttons["toggleDeafen"].tap()
+        await waitUntil(local, NSPredicate(format: "label CONTAINS 'Muted'"))
 
         // The channel list reflects the active call and the local controls.
         app.navigationBars.buttons.firstMatch.tap()
@@ -162,6 +179,18 @@ final class VoiceFlowTests: RipcordUITestCase {
         await waitUntil(mine, NSPredicate(format: "label CONTAINS 'Muted'"))
         await waitForValue(peer, "Speaking", timeout: 20)
         capture("channels-in-call")
+        XCTAssertEqual(channels.frame.minY, tabsY, accuracy: 1)
+        XCTAssertLessThan(microphone.frame.maxY, tabsY)
+        app.buttons["tabYou"].tap()
+        XCTAssertTrue(app.buttons["signOutEverywhere"].waitForExistence(timeout: 5))
+        app.buttons["About Ripcord"].tap()
+        XCTAssertTrue(app.navigationBars["About"].waitForExistence(timeout: 5))
+        XCTAssertTrue(microphone.isHittable)
+        XCTAssertTrue(app.buttons["leaveVoice"].isHittable)
+        capture("about-in-call")
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(app.buttons["tabYou"].isSelected)
+        channels.tap()
         microphone.tap()
         await waitForValue(microphone, "Unmuted")
         await waitUntil(mine, NSPredicate(format: "NOT (label CONTAINS 'Muted')"))
@@ -181,15 +210,19 @@ final class VoiceFlowTests: RipcordUITestCase {
 
         // Both bars must remain usable while typing in a call.
         openChannel("General Text")
+        XCTAssertFalse(channels.exists)
         XCTAssertLessThanOrEqual(composer.frame.maxY, microphone.frame.minY)
         composer.tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
         composer.typeText("Still here")
         XCTAssertTrue(microphone.isHittable)
         XCTAssertLessThanOrEqual(app.buttons["sendMessage"].frame.maxY, microphone.frame.minY)
+        capture("composer-in-call")
         app.buttons["dismissKeyboard"].tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
         app.navigationBars.buttons.firstMatch.tap()
+        app.buttons["tabMessages"].tap()
+        XCTAssertTrue(app.buttons["openVoice"].isHittable)
         app.buttons["newMessage"].tap()
         XCTAssertTrue(app.buttons["recipient-Ava"].waitForExistence(timeout: 10))
         app.buttons["recipient-Ava"].tap()
@@ -200,8 +233,11 @@ final class VoiceFlowTests: RipcordUITestCase {
         app.buttons["leaveVoice"].tap()
         XCTAssertTrue(app.buttons["toggleMicrophone"].waitForNonExistence(timeout: 10))
         app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(app.buttons["tabMessages"].isSelected)
+        channels.tap()
         XCTAssertTrue(peer.waitForExistence(timeout: 10))
         XCTAssertTrue(mine.waitForNonExistence(timeout: 10), "My seat remained after leaving voice")
+        XCTAssertEqual(channels.frame.minY, tabsY, accuracy: 1)
         XCTAssertNotEqual(current.value as? String, "In call")
     }
 
@@ -217,6 +253,9 @@ final class VoiceFlowTests: RipcordUITestCase {
         XCTAssertTrue(listenOnly.waitForExistence(timeout: 20), "No listen-only control: \(joinState())")
         XCTAssertFalse(app.buttons["toggleMicrophone"].exists)
         XCTAssertTrue(app.buttons["toggleDeafen"].exists)
+        let face = element("voiceMember-RipcordUser")
+        await waitUntil(face, NSPredicate(format: "label CONTAINS 'Listen only' AND NOT (label CONTAINS 'Muted')"))
+        capture("voice-listen-only")
         // Nothing of ours reaches the room, and the server shows the seat
         // muted.
         try await Task.sleep(for: .seconds(2))
@@ -263,27 +302,40 @@ final class VoiceFlowTests: RipcordUITestCase {
                 + "proxyDownFlag=\(FileManager.default.fileExists(atPath: down.path))"
         }
 
+        let bar = app.buttons["openVoice"]
+        let connected = "Voice connected to General Voice"
         func resumeCall(_ phase: String) async throws {
-            app.navigationBars.buttons.firstMatch.tap()
+            let back = app.navigationBars.buttons.firstMatch
+            XCTAssertTrue(back.wait(for: \.isHittable, toEqual: true, timeout: 5), phase)
+            back.tap()
             let reconnecting = element("reconnecting")
             XCTAssertTrue(
                 reconnecting.waitForExistence(timeout: 10),
                 "\(phase): no reconnecting banner after 10s: \(bannerState())")
+            XCTAssertEqual(bar.label, "Reconnecting to General Voice", phase)
+            capture("voice-reconnecting")
             try FileManager.default.removeItem(at: down)
             XCTAssertTrue(
                 reconnecting.waitForNonExistence(timeout: 40),
                 "\(phase): reconnecting banner still visible after 40s: \(bannerState())")
-            app.buttons["openVoice"].tap()
+            bar.tap()
             await waitForValue(tone, "Speaking", timeout: 30)
+            XCTAssertTrue(bar.wait(for: \.label, toEqual: connected, timeout: 30), phase)
         }
 
         try Data().write(to: down)
-        try await Task.sleep(for: .seconds(3))
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(bar.label, connected, "The bar flashed before the first retries")
+        XCUIDevice.shared.press(.home)
+        try await Task.sleep(for: .milliseconds(2500))
+        app.activate()
+        XCTAssertEqual(bar.label, "Reconnecting to General Voice", "Returning restarted the call’s grace period")
         try await resumeCall("Short outage")
         let mine = app.descendants(matching: .any).matching(identifier: "voiceMember-RipcordUser")
         XCTAssertTrue(mine.firstMatch.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertEqual(mine.count, 1, app.debugDescription)
         try await assertVideoFlowing("Short reconnect")
+        capture("voice-recovered")
         XCTAssertTrue(app.buttons["toggleMicrophone"].exists, "the call ended after the reconnect")
 
         // Outlast the server's 60-second seat grace. Our new room sees
@@ -306,16 +358,13 @@ final class VoiceFlowTests: RipcordUITestCase {
         try peer.write(contentsOf: mute)
         XCTAssertTrue(video.waitForNonExistence(timeout: 5), "Publisher mute: \(watchState())")
         try peer.write(contentsOf: unmute)
-        // The same identifier also belongs to Stop watching. Tap only Watch.
-        let rewatch = app.buttons.matching(identifier: "watch-Tone")
-            .matching(NSPredicate(format: "label == %@", "Watch Tone’s screen")).firstMatch
         waitForWatchState(
-            rewatch, NSPredicate(format: "exists == true AND isEnabled == true AND isHittable == true"),
+            watch, NSPredicate(format: "exists == true AND isEnabled == true AND isHittable == true"),
             timeout: 10, phase: "Re-watch action")
         XCTAssertFalse(video.exists, "Panel returned before re-watch: \(watchState())")
 
         // An explicit stop during the outage wins over recovery.
-        rewatch.tap()
+        watch.tap()
         try await assertVideoFlowing("Manual re-watch")
         try Data().write(to: down)
         try await Task.sleep(for: .seconds(3))

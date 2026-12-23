@@ -132,19 +132,28 @@ final class ChatFlowTests: RipcordUITestCase {
         try launchFresh(serverURL: fixture("RIPCORD_PROXY_URL"))
         signIn()
         openChannel("General Text")
+        composer.tap()
+        composer.typeText("Draft")
+        let send = app.buttons["sendMessage"]
+        XCTAssertTrue(send.isEnabled)
 
         let down = URL(fileURLWithPath: try fixture("RIPCORD_CONTROL_DIR"))
             .appendingPathComponent("proxy-down")
         try Data().write(to: down)
         addTeardownBlock { try? FileManager.default.removeItem(at: down) }
         let reconnecting = app.descendants(matching: .any)["chatReconnecting"]
-        XCTAssertTrue(reconnecting.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: false, timeout: 5))
+        XCTAssertFalse(reconnecting.exists)
+        XCTAssertTrue(reconnecting.waitForExistence(timeout: 4), app.debugDescription)
+        capture("reconnect-chat")
 
         let missed = unique("sent while you were away")
         try await peer.send(missed, in: "General Text")
         try FileManager.default.removeItem(at: down)
         XCTAssertTrue(message(containing: missed).waitForExistence(timeout: 30), app.debugDescription)
         XCTAssertFalse(reconnecting.exists)
+        XCTAssertTrue(send.isEnabled)
+        capture("reconnect-recovered")
     }
 
     /// Signs in as the fixture's Owner, who also sees the private channel in

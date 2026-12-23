@@ -1,20 +1,40 @@
 import SwiftUI
 
+struct SettingsSection<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        Section {
+            content
+        } header: {
+            Text(title).font(RipcordTheme.Typography.section).foregroundStyle(RipcordTheme.palette.secondary)
+        }
+        .listRowBackground(RipcordTheme.palette.raised)
+    }
+}
+
 struct AccountSettings: View {
     let session: SessionModel
     @State private var confirming = false
 
     var body: some View {
-        Section("Account") {
-            NavigationLink("Change password") { ChangePasswordView(session: session) }
-            NavigationLink { TwoFactorView(session: session) } label: {
-                LabeledContent("Two-factor sign-in", value: session.state?.me.totpEnabled == true ? "On" : "Off")
+        SettingsSection(title: "Account") {
+            NavigationLink("Change password", value: HomeRoute.password)
+            NavigationLink(value: HomeRoute.twoFactor) {
+                LabeledContent("Two-factor sign-in") {
+                    Text(session.state?.me.totpEnabled == true ? "On" : "Off")
+                        .foregroundStyle(RipcordTheme.palette.secondary)
+                }
             }
+            .accessibilityIdentifier("twoFactor")
             ForEach(session.state?.me.resetNotices ?? [], id: \.self) { Text($0) }
         }
-        Section("Sessions") {
+        SettingsSection(title: "Sessions") {
             Button("Sign out on this device", role: .destructive) { Task { await session.signOut() } }
+                .foregroundStyle(RipcordTheme.palette.danger)
             Button("Sign out everywhere", role: .destructive) { confirming = true }
+                .foregroundStyle(RipcordTheme.palette.danger)
                 .accessibilityIdentifier("signOutEverywhere")
                 .confirmationDialog("Sign out everywhere?", isPresented: $confirming, titleVisibility: .visible) {
                     Button("Sign out on all devices", role: .destructive) { Task { await session.signOutEverywhere() } }
@@ -27,76 +47,185 @@ struct AccountSettings: View {
     }
 }
 
-private struct TwoFactorView: View {
+struct TwoFactorView: View {
+    private enum Stage {
+        case credentials, verify(TotpSetupOutput), recovery([String]), replacement([String])
+
+        var number: Int {
+            switch self {
+            case .credentials: 1
+            case .verify: 2
+            case .recovery, .replacement: 3
+            }
+        }
+    }
+
     let session: SessionModel
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var focused: Bool
+    @ScaledMetric(relativeTo: .footnote) private var marker = RipcordTheme.Size.rowMark
     @State private var password = ""
     @State private var code = ""
-    @State private var setup: TotpSetupOutput?
-    @State private var codes: [String] = []
+    @State private var stage = Stage.credentials
     @State private var busy = false
     @State private var failure: String?
 
     var body: some View {
-        Form {
-            if !codes.isEmpty {
-                Section("Save your recovery codes now") {
-                    Text("Each code signs you in once if you lose your authenticator. You won’t see these codes again.")
-                    Text(codes.joined(separator: "\n")).monospaced().textSelection(.enabled).privacySensitive()
-                    Button("I saved my codes") { dismiss() }
-                }
-            } else if let setup {
-                Section("Enter this key in your authenticator") {
-                    Text(setup.secret).monospaced().textSelection(.enabled).privacySensitive()
-                    codeField
-                    Button("Turn on two-factor sign-in") {
-                        run { client in
-                            try await client.confirmTotp(setupToken: setup.setupToken, code: code)
-                            codes = setup.recoveryCodes
-                            self.setup = nil
-                        }
-                    }.disabled(code.isEmpty)
-                }
-            } else {
-                Section {
-                    SecureField("Current password", text: $password).textContentType(.password)
-                    if session.state?.me.totpEnabled == true {
-                        codeField
-                        Button("Replace recovery codes") {
-                            run { client in
-                                codes = try await client.regenerateRecoveryCodes(password: password, code: code)
-                            }
-                        }.disabled(password.isEmpty || code.isEmpty)
-                        Button("Turn off two-factor sign-in", role: .destructive) {
-                            run { client in
-                                try await client.disableTotp(password: password, code: code)
-                                dismiss()
-                            }
-                        }.disabled(password.isEmpty || code.isEmpty)
-                    } else {
-                        Button("Set up an authenticator") {
-                            run { client in setup = try await client.setupTotp(password: password) }
-                        }.disabled(password.isEmpty)
-                    }
-                } footer: {
-                    Text("Changing two-factor sign-in ends calls and signs out other devices. Replacing recovery codes invalidates all previous codes.")
-                }
+        let locked = busy || stage.number == 3
+        Group {
+            switch stage {
+            case .credentials where session.state?.me.totpEnabled == true: manage
+            case .replacement(let codes):
+                Form { Section("Save your recovery codes now") { recovery(codes) } }
+            default: setup
             }
-            if busy { ProgressView() }
-            if let failure { Text(failure).foregroundStyle(RipcordTheme.palette.danger) }
         }
         .disabled(busy)
         .navigationTitle("Two-factor sign-in")
-        .navigationBarBackButtonHidden(busy || !codes.isEmpty)
-        .interactiveDismissDisabled(busy || !codes.isEmpty)
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(locked)
+        .interactiveDismissDisabled(locked)
     }
 
-    private var codeField: some View {
-        SecureField("Authenticator code", text: $code).textContentType(.oneTimeCode).keyboardType(.numberPad)
+    private var setup: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    step(1, "Confirm your password") {
+                        if case .credentials = stage {
+                            CredentialField(title: "Current password", focused: focused) {
+                                SecureField("Current password", text: $password, prompt: Text(""))
+                                    .textContentType(.password).focused($focused)
+                                    .submitLabel(.continue).onSubmit(beginSetup)
+                                    .accessibilityLabel("Current password")
+                            }
+                            .contentShape(Rectangle()).onTapGesture { focused = true }
+                            feedback
+                            Button("Continue", action: beginSetup).disabled(password.isEmpty)
+                                .padding(.top, RipcordTheme.Space.xs)
+                        }
+                    }
+                    step(2, "Add the key to your authenticator") {
+                        if case .verify(let setup) = stage {
+                            Text(setup.secret).monospaced().textSelection(.enabled).privacySensitive()
+                                .foregroundStyle(RipcordTheme.palette.body).accessibilityIdentifier("authenticatorKey")
+                            Text("Then enter the code it gives you.")
+                            CredentialField(title: "Authenticator code", focused: focused) {
+                                SecureField("Authenticator code", text: $code, prompt: Text(""))
+                                    .textContentType(.oneTimeCode).keyboardType(.numberPad).focused($focused)
+                                    .accessibilityLabel("Authenticator code")
+                            }
+                            .contentShape(Rectangle()).onTapGesture { focused = true }
+                            feedback
+                            consequences
+                            Button("Turn on two-factor sign-in") {
+                                run { client in
+                                    try await client.confirmTotp(setupToken: setup.setupToken, code: code)
+                                    stage = .recovery(setup.recoveryCodes)
+                                }
+                            }.disabled(code.isEmpty)
+                        } else if case .credentials = stage {
+                            Text("Then enter the code it gives you.")
+                            consequences
+                        }
+                    }
+                    step(3, "Save your recovery codes") {
+                        if case .recovery(let codes) = stage { recovery(codes) }
+                        else { Text("Each code signs you in once if you lose your authenticator.") }
+                    }
+                }
+                .font(RipcordTheme.Typography.navigation).foregroundStyle(RipcordTheme.palette.secondary)
+                .buttonStyle(PrimaryButtonStyle())
+                .padding(RipcordTheme.Space.xl).frame(maxWidth: 480).frame(maxWidth: .infinity)
+            }
+            .onChange(of: stage.number) { _, number in proxy.scrollTo(number, anchor: .top) }
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .background(RipcordTheme.palette.navigation)
+    }
+
+    private func step<Content: View>(_ number: Int, _ title: String, @ViewBuilder content: () -> Content) -> some View {
+        let p = RipcordTheme.palette
+        let current = stage.number == number
+        let complete = stage.number > number
+        return HStack(alignment: .top, spacing: RipcordTheme.Space.lg) {
+            VStack(spacing: RipcordTheme.Space.sm) {
+                Group {
+                    if complete { Image(systemName: "checkmark") } else { Text("\(number)") }
+                }
+                .font(RipcordTheme.Typography.section).foregroundStyle(current ? p.onAccent : p.secondary)
+                .frame(width: marker, height: marker)
+                .background {
+                    if current { Circle().fill(p.accent) } else { Circle().strokeBorder(p.border) }
+                }
+                if number < 3 { p.controlBorder.frame(width: 1.5) }
+            }.accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: RipcordTheme.Space.md) {
+                Text(title).font(current ? RipcordTheme.Typography.heading : RipcordTheme.Typography.title)
+                    .foregroundStyle(current ? p.heading : p.body)
+                    .frame(minHeight: marker, alignment: .leading)
+                    .accessibilityLabel("Step \(number) of 3, \(title)")
+                    .accessibilityValue(complete ? "Completed" : (current ? "Current" : ""))
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("setupStep\(number)")
+                content()
+            }
+            .padding(.bottom, number == 3 ? 0 : RipcordTheme.Space.lg * 2)
+        }
+        .fixedSize(horizontal: false, vertical: true).id(number)
+    }
+
+    private var consequences: some View {
+        Text("Changing two-factor sign-in ends calls and signs out other devices.")
+            .foregroundStyle(RipcordTheme.palette.body)
+    }
+
+    @ViewBuilder private var feedback: some View {
+        if busy { ProgressView() }
+        if let failure {
+            Label(failure, systemImage: "exclamationmark.triangle")
+                .foregroundStyle(RipcordTheme.palette.danger).accessibilityIdentifier("twoFactorError")
+        }
+    }
+
+    @ViewBuilder private func recovery(_ codes: [String]) -> some View {
+        Text("Each code signs you in once if you lose your authenticator. You won’t see these codes again.")
+        Text(codes.joined(separator: "\n")).monospaced().textSelection(.enabled).privacySensitive()
+            .foregroundStyle(RipcordTheme.palette.body).accessibilityIdentifier("recoveryCodes")
+        Button("I saved my codes") { dismiss() }
+    }
+
+    private var manage: some View {
+        Form {
+            Section {
+                SecureField("Current password", text: $password).textContentType(.password)
+                SecureField("Authenticator code", text: $code).textContentType(.oneTimeCode).keyboardType(.numberPad)
+                Button("Replace recovery codes") {
+                    run { client in
+                        stage = .replacement(try await client.regenerateRecoveryCodes(password: password, code: code))
+                    }
+                }.disabled(password.isEmpty || code.isEmpty)
+                Button("Turn off two-factor sign-in", role: .destructive) {
+                    run { client in
+                        try await client.disableTotp(password: password, code: code)
+                        dismiss()
+                    }
+                }.disabled(password.isEmpty || code.isEmpty)
+            } footer: {
+                Text("Changing two-factor sign-in ends calls and signs out other devices. Replacing recovery codes invalidates all previous codes.")
+            }
+            feedback
+        }
+    }
+
+    private func beginSetup() {
+        guard !password.isEmpty else { return }
+        run { client in stage = .verify(try await client.setupTotp(password: password)) }
     }
 
     private func run(_ action: @escaping @MainActor (Client) async throws -> Void) {
         guard !busy, let client = session.client else { return }
+        focused = false
         busy = true
         failure = nil
         Task {
@@ -105,7 +234,13 @@ private struct TwoFactorView: View {
                 try await action(client)
                 password = ""
                 code = ""
-            } catch { failure = SessionModel.message(for: error) }
+            } catch {
+                if case RipcordError.Api(_, _, "setupToken"?, _) = error {
+                    stage = .credentials
+                    code = ""
+                }
+                failure = SessionModel.message(for: error)
+            }
         }
     }
 }

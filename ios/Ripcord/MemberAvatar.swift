@@ -6,13 +6,13 @@ struct MemberAvatar: View {
     let name: String
     let userId: Int64
     var imageURL: URL? = nil
-    var prominent = false
+    var diameter: CGFloat?
     @ScaledMetric(relativeTo: .body) private var size = RipcordTheme.Size.avatar
 
     var body: some View {
-        let side = prominent ? min(size * 1.8, 88) : min(size, 52)
+        let side = diameter ?? min(size, 52)
         Text(name.split(separator: " ").prefix(2).map { String($0.prefix(1)) }.joined().uppercased())
-            .font(prominent ? RipcordTheme.Typography.heading : RipcordTheme.Typography.author)
+            .font(diameter == nil ? RipcordTheme.Typography.author : .system(size: side * 0.29, weight: .bold))
             .lineLimit(1)
             .minimumScaleFactor(0.5)
             .foregroundStyle(RipcordTheme.palette.avatarInk)

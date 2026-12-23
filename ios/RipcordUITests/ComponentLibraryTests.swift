@@ -14,19 +14,29 @@
             fire.tap()
             XCTAssertTrue(fire.isSelected)
             XCTAssertEqual(fire.label, "🔥, 2")
+            XCTAssertTrue(app.buttons["Neither"].exists)
 
             let reply = "Just in time, @Maya!"
             send("**Just in time**, <@1>!")
             XCTAssertTrue(message(containing: reply).waitForExistence(timeout: 5))
+            app.buttons["benchNavigation"].tap()
             let mic = app.buttons["toggleMicrophone"]
             mic.tap()
             XCTAssertEqual(mic.value as? String, "Unmuted")
+            let messages = app.scrollViews.buttons["tabMessages"]
+            messages.tap()
+            XCTAssertTrue(messages.isSelected)
+            XCTAssertTrue(app.scrollViews.buttons["newMessage"].exists)
             capture("component-library-interactions")
+            app.buttons["leaveVoice"].tap()
+            XCTAssertFalse(mic.exists)
+            capture("component-library-tabs")
             app.buttons["Reset examples"].tap()
             XCTAssertFalse(message(containing: reply).exists)
-            XCTAssertEqual(mic.value as? String, "Muted")
             XCTAssertFalse(fire.isSelected)
             XCTAssertEqual(fire.label, "🔥, 1")
+            app.buttons["benchNavigation"].tap()
+            XCTAssertEqual(mic.value as? String, "Muted")
             closeLibrary()
 
             app.terminate()
@@ -35,15 +45,94 @@
             app.launch()
             openLibrary()
             capture("component-library-quiet")
+            app.buttons["benchNavigation"].tap()
+            capture("bench-navigation")
+            app.buttons["Connecting screen"].tap()
+            XCTAssertTrue(app.staticTexts["Connecting…"].waitForExistence(timeout: 5))
+            app.navigationBars.buttons.firstMatch.tap()
+            app.buttons["benchAbout"].tap()
+            XCTAssertTrue(app.navigationBars["About"].waitForExistence(timeout: 5))
+            app.navigationBars.buttons.firstMatch.tap()
             closeLibrary()
         }
 
         @MainActor
-        private func openLibrary() {
-            let menu = app.buttons["serverMenu"]
-            XCTAssertTrue(menu.waitForExistence(timeout: 20))
-            menu.tap()
+        func testBenchWithoutASession() throws {
+            try launchFresh()
             app.buttons["Developer"].tap()
+            app.buttons["Component library"].tap()
+            XCTAssertTrue(composer.waitForExistence(timeout: 5))
+            for button in ["Sending", "Light", "Dark"] {
+                let frame = app.buttons[button].frame
+                XCTAssertGreaterThanOrEqual(min(frame.width, frame.height), 44, button)
+            }
+            capture("bench-messages")
+            app.buttons["Sending"].tap()
+            let send = app.buttons["sendMessage"]
+            XCTAssertFalse(send.isEnabled)
+            app.buttons["Editing"].tap()
+            XCTAssertEqual(send.label, "Save edit")
+            let size = app.sliders["Text size"]
+            let originalSize = size.value as? String
+            size.adjust(toNormalizedSliderPosition: 0.55)
+            XCTAssertNotEqual(size.value as? String, originalSize)
+            app.buttons["Retry"].tap()
+            XCTAssertEqual(send.label, "Retry")
+            capture("bench-browse")
+            composer.tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+            XCTAssertFalse(app.buttons["benchExample"].exists)
+            XCTAssertTrue(send.isHittable)
+            capture("bench-keyboard")
+            send.tap()
+            XCTAssertTrue(message(containing: "See you at 8!").waitForExistence(timeout: 5))
+            app.buttons["Reset examples"].tap()
+            XCTAssertEqual(size.value as? String, originalSize)
+            app.buttons["benchVoice"].tap()
+            capture("bench-voice")
+            app.buttons["Listen only"].tap()
+            let local = app.descendants(matching: .any)["voiceMember-River"]
+            XCTAssertTrue(local.label.contains("Listen only"))
+            XCTAssertFalse(app.buttons["toggleMicrophone"].exists)
+            capture("bench-pair")
+            app.buttons["toggleDeafen"].tap()
+            XCTAssertTrue(local.label.contains("Deafened"))
+            app.buttons["leaveVoice"].tap()
+            XCTAssertTrue(app.buttons["Left"].isSelected)
+            XCTAssertFalse(local.exists)
+            capture("bench-left")
+            app.buttons["benchExample"].tap()
+            let barOption = app.collectionViews.buttons["Voice bar"]
+            XCTAssertTrue(barOption.waitForExistence(timeout: 5))
+            XCTAssertFalse(app.buttons["Faces"].exists)
+            barOption.tap()
+            app.buttons["Rejoin example"].tap()
+            XCTAssertTrue(local.exists)
+            app.buttons["benchControls"].tap()
+            app.buttons["Light"].tap()
+            XCTAssertTrue(app.buttons["Light"].isSelected)
+            capture("bench-controls")
+            app.buttons["Saving"].tap()
+            XCTAssertFalse(app.buttons["Saving…"].isEnabled)
+            app.buttons["Ready"].tap()
+            app.buttons["Discard name changes"].tap()
+            app.buttons["Discard changes"].tap()
+            XCTAssertEqual(app.textFields["Display name"].value as? String, "Maya")
+            XCTAssertFalse(app.buttons["Save name"].isEnabled)
+            app.buttons["benchExample"].tap()
+            app.buttons["Empty state"].tap()
+            app.buttons["No results"].tap()
+            XCTAssertTrue(app.staticTexts["No results for “Maya”"].exists)
+            app.buttons["Done"].tap()
+            XCTAssertTrue(app.textFields["identity"].waitForExistence(timeout: 5))
+        }
+
+        @MainActor
+        private func openLibrary() {
+            let you = app.buttons["tabYou"]
+            XCTAssertTrue(you.waitForExistence(timeout: 20))
+            you.tap()
+            app.swipeUp()
             app.buttons["Component library"].tap()
             XCTAssertTrue(message(containing: "@River").waitForExistence(timeout: 5))
             XCTAssertTrue(composer.exists)
@@ -54,7 +143,7 @@
         private func closeLibrary() {
             app.buttons["Done"].tap()
             XCTAssertTrue(composer.waitForNonExistence(timeout: 5))
-            XCTAssertTrue(app.buttons["serverMenu"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["tabYou"].waitForExistence(timeout: 5))
         }
     }
 #endif

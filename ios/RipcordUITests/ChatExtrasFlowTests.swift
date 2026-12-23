@@ -59,7 +59,8 @@ final class ChatExtrasFlowTests: RipcordUITestCase {
         XCTAssertTrue(close.waitForNonExistence(timeout: 5))
 
         file.tap()
-        XCTAssertTrue(app.textViews["Ripcord release notes"].waitForExistence(timeout: 10), app.debugDescription)
+        // Quick Look can show its toolbar for over 10s on a cold simulator before rendering the file.
+        XCTAssertTrue(app.textViews["Ripcord release notes"].waitForExistence(timeout: 20), app.debugDescription)
         capture("file-preview")
     }
 
@@ -125,6 +126,7 @@ final class ChatExtrasFlowTests: RipcordUITestCase {
         // Leave as soon as the picker returns. The upload (or its result)
         // belongs to General Text, never the direct draft opened next.
         app.navigationBars.buttons.firstMatch.tap()
+        app.buttons["tabMessages"].tap()
         app.buttons["newMessage"].tap()
         XCTAssertTrue(app.buttons["recipient-Ava"].waitForExistence(timeout: 10))
         app.buttons["recipient-Ava"].tap()
@@ -133,6 +135,7 @@ final class ChatExtrasFlowTests: RipcordUITestCase {
         XCTAssertFalse(pending.exists)
         XCTAssertFalse(app.buttons["attachPhoto"].exists)
         app.navigationBars.buttons.firstMatch.tap()
+        app.buttons["tabChannels"].tap()
         openChannel("General Text")
         XCTAssertTrue(pending.waitForExistence(timeout: 20), app.debugDescription)
         await waitUntil(send, NSPredicate(format: "isEnabled == true"), timeout: 20)
@@ -156,12 +159,8 @@ final class ChatExtrasFlowTests: RipcordUITestCase {
     private func pickPhoto() {
         app.buttons["attachPhoto"].tap()
         let photo = app.images.matching(NSPredicate(format: "label BEGINSWITH 'Photo'")).firstMatch
-        XCTAssertTrue(photo.waitForExistence(timeout: 15), app.debugDescription)
-        // The picker runs in another process and slides in after its
-        // photos exist.
-        let hittable = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "isHittable == true"), object: photo)
-        XCTWaiter().wait(for: [hittable], timeout: 10)
+        // The system picker can spend tens of seconds loading its library before the grid slides in.
+        XCTAssertTrue(photo.wait(for: \.isHittable, toEqual: true, timeout: 45), app.debugDescription)
         photo.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
     }
 

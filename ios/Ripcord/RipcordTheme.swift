@@ -20,6 +20,13 @@ enum RipcordTheme {
         var raised = adaptive(light: 0xF0EFF6, dark: 0x30313B, highLight: 0xF6F5FA, highDark: 0x1B1C23)
         var selected = adaptive(light: 0xE5E4EE, dark: 0x373841, highLight: 0xEFEEF6, highDark: 0x21222B)
         var controlHighlight = adaptive(light: 0xDFDEE9, dark: 0x43444E, highLight: 0xEBEAF4, highDark: 0x272832)
+        let homeStart = adaptive(light: 0xE0DCF0, dark: 0x302C4D, highLight: 0xEFEBFA, highDark: 0x1B1832)
+        let homeEnd = adaptive(light: 0xCFC5EC, dark: 0x47396D, highLight: 0xDDD5F3, highDark: 0x302550)
+        let duskMultiply = Color(uiColor: uiColor(0x8676B8))
+        let duskShade = Color(uiColor: uiColor(0x241C48))
+        let duskVeil = Color(uiColor: uiColor(0xF1EDFB))
+        let headerAction = adaptive(light: 0xE7E4F0, dark: 0x61577E, highLight: 0xFFFFFF, highDark: 0x3F3457)
+        var dock = adaptive(light: 0xFFFFFF, dark: 0x30313B, highLight: 0xFFFFFF, highDark: 0x1B1C23)
 
         let body = adaptive(light: 0x292932, dark: 0xE1E1EA, highLight: 0x15151B, highDark: 0xFFFFFF)
         let secondary = adaptive(light: 0x565664, dark: 0xB0B1C0, highLight: 0x393946, highDark: 0xD1D2DF)
@@ -72,12 +79,15 @@ enum RipcordTheme {
                 raised: adaptive(light: 0xE5F4EE, dark: 0x193633, highLight: 0xEFFAF6, highDark: 0x06231F),
                 selected: adaptive(light: 0xD8EFE3, dark: 0x21413D, highLight: 0xE5F6EF, highDark: 0x0C2924),
                 controlHighlight: adaptive(light: 0xD2EBE1, dark: 0x254741, highLight: 0xE0F2EB, highDark: 0x10322B),
+                dock: adaptive(light: 0xE5F4EE, dark: 0x193633, highLight: 0xEFFAF6, highDark: 0x06231F),
                 accent: adaptive(light: 0x7B3E00, dark: 0xFFCD42, highLight: 0x4B2000, highDark: 0xFFE499),
                 mention: adaptive(light: 0x3C5100, dark: 0xD8FF82, highLight: 0x1E2A00, highDark: 0xEBFFC3))
         #endif
     }
 
     enum Typography {
+        static let home = Font.title.bold()
+        static let tab = Font.caption2.weight(.semibold)
         static let heading = Font.title3.weight(.semibold)
         static let title = Font.callout.weight(.semibold)
         static let message = Font.body
@@ -105,11 +115,17 @@ enum RipcordTheme {
         static let sm: CGFloat = 4
         static let control: CGFloat = 8
         static let panel: CGFloat = 12
+        static let home: CGFloat = 24
+        static let dock: CGFloat = 32
     }
 
     enum Size {
         static let touch: CGFloat = 44
         static let avatar: CGFloat = 40
+        static let mark: CGFloat = 76
+        static let rowMark: CGFloat = 28
+        static let tab: CGFloat = 54
+        static let serverIcon: CGFloat = 60
     }
 
     static func avatarColor(for userId: Int64) -> Color {

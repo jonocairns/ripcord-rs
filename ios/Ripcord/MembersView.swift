@@ -71,8 +71,14 @@ extension PresenceStatus {
     }
 }
 
+extension Member: Identifiable {}
+
 /// Opened from a chat or directly from the server menu.
 struct MembersView: View {
+    private enum Next {
+        case message(Int64), account(Int64)
+    }
+
     let session: SessionModel
     var destination: ChatDestination? = nil
     var blockedOnly = false
@@ -83,6 +89,8 @@ struct MembersView: View {
     @State private var renaming = false
     @State private var name = ""
     @State private var leaving = false
+    @State private var selected: Member?
+    @State private var next: Next?
     @State private var resetTarget: Int64?
     @State private var failure: String?
 
@@ -129,7 +137,7 @@ struct MembersView: View {
                         }
                         ForEach(blocked, id: \.id) { member in
                             row(member, state: state)
-                        }.listRowBackground(RipcordTheme.palette.raised)
+                        }
                     } else {
                         if let topic = room?.welcomeTopic {
                             Section {
@@ -150,11 +158,26 @@ struct MembersView: View {
                     }
                 }
                 .memberListStyle()
-                .navigationDestination(item: $resetTarget) { id in
-                    if let member = session.directory.byId[id] {
-                        OwnerResetView(session: session, member: member)
+                .listSectionSpacing(RipcordTheme.Space.sm)
+                .sheet(item: $selected, onDismiss: finishAction) { target in
+                    if let member = session.directory.byId[target.id], let current = session.state {
+                        MemberSheet(session: session, member: member, state: current,
+                                    canMessage: canMessage(member), message: {
+                            next = .message(member.id)
+                            selected = nil
+                        }, account: {
+                            next = .account(member.id)
+                            selected = nil
+                        })
                     } else {
                         Text("This member is no longer on the server.")
+                    }
+                }
+                .navigationDestination(item: $resetTarget) { id in
+                    if let member = session.directory.byId[id], session.client?.isOwner() == true {
+                        OwnerResetView(session: session, member: member)
+                    } else {
+                        Text("Account access is no longer available.")
                     }
                 }
                 .safeAreaInset(edge: .top, spacing: 0) {
@@ -169,6 +192,16 @@ struct MembersView: View {
                 }
             }
         }
+    }
+
+    // Finish dismissing the member sheet before pushing an editor or closing the directory.
+    private func finishAction() {
+        switch next {
+        case .message(let id): open(.peer(id))
+        case .account(let id): resetTarget = id
+        case nil: break
+        }
+        next = nil
     }
 
     @ViewBuilder private func groupControls(_ id: Int64, state: ClientState) -> some View {
@@ -219,73 +252,87 @@ struct MembersView: View {
             } header: {
                 Text("\(title) · \(members.count)")
                     .memberSectionStyle()
+                    .listRowInsets(EdgeInsets(top: 0, leading: RipcordTheme.Space.sm, bottom: 0, trailing: 0))
                     .accessibilityLabel("\(title) — \(members.count)")
             }
-            .listRowBackground(RipcordTheme.palette.raised)
         }
+    }
+
+    private func canMessage(_ member: Member) -> Bool {
+        destination != .peer(member.id) && session.client?.canSendDirect(peerId: member.id) == true
     }
 
     private func row(_ member: Member, state: ClientState) -> some View {
         let blocked = state.blockedUserIds.contains(member.id)
-        let layout = dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: RipcordTheme.Space.xs))
-            : AnyLayout(HStackLayout(spacing: RipcordTheme.Space.xs))
-        return layout {
-            MemberLabel(session: session, member: member, blocked: blocked)
-            if state.supportsDirects, member.id != state.me.id {
-                if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 0) }
-                HStack(spacing: RipcordTheme.Space.xs) {
-                    if dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 0) }
-                    if destination != .peer(member.id), session.client?.canSendDirect(peerId: member.id) == true {
+        let label = MemberLabel(session: session, member: member, blocked: blocked, surface: .directory)
+        return Group {
+            if member.id != state.me.id, state.supportsDirects || session.client?.isOwner() == true {
+                let message = canMessage(member)
+                Button { selected = member } label: {
+                    HStack(spacing: RipcordTheme.Space.md) {
+                        label
+                        Spacer(minLength: message ? RipcordTheme.Size.touch : 0)
+                        Image(systemName: "chevron.right").font(RipcordTheme.Typography.section)
+                            .foregroundStyle(RipcordTheme.palette.secondary).accessibilityHidden(true)
+                    }
+                    .frame(minHeight: RipcordTheme.Size.touch).contentShape(Rectangle())
+                }
+                .accessibilityHint("Shows member actions")
+                .accessibilityIdentifier("member-\(member.name)")
+                .overlay(alignment: .trailing) {
+                    if message {
                         Button { open(.peer(member.id)) } label: {
-                            Image(systemName: "bubble.left")
+                            Image(systemName: "bubble.left").font(RipcordTheme.Typography.message)
+                                .foregroundStyle(RipcordTheme.palette.body)
                                 .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
                                 .contentShape(Rectangle())
                         }
+                        .padding(.trailing, RipcordTheme.Space.xl)
                         .accessibilityLabel("Message \(member.name)")
                         .accessibilityIdentifier("messageMember-\(member.name)")
                     }
-                    BlockButton(session: session, member: member, blocked: blocked)
                 }
-            }
-            if member.id != state.me.id, session.client?.isOwner() == true {
-                Button {
-                    resetTarget = member.id
-                } label: {
-                    Image(systemName: "key")
-                        .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
-                }
-                .accessibilityLabel("Account access for \(member.name)")
-            }
-        }.buttonStyle(.borderless)
+            } else { label }
+        }
+        .buttonStyle(.plain)
+        .listRowInsets(EdgeInsets(top: RipcordTheme.Space.sm, leading: RipcordTheme.Space.sm,
+                                 bottom: RipcordTheme.Space.sm, trailing: RipcordTheme.Space.sm))
+        .listRowSeparator(.hidden)
+        .listRowBackground(Color.clear)
     }
 }
 
 struct MemberLabel: View {
+    enum Surface { case picker, directory, sheet }
+
     let session: SessionModel
     let member: Member
     let blocked: Bool
+    var surface: Surface = .picker
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .body) private var sheetAvatar = RipcordTheme.Size.avatar * 1.8
 
     var body: some View {
         let status = blocked ? "Blocked" : (member.banned ? "Banned" : member.status.label)
         let offline = member.status == .offline || member.status == .unknown
         let colors = RipcordTheme.palette
+        let sheet = surface == .sheet
+        let background = sheet ? colors.chat : (surface == .directory ? colors.navigation : colors.raised)
         HStack(spacing: RipcordTheme.Space.md) {
             MemberAvatar(
                 name: session.directory.profileNames[member.id] ?? member.name, userId: member.id,
-                imageURL: member.avatar.flatMap(session.url(of:))
+                imageURL: member.avatar.flatMap(session.url(of:)), diameter: sheet ? min(sheetAvatar, 88) : nil
             )
             .overlay(alignment: .bottomTrailing) {
                 if !blocked && !member.banned {
-                    PresenceDot(color: member.status.color, background: colors.raised)
+                    PresenceDot(color: member.status.color, background: background)
                 }
             }
             VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
-                Text(member.name).font(RipcordTheme.Typography.navigation)
-                    .foregroundStyle(offline ? colors.secondary : colors.body)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2).truncationMode(.middle)
-                Text(status).font(RipcordTheme.Typography.timestamp)
+                Text(member.name).font(sheet ? .title2.bold() : RipcordTheme.Typography.navigation)
+                    .foregroundStyle(sheet ? colors.heading : (offline ? colors.secondary : colors.body))
+                    .lineLimit(sheet || dynamicTypeSize.isAccessibilitySize ? nil : 2).truncationMode(.middle)
+                Text(status).font(sheet ? RipcordTheme.Typography.navigation : RipcordTheme.Typography.timestamp)
                     .foregroundStyle(blocked || member.banned ? colors.silenced : colors.secondary)
             }
         }
@@ -369,10 +416,98 @@ struct MemberSearch: View {
     }
 }
 
+private struct MemberSheet: View {
+    let session: SessionModel
+    let member: Member
+    let state: ClientState
+    let canMessage: Bool
+    let message: () -> Void
+    let account: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var height: CGFloat = 340
+
+    var body: some View {
+        let p = RipcordTheme.palette
+        let blocked = state.blockedUserIds.contains(member.id)
+        ScrollView {
+            VStack(alignment: .leading, spacing: RipcordTheme.Space.lg) {
+                MemberLabel(session: session, member: member, blocked: blocked, surface: .sheet)
+                    .accessibilityAddTraits(.isHeader)
+                if blocked && state.supportsDirects {
+                    VStack(alignment: .leading, spacing: RipcordTheme.Space.sm) {
+                        BlockButton(session: session, member: member, blocked: true, dismissSheet: dismiss)
+                        Text("You can’t message each other or start new groups together.")
+                            .font(RipcordTheme.Typography.caption).foregroundStyle(p.secondary)
+                            .padding(.horizontal, RipcordTheme.Space.lg)
+                    }
+                } else if canMessage {
+                    Button(action: message) { MemberActionLabel(title: "Message", icon: "bubble.left") }
+                        .accessibilityLabel("Message \(member.name)")
+                        .accessibilityIdentifier("sheetMessage")
+                }
+                if session.client?.isOwner() == true {
+                    VStack(alignment: .leading, spacing: RipcordTheme.Space.sm) {
+                        Text("Server owner").memberSectionStyle().padding(.leading, RipcordTheme.Space.lg)
+                        Button(action: account) {
+                            MemberActionLabel(title: "Account access", icon: "key",
+                                              detail: "Reset password or two-factor sign-in")
+                        }
+                        .accessibilityLabel("Account access for \(member.name)")
+                        .accessibilityHint("Reset password or two-factor sign-in")
+                        .accessibilityIdentifier("accountAccess")
+                    }
+                }
+                if !blocked && state.supportsDirects {
+                    BlockButton(session: session, member: member, blocked: false, dismissSheet: dismiss)
+                }
+            }
+            .buttonStyle(.plain)
+            .padding(.top, RipcordTheme.Space.xl).padding(.horizontal, RipcordTheme.Space.lg)
+            .padding(.bottom, RipcordTheme.Space.lg)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .presentationBackground(p.chat).presentationDragIndicator(.visible)
+        .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.height(height), .large])
+    }
+}
+
+private struct MemberActionLabel: View {
+    let title: String
+    let icon: String
+    var detail: String?
+    var color = RipcordTheme.palette.body
+
+    var body: some View {
+        HStack(spacing: RipcordTheme.Space.md) {
+            Image(systemName: icon).frame(width: RipcordTheme.Space.xl).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
+                Text(title)
+                if let detail {
+                    Text(detail).font(RipcordTheme.Typography.caption).foregroundStyle(RipcordTheme.palette.secondary)
+                }
+            }
+            Spacer(minLength: 0)
+            if detail != nil {
+                Image(systemName: "chevron.right").font(RipcordTheme.Typography.section)
+                    .foregroundStyle(RipcordTheme.palette.secondary).accessibilityHidden(true)
+            }
+        }
+        .font(RipcordTheme.Typography.message.weight(.medium)).foregroundStyle(color)
+        .multilineTextAlignment(.leading)
+        .padding(.horizontal, RipcordTheme.Space.lg).padding(.vertical, RipcordTheme.Space.md)
+        .frame(minHeight: RipcordTheme.Size.touch + RipcordTheme.Space.sm)
+        .background(RipcordTheme.palette.raised, in: RoundedRectangle(cornerRadius: RipcordTheme.Radius.home))
+        .contentShape(Rectangle())
+    }
+}
+
 struct BlockButton: View {
     let session: SessionModel
     let member: Member
     let blocked: Bool
+    var dismissSheet: DismissAction?
     @State private var confirming = false
     @State private var failure: String?
 
@@ -380,22 +515,22 @@ struct BlockButton: View {
         Group {
             if blocked {
                 Button { change(false) } label: {
-                    Text("Unblock").font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.accent)
-                        .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
-                        .contentShape(Rectangle())
+                    if dismissSheet != nil {
+                        MemberActionLabel(title: "Unblock", icon: "hand.raised.slash", color: RipcordTheme.palette.accent)
+                    } else {
+                        Text("Unblock").font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.accent)
+                            .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
+                            .contentShape(Rectangle())
+                    }
                 }
                 .accessibilityLabel("Unblock \(member.name)")
                 .accessibilityIdentifier("unblock-\(member.name)")
             } else {
-                Menu {
-                    Button("Block", systemImage: "hand.raised", role: .destructive) { confirming = true }
-                } label: {
-                    Image(systemName: "ellipsis").foregroundStyle(RipcordTheme.palette.secondary)
-                        .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
-                        .contentShape(Rectangle())
+                Button(role: .destructive) { confirming = true } label: {
+                    MemberActionLabel(title: "Block", icon: "hand.raised", color: RipcordTheme.palette.danger)
                 }
-                .accessibilityLabel("More actions for \(member.name)")
-                .accessibilityIdentifier("memberActions-\(member.name)")
+                .accessibilityLabel("Block \(member.name)")
+                .accessibilityIdentifier("block-\(member.name)")
             }
         }
         .alert("Block \(member.name)?", isPresented: $confirming) {
@@ -417,7 +552,10 @@ struct BlockButton: View {
     private func change(_ blocked: Bool) {
         guard let client = session.client else { return }
         Task {
-            do { try await client.setDirectBlock(userId: member.id, blocked: blocked) } catch {
+            do {
+                try await client.setDirectBlock(userId: member.id, blocked: blocked)
+                dismissSheet?()
+            } catch {
                 failure = SessionModel.message(for: error)
             }
         }
