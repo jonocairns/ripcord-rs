@@ -1,6 +1,10 @@
 # Preview deployments
 
-Push trusted changes to `main`. Preview compiles the desktop binaries, iOS Rust framework and generic server image alongside `ci.yml`, without deployment secrets. These intermediate Actions artifacts are public and contain no server address. Only after Windows, Linux, macOS and both iOS shards pass can Preview run release checks, configure and seal desktop packages, sign the iOS archive, upload to TestFlight or deploy. Pull requests and manual CI runs only run checks. No Mac needs to stay awake.
+Push trusted changes to `main`. Preview compiles the desktop binaries, iOS Rust framework and generic server image alongside `ci.yml`, without deployment secrets. These intermediate Actions artifacts are public and contain no server address.
+
+Preview requires Linux to pass on every push. It skips Windows desktop tests only when the changes do not affect Windows and GitHub confirms the previous `main` revision passed Preview. The Windows package still runs its release tests on every preview.
+
+Only after the required checks pass can Preview run release checks, configure and seal desktop packages, sign the iOS archive, upload to TestFlight or deploy. Run [Apple tests](../README.md#development) before merging affected changes. Preview does not repeat them or need a personal Mac online. Pull requests and manual CI runs never deploy.
 
 The GitHub branch ruleset restricts creating, updating and deleting `refs/heads/main` to the repository owner. The workflow also checks who pushed or requested a rerun. Runs are serialized. If a newer push overtakes a run, the old run skips the iOS upload and server transfer when it sees the new branch head.
 

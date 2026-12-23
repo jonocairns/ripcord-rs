@@ -1,27 +1,23 @@
 name: CI
 
-# Linux runs fmt, clippy and unit tests, then the end-to-end suite against a
-# native server and against the Docker image. It skips the GPUI desktop crate,
-# which only builds its full app on macOS.
-#
-# macOS includes desktop checks and flows. Each iOS shard owns a runner,
-# simulator, server, database, proxy and voice peer.
+# Automatic CI runs Linux and selects Windows by path. Apple tests run on
+# the development Mac before merge or in a manual full regression here.
 
 on:
   pull_request:
   workflow_call: # preview.yml runs these checks on pushes to main.
     outputs:
-      full_ci:
-        value: ${{ jobs.full-ci.outputs.passed }}
+      preview_ready:
+        value: ${{ jobs.preview-checks.outputs.passed }}
   workflow_dispatch:
     inputs:
       windows_only:
-        description: Run only the Windows desktop tests
+        description: Run Windows only instead of the full cross-platform regression
         type: boolean
         default: false
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -38,38 +34,48 @@ jobs:
     outputs:
       windows: ${{ steps.jobs.outputs.windows }}
       linux: ${{ steps.jobs.outputs.linux }}
-      macos: ${{ steps.jobs.outputs.macos }}
-      ios: ${{ steps.jobs.outputs.ios }}
     steps:
       - uses: actions/checkout@v4
-        if: github.event_name == 'pull_request'
+        if: github.event_name != 'workflow_dispatch'
         with:
-          fetch-depth: 2
+          # A push can contain multiple commits. PRs only need the merge parents.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
           persist-credentials: false
       - id: jobs
         env:
+          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
           WINDOWS_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_only }}
         run: |
-          windows=true linux=true macos=true ios=true
+          windows=true linux=true
           if [[ $WINDOWS_ONLY == true ]]; then
-            linux=false macos=false ios=false
-          elif [[ $GITHUB_EVENT_NAME == pull_request ]]; then
-            # Compare the tested merge with its base. Treat renames as both
-            # paths, and fall back to all jobs on missing or ambiguous input.
-            if git diff --no-renames --name-only -z HEAD^1 HEAD > "$RUNNER_TEMP/paths" && [[ -s $RUNNER_TEMP/paths ]]; then
-              windows=false linux=false macos=false ios=false
+            linux=false
+          elif [[ $GITHUB_EVENT_NAME != workflow_dispatch ]]; then
+            base=$BEFORE
+            if [[ $GITHUB_EVENT_NAME == pull_request ]]; then base=HEAD^1; fi
+            # Treat renames as both paths. Missing or empty diffs run both jobs.
+            if git diff --no-renames --name-only -z "$base" HEAD > "$RUNNER_TEMP/paths" && [[ -s $RUNNER_TEMP/paths ]]; then
+              windows=false
+              if [[ $GITHUB_EVENT_NAME == pull_request ]]; then linux=false; fi
               while IFS= read -r -d '' path; do
                 case "$path" in
-                  docs/*.md|README.md) ;;
-                  ios/Ripcord/*.swift|ios/RipcordTests/*.swift|ios/RipcordUITests/*.swift|ios/project.yml|scripts/e2e-ios.sh) ios=true ;;
-                  crates/desktop/src/*.rs|crates/desktop/tests/*.rs) windows=true macos=true ;;
-                  # Rust fixtures also embed iOS assets.
-                  *) windows=true linux=true macos=true ios=true; break ;;
+                  docs/*.md|README.md|AGENTS.md) ;;
+                  ios/*|scripts/e2e-ios.sh|crates/ffi/*|crates/server/*|Dockerfile|.dockerignore|scripts/docker-e2e.sh) linux=true ;;
+                  *) windows=true linux=true; break ;;
                 esac
               done < "$RUNNER_TEMP/paths"
             fi
           fi
-          printf 'windows=%s\nlinux=%s\nmacos=%s\nios=%s\n' "$windows" "$linux" "$macos" "$ios" | tee -a "$GITHUB_OUTPUT"
+          # An unrelated push must not carry forward an untested desktop after
+          # a failed or superseded Preview. Require a green baseline to skip.
+          if [[ $GITHUB_EVENT_NAME == push && $windows == false ]]; then
+            runs="repos/$GITHUB_REPOSITORY/actions/workflows/preview.yml/runs"
+            query="branch=main&event=push&status=success&head_sha=$BEFORE&per_page=1"
+            if ! passed=$(gh api "$runs?$query" --jq '.workflow_runs[0].head_sha // empty') || [[ $passed != "$BEFORE" ]]; then
+              windows=true
+            fi
+          fi
+          printf 'windows=%s\nlinux=%s\n' "$windows" "$linux" | tee -a "$GITHUB_OUTPUT"
 
   windows:
     needs: select
@@ -124,8 +130,7 @@ jobs:
       - run: scripts/e2e.sh --docker
 
   macos:
-    needs: select
-    if: needs.select.outputs.macos == 'true'
+    if: github.event_name == 'workflow_dispatch' && !inputs.windows_only
     runs-on: xcode-27
     timeout-minutes: 150
     steps:
@@ -152,8 +157,7 @@ jobs:
         run: df -h /
 
   ios:
-    needs: select
-    if: needs.select.outputs.ios == 'true'
+    if: github.event_name == 'workflow_dispatch' && !inputs.windows_only
     runs-on: xcode-27
     timeout-minutes: 90
     strategy:
@@ -206,13 +210,11 @@ jobs:
         if: always()
         run: df -h /
 
-  # A reusable workflow can succeed with skipped jobs. Preview requires
-  # positive evidence that every platform (including both shards) passed.
-  full-ci:
-    needs: [select, windows, linux, macos, ios]
-    if: >-
-      !cancelled() && (github.event_name == 'push' ||
-      (github.event_name == 'workflow_dispatch' && !inputs.windows_only))
+  # A reusable workflow can succeed with skipped jobs. Only accept a skipped
+  # Windows run when the selector explicitly ruled it out for this push.
+  preview-checks:
+    needs: [select, windows, linux]
+    if: ${{ !cancelled() && github.event_name == 'push' }}
     runs-on: ubuntu-24.04
     outputs:
       passed: ${{ steps.gate.outputs.passed }}
@@ -220,8 +222,9 @@ jobs:
       - id: gate
         run: |
           test '${{ needs.select.result }}' = success
-          test '${{ needs.windows.result }}' = success
           test '${{ needs.linux.result }}' = success
-          test '${{ needs.macos.result }}' = success
-          test '${{ needs.ios.result }}' = success
+          case '${{ needs.select.outputs.windows }}:${{ needs.windows.result }}' in
+            true:success|false:skipped) ;;
+            *) exit 1 ;;
+          esac
           echo 'passed=true' >> "$GITHUB_OUTPUT"
