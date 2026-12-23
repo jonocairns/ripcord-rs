@@ -56,6 +56,18 @@ impl Output {
         self.mix.lock().unwrap().level(channel)
     }
 
+    pub fn master_muted(&self) -> bool {
+        self.level(&Channel::Master).gain() == 0
+    }
+
+    pub fn voice_muted(&self, user: i64) -> bool {
+        self.level(&Channel::Voice(identity(user))).gain() == 0
+    }
+
+    pub fn stream_muted(&self, user: i64) -> bool {
+        self.level(&Channel::Stream(identity(user))).gain() == 0
+    }
+
     fn save(&self) {
         let Some(path) = &self.path else { return };
         let mix = self.mix.lock().unwrap().clone();

@@ -2163,9 +2163,13 @@ impl ChatView {
         let name = self.member_name(user_id);
         let voice = self.voice.read(cx);
         let state = seat.state;
+        let muted_for_you = voice.output.read(cx).voice_muted(user_id);
         // A muted seat wins over a speaking level that has not decayed yet.
         let speaking = !state.mic_muted && !state.sound_muted && voice.speaking(user_id);
         let mut flags = Vec::new();
+        if muted_for_you {
+            flags.push("Muted for you");
+        }
         if speaking {
             flags.push("speaking");
         }
@@ -2231,6 +2235,19 @@ impl ChatView {
                         IconName::MicOff
                     })
                     .size(ui(14.)),
+                )
+            })
+            .when(muted_for_you, |el| {
+                el.child(
+                    div()
+                        .id("local-mute")
+                        .flex_none()
+                        .tooltip(|window, cx| Tooltip::new("Muted for you").build(window, cx))
+                        .child(
+                            Icon::new(IconName::VolumeX)
+                                .size(ui(14.))
+                                .text_color(colors.silenced),
+                        ),
                 )
             })
             .children(self.watch_actions(seat, false, cx))
@@ -2454,6 +2471,9 @@ impl ChatView {
                 Some((user_id, video.source))
             })
             .flatten();
+        let stream_muted = watched.is_some_and(|(user, source)| {
+            source == TrackSource::Screenshare && voice.output.read(cx).stream_muted(user)
+        });
         let title = watched.map_or_else(
             || "Stream paused".to_owned(),
             |(user_id, source)| {
@@ -2502,13 +2522,32 @@ impl ChatView {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(title),
                                 )
-                                .child(
-                                    div()
-                                        .type_role(Role::Timestamp)
-                                        .truncate()
-                                        .text_color(colors.secondary)
-                                        .child(call),
-                                ),
+                                .when(stream_muted, |el| {
+                                    el.child(
+                                        h_flex()
+                                            .id("stream-muted")
+                                            .role(gpui::Role::Status)
+                                            .aria_label("Stream muted for you")
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("Stream muted for you")
+                                                    .build(window, cx)
+                                            })
+                                            .type_role(Role::Timestamp)
+                                            .gap(space::XS)
+                                            .text_color(colors.silenced)
+                                            .child(Icon::new(IconName::VolumeX).size(ui(14.)))
+                                            .child(div().truncate().child("Stream muted for you")),
+                                    )
+                                })
+                                .when(!stream_muted, |el| {
+                                    el.child(
+                                        div()
+                                            .type_role(Role::Timestamp)
+                                            .truncate()
+                                            .text_color(colors.secondary)
+                                            .child(call),
+                                    )
+                                }),
                         )
                         .child(
                             Button::new("stage-fps")

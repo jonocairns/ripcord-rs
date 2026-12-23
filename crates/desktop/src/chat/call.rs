@@ -79,6 +79,21 @@ pub(super) fn account_control(button: Button, cx: &App) -> Button {
         .cursor_pointer()
 }
 
+pub(crate) fn mixer_control(id: &'static str, muted: bool, compact: bool, cx: &App) -> Button {
+    let (label, icon, tone) = if muted {
+        (
+            "Audio mixer, output muted",
+            IconName::VolumeX,
+            CallTone::Silenced,
+        )
+    } else {
+        ("Audio mixer", IconName::SlidersHorizontal, CallTone::Normal)
+    };
+    call_control(id, label, icon, tone, cx).when(compact, |button| {
+        account_control(button, cx).when(muted, |b| b.text_color(palette(cx).silenced))
+    })
+}
+
 pub(super) struct CallButtons {
     pub mic: Button,
     pub sound: Button,
@@ -93,6 +108,7 @@ pub(crate) fn voice_tile(
     avatar: AnyElement,
     state: VoiceState,
     speaking: bool,
+    muted_for_you: bool,
     cx: &App,
 ) -> Div {
     let colors = palette(cx);
@@ -118,7 +134,7 @@ pub(crate) fn voice_tile(
         })
         .child(avatar)
         .child(
-            h_flex()
+            v_flex()
                 .absolute()
                 .bottom(space::SM)
                 .left(space::SM)
@@ -129,9 +145,24 @@ pub(crate) fn voice_tile(
                 .bg(colors.media_backdrop.opacity(0.56))
                 .text_color(colors.media_ink)
                 .type_role(Role::Section)
-                .child(div().min_w_0().truncate().child(name.to_owned()))
-                .when_some(status, |el, status| {
-                    el.child(div().flex_none().child(status))
+                .child(
+                    h_flex()
+                        .child(div().min_w_0().truncate().child(name.to_owned()))
+                        .when_some(status, |el, status| {
+                            el.child(div().flex_none().child(status))
+                        }),
+                )
+                .when(muted_for_you, |el| {
+                    el.child(
+                        h_flex()
+                            .id(("tile-muted", user_id as u64))
+                            .role(gpui::Role::Status)
+                            .aria_label(format!("{name}, Muted for you"))
+                            .gap(space::XS)
+                            .text_color(colors.silenced)
+                            .child(Icon::new(IconName::VolumeX).size(ui(14.)))
+                            .child("Muted for you"),
+                    )
                 }),
         )
 }
@@ -180,8 +211,15 @@ impl ChatView {
                         &self.server_url,
                         88.,
                     );
-                    let tile =
-                        voice_tile(&name, user, avatar, seat.state, voice.speaking(user), cx);
+                    let tile = voice_tile(
+                        &name,
+                        user,
+                        avatar,
+                        seat.state,
+                        voice.speaking(user),
+                        voice.output.read(cx).voice_muted(user),
+                        cx,
+                    );
                     div()
                         .w(relative(1. / columns as f32))
                         .min_w_0()
@@ -282,22 +320,11 @@ impl ChatView {
             })
             .collect();
         members.sort_by_cached_key(|(_, name, _)| name.to_lowercase());
-        let trigger = call_control(
-            "mixer",
-            "Audio mixer",
-            IconName::SlidersHorizontal,
-            CallTone::Normal,
-            cx,
-        )
-        .debug_selector(move || {
-            if compact {
-                "mixer".into()
-            } else {
-                "stage-mixer".into()
-            }
-        })
-        .when(compact, |b| account_control(b, cx));
-        crate::mixer::popover(trigger, self.voice.read(cx).output.clone(), members)
+        let output = self.voice.read(cx).output.clone();
+        let id = if compact { "mixer" } else { "stage-mixer" };
+        let trigger = mixer_control(id, output.read(cx).master_muted(), compact, cx)
+            .debug_selector(move || id.into());
+        crate::mixer::popover(trigger, output, members)
     }
 
     pub(super) fn watch_actions(

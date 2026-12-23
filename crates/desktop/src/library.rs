@@ -28,7 +28,7 @@ use ripcord_client::{
 use crate::{
     chat::{
         avatar,
-        call::{CallTone, call_control, voice_tile},
+        call::{CallTone, call_control, mixer_control, voice_tile},
         channel_row, member_row,
     },
     composer::{Composer, ComposerBar, Submit},
@@ -313,6 +313,7 @@ impl Library {
                         avatar("Maya", 3, 88.).into_any_element(),
                         self.voice,
                         !self.voice.mic_muted,
+                        self.output.read(cx).voice_muted(3),
                         cx,
                     )))
                     .child(
@@ -330,11 +331,10 @@ impl Library {
                                 }),
                             ))
                             .child(crate::mixer::popover(
-                                call_control(
+                                mixer_control(
                                     "sample-mixer",
-                                    "Audio mixer",
-                                    IconName::SlidersHorizontal,
-                                    CallTone::Normal,
+                                    self.output.read(cx).master_muted(),
+                                    false,
                                     cx,
                                 ),
                                 self.output.clone(),
