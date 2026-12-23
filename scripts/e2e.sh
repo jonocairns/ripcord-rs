@@ -154,8 +154,10 @@ RIPCORD_E2E_URL="$fresh_url" \
 # RIPCORD_SKIP_DESKTOP=1 skips them (see check.sh).
 if [ "${RIPCORD_SKIP_DESKTOP:-}" != 1 ]; then
   RIPCORD_E2E_URL="$fresh_url" \
+    RIPCORD_E2E_SERVER_LOG="$work/fresh.log" \
     RIPCORD_E2E_SERVER_BIN="$bin/ripcord-server" \
     RIPCORD_FAKE_AUDIO=1 cargo test --locked -p ripcord-desktop --features ripcord-client/test-loopback --test flows --test media -- --ignored --test-threads 1
+  python3 scripts/check-diagnostics.py --voice "$work/fresh.log" desktop
 fi
 
 if $ios; then

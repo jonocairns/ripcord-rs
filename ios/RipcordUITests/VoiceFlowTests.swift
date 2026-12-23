@@ -110,7 +110,8 @@ final class VoiceFlowTests: RipcordUITestCase {
     @MainActor
     func testJoinHearWatchMuteDeafenAndLeave() async throws {
         try launchFresh()
-        signIn()
+        let identity = "ios-hear-\(UUID().uuidString.prefix(8).lowercased())"
+        signIn(identity)
         // The list shows who sits in a voice channel before joining.
         XCTAssertTrue(element("voiceSeat-Tone").waitForExistence(timeout: 10), app.debugDescription)
         let channels = app.buttons["tabChannels"]
@@ -128,6 +129,20 @@ final class VoiceFlowTests: RipcordUITestCase {
         let microphone = app.buttons["toggleMicrophone"]
         XCTAssertTrue(microphone.waitForExistence(timeout: 20), "No mic after 20s: \(joinState())")
         await waitForValue(tone, "Speaking", timeout: 20)
+        // The level meter can fire before the SDK's next RTP statistics
+        // sample. Wait for the server to observe playback before deafening.
+        let log = URL(fileURLWithPath: try fixture("RIPCORD_E2E_SERVER_LOG"))
+        let deadline = ContinuousClock.now + .seconds(15)
+        while try !String(contentsOf: log, encoding: .utf8).split(separator: "\n").contains(where: {
+            $0.contains("\"username\":\"\(identity)\"") && $0.contains("\"operation\":\"voice.join\"")
+                && $0.contains("\"stage\":\"playback\"")
+        }) {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("Missing iOS voice.join playback at the API")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
         XCTAssertEqual(app.buttons["openVoice"].label, "Voice connected to General Voice")
         capture("voice-channel")
 

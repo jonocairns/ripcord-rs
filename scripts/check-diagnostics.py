@@ -7,6 +7,37 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+
+def check_voice(log, app):
+    # Only the two-person app flow uses this name. In particular do not
+    # accept the peer, reconnect tests, or the injected fault traces.
+    user = r"ios-hear-[0-9a-f]{8}" if app == "ios" else r"verahear[0-9]+"
+    platforms = {"ios"} if app == "ios" else {"linux", "macos", "windows"}
+    traces = defaultdict(set)
+    for line in log.read_bytes().splitlines(keepends=True):
+        if not line.endswith(b"\n"):  # The server is still running.
+            continue
+        event = json.loads(line)["fields"]
+        if event.get("operation") != "voice.join" or not re.fullmatch(user, event.get("username", "")):
+            continue
+        source = event["source"]
+        if source == "client" and event["platform"] not in platforms:
+            continue
+        if event["reason"] == "ok" and event.get("channel_id", 0) > 0:
+            key = (event["trace_id"], event["username"], event["channel_id"])
+            traces[key].add((source, event["stage"]))
+    required = {("server", "permission"), ("client", "media_connect"), ("client", "subscribe"),
+                ("client", "first_audio"), ("client", "playback")}
+    if not any(required <= stages for stages in traces.values()):
+        missing = required - max(traces.values(), key=lambda stages: len(stages & required), default=set())
+        sys.exit(f"{app} voice.join missing from one trace: {sorted(missing)}")
+    print(f"PASS  {app} voice.join correlated permission, connection, subscription, first audio and playback")
+
+
+if sys.argv[1] == "--voice":
+    check_voice(Path(sys.argv[2]), sys.argv[3])
+    sys.exit(0)
+
 work = Path(sys.argv[1]).resolve()
 allowed = set("event_ms received_ms trace_id span_id parent_span_id operation platform channel_id "
               "stage reason duration_ms elapsed_ms retries count count_unit source outcome username username_omitted code".split())

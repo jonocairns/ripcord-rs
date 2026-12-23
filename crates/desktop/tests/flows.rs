@@ -3190,7 +3190,7 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
         "run with RIPCORD_FAKE_AUDIO=1"
     );
     let mut h = open_app();
-    let vera = unique("vera");
+    let vera = unique("verahear");
     h.sign_in(&vera);
     let chat = h.chat_view();
     let (me, channel_id) = h.cx.update(|_, cx| {
@@ -3267,6 +3267,22 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     h.wait_until("walt speaking", |cx| {
         cx.update(|_, cx| voice.read(cx).speaking(walt_id))
     });
+    // Speaking can precede both the second RTP sample and the batch flush.
+    // Keep the app in the call until its playback record reaches the API.
+    if let Ok(log) = std::env::var("RIPCORD_E2E_SERVER_LOG") {
+        let user = format!(r#""username":"{vera}""#);
+        h.wait_until("desktop voice.join playback at the API", |_| {
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .rev()
+                .any(|line| {
+                    line.contains(&user)
+                        && line.contains(r#""operation":"voice.join""#)
+                        && line.contains(r#""stage":"playback""#)
+                })
+        });
+    }
     h.wait_until("walt's stream announced", |cx| {
         cx.update(|_, cx| {
             chat.read(cx)
