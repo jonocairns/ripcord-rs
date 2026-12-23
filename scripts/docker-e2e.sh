@@ -176,4 +176,4 @@ RIPCORD_E2E_SKIP="after a drop and a restart|livekit-server restarts|heap flat|t
   RIPCORD_E2E_WORK="$work" \
   RIPCORD_E2E_VOICE_PEER_BIN="$bin/ripcord-voice-peer" \
   RIPCORD_E2E_LIVEKIT_DEBUG_URL="http://127.0.0.1:9" \
-  "$bin/ripcord-e2e"
+  "$bin/ripcord-e2e" 2>"$work/client-json.log"

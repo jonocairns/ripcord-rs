@@ -639,11 +639,12 @@ pub async fn trusted_proxy_rate_limits(env: &Env) -> Result<()> {
 pub async fn private_diagnostics(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
     let (owner, _, _) = auth.connect(&env.owner.token).await?;
-    let mut tokens = login(&auth, "rc-canary-member", "rc-canary-password").await?;
+    let mut tokens = login(&auth, "iris", "rc-canary-password").await?;
     let client = Client::connect(auth.clone(), &mut tokens).await?;
     let mut wrong = login_request("rc-canary-member", "rc-canary-wrong");
+    wrong.mode = Some(LoginMode::SignIn);
     wrong.invite = Some("rc-canary-invite".into());
-    expect_err(auth.login(&wrong).await, ErrorCode::Unauthorized)?;
+    expect_err(auth.login(&wrong).await, ErrorCode::NotFound)?;
     expect_err(
         auth.verify_2fa(&Verify2faRequest {
             challenge_token: "rc-canary-challenge".into(),
@@ -653,12 +654,8 @@ pub async fn private_diagnostics(env: &Env) -> Result<()> {
         .await,
         ErrorCode::Unauthorized,
     )?;
-    let temp = auth
-        .upload(
-            &tokens.token,
-            "rc-canary-file.txt",
-            b"rc-canary-bytes".to_vec(),
-        )
+    let temp = client
+        .upload("rc-canary-file.txt", b"rc-canary-bytes".to_vec())
         .await?;
     let channel_id = client.state().visible_channels()[0].id;
     client
@@ -677,6 +674,7 @@ pub async fn private_diagnostics(env: &Env) -> Result<()> {
         missing.status().is_client_error(),
         "missing attachment rejected",
     )?;
+    diagnostic_faults(env, &owner, &client, channel_id).await?;
     owner
         .request::<KickUser>(ModerateUserParams {
             user_id: client.state().me.id,
@@ -700,6 +698,166 @@ pub async fn private_diagnostics(env: &Env) -> Result<()> {
             && !logs.contains(&tokens.refresh_token),
         "private data in client diagnostics",
     )
+}
+
+async fn diagnostic_faults(
+    env: &Env,
+    owner: &ripcord_client::Connection,
+    client: &Client,
+    text: i64,
+) -> Result<()> {
+    use livekit::prelude::TrackSource;
+    use ripcord_client::diagnostics::{Reason, Stage};
+    use ripcord_e2e::peer::{Media, Peer};
+    let voice = client
+        .state()
+        .visible_channels()
+        .into_iter()
+        .find(|c| c.kind == ChannelKind::Voice)
+        .unwrap()
+        .id;
+    std::fs::write(
+        env.work_dir.join("diagnostic-channels.json"),
+        serde_json::to_vec(&[text, voice])?,
+    )?;
+    let join = || VoiceJoinParams {
+        channel_id: voice,
+        ..Default::default()
+    };
+    for private in [true, false] {
+        for channel_id in [text, voice] {
+            owner
+                .request::<UpdateChannel>(UpdateChannelParams {
+                    channel_id,
+                    private: Some(private),
+                    ..Default::default()
+                })
+                .await?;
+        }
+        if private {
+            expect_err(
+                client
+                    .request::<SendMessage>(SendMessageParams {
+                        channel_id: text,
+                        content: "rc-canary-denied".into(),
+                        files: vec![],
+                    })
+                    .await,
+                ErrorCode::Forbidden,
+            )?;
+            expect_err(
+                client.request::<VoiceJoin>(join()).await,
+                ErrorCode::Forbidden,
+            )?;
+        }
+    }
+
+    // Real API admission and decoded LiveKit audio. Only the stalled first
+    // connection and the result of the output sink are injected here.
+    let (sender, _) = Peer::join(
+        owner,
+        &env.url,
+        voice,
+        Media {
+            mic: Some(440.0),
+            ..Default::default()
+        },
+    )
+    .await?;
+    for recover in [false, true] {
+        let action = client.action("voice.join", Some(voice));
+        let joined = client.request_with::<VoiceJoin>(join(), &action).await?;
+        if recover {
+            let stalled =
+                tokio::time::timeout(Duration::from_millis(500), std::future::pending::<()>())
+                    .await;
+            ensure(stalled.is_err(), "first media attempt timed out")?;
+            action.stage(Stage::MediaConnect, Reason::Timeout);
+            action.retry();
+        }
+        let receiver = Peer::connect(&env.url, &joined, Media::default()).await?;
+        action.stage(Stage::MediaConnect, Reason::Ok);
+        let audio = TrackSource::Microphone;
+        let wait = Duration::from_secs(10);
+        receiver
+            .wait_received(sender.user_id, audio, wait, "subscription", |r| r.live)
+            .await?;
+        action.stage(Stage::Subscribe, Reason::Ok);
+        receiver
+            .wait_received(sender.user_id, audio, wait, "decoded tone", |r| r.loud > 0)
+            .await?;
+        action.stage(Stage::FirstAudio, Reason::Ok);
+        action.stage(
+            Stage::Playback,
+            if recover {
+                Reason::Ok
+            } else {
+                Reason::OutputUnavailable
+            },
+        );
+        if recover {
+            // Drain both fault traces before deliberately exhausting this account's permits.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let before = receiver.received(sender.user_id, audio).loud;
+            reject_batches(env, &client.tokens().token).await?;
+            client
+                .request::<SendMessage>(SendMessageParams {
+                    channel_id: text,
+                    content: "rc-canary-under-load".into(),
+                    files: vec![],
+                })
+                .await?;
+            receiver
+                .wait_received(sender.user_id, audio, wait, "audio under load", |r| {
+                    r.loud > before + 20
+                })
+                .await?;
+        }
+        client.request::<VoiceLeave>(Empty {}).await?;
+        receiver.close().await;
+    }
+    owner.request::<VoiceLeave>(Empty {}).await?;
+    sender.close().await;
+    Ok(())
+}
+
+async fn reject_batches(env: &Env, token: &str) -> Result<()> {
+    use ripcord_protocol::diagnostics::{MAX_BYTES, Reason, Stage, Trace};
+    use serde_json::json;
+    let url = format!("{}/ws", env.url.replacen("http://", "ws://", 1));
+    let mut batch = json!({"t":"diagnostics", "events":[Trace::new("voice.output", None, None).record(Stage::Apply, Reason::Ok, 0)]});
+    let (mut guest, _) = tokio_tungstenite::connect_async(url.as_str()).await?;
+    guest.send(Message::text(batch.to_string())).await?;
+    ensure(
+        matches!(guest.next().await, Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == close::UNAUTHORIZED),
+        "guest batch rejected",
+    )?;
+
+    let (mut socket, _) = tokio_tungstenite::connect_async(url.as_str()).await?;
+    socket
+        .send(Message::text(
+            json!({"t":"auth", "token": token}).to_string(),
+        ))
+        .await?;
+    ensure(
+        matches!(socket.next().await, Some(Ok(Message::Text(_)))),
+        "authenticated",
+    )?;
+    batch["events"][0]["username"] = json!("rc-canary-forged");
+    socket.send(Message::text(batch.to_string())).await?;
+    socket
+        .send(Message::text(format!("{batch}{}", " ".repeat(MAX_BYTES))))
+        .await?;
+    for _ in 0..45 {
+        socket.send(Message::text(batch.to_string())).await?;
+    }
+    socket.send(Message::text(r#"{"t":"ping"}"#)).await?;
+    while let Some(Ok(Message::Text(text))) = socket.next().await {
+        if serde_json::from_str::<serde_json::Value>(&text)?["t"] == "pong" {
+            return Ok(());
+        }
+    }
+    bail!("diagnostic flood interrupted signalling")
 }
 
 pub async fn two_factor(env: &Env) -> Result<()> {

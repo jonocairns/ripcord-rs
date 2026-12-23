@@ -503,3 +503,66 @@ impl Trace {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn each_action_is_a_fresh_sdk_root_and_only_valid_w3c_context_crosses_the_wire() {
+        let action = Trace::new(SendMessage::NAME, Some(-17), None);
+        let parent = action.traceparent();
+        let request = action.record(Stage::Request, Reason::Ok, 0);
+        let server = Trace::new(SendMessage::NAME, Some(-17), Some(&parent)).record(
+            Stage::Handle,
+            Reason::Ok,
+            0,
+        );
+        assert_eq!(server.trace_id, request.trace_id);
+        assert_eq!(server.parent_span_id.as_ref(), Some(&request.span_id));
+        assert_ne!(server.span_id, request.span_id);
+        assert_eq!(server.channel_id, None);
+        for value in [
+            None,
+            Some("rc-canary"),
+            Some(&format!("{parent}-extra")[..]),
+        ] {
+            let next =
+                Trace::new(SendMessage::NAME, None, value).record(Stage::Request, Reason::Ok, 0);
+            assert!(next.parent_span_id.is_none());
+            assert_ne!(next.trace_id, request.trace_id);
+        }
+    }
+
+    #[test]
+    fn only_typed_bounded_client_records_are_accepted() {
+        let r = Trace::new(VoiceJoin::NAME, Some(2), None).record(Stage::Playback, Reason::Ok, 0);
+        assert_eq!(r.validate_client(r.event_ms), Ok(()));
+        assert_eq!(
+            r.validate_client(r.event_ms + MAX_AGE_MS + 1),
+            Err(Reason::Expired)
+        );
+        for (field, value) in [
+            ("username", json!("iris")),
+            ("source", json!("server")),
+            ("user_id", json!(1)),
+            ("trace_id", json!("00000000000000000000000000000000")),
+            ("parent_span_id", json!("rc-canary-secret")),
+            ("platform", json!("hostname")),
+            ("channel_id", json!(-1)),
+            ("operation", json!("database")),
+            ("stage", json!("rc-canary")),
+            ("reason", json!("rc-canary")),
+            ("count", json!(65536)),
+        ] {
+            let mut candidate = json!(&r);
+            candidate[field] = value;
+            assert!(
+                !serde_json::from_value::<Record>(candidate)
+                    .is_ok_and(|record| record.validate_client(r.event_ms).is_ok()),
+                "{field}"
+            );
+        }
+    }
+}

@@ -4,6 +4,29 @@ Look for the operation and code in the server’s JSON output. For example, `/lo
 
 For a server error, check nearby `ERROR` entries. `setting` names the setting to check without showing its value. `AddrInUse` means another listener holds the port. For `PermissionDenied`, check the server account’s permissions. SQLite code `5` means the database is busy, `13` means storage is full and `19` means a constraint failed. For an extended SQLite code, the low byte gives the primary code.
 
+## Client and server events in Docker logs
+
+Run `docker logs --since 15m ripcord 2>&1` to see both sources at default settings. The API writes JSON lines to stderr. Check `level` for severity. Search `fields` by `username`, `channel_id` and time, then follow one `trace_id` across `source=client` and `source=server`. Each action has a new OpenTelemetry trace. `span_id` and `parent_span_id` link its steps.
+
+For example, with `jq` installed, find recent joins for an account and channel:
+
+```sh
+docker logs --since 15m ripcord 2>&1 | jq -c '.fields | select(.operation == "voice.join" and .username == "iris" and .channel_id == 2) | {trace_id,source,stage,reason,duration_ms,elapsed_ms,retries,outcome}'
+```
+
+The API may receive a batch after the server response. Compare `duration_ms` (time since the previous step) and `elapsed_ms` (total so far) within each source. Do not subtract a device's `event_ms` from the API's `received_ms` to estimate network delay. A successful step only confirms that step.
+
+| Last evidence on a join | What to check |
+| --- | --- |
+| `permission` failed with `forbidden` | Check channel and role permissions. The server refused admission. |
+| `first_audio` succeeded, then `playback` failed with `output_unavailable` | The client received audio. Check its output device. |
+| `media_connect` timed out, then `playback` recovered with `retries=1` | The second attempt started playback. The timeout and delay remain visible. |
+| Admission succeeded, no client evidence followed | Check disconnects and `diagnostics.drop`. The log cannot identify the cause. |
+
+Clients only send typed records over their authenticated socket. Sign-in attempts stay local on the client. The API reports its own authentication results without the submitted name. It adds the signed-in username where safe, never a name from a batch. Treat the output as personal data. Client observations are reports from a device, not audit evidence. Direct conversations have no channel ID in these logs.
+
+Each session holds up to 96 records in memory. Failures displace routine successes. A client sends at most 12 records per 350 ms without replaying unacknowledged batches. The API accepts up to 8 KiB per batch and 20 batches per five seconds per account. Records outside a one-minute window expire. Check device clocks if `expired` rises. Sign-out and account or server changes discard queued records.
+
 ## When calls fail
 
 1. Look for `livekit-server ready`. If the child repeatedly exits before readiness, check that `RIPCORD_LIVEKIT_BIN` is executable and that no other service occupies `RIPCORD_RTC_PORT` on TCP or UDP.

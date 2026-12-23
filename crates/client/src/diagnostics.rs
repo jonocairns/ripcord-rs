@@ -188,3 +188,62 @@ pub(crate) fn reason(error: &Error) -> Reason {
         Error::Protocol(_) => Reason::Protocol,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(reason: Reason) -> Record {
+        Trace::new("voice.join", Some(2), None).record(Stage::Permission, reason, 0)
+    }
+
+    #[test]
+    fn pre_auth_and_retired_session_events_never_cross_accounts_or_servers() {
+        for (server, account) in [("other", 1), ("server", 2), ("server", 1)] {
+            let outbox = Outbox::default();
+            outbox.push(record(Reason::Ok));
+            assert!(outbox.bind("server", 1));
+            assert!(outbox.batch().is_none());
+            outbox.push(record(Reason::Forbidden));
+            if (server, account) == ("server", 1) {
+                outbox.close();
+            }
+            assert!(!outbox.bind(server, account));
+            outbox.push(record(Reason::Closed));
+            assert!(outbox.batch().is_none());
+        }
+    }
+
+    #[test]
+    fn slow_socket_bounds_memory_preserves_failure_and_reports_discarded_events() {
+        let outbox = Outbox::default();
+        assert!(outbox.bind("server", 1));
+        for _ in 0..CAPACITY * 10 {
+            outbox.push(record(Reason::Ok));
+        }
+        outbox.push(record(Reason::Forbidden));
+        assert!(outbox.bind("server", 1));
+        {
+            let mut q = outbox.0.lock().unwrap();
+            assert_eq!(q.pending.len(), CAPACITY);
+            q.pending[1].event_ms -= MAX_AGE_MS + 1;
+        }
+        let mut counts = [0usize; 4];
+        while let Some(json) = outbox.batch() {
+            assert!(json.len() <= ripcord_protocol::diagnostics::MAX_BYTES);
+            let batch: Batch = serde_json::from_str(&json).unwrap();
+            assert!(batch.events.len() <= BATCH_SIZE);
+            for event in batch.events {
+                let i = match event.reason {
+                    Reason::Ok => 0,
+                    Reason::Forbidden => 1,
+                    Reason::Expired => 2,
+                    Reason::QueueFull => 3,
+                    other => panic!("unexpected {other:?}"),
+                };
+                counts[i] += usize::from(event.count);
+            }
+        }
+        assert_eq!(counts, [CAPACITY - 2, 1, 1, CAPACITY * 9 + 1]);
+    }
+}
