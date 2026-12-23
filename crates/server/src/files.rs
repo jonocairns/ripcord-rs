@@ -151,6 +151,7 @@ impl FileStore {
             if my_bytes + size > max * TEMP_USER_BYTES_FACTOR
                 || total_bytes + size > max * TEMP_TOTAL_BYTES_FACTOR
             {
+                crate::diagnostics::cause(ripcord_protocol::diagnostics::Reason::QuotaExceeded);
                 return Err(ApiError::rate_limited(
                     "Temporary upload storage limit exceeded",
                     1000,
@@ -301,7 +302,10 @@ async fn make_room(state: &AppState, user_id: i64, size: i64) -> ApiResult<()> {
     .fetch_one(&state.db.read)
     .await?;
     let (server_used, user_used) = used;
-    let full = |message: &str| ApiError::field(ErrorCode::Forbidden, "files", message);
+    let full = |message: &str| {
+        crate::diagnostics::cause(ripcord_protocol::diagnostics::Reason::QuotaExceeded);
+        ApiError::field(ErrorCode::Forbidden, "files", message)
+    };
     if settings.quota_per_user > 0 && user_used + size > settings.quota_per_user {
         return Err(full("User storage limit exceeded"));
     }
@@ -439,13 +443,22 @@ pub async fn cleanup_loop(state: std::sync::Arc<AppState>) {
         state.files.prune_temps().await;
         if last_sweep.is_none_or(|at| at.elapsed() >= ORPHAN_SWEEP_EVERY) {
             last_sweep = Some(Instant::now());
-            match remove_orphans(&state).await {
-                Ok(0) => {}
-                Ok(count) => tracing::info!(count, "deleted orphaned files"),
-                Err(e) => {
+            use ripcord_protocol::diagnostics::{Reason, Stage, Trace};
+            let trace = Trace::new("files.cleanup", None, None);
+            let result = remove_orphans(&state).await;
+            let reason = if result.is_ok() {
+                Reason::Ok
+            } else {
+                Reason::Storage
+            };
+            let mut event = trace.record(Stage::Cleanup, reason, 0);
+            event.count = result
+                .unwrap_or_else(|e| {
                     crate::error::report("deleting orphaned files", e);
-                }
-            }
+                    0
+                })
+                .min(u16::MAX as usize) as u16;
+            event.write(true, None, None);
         }
     }
 }

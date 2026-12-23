@@ -291,6 +291,7 @@ final class SessionModel {
     /// direct.updated event also takes this path to load the pair's history.
     func openChat(_ destination: ChatDestination) -> ChatModel? {
         guard let client, let state, let room = destination.room(in: state, directory: directory) else { return nil }
+        client.openedChat(channelId: room.id)
         let draft = drafts[destination] ?? ChatDraft()
         drafts[destination] = draft
         let chat = ChatModel(destination: destination, channelId: room.id, draft: draft, client: client)

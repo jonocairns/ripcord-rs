@@ -16,7 +16,10 @@
 //! `ios/build-xcframework.sh` builds this crate as a static library and
 //! generates the Swift bindings.
 
+mod diagnostics;
 mod files;
+
+pub use diagnostics::{VoiceOperation, VoiceStep, VoiceTrace};
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -352,6 +355,7 @@ impl Client {
         self.stop_tasks();
         let mut session = self.session();
         if let Session::Open(client) = &*session {
+            client.stop_diagnostics();
             // Replacing the core client drops it, which closes the socket.
             *session = Session::Closed {
                 state: client.state(),
@@ -690,19 +694,7 @@ impl Client {
         file_name: String,
         bytes: Vec<u8>,
     ) -> Result<TempFile, RipcordError> {
-        let client = self.open()?;
-        let used = client.tokens();
-        // Each attempt gets its own connection. The server answers a refused
-        // upload without reading the body, and the connection that leaves
-        // made the token refresh after it fail when they shared a pool.
-        let auth = || ripcord_client::Auth::new(&self.base_url);
-        match auth().upload(&used.token, &file_name, bytes.clone()).await {
-            Err(ripcord_client::Error::Api(body)) if body.code == ErrorCode::Unauthorized => {
-                let fresh = client.refresh_if_current(&used).await?;
-                Ok(auth().upload(&fresh.token, &file_name, bytes).await?)
-            }
-            result => Ok(result?),
-        }
+        Ok(self.open()?.upload(&file_name, bytes).await?)
     }
 
     /// Deletes one of the signed-in user's temporary uploads, such as one
@@ -761,12 +753,16 @@ impl Client {
         channel_id: i64,
         mic_muted: bool,
         sound_muted: bool,
+        trace: Option<Arc<VoiceTrace>>,
     ) -> Result<VoiceJoinOutput, RipcordError> {
-        self.request::<VoiceJoin>(VoiceJoinParams {
-            channel_id,
-            mic_muted,
-            sound_muted,
-        })
+        self.voice_request::<VoiceJoin>(
+            VoiceJoinParams {
+                channel_id,
+                mic_muted,
+                sound_muted,
+            },
+            trace,
+        )
         .await
     }
 
@@ -781,12 +777,16 @@ impl Client {
         channel_id: i64,
         mic_muted: bool,
         sound_muted: bool,
+        trace: Option<Arc<VoiceTrace>>,
     ) -> Result<VoiceJoinOutput, RipcordError> {
-        self.request::<VoiceRestoreOrJoin>(VoiceJoinParams {
-            channel_id,
-            mic_muted,
-            sound_muted,
-        })
+        self.voice_request::<VoiceRestoreOrJoin>(
+            VoiceJoinParams {
+                channel_id,
+                mic_muted,
+                sound_muted,
+            },
+            trace,
+        )
         .await
     }
 
@@ -796,11 +796,18 @@ impl Client {
         Ok(())
     }
 
-    pub async fn voice_watch(&self, publisher_id: Option<i64>) -> Result<(), RipcordError> {
-        self.request::<VoiceWatch>(VoiceWatchParams {
-            publisher_id,
-            source: VoiceSource::ScreenShare,
-        })
+    pub async fn voice_watch(
+        &self,
+        publisher_id: Option<i64>,
+        trace: Option<Arc<VoiceTrace>>,
+    ) -> Result<(), RipcordError> {
+        self.voice_request::<VoiceWatch>(
+            VoiceWatchParams {
+                publisher_id,
+                source: VoiceSource::ScreenShare,
+            },
+            trace,
+        )
         .await?;
         Ok(())
     }
@@ -811,11 +818,15 @@ impl Client {
         &self,
         mic_muted: Option<bool>,
         sound_muted: Option<bool>,
+        trace: Option<Arc<VoiceTrace>>,
     ) -> Result<VoiceState, RipcordError> {
-        self.request::<VoiceUpdateState>(VoiceUpdateStateParams {
-            mic_muted,
-            sound_muted,
-        })
+        self.voice_request::<VoiceUpdateState>(
+            VoiceUpdateStateParams {
+                mic_muted,
+                sound_muted,
+            },
+            trace,
+        )
         .await
     }
 }

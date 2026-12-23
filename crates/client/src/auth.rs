@@ -7,6 +7,7 @@ use ripcord_protocol::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 
+use crate::diagnostics::{Action, Stage};
 use crate::{Connection, Error, Events, connection};
 
 /// How long to wait for a server to accept a connection.
@@ -44,7 +45,7 @@ impl Auth {
 
     pub async fn info(&self) -> Result<ServerInfo, Error> {
         let request = self.http.get(self.url("/info")).timeout(REQUEST_TIMEOUT);
-        decode(request.send().await?).await
+        execute(request, &Action::local("/info"), Stage::Request).await
     }
 
     /// Signs in, registering the identity if it is new and the server allows it.
@@ -58,7 +59,17 @@ impl Auth {
 
     /// Trades a refresh token for a new pair. Each refresh token works once.
     pub async fn refresh(&self, refresh_token: &str) -> Result<Tokens, Error> {
-        self.post("/refresh", &refresh_body(refresh_token)).await
+        self.refresh_for(refresh_token, &Action::local("/refresh"))
+            .await
+    }
+
+    pub(crate) async fn refresh_for(&self, token: &str, action: &Action) -> Result<Tokens, Error> {
+        let request = self
+            .http
+            .post(self.url("/refresh"))
+            .json(&refresh_body(token))
+            .timeout(REQUEST_TIMEOUT);
+        execute(request, action, Stage::Refresh).await
     }
 
     pub async fn logout(&self, refresh_token: &str) -> Result<(), Error> {
@@ -73,6 +84,17 @@ impl Auth {
         access_token: &str,
         file_name: &str,
         bytes: Vec<u8>,
+    ) -> Result<TempFile, Error> {
+        self.upload_for(access_token, file_name, bytes, &Action::local("/upload"))
+            .await
+    }
+
+    pub(crate) async fn upload_for(
+        &self,
+        access_token: &str,
+        file_name: &str,
+        bytes: Vec<u8>,
+        action: &Action,
     ) -> Result<TempFile, Error> {
         let name: String = file_name
             .bytes()
@@ -90,7 +112,7 @@ impl Auth {
             .header("x-token", sensitive_token(access_token)?)
             .header("x-file-name", name)
             .body(bytes);
-        decode(request.send().await?).await
+        execute(request, action, Stage::Transfer).await
     }
 
     /// The full URL of a stored file, without credentials.
@@ -142,7 +164,13 @@ impl Auth {
     /// Opens the WebSocket and waits for the `ready` snapshot. Fails with
     /// [`Error::Closed`] when the server refuses the token or the account.
     pub async fn connect(&self, access_token: &str) -> Result<(Connection, Ready, Events), Error> {
-        connection::connect(&self.base_url, access_token, None).await
+        connection::connect(
+            &self.base_url,
+            access_token,
+            None,
+            &Action::local("connect"),
+        )
+        .await
     }
 
     /// [`Auth::connect`] as one client instance. Every connection with the
@@ -154,7 +182,13 @@ impl Auth {
         access_token: &str,
         instance_id: &str,
     ) -> Result<(Connection, Ready, Events), Error> {
-        connection::connect(&self.base_url, access_token, Some(instance_id)).await
+        connection::connect(
+            &self.base_url,
+            access_token,
+            Some(instance_id),
+            &Action::local("connect"),
+        )
+        .await
     }
 
     fn url(&self, path: &str) -> String {
@@ -166,12 +200,34 @@ impl Auth {
 
     async fn post<B: Serialize, T: DeserializeOwned>(
         &self,
-        path: &str,
+        path: &'static str,
         body: &B,
     ) -> Result<T, Error> {
         let request = self.http.post(self.url(path)).json(body);
-        decode(request.timeout(REQUEST_TIMEOUT).send().await?).await
+        execute(
+            request.timeout(REQUEST_TIMEOUT),
+            &Action::local(path),
+            Stage::Authenticate,
+        )
+        .await
     }
+}
+
+async fn execute<T: DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    action: &Action,
+    stage: Stage,
+) -> Result<T, Error> {
+    let result = async {
+        let response = request
+            .header("traceparent", action.traceparent())
+            .send()
+            .await?;
+        decode(response).await
+    }
+    .await;
+    action.result(stage, &result);
+    result
 }
 
 fn sensitive_token(token: &str) -> Result<HeaderValue, Error> {

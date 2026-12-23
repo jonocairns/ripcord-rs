@@ -519,6 +519,9 @@ pub fn rss_kb(pid: u32) -> Option<u64> {
 /// exits or a restart is requested. `listen` is our own HTTP address, for
 /// LiveKit's webhooks.
 pub async fn supervise(state: SharedState, listen: SocketAddr, mut stop: watch::Receiver<bool>) {
+    use ripcord_protocol::diagnostics::{Reason, Stage, Trace};
+    let mut trace = Trace::new("livekit.start", None, None);
+    let mut retries = 0u16;
     let lk = &state.voice.livekit;
     let host = match listen.ip() {
         ip if ip.is_unspecified() => "127.0.0.1".to_string(),
@@ -530,10 +533,10 @@ pub async fn supervise(state: SharedState, listen: SocketAddr, mut stop: watch::
         match ensure_binary(&lk.binary).await {
             Ok(()) => break,
             Err(_) => {
-                tracing::error!(
-                    code = "install_failed",
-                    "voice is unavailable until livekit-server is installed; retrying in 30 s"
-                );
+                trace
+                    .record(Stage::Start, Reason::InstallFailed, retries)
+                    .write(true, None, None);
+                retries = retries.saturating_add(1);
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(30)) => {}
                     _ = stop.changed() => return,
@@ -562,8 +565,13 @@ pub async fn supervise(state: SharedState, listen: SocketAddr, mut stop: watch::
             .spawn();
         let mut child = match spawned {
             Ok(child) => child,
-            Err(error) => {
-                tracing::error!(code = ?error.kind(), "spawning livekit-server");
+            Err(_) => {
+                if retries == 0 || retries.is_power_of_two() {
+                    trace
+                        .record(Stage::Start, Reason::SpawnFailed, retries)
+                        .write(true, None, None);
+                }
+                retries = retries.saturating_add(1);
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
@@ -572,32 +580,33 @@ pub async fn supervise(state: SharedState, listen: SocketAddr, mut stop: watch::
         std::fs::write(&lk.pid_file, pid.to_string()).ok();
         // A bad config makes the child exit at once; never report it ready.
         let ready = tokio::select! {
-            ready = wait_ready(lk.http_port) => ready,
-            exit = child.wait() => {
-                tracing::error!(pid, ?exit, "livekit-server exited during start");
-                false
-            }
-            _ = stop.changed() => false,
+            ready = wait_ready(lk.http_port) => if ready { Reason::Ok } else { Reason::Timeout },
+            _ = child.wait() => Reason::Exited,
+            _ = stop.changed() => Reason::Shutdown,
         };
-        let exit = if !ready {
+        let exit = if ready != Reason::Ok {
             child.kill().await.ok();
-            "not ready".to_string()
+            ready
         } else {
             lk.child_pid.store(pid, Ordering::SeqCst);
+            trace
+                .record(Stage::Ready, Reason::Ok, retries)
+                .write(true, None, None);
+            retries = 0;
             tracing::info!(
                 pid,
                 ms = started.elapsed().as_millis() as u64,
                 "livekit-server ready"
             );
             tokio::select! {
-                exit = child.wait() => format!("{exit:?}"),
+                _ = child.wait() => Reason::Exited,
                 _ = lk.restart.notified() => {
                     child.kill().await.ok();
-                    "restart requested".to_string()
+                    Reason::RestartRequested
                 }
                 _ = stop.changed() => {
                     child.kill().await.ok();
-                    "stopping".to_string()
+                    Reason::Shutdown
                 }
             }
         };
@@ -607,7 +616,18 @@ pub async fn supervise(state: SharedState, listen: SocketAddr, mut stop: watch::
             return;
         }
         lk.child_pid.store(0, Ordering::SeqCst);
-        tracing::warn!(pid, exit, "livekit-server stopped; restarting");
+        if ready == Reason::Ok {
+            trace = Trace::new("livekit.restart", None, None);
+        }
+        if retries == 0 || retries.is_power_of_two() {
+            let stage = if ready == Reason::Ok {
+                Stage::Disconnect
+            } else {
+                Stage::Start
+            };
+            trace.record(stage, exit, retries).write(true, None, None);
+        }
+        retries = retries.saturating_add(1);
         // A restarted SFU starts empty; participants reconnect and
         // republish, and the webhooks set their track state again.
         super::livekit_restarted(&state).await;

@@ -33,6 +33,7 @@ use livekit::{
         native::{apm::AudioProcessingModule, audio_resampler::AudioResampler},
     },
 };
+use ripcord_client::diagnostics::{Reason, Stage};
 
 pub const RATE: u32 = 48_000;
 /// 10 ms of mono audio, the unit the APM and the audio sources work in.
@@ -93,6 +94,8 @@ pub fn list_devices() -> (Vec<String>, Vec<String>) {
 struct Jitter {
     buf: VecDeque<i16>,
     playing: bool,
+    // Samples queued before the most recent connection are not proof of recovery.
+    previous: usize,
 }
 
 /// The (input, output) device names a set of streams opened.
@@ -124,6 +127,8 @@ impl Effects {
 #[derive(Default)]
 struct Flags {
     effects: Effects,
+    received: AtomicBool,
+    played: AtomicBool,
     /// Silences remote tracks, not local effects.
     deafened: AtomicBool,
 }
@@ -233,13 +238,43 @@ impl Audio {
             self.filter_failed = devices.advanced_noise_suppression && filter.is_none();
             mic::start(self.gate.clone(), rx, filter, move |chunk| {
                 let _ = sender.send(chunk);
-            })?;
+            })
+            .context(InputOpen)?;
         }
         Ok(names)
     }
 
     pub(super) fn filter_overloaded(&self) -> bool {
         self.gate.lock().unwrap().overloaded()
+    }
+
+    pub(super) fn reset_progress(&self) {
+        let mut mixer = self.mixer.lock().unwrap();
+        for queue in mixer.values_mut() {
+            queue.previous = queue.buf.len();
+        }
+        self.flags.received.store(false, Ordering::Relaxed);
+        self.flags.played.store(false, Ordering::Relaxed);
+    }
+
+    pub(super) fn progress(&self) -> (bool, bool) {
+        (
+            self.flags.received.load(Ordering::Relaxed),
+            self.flags.played.load(Ordering::Relaxed),
+        )
+    }
+
+    pub(super) fn device_result(&self, devices: &Devices, input: bool) -> Reason {
+        let (requested, opened) = if input {
+            (&devices.input, &self.opened.0)
+        } else {
+            (&devices.output, &self.opened.1)
+        };
+        if requested.is_some() && requested != opened || input && self.filter_failed {
+            Reason::DeviceFallback
+        } else {
+            Reason::Ok
+        }
     }
 
     fn open_streams(
@@ -298,17 +333,21 @@ impl Audio {
     /// handle aborts it.
     pub fn play(&self, track: RemoteAudioTrack) -> tokio::task::AbortHandle {
         let mixer = self.mixer.clone();
+        let flags = self.flags.clone();
         let task = tokio::spawn(async move {
             let sid = track.sid();
             let mut stream = NativeAudioStream::new(track.rtc_track(), RATE as i32, 1);
             while let Some(frame) = stream.next().await {
                 let mut mixer = mixer.lock().unwrap();
-                let queue = &mut mixer.entry(sid.clone()).or_default().buf;
+                let jitter = mixer.entry(sid.clone()).or_default();
+                let queue = &mut jitter.buf;
                 queue.extend(frame.data.iter());
+                flags.received.store(true, Ordering::Relaxed);
                 // Bound latency: keep at most 100 ms queued.
                 if queue.len() > RATE as usize / 10 {
                     let excess = queue.len() - RATE as usize / 25;
                     queue.drain(..excess);
+                    jitter.previous = jitter.previous.saturating_sub(excess);
                 }
             }
             mixer.lock().unwrap().remove(&sid);
@@ -424,7 +463,8 @@ fn mix(mixer: &Mixer, flags: &Flags) -> Vec<i16> {
     let mut mixer = mixer.lock().unwrap();
     let deafened = flags.deafened.load(Ordering::Relaxed);
     let mut effects = flags.effects.0.lock().unwrap();
-    (0..CHUNK)
+    let mut played = false;
+    let chunk = (0..CHUNK)
         .map(|_| {
             let mut sum = 0i32;
             for jitter in mixer.values_mut() {
@@ -432,7 +472,11 @@ fn mix(mixer: &Mixer, flags: &Flags) -> Vec<i16> {
                 // an underrun.
                 jitter.playing = jitter.playing || jitter.buf.len() >= 960;
                 match jitter.buf.pop_front() {
-                    Some(sample) if jitter.playing => sum += sample as i32,
+                    Some(sample) if jitter.playing => {
+                        played |= jitter.previous == 0;
+                        jitter.previous = jitter.previous.saturating_sub(1);
+                        sum += sample as i32;
+                    }
                     Some(sample) => jitter.buf.push_front(sample),
                     None => jitter.playing = false,
                 }
@@ -443,7 +487,11 @@ fn mix(mixer: &Mixer, flags: &Flags) -> Vec<i16> {
             sum += i32::from(effects.pop_front().unwrap_or_default());
             sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16
         })
-        .collect()
+        .collect();
+    if played && !deafened {
+        flags.played.store(true, Ordering::Relaxed);
+    }
+    chunk
 }
 
 /// The device called `name`, or the default when it is unset or gone.
@@ -456,6 +504,23 @@ pub(crate) fn pick(
         .as_ref()
         .and_then(|name| devices.ok()?.find(|d| d.name().is_ok_and(|n| n == *name)));
     named.or(default)
+}
+
+#[derive(Debug)]
+struct InputOpen;
+
+impl std::fmt::Display for InputOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("opening the microphone")
+    }
+}
+
+pub(super) fn failure(error: &anyhow::Error) -> (Stage, Reason) {
+    if error.is::<InputOpen>() {
+        (Stage::Input, Reason::InputUnavailable)
+    } else {
+        (Stage::Output, Reason::OutputUnavailable)
+    }
 }
 
 fn run_devices(
@@ -485,49 +550,46 @@ fn run_devices(
     let output_delay_ms = Arc::new(AtomicI32::new(0));
 
     if let Some(mic) = mic {
-        let input = pick(
-            host.input_devices(),
-            &devices.input,
-            host.default_input_device(),
-        )
-        .context("no microphone is connected")?;
-        let in_config = stream_config(
-            input.supported_input_configs()?,
-            input.default_input_config()?,
-        )?;
-        tracing::info!(
-            input = ?input.name(),
-            input_hz = in_config.sample_rate.0,
-            output = ?output.name(),
-            output_hz = out_config.sample_rate.0,
-            "audio devices"
-        );
-        input_name = input.name().ok();
-        let mut capture = mic::capture(
-            mic,
-            gate.clone(),
-            in_config.sample_rate.0,
-            in_config.channels as usize,
-        );
-        let output_delay_ms = output_delay_ms.clone();
-        let lost = lost.clone();
-        let stream = input.build_input_stream(
-            &in_config,
-            move |data: &[f32], info: &cpal::InputCallbackInfo| {
-                let ts = info.timestamp();
-                let input_delay = ts.callback.duration_since(&ts.capture).unwrap_or_default();
-                let delay_ms =
-                    input_delay.as_millis() as i32 + output_delay_ms.load(Ordering::Relaxed);
-                capture(data, delay_ms);
-            },
-            move |error| {
-                tracing::warn!(%error, "microphone stream");
-                lost.notify_one();
-            },
-            None,
-        )?;
-        stream.play()?;
-        streams.push(stream);
+        (|| -> Result<()> {
+            let input = pick(
+                host.input_devices(),
+                &devices.input,
+                host.default_input_device(),
+            )
+            .context("no microphone is connected")?;
+            let in_config = stream_config(
+                input.supported_input_configs()?,
+                input.default_input_config()?,
+            )?;
+            input_name = input.name().ok();
+            let mut capture = mic::capture(
+                mic,
+                gate.clone(),
+                in_config.sample_rate.0,
+                in_config.channels as usize,
+            );
+            let output_delay_ms = output_delay_ms.clone();
+            let lost = lost.clone();
+            let stream = input.build_input_stream(
+                &in_config,
+                move |data: &[f32], info: &cpal::InputCallbackInfo| {
+                    let ts = info.timestamp();
+                    let input_delay = ts.callback.duration_since(&ts.capture).unwrap_or_default();
+                    let delay_ms =
+                        input_delay.as_millis() as i32 + output_delay_ms.load(Ordering::Relaxed);
+                    capture(data, delay_ms);
+                },
+                move |error| {
+                    tracing::warn!(%error, "microphone stream");
+                    lost.notify_one();
+                },
+                None,
+            )?;
+            stream.play()?;
+            streams.push(stream);
+            Ok(())
+        })()
+        .context(InputOpen)?;
     }
 
     let out_channels = out_config.channels as usize;

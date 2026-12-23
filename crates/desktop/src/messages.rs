@@ -1898,8 +1898,23 @@ async fn download_media(
 
 /// Never replace an existing file on a failed transfer.
 async fn save_file(client: Arc<Client>, url: String, path: PathBuf) -> anyhow::Result<()> {
+    use ripcord_client::diagnostics::{Reason, Stage};
+    let action = client.action("/public/{name}", None);
+    let response = client.download_for(&url, &action).await?;
+    let result = write_file(response, path).await;
+    action.stage(
+        Stage::Transfer,
+        match &result {
+            Ok(()) => Reason::Ok,
+            Err(e) if e.is::<reqwest::Error>() => Reason::Interrupted,
+            Err(_) => Reason::Storage,
+        },
+    );
+    result
+}
+
+async fn write_file(mut response: reqwest::Response, path: PathBuf) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt as _;
-    let mut response = client.download(&url).await?;
     let (file, temp) = tempfile::NamedTempFile::new_in(path.parent().unwrap())?.into_parts();
     let mut file = tokio::fs::File::from_std(file);
     while let Some(bytes) = response.chunk().await? {

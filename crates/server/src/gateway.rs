@@ -19,6 +19,7 @@ use axum::{
 };
 use ripcord_protocol::{
     Event, Me, Method, PROTOCOL_VERSION, PresenceStatus, PresenceUpdate, Ready, close,
+    diagnostics::{Reason, Stage, Trace, channel, rpc_name},
     frame::{ClientFrame, EventFrame, Outcome, Response as ResponseFrame, ServerFrame},
     methods::ChangePassword,
 };
@@ -28,6 +29,7 @@ use crate::{
     access::Access,
     auth::tokens,
     db::now_ms,
+    diagnostics::{self, CAUSE},
     error::ApiError,
     rpc,
     state::{AppState, SharedState},
@@ -212,19 +214,39 @@ pub struct Session {
     pub client_instance_id: Option<String>,
 }
 
-pub async fn upgrade(State(state): State<SharedState>, ws: WebSocketUpgrade) -> Response {
+pub async fn upgrade(
+    State(state): State<SharedState>,
+    headers: axum::http::HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let trace = Trace::new(
+        "connect",
+        None,
+        headers.get("traceparent").and_then(|h| h.to_str().ok()),
+    );
     ws.max_message_size(MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| run(state, socket))
+        .on_upgrade(move |socket| run(state, socket, trace))
 }
 
-async fn run(state: SharedState, mut socket: WebSocket) {
+async fn run(state: SharedState, mut socket: WebSocket, trace: Trace) {
     let session = match authenticate(&state, &mut socket).await {
         Ok(session) => session,
         Err((code, reason)) => {
+            let cause = if reason == "Authentication timed out" {
+                Reason::Timeout
+            } else {
+                Reason::close(code)
+            };
+            trace
+                .record(Stage::Authenticate, cause, 0)
+                .write(true, None, Some(code));
             send_close(&mut socket, code, &reason).await;
             return;
         }
     };
+    trace
+        .record(Stage::Authenticate, Reason::Ok, 0)
+        .write(true, None, None);
     let user_id = session.user_id;
     // Register and snapshot on the same side of a DM fan-out. Otherwise
     // a send could count both in the initial unread total and as an event.
@@ -238,9 +260,25 @@ async fn run(state: SharedState, mut socket: WebSocket) {
         broadcast_presence(&state, user_id).await;
     }
 
-    let result = serve(&state, &session, &mut socket, &mut registration, snapshot).await;
+    let result = serve(
+        &state,
+        &session,
+        &mut socket,
+        &mut registration,
+        snapshot,
+        trace,
+    )
+    .await;
     let mut close_code = None;
     if let Err((code, reason)) = result {
+        let cause = if reason == "Idle timeout" {
+            Reason::Timeout
+        } else {
+            Reason::close(code)
+        };
+        Trace::new("disconnect", None, None)
+            .record(Stage::Disconnect, cause, 0)
+            .write(true, None, Some(code));
         close_code = Some(code);
         send_close(&mut socket, code, &reason).await;
     }
@@ -330,8 +368,12 @@ async fn serve(
     socket: &mut WebSocket,
     registration: &mut Registration,
     snapshot: tokio::sync::RwLockReadGuard<'_, ()>,
+    trace: Trace,
 ) -> Result<(), (u16, String)> {
     let internal = |e: sqlx::Error| {
+        trace
+            .record(Stage::InitialState, Reason::Storage, 0)
+            .write(true, None, None);
         crate::error::report("building ready", e);
         (close::SERVER_SHUTDOWN, "Internal server error".to_string())
     };
@@ -344,6 +386,8 @@ async fn serve(
     let ready = build_ready(state, session.user_id)
         .await
         .map_err(internal)?;
+    let identity = ready.me.identity.clone();
+    let username = diagnostics::username(&identity);
     drop(snapshot);
     let mut seq = 1;
     send(
@@ -353,7 +397,15 @@ async fn serve(
             event: Event::Ready(Box::new(ready)),
         }),
     )
-    .await?;
+    .await
+    .inspect_err(|(code, _)| {
+        trace
+            .record(Stage::InitialState, Reason::close(*code), 0)
+            .write(true, username, Some(*code))
+    })?;
+    trace
+        .record(Stage::InitialState, Reason::Ok, 0)
+        .write(true, username, None);
 
     // Only frames from the client count as activity; events sent to it do
     // not, so a client that stopped reading and pinging is still closed.
@@ -385,22 +437,36 @@ async fn serve(
                 let Message::Text(text) = message else { continue };
                 match serde_json::from_str::<ClientFrame>(&text) {
                     Ok(ClientFrame::Ping) => send(socket, &ServerFrame::Pong).await?,
-                    Ok(ClientFrame::Req { id, m, p }) => {
+                    Ok(ClientFrame::Req { id, m, p, traceparent }) => {
+                        let trace = Trace::new(rpc_name(&m), channel(&m, &p), traceparent.as_deref());
                         let version = session.token_version.load(Ordering::SeqCst);
                         let must_change_password =
-                            check_account(state, session.user_id, version).await?;
-                        let outcome = match rpc::dispatch(state, session, must_change_password, &m, p).await {
+                            check_account(state, session.user_id, version).await.inspect_err(|(code, _)| {
+                                trace.record(Stage::Authenticate, Reason::close(*code), 0).write(true, username, Some(*code));
+                            })?;
+                        let (result, cause) = CAUSE.scope(Default::default(), async {
+                            (rpc::dispatch(state, session, must_change_password, &m, p).await, CAUSE.with(std::cell::Cell::get))
+                        }).await;
+                        let reason = cause.unwrap_or_else(|| result.as_ref().err().map_or(Reason::Ok, |e| e.0.code.into()));
+                        if m != "messages.typing" || reason != Reason::Ok {
+                            let stage = if reason == Reason::Forbidden || (reason == Reason::Ok && matches!(m.as_str(), "voice.join" | "voice.restoreOrJoin")) {
+                                Stage::Permission
+                            } else { Stage::Handle };
+                            trace.record(stage, reason, 0).write(true, username, None);
+                        }
+                        let outcome = match result {
                             Ok(value) => Outcome::Ok(value),
                             Err(ApiError(body)) => Outcome::Err(body),
                         };
                         let changed = m == ChangePassword::NAME && matches!(outcome, Outcome::Ok(_));
-                        send(socket, &ServerFrame::Res(ResponseFrame { id, outcome })).await?;
+                        send(socket, &ServerFrame::Res(ResponseFrame { id, outcome })).await.inspect_err(|(code, _)| {
+                            trace.record(Stage::Acknowledge, Reason::close(*code), 0).write(true, username, Some(*code));
+                        })?;
                         if changed { return Ok(()); }
                     }
-                    // Without a request id there is nothing to answer.
-                    Ok(ClientFrame::Auth { .. }) | Err(_) => {
-                        tracing::debug!(user_id = session.user_id, "ignored a malformed frame");
-                    }
+                    // Batches have no request id, reply or interaction log.
+                    Err(_) => diagnostics::receive(state, session, username, &text).await?,
+                    Ok(ClientFrame::Auth { .. }) => tracing::debug!("ignored repeated auth"),
                 }
             }
         }

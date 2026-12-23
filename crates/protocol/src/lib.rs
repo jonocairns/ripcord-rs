@@ -10,6 +10,7 @@
 
 mod access;
 pub mod close;
+pub mod diagnostics;
 mod error;
 mod event;
 pub mod frame;

@@ -47,20 +47,54 @@ pub fn router(state: SharedState) -> Router {
         .route("/rtc", any(voice::livekit::proxy))
         .route("/rtc/{*rest}", any(voice::livekit::proxy))
         .route("/livekit/webhook", post(voice::webhook))
-        .route_layer(from_fn(log_failure))
+        .layer(from_fn(log_request))
         .with_state(state)
 }
 
 // MatchedPath is the route template, never a filename or query string.
-async fn log_failure(path: MatchedPath, request: Request, next: Next) -> Response {
-    let response = next.run(request).await;
-    let status = response.status();
-    let operation = path.as_str();
-    let code = status.as_u16();
-    if status.is_server_error() {
-        tracing::error!(operation, code, "HTTP request failed");
-    } else if status.is_client_error() {
-        tracing::warn!(operation, code, "HTTP request failed");
+async fn log_request(request: Request, next: Next) -> Response {
+    use crate::diagnostics::CAUSE;
+    use ripcord_protocol::diagnostics::{Reason, Stage, Trace};
+    let operation = match request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str)
+    {
+        Some("/info") => "/info",
+        Some("/healthz") => "/healthz",
+        Some("/ws") => "/ws",
+        Some("/login") => "/login",
+        Some("/verify-2fa") => "/verify-2fa",
+        Some("/refresh") => "/refresh",
+        Some("/logout") => "/logout",
+        Some("/upload") => "/upload",
+        Some("/public/{name}") => "/public/{name}",
+        Some("/preview-image") => "/preview-image",
+        Some("/rtc" | "/rtc/{*rest}") => "/rtc",
+        Some("/livekit/webhook") => "/livekit/webhook",
+        _ => "unknown",
+    };
+    let parent = request
+        .headers()
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok());
+    let trace = Trace::new(operation, None, parent);
+    let (response, cause) = CAUSE
+        .scope(Default::default(), async {
+            (next.run(request).await, CAUSE.with(std::cell::Cell::get))
+        })
+        .await;
+    let code = response.status().as_u16();
+    let reason = cause.unwrap_or_else(|| Reason::http(code));
+    if operation != "/healthz" || reason != Reason::Ok {
+        let stage = match operation {
+            "/login" | "/verify-2fa" | "/refresh" => Stage::Authenticate,
+            "/upload" => Stage::Transfer,
+            "/public/{name}" if reason == Reason::Ok => Stage::Headers,
+            _ if reason == Reason::Forbidden => Stage::Permission,
+            _ => Stage::Handle,
+        };
+        trace.record(stage, reason, 0).write(true, None, Some(code));
     }
     response
 }

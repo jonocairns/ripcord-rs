@@ -25,6 +25,7 @@ use gpui_kit_assets::IconName;
 use livekit::prelude::{TrackSid, TrackSource};
 use ripcord_client::{
     Client, Error, Sound, Status,
+    diagnostics::Action,
     protocol::{
         Empty, ErrorCode,
         voice::{
@@ -292,9 +293,11 @@ impl Voice {
             sound_muted: self.deafened,
         };
         let client = self.client.clone();
+        let action = client.action("voice.join", Some(channel_id));
+        let request = action.clone();
         let joined = net::spawn(cx, async move {
             client
-                .request::<VoiceJoin>(params)
+                .request_with::<VoiceJoin>(params, &request)
                 .await
                 .map_err(|e| describe(&e))
         });
@@ -305,7 +308,7 @@ impl Voice {
                     return;
                 }
                 match joined {
-                    Ok(output) => this.connect_media(output, window, cx),
+                    Ok(output) => this.connect_media(output, action, window, cx),
                     Err(message) => {
                         this.joining = false;
                         this.channel_id = None;
@@ -324,6 +327,7 @@ impl Voice {
     fn connect_media(
         &mut self,
         output: VoiceJoinOutput,
+        action: Action,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -337,7 +341,7 @@ impl Voice {
         };
         let url = media::livekit_url(&self.origin);
         let connected = net::spawn(cx, async move {
-            Session::connect(&url, &output.token, join).await
+            Session::connect_traced(&url, &output.token, join, action).await
         });
         cx.spawn_in(window, async move |this, cx| {
             let connected = connected.await;
@@ -492,7 +496,8 @@ impl Voice {
     }
 
     pub fn set_muted(&mut self, muted: bool, cx: &mut Context<Self>) {
-        if self.mic_muted != muted || (!muted && self.deafened) {
+        let changed = self.mic_muted != muted || (!muted && self.deafened);
+        if changed {
             self.play(if muted { Sound::Mute } else { Sound::Unmute }, cx);
         }
         self.mic_muted = muted;
@@ -502,6 +507,9 @@ impl Voice {
             self.reset_push_keys(cx);
         }
         self.apply_audio(cx);
+        if changed && let Some(session) = &self.session {
+            session.send(Cmd::CommitMute(muted));
+        }
         cx.notify();
     }
 
@@ -691,8 +699,12 @@ impl Voice {
             sound_muted: self.deafened,
         };
         let client = self.client.clone();
+        let action = client.action("voice.restoreOrJoin", Some(channel_id));
+        let request = action.clone();
         let restored = net::spawn(cx, async move {
-            client.request::<VoiceRestoreOrJoin>(params).await
+            client
+                .request_with::<VoiceRestoreOrJoin>(params, &request)
+                .await
         });
         cx.spawn_in(window, async move |this, cx| {
             let restored = restored.await;
@@ -717,6 +729,7 @@ impl Voice {
                             output.token,
                             allowed(&output.sources),
                             output.restored,
+                            action,
                         ));
                     }
                     Err(Error::Api(body)) if body.code == ErrorCode::Conflict => {

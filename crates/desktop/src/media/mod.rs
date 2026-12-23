@@ -25,7 +25,11 @@
 
 pub mod audio;
 pub mod capture;
+mod diagnostics;
 pub mod ptt;
+
+use diagnostics::{Probe, result};
+use ripcord_client::diagnostics::{Action, Reason, Stage};
 
 #[cfg(target_os = "macos")]
 use std::ptr::NonNull;
@@ -398,6 +402,8 @@ pub struct Snapshot {
 pub enum Cmd {
     /// Sets the mic state, cancelling any previous temporary talk override.
     Transmit(bool),
+    /// Report only committed settings, not temporary key overrides.
+    CommitMute(bool),
     /// Opens a muted mic only for the uninterrupted session that saw the press.
     PushToTalk(u64),
     Deafen(bool),
@@ -419,6 +425,7 @@ enum Request {
         token: String,
         allowed: Allowed,
         restored: bool,
+        action: Action,
         done: oneshot::Sender<Result<()>>,
     },
     Resume,
@@ -488,11 +495,25 @@ impl Session {
     /// Joins the room and opens the audio devices. Call inside the tokio
     /// runtime.
     pub async fn connect(url: &str, token: &str, join: Join) -> Result<Session> {
-        check_signalling(url)?;
+        Self::connect_traced(url, token, join, Action::local("voice.join")).await
+    }
+
+    pub async fn connect_traced(
+        url: &str,
+        token: &str,
+        join: Join,
+        action: Action,
+    ) -> Result<Session> {
+        check_signalling(url)
+            .inspect_err(|_| action.stage(Stage::MediaConnect, Reason::Protocol))?;
         ripcord_client::init_tls();
-        let (room, events) = Room::connect(url, token, room_options())
-            .await
-            .context("connecting to the voice server")?;
+        let (room, events) = result(
+            &action,
+            Stage::MediaConnect,
+            Reason::ConnectionFailed,
+            Room::connect(url, token, room_options()).await,
+        )
+        .context("connecting to the voice server")?;
         let room = Arc::new(room);
         let identity = room.local_participant().identity().to_string();
         let shared = Arc::new(Shared {
@@ -507,6 +528,9 @@ impl Session {
         });
         let (ended_tx, ended_rx) = mpsc::unbounded_channel();
         let mut worker = Worker {
+            hearing: Probe::new(action, None),
+            viewing: None,
+            device_retry: None,
             room,
             audio: None,
             mic: None,
@@ -577,9 +601,11 @@ impl Session {
         token: String,
         allowed: Allowed,
         restored: bool,
+        action: Action,
     ) -> oneshot::Receiver<Result<()>> {
         let (done, rx) = oneshot::channel();
         if let Err(error) = check_signalling(&url) {
+            action.stage(Stage::MediaConnect, Reason::Protocol);
             let _ = done.send(Err(error));
             return rx;
         }
@@ -588,6 +614,7 @@ impl Session {
             token,
             allowed,
             restored,
+            action,
             done,
         });
         rx
@@ -704,6 +731,9 @@ impl Video {
 }
 
 struct Worker {
+    hearing: Probe,
+    viewing: Option<Probe>,
+    device_retry: Option<Action>,
     room: Arc<Room>,
     audio: Option<Audio>,
     /// The mic publication and its sender, kept across device changes:
@@ -762,6 +792,8 @@ impl Worker {
         mut ended: mpsc::UnboundedReceiver<Kind>,
     ) {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
+        let mut progress = tokio::time::interval(Duration::from_millis(100));
+        progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut replacement = JoinSet::new();
         loop {
             tokio::select! {
@@ -769,9 +801,11 @@ impl Worker {
                     _ if cmds.is_closed() => break,
                     Some(Request::Control(cmd, stop)) => self.command(cmd, stop).await,
                     Some(Request::SignallingLost) => self.signalling_lost = true,
-                    Some(Request::Restore { url, token, allowed, restored, done }) => {
+                    Some(Request::Restore { url, token, allowed, restored, action, done }) => {
+                        self.hearing = Probe::new(action, None);
                         self.check_captures().await;
                         if restored && self.room.connection_state() != ConnectionState::Disconnected {
+                            self.media_restored();
                             if allowed != self.allowed {
                                 self.permissions_changed(allowed).await;
                             }
@@ -807,9 +841,13 @@ impl Worker {
                     let result = match connected {
                         Ok((room, new_events)) => {
                             events = new_events;
+                            self.hearing.action.stage(Stage::MediaConnect, Reason::Ok);
                             self.replace_room(room).await
                         }
-                        Err(error) => Err(error.into()),
+                        Err(error) => {
+                            self.hearing.action.stage(Stage::MediaConnect, Reason::ConnectionFailed);
+                            Err(error.into())
+                        },
                     };
                     let _ = done.send(result);
                 }
@@ -828,7 +866,15 @@ impl Worker {
                     };
                     self.problem(what.into());
                 }
-                _ = self.lost.notified() => self.reopen_devices().await,
+                _ = progress.tick(), if self.hearing.waiting() || self.viewing.as_ref().is_some_and(Probe::waiting) => {
+                    if let Some(audio) = &self.audio {
+                        self.hearing.check(audio.progress(), self.deafened);
+                    }
+                    if let Some(viewing) = &mut self.viewing {
+                        viewing.check((false, false), false);
+                    }
+                }
+                _ = self.lost.notified() => self.reopen_devices("voice.output").await,
                 _ = tick.tick() => {
                     self.check_captures().await;
                     self.stats().await;
@@ -836,9 +882,10 @@ impl Worker {
                         // Fall back for this call without changing the saved preference.
                         self.devices.advanced_noise_suppression = false;
                         self.problem("Advanced noise suppression couldn't keep up. Switched to standard noise suppression for this call.".into());
-                        self.reopen_devices().await;
+                        self.hearing.action.fresh("voice.input").stage(Stage::Apply, Reason::DeviceFallback);
+                        self.reopen_devices("voice.input").await;
                     } else if self.audio.as_ref().is_some_and(|a| a.default_changed(&self.devices)) {
-                        self.reopen_devices().await;
+                        self.reopen_devices("voice.output").await;
                     }
                 }
             }
@@ -945,8 +992,43 @@ impl Worker {
         }
     }
 
+    fn media_restored(&mut self) {
+        self.hearing.action.stage(Stage::MediaConnect, Reason::Ok);
+        if let Some(audio) = &self.audio {
+            audio.reset_progress();
+            if self.room.remote_participants().values().any(|p| {
+                p.track_publications()
+                    .values()
+                    .any(|t| matches!(t.track(), Some(RemoteTrack::Audio(_))))
+            }) {
+                self.hearing.subscribed();
+            }
+        }
+        self.watch_probe();
+    }
+
+    fn watch_probe(&mut self) {
+        self.viewing = self.watch.as_ref().map(|(_, source)| {
+            let name = if *source == TrackSource::Camera {
+                "voice.watchCamera"
+            } else {
+                "voice.watchScreen"
+            };
+            let action = self.hearing.action.fresh(name);
+            action.stage(Stage::Request, Reason::Ok);
+            let mut probe = Probe::new(action, Some(self.shared.frames.subscribe()));
+            if self.watched.as_ref().is_some_and(|t| {
+                self.shared.snapshot.lock().unwrap().watching.as_ref() == Some(&t.sid())
+            }) {
+                probe.subscribed();
+            }
+            probe
+        });
+    }
+
     fn play(&mut self, track: RemoteAudioTrack) {
         if let Some(audio) = &self.audio {
+            self.hearing.subscribed();
             let task = audio.play(track.clone());
             self.track_task(track.sid(), task);
         }
@@ -967,6 +1049,7 @@ impl Worker {
     /// Opens the devices with a new mixer, and publishes the mic when
     /// allowed and not yet published.
     async fn open_audio(&mut self) -> Result<()> {
+        let action = &self.hearing.action;
         if self.allowed.mic && self.mic.is_none() {
             let (track, tx) = audio::pcm_track("microphone");
             if !self.transmitting() {
@@ -982,7 +1065,9 @@ impl Worker {
                         ..Default::default()
                     },
                 )
-                .await?;
+                .await
+                .inspect_err(|_| action.stage(Stage::Publish, Reason::PublishFailed))?;
+            action.stage(Stage::Publish, Reason::Ok);
             self.mic = Some((publication, tx));
         }
         // Keep playback running if publishing the microphone fails.
@@ -994,7 +1079,15 @@ impl Worker {
         let opened = tokio::task::spawn_blocking(move || {
             Audio::start(mic, &devices, lost, playback, effects)
         })
-        .await??;
+        .await?
+        .inspect_err(|error| {
+            let (stage, reason) = audio::failure(error);
+            action.stage(stage, reason);
+        })?;
+        if self.mic.is_some() {
+            action.stage(Stage::Capture, opened.device_result(&self.devices, true));
+        }
+        action.stage(Stage::Output, opened.device_result(&self.devices, false));
         self.attach_audio(opened);
         // Tracks subscribed before a reopen play through the new mixer.
         let subscribed: Vec<RemoteAudioTrack> = self
@@ -1024,10 +1117,14 @@ impl Worker {
     /// Reopens the devices in place after a change of choice, a lost device,
     /// or a new system default. The mixer, the tracks playing into it, and
     /// the mic publication stay.
-    async fn reopen_devices(&mut self) {
+    async fn reopen_devices(&mut self, operation: &'static str) {
         let Some(mut audio) = self.audio.take() else {
             return;
         };
+        let action = self
+            .device_retry
+            .take()
+            .unwrap_or_else(|| self.hearing.action.fresh(operation));
         let devices = self.devices.clone();
         let (audio, reopened) = tokio::task::spawn_blocking(move || {
             let reopened = audio.set_devices(&devices);
@@ -1035,6 +1132,20 @@ impl Worker {
         })
         .await
         .expect("reopening the audio devices");
+        match &reopened {
+            Ok(()) => action.stage(
+                Stage::Apply,
+                audio.device_result(&self.devices, operation == "voice.input"),
+            ),
+            Err(e) => {
+                if !self.audio_failed {
+                    let (stage, reason) = audio::failure(e);
+                    action.stage(stage, reason);
+                }
+                action.retry();
+                self.device_retry = Some(action);
+            }
+        }
         self.attach_audio(audio);
         // The 2 s tick retries a failed default device, so the problem shows
         // once until a reopen works.
@@ -1084,6 +1195,17 @@ impl Worker {
             return;
         }
         match cmd {
+            Cmd::CommitMute(muted) => {
+                let reason = if !muted && self.mic.is_none() {
+                    Reason::InputUnavailable
+                } else {
+                    Reason::Ok
+                };
+                self.hearing
+                    .action
+                    .fresh("voice.mute")
+                    .stage(Stage::Apply, reason);
+            }
             Cmd::Transmit(on) => {
                 self.transmit = on;
                 self.talk_epoch = None;
@@ -1095,8 +1217,20 @@ impl Worker {
                 self.apply_audio();
             }
             Cmd::Deafen(on) => {
+                let changed = self.deafened != on;
                 self.deafened = on;
                 self.apply_audio();
+                if changed {
+                    let reason = if self.audio_failed || self.audio.is_none() {
+                        Reason::OutputUnavailable
+                    } else {
+                        Reason::Ok
+                    };
+                    self.hearing
+                        .action
+                        .fresh("voice.deafen")
+                        .stage(Stage::Apply, reason);
+                }
             }
             Cmd::Share(Some((source, preset))) => {
                 let stop = stop.unwrap();
@@ -1129,10 +1263,18 @@ impl Worker {
                     Some((video.identity.clone(), video.source))
                 });
                 self.sync_remote(false);
+                self.watch_probe();
             }
             Cmd::Devices(devices) => {
+                let operation = if devices.output != self.devices.output {
+                    "voice.output"
+                } else {
+                    "voice.input"
+                };
+                self.device_retry = None;
+                self.audio_failed = false;
                 self.devices = devices;
-                self.reopen_devices().await;
+                self.reopen_devices(operation).await;
             }
         }
     }
@@ -1247,16 +1389,39 @@ impl Worker {
         preset: Preset,
         stop: watch::Receiver<()>,
     ) -> Result<()> {
+        let action = self.hearing.action.fresh("voice.screen");
+        action.stage(
+            Stage::Permission,
+            if self.allowed.screen {
+                Reason::Ok
+            } else {
+                Reason::Forbidden
+            },
+        );
         anyhow::ensure!(self.allowed.screen, "you may not share your screen here");
         self.stop_video(Kind::Screen).await;
+        if self.paused {
+            action.stage(Stage::Publish, Reason::Interrupted);
+        }
         anyhow::ensure!(!self.paused, "voice is reconnecting, please try again");
-        self.ensure_video(Kind::Screen, preset).await?;
+        result(
+            &action,
+            Stage::Publish,
+            Reason::PublishFailed,
+            self.ensure_video(Kind::Screen, preset).await,
+        )?;
         let video = self.screen.as_ref().expect("published above");
         let sink = self.sink(Kind::Screen, video, stop);
         if !sink.active() {
+            action.stage(Stage::Capture, Reason::Cancelled);
             return Ok(());
         }
-        let capture = Capture::screen(source, preset, video.audio.is_some(), sink).await?;
+        let capture = result(
+            &action,
+            Stage::Capture,
+            Reason::CaptureFailed,
+            Capture::screen(source, preset, video.audio.is_some(), sink).await,
+        )?;
         let video = self.screen.as_mut().expect("published above");
         video.capture = Some(capture);
         video.resume();
@@ -1265,16 +1430,39 @@ impl Worker {
     }
 
     async fn start_camera(&mut self, id: String, stop: watch::Receiver<()>) -> Result<()> {
+        let action = self.hearing.action.fresh("voice.camera");
+        action.stage(
+            Stage::Permission,
+            if self.allowed.camera {
+                Reason::Ok
+            } else {
+                Reason::Forbidden
+            },
+        );
         anyhow::ensure!(self.allowed.camera, "you may not use your camera here");
         self.stop_video(Kind::Camera).await;
+        if self.paused {
+            action.stage(Stage::Publish, Reason::Interrupted);
+        }
         anyhow::ensure!(!self.paused, "voice is reconnecting, please try again");
-        self.ensure_video(Kind::Camera, CAMERA).await?;
+        result(
+            &action,
+            Stage::Publish,
+            Reason::PublishFailed,
+            self.ensure_video(Kind::Camera, CAMERA).await,
+        )?;
         let video = self.camera.as_ref().expect("published above");
         let sink = self.sink(Kind::Camera, video, stop);
         if !sink.active() {
+            action.stage(Stage::Capture, Reason::Cancelled);
             return Ok(());
         }
-        let capture = Capture::camera(id.clone(), CAMERA, sink).await?;
+        let capture = result(
+            &action,
+            Stage::Capture,
+            Reason::CaptureFailed,
+            Capture::camera(id.clone(), CAMERA, sink).await,
+        )?;
         let video = self.camera.as_mut().expect("published above");
         video.capture = Some(capture);
         video.resume();
@@ -1313,6 +1501,11 @@ impl Worker {
         let reconnected = matches!(event, RoomEvent::Reconnected);
         match event {
             RoomEvent::Reconnecting => {
+                let action = self.hearing.action.fresh("voice.reconnect");
+                action.stage(Stage::Disconnect, Reason::Interrupted);
+                action.retry();
+                self.hearing = Probe::new(action, None);
+                self.viewing = None;
                 self.shared.update(|s| {
                     s.reconnecting = true;
                     s.mic_epoch += 1;
@@ -1320,6 +1513,7 @@ impl Worker {
                 self.apply_audio();
             }
             RoomEvent::Reconnected => {
+                self.media_restored();
                 self.shared.update(|s| {
                     s.reconnecting = false;
                     s.mic_epoch += 1;
@@ -1378,13 +1572,24 @@ impl Worker {
                 track: RemoteTrack::Audio(track),
                 ..
             } => self.play(track),
+            RoomEvent::TrackSubscriptionFailed { track_sid, .. } => {
+                if self.shared.snapshot.lock().unwrap().watching.as_ref() == Some(&track_sid) {
+                    if let Some(probe) = &mut self.viewing {
+                        probe.failed();
+                    }
+                } else {
+                    self.hearing.failed();
+                }
+            }
             RoomEvent::TrackSubscribed {
                 track: RemoteTrack::Video(track),
                 ..
             } => {
-                tracing::debug!(sid = track.sid().as_str(), "video subscribed");
                 let watching = self.shared.snapshot.lock().unwrap().watching.clone();
                 if watching.as_ref() == Some(&track.sid()) {
+                    if let Some(probe) = &mut self.viewing {
+                        probe.subscribed();
+                    }
                     self.watched = Some(track.clone());
                     let task = render(track.clone(), self.shared.clone());
                     self.track_task(track.sid(), task);
@@ -1430,6 +1635,10 @@ impl Worker {
                 self.permissions_changed(allowed).await;
             }
             RoomEvent::Disconnected { reason } => {
+                self.hearing
+                    .action
+                    .fresh("voice.reconnect")
+                    .stage(Stage::Disconnect, Reason::Closed);
                 let reason = format!("{reason:?}");
                 self.shared.update(|s| s.ended = Some(reason));
             }
@@ -1551,7 +1760,6 @@ impl Worker {
                 // Desired survives a reconnect even when the SFU lost the
                 // subscription. Reassert it once, not on every room event.
                 if publication.is_desired() != wanted || (reconnected && wanted) {
-                    tracing::debug!(sid = publication.sid().as_str(), source = ?publication.source(), wanted, "subscription");
                     publication.set_subscribed(wanted);
                 }
             }

@@ -6,6 +6,7 @@ mod chat;
 mod client_ip;
 mod config;
 mod db;
+mod diagnostics;
 mod error;
 mod file_routes;
 mod files;
@@ -55,12 +56,19 @@ async fn run() -> Result<(), &'static str> {
     // Dependency traces can contain headers, URLs and peer addresses, even
     // when the app logs only codes. RUST_LOG may narrow this set, never widen it.
     tracing_subscriber::registry()
-        .with(Targets::new().with_target("ripcord_server", tracing::Level::TRACE))
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with(
+            diagnostics::SlowDatabase.with_filter(
+                Targets::new()
+                    .with_target("sqlx::query", tracing::Level::WARN)
+                    .with_target("sqlx::pool::acquire", tracing::Level::WARN),
+            ),
+        )
         .with(
             tracing_subscriber::fmt::layer()
                 .json()
-                .with_writer(std::io::stderr),
+                .with_writer(std::io::stderr)
+                .with_filter(Targets::new().with_target("ripcord_server", tracing::Level::TRACE))
+                .with_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())),
         )
         .init();
 
