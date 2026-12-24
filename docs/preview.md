@@ -1,16 +1,16 @@
 # Preview deployments
 
-Push trusted changes to `main`. Preview compiles the desktop binaries, iOS Rust framework and generic server image alongside `ci.yml`, without deployment secrets. These intermediate Actions artifacts are public and contain no server address.
+Merge features without waiting for a deployment. Use conventional commit titles (`feat:`, `fix:`) on `main`. Release Please maintains one PR with the next version and changelog. Check that it includes the changes you want and that its CI passed, then merge it as the owner. **That merge publishes public release notes and a tag, and authorizes private Preview delivery.** Keep private details out of commit titles and release notes.
 
-Preview requires Linux to pass on every push. It skips Windows desktop tests only when the changes do not affect Windows and GitHub confirms the previous `main` revision passed Preview. The Windows package still runs its release tests on every preview.
+The first release is `0.2.0`, starting with the mixer and diagnostics after `143b4b0`. There is no previous version tag. The release PR updates `version.txt`, the Release Please manifest, the Rust crates and lockfile, and both iOS Preview targets. Run `bash scripts/preview/release-test.sh` with Python 3.11+ and jq to check the versions and rehearse the release gates offline.
 
-Only after the required checks pass can Preview run release checks, configure and seal desktop packages, sign the iOS archive, upload to TestFlight or deploy. Run [Apple tests](../README.md#development) before merging affected changes. Preview does not repeat them or need a personal Mac online. Pull requests and manual CI runs never deploy.
+Preview checks that the exact push merged the release bot’s PR from this repository. Only the owner can push to `main` or rerun delivery. The desktop binaries, iOS Rust framework and generic server image compile alongside Linux and Windows CI. These intermediate Actions artifacts are public and contain no server address. Only after both suites pass can the workflow publish the GitHub Release. Signing and delivery require its tag to resolve to that merge. Run [Apple tests](../README.md#development) before merging affected changes. Preview does not repeat them or need a personal Mac online.
 
-The GitHub branch ruleset restricts creating, updating and deleting `refs/heads/main` to the repository owner. The workflow also checks who pushed or requested a rerun. Runs are serialized. If a newer push overtakes a run, the old run skips the iOS upload and server transfer when it sees the new branch head.
+Feature merges leave the release version unchanged, so they do not interrupt delivery. Wait for that delivery to finish before merging another **release** PR. A newer version on `main` blocks the older release’s upload and transfer. Preview runs are serialized.
 
 After the builds pass, the deploy job connects to Tycho over Tailscale and streams three Actions artifacts. GitHub retains them for one day. No release mirror, registry login, SSH key or polling job is required. The image is generic. Both desktop clients include `server.txt`, so the runners encrypt them with Tycho's public certificate before uploading. The signed iOS app goes only to internal TestFlight. Never publish the decrypted downloads, archive, server address or private keys.
 
-## Prepare private HTTPS before pushing to main
+## Prepare private HTTPS before the first deployment
 
 Get approval before changing Tycho, DNS, certificates or GitHub. A push cannot update the installed receiver. Rehearse with disposable data and a temporary backend name first. Keep the service LAN-only, including when the proxy also serves public sites. Private DNS alone does not restrict access.
 
@@ -26,6 +26,10 @@ For cutover, stop and back up the old server and recreate it with its existing i
 Schedule the server and client updates together. Keep a separate pre-upgrade backup: first startup expires old activity and sign-ins and clears the legacy Owner token. A container rollback cannot undo those changes. Check **Overview → Access**: upgrading preserves open registration. Tell testers that HTTP stops working and everyone needs to sign in again. Older clients also lack authenticated downloads and the new Owner reset flow. TestFlight processing can outlast the server deployment. Wait for matching builds and check that an updated client can open an existing attachment. Do not re-enable link-only downloads during the gap.
 
 ## Configure GitHub
+
+Before enabling Release Please, finish any outstanding legacy Preview run. Keep the owner-only ruleset for `main`. Create a `release` environment restricted to `main` and install a dedicated GitHub App on this repository only, with Contents, Issues and Pull requests read/write. Store `RELEASE_BOT_APP_ID` and `RELEASE_BOT_PRIVATE_KEY` as secrets in that environment. Set repository variable `RELEASE_BOT_USER_ID` to the numeric **bot user** ID from `gh api 'users/APP-SLUG[bot]' --jq .id`, not the App or installation ID. The App opens PRs so they trigger regular CI. The workflow token publishes releases.
+
+Before merging the first release PR, install the reviewed `release-sha.sh` and updated `receive.sh` together on Tycho as described below. Keep the existing Preview environment and Tailscale identity. The setup PR itself does not deploy.
 
 Restrict the `preview` environment to the `main` branch. Set secret `RIPCORD_PREVIEW_URL` to the exact private HTTPS origin (lowercase DNS name, no port, path or trailing slash), variable `PREVIEW_RECIPIENT` to the PEM certificate from Tycho, and variable `APPLE_TEAM_ID` to the signing team ID.
 
@@ -54,7 +58,7 @@ The `ios` job uploads only `io.github.jonocairns.ripcord.preview` for internal t
 
 ## Configure Tycho once
 
-Keep reviewed copies of `receive.sh`, `check-url.sh` and `tycho.sh` in `/boot/config/ripcord-preview/` with the exact expected HTTPS origin in `url`, Tycho’s LAN IPv4 in `ip`, the NPM container name in `proxy` and the dedicated RSA key and certificate (`recipient.key` and `recipient.pem`). Keep the key on Tycho. The receiver compares the sealed Windows package with this local origin and tests HTTPS through private DNS without following redirects. The existing Preview container and data bind must be present.
+Keep reviewed copies of `receive.sh`, `release-sha.sh`, `check-url.sh` and `tycho.sh` in `/boot/config/ripcord-preview/` with the exact expected HTTPS origin in `url`, Tycho’s LAN IPv4 in `ip`, the NPM container name in `proxy` and the dedicated RSA key and certificate (`recipient.key` and `recipient.pem`). Keep the key on Tycho. The receiver compares the sealed Windows package with this local origin and tests HTTPS through private DNS without following redirects. The existing Preview container and data bind must be present.
 
 On Unraid, add this loopback entry to `/etc/inetd.conf` at boot via `/boot/config/go`. Reload `inetd` with `kill -HUP "$(cat /run/inetd.pid)"` after adding it. Enable Tailscale Serve once with `tailscale serve --bg --tcp=9492 --proxy-protocol=1 tcp://127.0.0.1:9492`. Never enable Funnel.
 
@@ -62,7 +66,7 @@ On Unraid, add this loopback entry to `/etc/inetd.conf` at boot via `/boot/confi
 127.0.0.1:9492 stream tcp nowait root /bin/bash bash /boot/config/ripcord-preview/receive.sh
 ```
 
-The receiver checks the Tailscale peer's tag and the active deploy job at the branch head. It checks GitHub's numeric IDs for the repository, pusher and rerun actor as well as their names. It reads the exact file sizes and SHA-256 digests from GitHub. Only verified artifacts reach decryption or Docker.
+The receiver checks the Tailscale peer's tag and the active deploy job at the published tag for `main`’s `version.txt`. It checks GitHub's numeric IDs for the repository, pusher and rerun actor as well as their names. It reads the exact file sizes and SHA-256 digests from GitHub. Only verified artifacts reach decryption or Docker.
 
 Tycho verifies the image tag, ID and revision, checks the LAN bindings, backs up the stopped server's data and starts the replacement with all Linux capabilities dropped and privilege escalation disabled. The job succeeds only after Tycho confirms the running revision and `/healthz` including the database. An unhealthy replacement triggers rollback. The previous container stays stopped after a successful upgrade.
 
@@ -70,9 +74,9 @@ The private ZIP, DMG and `revision` are in `/mnt/cache/appdata/ripcord-preview-d
 
 ## Recover a failed deployment
 
-Only retry the current head of `main`. Rerunning an older workflow can displace a queued push. If a CI check failed transiently, use **Re-run failed jobs** on the Preview packages run. The builds stay blocked until CI passes.
+Retry only the release merge matching `version.txt` on `main`. If a CI check failed transiently, use **Re-run failed jobs** on the Preview packages run. If the tag already exists, confirm `bash scripts/preview/release-sha.sh` prints that run’s commit. A tagged PR can resume delivery without republishing. If the bot missed a subsequent feature merge, rerun Release Please to refresh the PR.
 
-For a failed transfer, check the `deploy` job and Unraid's syslog for `ripcord-preview`. Fix the cause and rerun just `deploy` while the artifacts are available. An identical healthy image requires no restart. After the one-day retention window, push a new commit to `main` for fresh packages and a new TestFlight build number. Never rerun a successful TestFlight upload.
+For a failed transfer, check the `deploy` job and Unraid's syslog for `ripcord-preview`. Fix the cause and rerun just `deploy` while the artifacts are available. An identical healthy image requires no restart. After the one-day retention window, cut a new release for fresh packages and a new TestFlight build number. Never rerun a successful TestFlight upload.
 
 For manual rollback, wait for any active deploy to finish, stop and rename the failed `ripcord-preview`, rename `ripcord-preview-previous` back to `ripcord-preview`, start it and verify `/healthz`.
 

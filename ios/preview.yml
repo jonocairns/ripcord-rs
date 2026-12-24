@@ -19,7 +19,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.jonocairns.ripcord.preview
         INFOPLIST_KEY_CFBundleDisplayName: Ripcord Preview
         ASSETCATALOG_COMPILER_APPICON_NAME: PreviewIcon
-        MARKETING_VERSION: 0.1.0
+        MARKETING_VERSION: 0.1.0 # x-release-please-version
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: Apple Distribution
         PROVISIONING_PROFILE_SPECIFIER: $(PREVIEW_APP_PROFILE)
@@ -28,7 +28,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.jonocairns.ripcord.preview.VoiceWidget
-        MARKETING_VERSION: 0.1.0
+        MARKETING_VERSION: 0.1.0 # x-release-please-version
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: Apple Distribution
         PROVISIONING_PROFILE_SPECIFIER: $(PREVIEW_WIDGET_PROFILE)

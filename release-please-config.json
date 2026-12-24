@@ -1,0 +1,17 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "bootstrap-sha": "143b4b04655cc77a2f78c36280c648af34ad5996",
+  "packages": {
+    ".": {
+      "release-type": "simple",
+      "initial-version": "0.2.0",
+      "include-component-in-tag": false,
+      "bump-minor-pre-major": true,
+      "extra-files": [
+        { "type": "toml", "path": "crates/*/Cargo.toml", "glob": true, "jsonpath": "$.package.version" },
+        { "type": "toml", "path": "Cargo.lock", "jsonpath": "$.package[?(!@.source)].version" },
+        { "type": "generic", "path": "ios/preview.yml" }
+      ]
+    }
+  }
+}

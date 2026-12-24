@@ -5,7 +5,7 @@ name: CI
 
 on:
   pull_request:
-  workflow_call: # preview.yml runs these checks on pushes to main.
+  workflow_call: # preview.yml checks the whole release batch.
     outputs:
       preview_ready:
         value: ${{ jobs.preview-checks.outputs.passed }}
@@ -38,25 +38,22 @@ jobs:
       - uses: actions/checkout@v4
         if: github.event_name != 'workflow_dispatch'
         with:
-          # A push can contain multiple commits. PRs only need the merge parents.
-          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+          fetch-depth: 2
           persist-credentials: false
+      - name: Test release selection and check package versions
+        if: github.event_name != 'workflow_dispatch'
+        run: bash scripts/preview/release-test.sh
       - id: jobs
         env:
-          BEFORE: ${{ github.event.before }}
-          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
           WINDOWS_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_only }}
         run: |
           windows=true linux=true
           if [[ $WINDOWS_ONLY == true ]]; then
             linux=false
-          elif [[ $GITHUB_EVENT_NAME != workflow_dispatch ]]; then
-            base=$BEFORE
-            if [[ $GITHUB_EVENT_NAME == pull_request ]]; then base=HEAD^1; fi
+          elif [[ $GITHUB_EVENT_NAME == pull_request ]]; then
             # Treat renames as both paths. Missing or empty diffs run both jobs.
-            if git diff --no-renames --name-only -z "$base" HEAD > "$RUNNER_TEMP/paths" && [[ -s $RUNNER_TEMP/paths ]]; then
-              windows=false
-              if [[ $GITHUB_EVENT_NAME == pull_request ]]; then linux=false; fi
+            if git diff --no-renames --name-only -z HEAD^1 HEAD > "$RUNNER_TEMP/paths" && [[ -s $RUNNER_TEMP/paths ]]; then
+              windows=false linux=false
               while IFS= read -r -d '' path; do
                 case "$path" in
                   docs/*.md|README.md|AGENTS.md) ;;
@@ -64,15 +61,6 @@ jobs:
                   *) windows=true linux=true; break ;;
                 esac
               done < "$RUNNER_TEMP/paths"
-            fi
-          fi
-          # An unrelated push must not carry forward an untested desktop after
-          # a failed or superseded Preview. Require a green baseline to skip.
-          if [[ $GITHUB_EVENT_NAME == push && $windows == false ]]; then
-            runs="repos/$GITHUB_REPOSITORY/actions/workflows/preview.yml/runs"
-            query="branch=main&event=push&status=success&head_sha=$BEFORE&per_page=1"
-            if ! passed=$(gh api "$runs?$query" --jq '.workflow_runs[0].head_sha // empty') || [[ $passed != "$BEFORE" ]]; then
-              windows=true
             fi
           fi
           printf 'windows=%s\nlinux=%s\n' "$windows" "$linux" | tee -a "$GITHUB_OUTPUT"
@@ -228,8 +216,7 @@ jobs:
         if: always()
         run: df -h /
 
-  # A reusable workflow can succeed with skipped jobs. Only accept a skipped
-  # Windows run when the selector explicitly ruled it out for this push.
+  # A reusable workflow can succeed with skipped jobs. Require both for a release.
   preview-checks:
     needs: [select, windows, linux]
     if: ${{ !cancelled() && github.event_name == 'push' }}
@@ -241,8 +228,5 @@ jobs:
         run: |
           test '${{ needs.select.result }}' = success
           test '${{ needs.linux.result }}' = success
-          case '${{ needs.select.outputs.windows }}:${{ needs.windows.result }}' in
-            true:success|false:skipped) ;;
-            *) exit 1 ;;
-          esac
+          test '${{ needs.windows.result }}' = success
           echo 'passed=true' >> "$GITHUB_OUTPUT"

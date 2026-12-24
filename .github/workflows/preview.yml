@@ -2,6 +2,7 @@ name: Preview packages
 on:
   push:
     branches: [main]
+    paths: [version.txt]
 
 concurrency: ripcord-preview
 
@@ -9,16 +10,72 @@ permissions:
   contents: read
 
 jobs:
-  ci:
+  context:
+    if: >-
+      github.repository == 'jonocairns/ripcord-rs' &&
+      github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
-      actions: read # Check the previous Preview before skipping Windows tests.
+      pull-requests: read
+    outputs:
+      release: ${{ steps.pr.outputs.release }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - id: pr
+        run: bash scripts/preview/release-context.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_BOT_USER_ID: ${{ vars.RELEASE_BOT_USER_ID }}
+
+  ci:
+    needs: context
+    if: &approved >-
+      (needs.context.outputs.release == 'pending' || needs.context.outputs.release == 'tagged') &&
+      github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
     uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: [context, ci]
+    if: >-
+      needs.ci.outputs.preview_ready == 'true' &&
+      github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Reject superseded versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/contents/version.txt?ref=main" --jq .content | base64 -d | cmp - version.txt
+      - name: Create tag and GitHub Release
+        if: needs.context.outputs.release == 'pending'
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          target-branch: main
+          skip-github-pull-request: true
+      - name: Require the published tag to point at this merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(bash scripts/preview/release-sha.sh)" = "$GITHUB_SHA"
+
+  refresh:
+    needs: publish
+    uses: ./.github/workflows/release-please.yml
 
   # These intermediates are public. Only stage the named compiler outputs,
   # never a configured bundle, signing material or the Cargo target tree.
   build-windows:
-    if: &owner github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
+    needs: context
+    if: *approved
     runs-on: windows-2025
     timeout-minutes: 90
     steps:
@@ -59,7 +116,7 @@ jobs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
 
   windows:
-    needs: [ci, build-windows]
+    needs: [ci, publish, build-windows]
     if: &release >-
       success() && needs.ci.result == 'success' && needs.ci.outputs.preview_ready == 'true' &&
       github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
@@ -92,7 +149,8 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    if: *owner
+    needs: context
+    if: *approved
     runs-on: xcode-27
     timeout-minutes: 90
     outputs:
@@ -122,7 +180,7 @@ jobs:
           if-no-files-found: error
 
   macos:
-    needs: [ci, build-macos]
+    needs: [ci, publish, build-macos]
     if: *release
     environment: preview
     runs-on: xcode-27
@@ -162,7 +220,8 @@ jobs:
           if-no-files-found: error
 
   build-ios:
-    if: *owner
+    needs: context
+    if: *approved
     runs-on: xcode-27
     timeout-minutes: 90
     outputs:
@@ -194,7 +253,7 @@ jobs:
           if-no-files-found: error
 
   ios:
-    needs: [ci, build-ios]
+    needs: [ci, publish, build-ios]
     if: *release
     environment: preview
     runs-on: xcode-27
@@ -243,15 +302,19 @@ jobs:
       # The Xcode that archived and uploaded the build; the image defaults to 27.1.
       - run: sudo xcode-select -s /Applications/Xcode_27.2.app
       - name: Deliver the processed build to Ripcord Preview testers
-        run: bash scripts/preview/testflight.sh
+        run: |
+          test "$(bash scripts/preview/release-sha.sh)" = "$GITHUB_SHA"
+          bash scripts/preview/testflight.sh
         env:
+          GH_TOKEN: ${{ github.token }}
           APP_VERSION: ${{ needs.ios.outputs.uploaded_version }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
 
   build-server:
-    if: *owner
+    needs: context
+    if: *approved
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -268,7 +331,7 @@ jobs:
           if-no-files-found: error
 
   server:
-    needs: [ci, build-server]
+    needs: [ci, publish, build-server]
     if: *release
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -292,6 +355,10 @@ jobs:
       contents: read
       id-token: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/preview
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: '{windows-x64.zip.cms,macos-arm64.dmg.cms,ripcord-preview-amd64.tar.gz}'
@@ -312,8 +379,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TYCHO_TS_IP: ${{ secrets.TYCHO_TS_IP }}
         run: |
-          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
-          test "$head" = "$GITHUB_SHA" || exit 0
+          test "$(bash scripts/preview/release-sha.sh)" = "$GITHUB_SHA"
           exec 3<>"/dev/tcp/${TYCHO_TS_IP:?}/9492"
           cat windows-x64.zip.cms macos-arm64.dmg.cms ripcord-preview-amd64.tar.gz >&3
           read -r -t 300 result <&3

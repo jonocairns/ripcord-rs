@@ -20,7 +20,7 @@ scripts/e2e.sh --docker # also the suite against the Docker image
 scripts/desktop-app.sh  # build and open the macOS app; --dmg for a disk image
 ```
 
-Pull requests and pushes to `main` run Linux formatting, clippy, unit tests and native and Docker end-to-end tests without the desktop crate. Windows runs desktop unit and LiveKit media tests for desktop, shared and unrecognised changes. Documentation-only pull requests skip both jobs.
+Pull requests run Linux formatting, clippy, unit tests and native and Docker end-to-end tests without the desktop crate. Windows runs desktop unit and LiveKit media tests for desktop, shared and unrecognised changes. Documentation-only pull requests skip both jobs. Release merges run both suites on the whole batch.
 
 Run Apple tests on a Mac before merging changes that affect those clients, including changes to shared code. For macOS desktop, run `scripts/check.sh` and `scripts/e2e.sh`. For iOS, run `scripts/e2e-ios.sh` for unit and UI tests in one simulator session.
 
@@ -28,4 +28,4 @@ For a **full regression** on GitHub, choose **Actions → CI → Run workflow**,
 
 ## Preview
 
-Each owner push to `main` starts the [private Preview deployment](docs/preview.md). GitHub Actions compiles the desktop clients, iOS Rust framework and server alongside CI. Only after the required automatic checks pass can it run release checks, configure and sign packages, send iOS to internal TestFlight and deliver the desktop packages and image to Tycho over Tailscale. Preview stays LAN-only. Pull requests and manual CI runs never deploy.
+Merge features into `main` as they pass review. Release Please collects them in one version and changelog PR. **Merge the release PR to publish a tag and start [Preview](docs/preview.md)**, including internal TestFlight and the private desktop packages and server on Tycho. You can keep merging features while it builds. Pull requests and manual CI runs never deploy.
