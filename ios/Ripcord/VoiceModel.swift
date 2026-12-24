@@ -532,12 +532,8 @@ final class VoiceModel {
                 }
                 return
             }
-            if mic == nil, microphone?.isMuted == false {
-                // LiveKit waits up to 10s for add-track and 5s for audio.
-                // Creating a track in this room would race the SDK sender.
-                if republishDeadline == nil { republishDeadline = .now + .seconds(15) }
-                return
-            }
+            // Creating a track in this room would race the SDK sender.
+            if mic == nil, microphone?.isMuted == false { return }
             let trace = client.beginVoice(operation: .microphone, channelId: channelId)
             do {
                 if !allowed, let mic {
@@ -761,6 +757,13 @@ final class VoiceModel {
 
     private func tick() {
         guard let room else { return }
+        // LiveKit can reconnect without a seat restore or a mic update.
+        // Allow its 10s add-track and 5s audio waits before intervening.
+        if republishDeadline == nil, room.connectionState == .connected, !micMuted, !applyingMic,
+            room.localParticipant.trackPublications.isEmpty, microphone?.isMuted == false
+        {
+            republishDeadline = .now + .seconds(15)
+        }
         // There is no failed-republish callback. Retire the old room before
         // retrying so even a late SDK completion cannot add a second sender.
         if republishExpired, !restoring, client.status() == .connected {

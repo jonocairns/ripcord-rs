@@ -165,22 +165,23 @@ final class VoiceLifetimeTests: XCTestCase {
             await session.signOut()
         }
 
-        func testRestoreCanRetryAfterTheSDKAbandonsRepublish() async throws {
+        func testSDKOnlyRepublishFailureRecoversWithoutASeatUpdate() async throws {
             let (session, voice, channel) = try await signedIn()
             defer { voice.beforeMicEnable = nil; voice.close() }
             let (room, track) = try await beginRepublish(voice, in: channel)
             var replacement: Room?
             voice.beforeMicEnable = { replacement = $0 }
-            await voice.recover()
             XCTAssertTrue(room.localParticipant.trackPublications.isEmpty)
             try await track.stop()
             let deadline = ContinuousClock.now + .seconds(22)
             while replacement?.localParticipant.isMicrophoneEnabled() != true, .now < deadline {
                 try await Task.sleep(for: .milliseconds(100))
             }
+            XCTAssertFalse(track.isMuted)
             XCTAssertEqual(room.connectionState, .disconnected)
             XCTAssertEqual(replacement?.localParticipant.trackPublications.count, 1)
             XCTAssertTrue(replacement?.localParticipant.isMicrophoneEnabled() == true)
+            XCTAssertTrue(SyntheticAudio.recording.withLock { $0 })
             XCTAssertEqual(voice.channelId, channel)
             await session.signOut()
         }
