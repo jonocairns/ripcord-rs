@@ -35,14 +35,7 @@ where
 {
     let params: M::Params = serde_json::from_value(params)
         .map_err(|e| ApiError::new(ErrorCode::BadRequest, format!("Invalid params: {e}")))?;
-    let output = handler(params).await.inspect_err(|error| {
-        let code = error.0.code;
-        if matches!(code, ErrorCode::Internal | ErrorCode::Unknown) {
-            tracing::error!(operation = M::NAME, ?code, "RPC failed");
-        } else {
-            tracing::warn!(operation = M::NAME, ?code, "RPC failed");
-        }
-    })?;
+    let output = handler(params).await?;
     Ok(serde_json::to_value(output).expect("outputs serialize"))
 }
 

@@ -52,6 +52,7 @@
 mod auth;
 mod client;
 mod connection;
+pub mod diagnostics;
 mod origin;
 mod sound;
 mod state;

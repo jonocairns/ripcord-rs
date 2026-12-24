@@ -33,8 +33,8 @@ use livekit::prelude::TrackSource;
 use ripcord_client::{
     Auth, Client, Status,
     protocol::{
-        Channel, ChannelKind, ErrorCode, Member, Method, OWNER_ROLE_ID, Permission, PresenceStatus,
-        TempFile, Tokens,
+        Channel, ChannelKind, Member, Method, OWNER_ROLE_ID, Permission, PresenceStatus, TempFile,
+        Tokens,
         methods::{
             AddUserRole, BanUser, ChangePassword, ChangePasswordParams, DeleteUser, KickUser,
             MarkChannelRead, MarkDirectRead, MarkDirectReadParams, MarkReadParams,
@@ -270,36 +270,14 @@ fn presence_avatar(
 }
 
 /// Reads `path` and uploads it as a temporary file.
-pub async fn upload_file(client: &Client, origin: &str, path: PathBuf) -> Result<TempFile, String> {
+pub async fn upload_file(client: &Client, path: PathBuf) -> Result<TempFile, String> {
     let name = path
         .file_name()
         .map_or("file".into(), |n| n.to_string_lossy().into_owned());
     let bytes = tokio::fs::read(&path)
         .await
         .map_err(|error| format!("Could not read {name}: {error}"))?;
-    upload_bytes(client, origin, &name, bytes).await
-}
-
-/// Refresh an expired access token once and retry the upload.
-pub(crate) async fn upload_bytes(
-    client: &Client,
-    origin: &str,
-    name: &str,
-    bytes: Vec<u8>,
-) -> Result<TempFile, String> {
-    let auth = Auth::new(origin);
-    let used = client.tokens();
-    let result = match auth.upload(&used.token, name, bytes.clone()).await {
-        Err(ripcord_client::Error::Api(body)) if body.code == ErrorCode::Unauthorized => {
-            let current = client
-                .refresh_if_current(&used)
-                .await
-                .map_err(|e| describe(&e))?;
-            auth.upload(&current.token, name, bytes).await
-        }
-        other => other,
-    };
-    result.map_err(|e| describe(&e))
+    client.upload(&name, bytes).await.map_err(|e| describe(&e))
 }
 
 /// A member's avatar image, or their initial on their colour.
@@ -1010,6 +988,7 @@ impl ChatView {
             return;
         }
         self.signing_out = true;
+        self.client.stop_diagnostics();
         self.messages
             .update(cx, |messages, _| messages.close_media());
         if let Some(saving) = self.saving.take() {
@@ -1056,6 +1035,17 @@ impl ChatView {
         self.navigation += 1;
         self.created_group = None;
         if self.destination != destination {
+            if destination.is_some() {
+                use ripcord_client::diagnostics::{Reason, Stage};
+                let op = if channel_id.is_some_and(|id| id > 0) {
+                    "channel.open"
+                } else {
+                    "direct.open"
+                };
+                self.client
+                    .action(op, channel_id)
+                    .stage(Stage::Apply, Reason::Ok);
+            }
             let mut old = std::mem::take(&mut self.draft);
             if let Some(key) = self.destination.filter(|d| d.available(&self.state)) {
                 let content = self.composer.read(cx).input.read(cx).content();
@@ -1375,9 +1365,8 @@ impl ChatView {
         let serial = self.draft.serial;
         self.draft.uploading += 1;
         let client = self.client.clone();
-        let origin = self.server_url.clone();
         let file = path.clone();
-        let upload = net::spawn(cx, async move { upload_file(&client, &origin, file).await });
+        let upload = net::spawn(cx, async move { upload_file(&client, file).await });
         cx.spawn_in(window, async move |this, cx| {
             let upload = upload.await;
             this.update(cx, |this, cx| {

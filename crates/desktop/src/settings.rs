@@ -1177,8 +1177,7 @@ impl SettingsView {
     ) {
         self.pick_image(window, cx, |this, path, window, cx| {
             let client = this.client.clone();
-            let origin = this.origin.clone();
-            let upload = net::spawn(cx, async move { upload_file(&client, &origin, path).await });
+            let upload = net::spawn(cx, async move { upload_file(&client, path).await });
             cx.spawn_in(window, async move |this, cx| {
                 let result = upload.await;
                 this.update_in(cx, |this, window, cx| match result {

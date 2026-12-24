@@ -587,7 +587,7 @@ pub async fn disconnected(state: &SharedState, conn: ConnId, user_id: i64, code:
         };
         seat.conn = Connection::Grace(conn);
     }
-    tracing::info!(user_id, "voice seat waiting for a reconnect");
+    tracing::info!("voice seat waiting for a reconnect");
     let state = state.clone();
     tokio::spawn(async move {
         tokio::time::sleep(GRACE).await;
@@ -596,7 +596,7 @@ pub async fn disconnected(state: &SharedState, conn: ConnId, user_id: i64, code:
             .voice
             .remove_if(user_id, |seat| seat.conn == Connection::Grace(conn))
         {
-            tracing::info!(user_id, channel_id, "voice seat grace expired");
+            tracing::info!(channel_id, "voice seat grace expired");
             send_left(&state, channel_id, user_id).await;
             state
                 .voice
@@ -673,7 +673,7 @@ pub async fn revalidate(state: &AppState) -> sqlx::Result<()> {
         match allowed {
             None => {
                 if let Some(channel_id) = state.voice.remove_if(user_id, same) {
-                    tracing::info!(user_id, channel_id, "voice access lost; removing");
+                    tracing::info!(channel_id, "voice access lost; removing");
                     send_left(state, channel_id, user_id).await;
                     lk.remove(&room(channel_id), &identity(user_id)).await;
                 }
@@ -689,7 +689,7 @@ pub async fn revalidate(state: &AppState) -> sqlx::Result<()> {
                     seat.state.mic_muted |= mute;
                     mute.then(|| member(user_id, seat))
                 };
-                tracing::info!(user_id, ?sources, "voice grant changed");
+                tracing::info!(channel_id = old.channel_id, "voice grant changed");
                 lk.set_sources(&room(old.channel_id), &identity(user_id), &sources)
                     .await;
                 if let Some(seat) = muted {
@@ -781,11 +781,7 @@ pub async fn webhook(
         .cloned();
     let Some(seat) = seat else {
         if event.event == "participant_joined" {
-            tracing::info!(
-                user_id,
-                channel_id,
-                "removing a LiveKit participant with no seat"
-            );
+            tracing::info!(channel_id, "removing a LiveKit participant with no seat");
             lk.remove(&room_name, &participant.identity).await;
         }
         return StatusCode::OK;

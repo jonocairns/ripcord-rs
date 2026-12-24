@@ -1,3 +1,4 @@
+import LiveKit
 import SwiftUI
 
 @main
@@ -6,6 +7,8 @@ struct RipcordApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
+        // SDK debug spans include room, participant and network details.
+        LiveKitSDK.disableLogging()
         VoiceActivity.endPreviousCalls()
     }
 

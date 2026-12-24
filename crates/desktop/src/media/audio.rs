@@ -33,6 +33,7 @@ use livekit::{
         native::{apm::AudioProcessingModule, audio_resampler::AudioResampler},
     },
 };
+use ripcord_client::diagnostics::{Reason, Stage};
 use serde::{Deserialize, Serialize};
 
 pub const RATE: u32 = 48_000;
@@ -100,6 +101,13 @@ pub(crate) enum Channel {
 }
 
 impl Channel {
+    pub(super) fn remote(identity: String, source: TrackSource) -> Self {
+        match source {
+            TrackSource::ScreenshareAudio => Self::Stream(identity),
+            _ => Self::Voice(identity),
+        }
+    }
+
     pub(crate) fn max(&self) -> u8 {
         if matches!(self, Self::Voice(_)) {
             200
@@ -109,7 +117,7 @@ impl Channel {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Level {
     pub percent: u8,
     pub muted: bool,
@@ -165,6 +173,8 @@ struct Jitter {
     channel: Channel,
     buf: VecDeque<i16>,
     playing: bool,
+    decoded: u64,
+    played: u64,
 }
 
 /// The (input, output) device names a set of streams opened.
@@ -196,6 +206,7 @@ impl Effects {
 #[derive(Default)]
 struct Flags {
     effects: Effects,
+    input_lost: AtomicBool,
     levels: Arc<Mutex<Mix>>,
     /// Silences remote tracks, not local effects.
     deafened: AtomicBool,
@@ -308,13 +319,46 @@ impl Audio {
             self.filter_failed = devices.advanced_noise_suppression && filter.is_none();
             mic::start(self.gate.clone(), rx, filter, move |chunk| {
                 let _ = sender.send(chunk);
-            })?;
+            })
+            .context(InputOpen)?;
         }
         Ok(names)
     }
 
     pub(super) fn filter_overloaded(&self) -> bool {
         self.gate.lock().unwrap().overloaded()
+    }
+
+    pub(super) fn input_lost(&self) -> bool {
+        self.flags.input_lost.swap(false, Ordering::Relaxed)
+    }
+
+    pub(super) fn silenced(&self, channel: &Channel) -> bool {
+        let mix = self.flags.levels.lock().unwrap();
+        self.flags.deafened.load(Ordering::Relaxed)
+            || mix.master.gain() == 0
+            || mix.level(channel).gain() == 0
+    }
+
+    pub(super) fn progress(&self, sid: &TrackSid) -> (u64, u64) {
+        self.mixer
+            .lock()
+            .unwrap()
+            .get(sid)
+            .map_or((0, 0), |j| (j.decoded, j.played))
+    }
+
+    pub(super) fn device_result(&self, devices: &Devices, input: bool) -> Reason {
+        let (requested, opened) = if input {
+            (&devices.input, &self.opened.0)
+        } else {
+            (&devices.output, &self.opened.1)
+        };
+        if requested.is_some() && requested != opened || input && self.filter_failed {
+            Reason::DeviceFallback
+        } else {
+            Reason::Ok
+        }
     }
 
     fn open_streams(
@@ -384,6 +428,8 @@ impl Audio {
                 channel,
                 buf: VecDeque::new(),
                 playing: false,
+                decoded: 0,
+                played: 0,
             },
         );
         let task = tokio::spawn(async move {
@@ -395,6 +441,7 @@ impl Audio {
                 };
                 let queue = &mut jitter.buf;
                 queue.extend(frame.data.iter());
+                jitter.decoded += frame.data.len() as u64;
                 // Bound latency: keep at most 100 ms queued.
                 if queue.len() > RATE as usize / 10 {
                     let excess = queue.len() - RATE as usize / 25;
@@ -533,6 +580,10 @@ fn mix(mixer: &Mixer, flags: &Flags) -> Vec<i16> {
         for (out, sample) in sum.iter_mut().zip(jitter.buf.drain(..count)) {
             *out += i64::from(sample) * i64::from(gain);
         }
+        // Draining a muted track keeps it current, but is not playout.
+        if count > 0 && gain > 0 && master > 0 {
+            jitter.played = jitter.decoded - jitter.buf.len() as u64;
+        }
     }
     drop(levels);
     let mut effects = flags.effects.0.lock().unwrap();
@@ -555,6 +606,23 @@ pub(crate) fn pick(
         .as_ref()
         .and_then(|name| devices.ok()?.find(|d| d.name().is_ok_and(|n| n == *name)));
     named.or(default)
+}
+
+#[derive(Debug)]
+struct InputOpen;
+
+impl std::fmt::Display for InputOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("opening the microphone")
+    }
+}
+
+pub(super) fn failure(error: &anyhow::Error) -> (Stage, Reason) {
+    if error.is::<InputOpen>() {
+        (Stage::Input, Reason::InputUnavailable)
+    } else {
+        (Stage::Output, Reason::OutputUnavailable)
+    }
 }
 
 fn run_devices(
@@ -584,55 +652,54 @@ fn run_devices(
     let output_delay_ms = Arc::new(AtomicI32::new(0));
 
     if let Some(mic) = mic {
-        let input = pick(
-            host.input_devices(),
-            &devices.input,
-            host.default_input_device(),
-        )
-        .context("no microphone is connected")?;
-        let in_config = stream_config(
-            input.supported_input_configs()?,
-            input.default_input_config()?,
-        )?;
-        tracing::info!(
-            input = ?input.name(),
-            input_hz = in_config.sample_rate.0,
-            output = ?output.name(),
-            output_hz = out_config.sample_rate.0,
-            "audio devices"
-        );
-        input_name = input.name().ok();
-        let mut capture = mic::capture(
-            mic,
-            gate.clone(),
-            in_config.sample_rate.0,
-            in_config.channels as usize,
-        );
-        let output_delay_ms = output_delay_ms.clone();
-        let lost = lost.clone();
-        let stream = input.build_input_stream(
-            &in_config,
-            move |data: &[f32], info: &cpal::InputCallbackInfo| {
-                let ts = info.timestamp();
-                let input_delay = ts.callback.duration_since(&ts.capture).unwrap_or_default();
-                let delay_ms =
-                    input_delay.as_millis() as i32 + output_delay_ms.load(Ordering::Relaxed);
-                capture(data, delay_ms);
-            },
-            move |error| {
-                tracing::warn!(%error, "microphone stream");
-                lost.notify_one();
-            },
-            None,
-        )?;
-        stream.play()?;
-        streams.push(stream);
+        (|| -> Result<()> {
+            let input = pick(
+                host.input_devices(),
+                &devices.input,
+                host.default_input_device(),
+            )
+            .context("no microphone is connected")?;
+            let in_config = stream_config(
+                input.supported_input_configs()?,
+                input.default_input_config()?,
+            )?;
+            input_name = input.name().ok();
+            let mut capture = mic::capture(
+                mic,
+                gate.clone(),
+                in_config.sample_rate.0,
+                in_config.channels as usize,
+            );
+            let output_delay_ms = output_delay_ms.clone();
+            let lost = lost.clone();
+            let flags = flags.clone();
+            let stream = input.build_input_stream(
+                &in_config,
+                move |data: &[f32], info: &cpal::InputCallbackInfo| {
+                    let ts = info.timestamp();
+                    let input_delay = ts.callback.duration_since(&ts.capture).unwrap_or_default();
+                    let delay_ms =
+                        input_delay.as_millis() as i32 + output_delay_ms.load(Ordering::Relaxed);
+                    capture(data, delay_ms);
+                },
+                move |_| {
+                    flags.input_lost.store(true, Ordering::Relaxed);
+                    lost.notify_one();
+                },
+                None,
+            )?;
+            stream.play()?;
+            streams.push(stream);
+            Ok(())
+        })()
+        .context(InputOpen)?;
     }
 
     let out_channels = out_config.channels as usize;
     let mut from_48k = Resample::new(RATE, out_config.sample_rate.0);
     // Mixed audio at the device's rate, waiting to be played.
     let mut ready: VecDeque<i16> = VecDeque::with_capacity(CHUNK * 2);
+    let output_flags = flags.clone();
     let stream = output.build_output_stream(
         &out_config,
         move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
@@ -649,8 +716,8 @@ fn run_devices(
                 frame.fill(sample as f32 / i16::MAX as f32);
             }
         },
-        move |error| {
-            tracing::warn!(%error, "speaker stream");
+        move |_| {
+            output_flags.input_lost.store(false, Ordering::Relaxed);
             lost.notify_one();
         },
         None,
@@ -663,6 +730,56 @@ fn run_devices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_drains_and_empty_callbacks_do_not_advance_playout() {
+        let flags = Flags::default();
+        let mixer = Mixer::default();
+        let sid = TrackSid::try_from("TR_mic".to_owned()).unwrap();
+        let voice = Channel::Voice("alex".into());
+        mixer.lock().unwrap().insert(
+            sid.clone(),
+            Jitter {
+                channel: voice.clone(),
+                buf: vec![1000; 5 * CHUNK].into(),
+                playing: false,
+                decoded: (5 * CHUNK) as u64,
+                played: 0,
+            },
+        );
+        let played = || mixer.lock().unwrap()[&sid].played;
+        let zero = Level {
+            percent: 0,
+            muted: false,
+        };
+        flags.levels.lock().unwrap().set(&voice, zero);
+        assert_eq!(mix(&mixer, &flags), vec![0; CHUNK]);
+        flags.levels.lock().unwrap().set(&voice, Level::default());
+        flags.levels.lock().unwrap().set(&Channel::Master, zero);
+        assert_eq!(mix(&mixer, &flags), vec![0; CHUNK]);
+        flags
+            .levels
+            .lock()
+            .unwrap()
+            .set(&Channel::Master, Level::default());
+        flags.deafened.store(true, Ordering::Relaxed);
+        assert_eq!(mix(&mixer, &flags), vec![0; CHUNK]);
+        assert_eq!(played(), 0);
+        flags.deafened.store(false, Ordering::Relaxed);
+        assert_eq!(mix(&mixer, &flags), vec![1000; CHUNK]);
+        assert_eq!(played(), (4 * CHUNK) as u64);
+        flags.levels.lock().unwrap().set(
+            &voice,
+            Level {
+                muted: true,
+                ..Level::default()
+            },
+        );
+        assert_eq!(mix(&mixer, &flags), vec![0; CHUNK]);
+        flags.levels.lock().unwrap().set(&voice, Level::default());
+        assert_eq!(mix(&mixer, &flags), vec![0; CHUNK]);
+        assert_eq!(played(), (4 * CHUNK) as u64);
+    }
 
     #[test]
     fn master_scales_the_combined_mix_before_clipping_and_muted_tracks_keep_up() {
@@ -681,6 +798,8 @@ mod tests {
                     channel,
                     buf: vec![sample; 6 * CHUNK].into(),
                     playing: false,
+                    decoded: (6 * CHUNK) as u64,
+                    played: 0,
                 },
             );
         }

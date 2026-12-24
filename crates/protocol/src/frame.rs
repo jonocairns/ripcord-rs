@@ -34,6 +34,8 @@ pub enum ClientFrame {
     Req {
         id: u64,
         m: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        traceparent: Option<String>,
         #[serde(default)]
         p: Value,
     },
@@ -122,6 +124,7 @@ mod tests {
             ClientFrame::Req {
                 id: 1,
                 m: "auth.totp.status".into(),
+                traceparent: None,
                 p: Value::Null
             }
         );

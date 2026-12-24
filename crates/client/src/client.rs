@@ -17,6 +17,7 @@ use tokio::{
     time::Instant,
 };
 
+use crate::diagnostics::{Action, Outbox, Reason, Stage};
 use crate::{Auth, CloseInfo, Connection, Error, Events, Sound, State};
 
 mod files;
@@ -56,6 +57,7 @@ pub struct Client {
 
 struct Shared {
     auth: Auth,
+    outbox: Outbox,
     /// Sent on every connect, so a reconnect can take back this client's
     /// voice seat while the server still holds the dropped socket open.
     instance_id: String,
@@ -84,10 +86,16 @@ impl Client {
     /// connection there.
     pub async fn connect(auth: Auth, tokens: &mut Tokens) -> Result<Client, Error> {
         let instance_id = new_instance_id();
+        let outbox = Outbox::default();
+        let action = Action::new(&outbox, "connect", None);
         let (connection, ready, events) =
-            open(&auth, &instance_id, tokens.clone(), |fresh| *tokens = fresh).await?;
+            open(&auth, &instance_id, tokens.clone(), &action, |fresh| {
+                *tokens = fresh
+            })
+            .await?;
         let shared = Arc::new(Shared {
             auth,
+            outbox,
             instance_id,
             tokens: Mutex::new(tokens.clone()),
             state: Mutex::new(Arc::new(State::new(ready))),
@@ -168,12 +176,20 @@ impl Client {
     /// Retry a rejected request with the pair another read, upload or
     /// reconnect already obtained while this one was waiting for the lock.
     pub async fn refresh_if_current(&self, used: &Tokens) -> Result<Tokens, Error> {
+        self.refresh_for(used, &self.action("/refresh", None)).await
+    }
+
+    async fn refresh_for(&self, used: &Tokens, action: &Action) -> Result<Tokens, Error> {
         let _refreshing = self.shared.refreshing.lock().await;
         let current = self.tokens();
         if current != *used {
             return Ok(current);
         }
-        let fresh = self.shared.auth.refresh(&used.refresh_token).await?;
+        let fresh = self
+            .shared
+            .auth
+            .refresh_for(&used.refresh_token, action)
+            .await?;
         self.shared.save_refreshed(used, fresh);
         Ok(self.tokens())
     }
@@ -181,6 +197,34 @@ impl Client {
     /// Sends a request on the current connection. Fails with
     /// [`Error::Closed`] while reconnecting or stopped.
     pub async fn request<M: Method>(&self, params: M::Params) -> Result<M::Output, Error> {
+        let params = serde_json::to_value(params).map_err(|e| Error::Protocol(e.to_string()))?;
+        use ripcord_protocol::diagnostics::{channel, rpc_name};
+        let action = self.action(rpc_name(M::NAME), channel(M::NAME, &params));
+        self.send::<M>(params, &action).await
+    }
+
+    pub fn action(&self, operation: &'static str, channel: Option<i64>) -> Action {
+        Action::new(&self.shared.outbox, operation, channel)
+    }
+
+    pub fn stop_diagnostics(&self) {
+        self.shared.outbox.close();
+    }
+
+    pub async fn request_with<M: Method>(
+        &self,
+        params: M::Params,
+        action: &Action,
+    ) -> Result<M::Output, Error> {
+        let params = serde_json::to_value(params).map_err(|e| Error::Protocol(e.to_string()))?;
+        self.send::<M>(params, action).await
+    }
+
+    async fn send<M: Method>(
+        &self,
+        params: serde_json::Value,
+        action: &Action,
+    ) -> Result<M::Output, Error> {
         let connection = self
             .shared
             .connection
@@ -188,8 +232,11 @@ impl Client {
             .expect("connection lock")
             .clone();
         match connection {
-            Some(connection) => connection.request::<M>(params).await,
-            None => Err(Error::Closed(None)),
+            Some(connection) => connection.request_with::<M>(params, action).await,
+            None => {
+                action.stage(Stage::Request, Reason::Closed);
+                Err(Error::Closed(None))
+            }
         }
     }
 
@@ -230,6 +277,7 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
+        self.stop_diagnostics();
         self.task.abort();
     }
 }
@@ -245,6 +293,9 @@ impl Shared {
     }
 
     fn set_status(&self, status: Status) {
+        if matches!(status, Status::Stopped(_)) {
+            self.outbox.close();
+        }
         *self.status.lock().expect("status lock") = status;
         self.changed.send_replace(());
     }
@@ -276,13 +327,16 @@ async fn open(
     auth: &Auth,
     instance_id: &str,
     tokens: Tokens,
+    action: &Action,
     save: impl FnOnce(Tokens),
 ) -> Result<(Connection, Ready, Events), Error> {
-    match auth.connect_as(&tokens.token, instance_id).await {
+    let connect =
+        |token| crate::connection::connect(auth.base_url(), token, Some(instance_id), action);
+    match connect(&tokens.token).await {
         Err(Error::Closed(Some(info))) if info.code == close::UNAUTHORIZED => {}
         other => return other,
     }
-    let fresh = match auth.refresh(&tokens.refresh_token).await {
+    let fresh = match auth.refresh_for(&tokens.refresh_token, action).await {
         Err(Error::Api(body))
             if matches!(body.code, ErrorCode::Unauthorized | ErrorCode::Forbidden) =>
         {
@@ -295,7 +349,8 @@ async fn open(
     };
     let token = fresh.token.clone();
     save(fresh);
-    auth.connect_as(&token, instance_id).await
+    action.retry();
+    connect(&token).await
 }
 
 // Never include the URL, peer-supplied close reason or protocol payload.
@@ -372,6 +427,13 @@ async fn run(shared: Arc<Shared>, mut events: Events) {
         // An expired token on a live connection is worth a refresh, so only
         // kicks and bans stop here.
         let ended = events.ended();
+        let action = Action::new(&shared.outbox, "reconnect", None);
+        action.stage(
+            Stage::Disconnect,
+            ended
+                .as_ref()
+                .map_or(Reason::Closed, crate::diagnostics::reason),
+        );
         let code = ended.as_ref().map(diagnostic_code);
         tracing::info!(code, "connection ended");
         if let Some(info) = stopping(ended, &[close::KICKED, close::BANNED]) {
@@ -383,20 +445,24 @@ async fn run(shared: Arc<Shared>, mut events: Events) {
         }
 
         let (connection, ready, next) = loop {
+            action.retry();
             tokio::time::sleep(jittered(delay)).await;
             delay = (delay * 2).min(MAX_RETRY);
             let result = {
                 let _refreshing = shared.refreshing.lock().await;
                 let used = shared.tokens.lock().expect("tokens lock").clone();
-                open(&shared.auth, &shared.instance_id, used.clone(), |fresh| {
-                    shared.save_refreshed(&used, fresh)
-                })
+                open(
+                    &shared.auth,
+                    &shared.instance_id,
+                    used.clone(),
+                    &action,
+                    |fresh| shared.save_refreshed(&used, fresh),
+                )
                 .await
             };
             match result {
                 Ok(opened) => break opened,
                 Err(error) => {
-                    tracing::info!(code = diagnostic_code(&error), ?delay, "reconnect failed");
                     let codes = [close::KICKED, close::BANNED, close::UNAUTHORIZED];
                     if let Some(info) = stopping(Some(error), &codes) {
                         return shared.set_status(Status::Stopped(info));

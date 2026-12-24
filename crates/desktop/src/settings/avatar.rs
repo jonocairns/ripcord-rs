@@ -1,6 +1,6 @@
 //! The editor and the PNG export share a square in oriented source pixels.
 use super::*;
-use crate::{chat::upload_bytes, connect::describe, messages::render_image, ui_px};
+use crate::{connect::describe, messages::render_image, ui_px};
 use gpui::{Bounds, Corners, MouseButton, Pixels, Point, RenderImage, canvas, point, size};
 use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use image::{
@@ -204,7 +204,6 @@ impl SettingsView {
 struct Editor {
     chat: WeakEntity<ChatView>,
     client: Arc<Client>,
-    origin: String,
     photo: Option<Photo>,
     slider: Entity<SliderState>,
     drag_start: Point<Pixels>,
@@ -256,7 +255,6 @@ impl Editor {
         Self {
             chat: settings.chat.clone(),
             client: settings.client.clone(),
-            origin: settings.origin.clone(),
             photo: None,
             slider,
             drag_start: Point::default(),
@@ -274,7 +272,6 @@ impl Editor {
         self.error = None;
         cx.notify();
         let client = self.client.clone();
-        let origin = self.origin.clone();
         let crop = photo.crop;
         let image = photo.image.clone();
         let save = net::spawn(cx, async move {
@@ -283,7 +280,10 @@ impl Editor {
                 .map_err(|_| "Could not prepare the image.")?
                 .map_err(|e| e.to_string())?;
             tokio::time::timeout(std::time::Duration::from_secs(30), async {
-                let file = upload_bytes(&client, &origin, "avatar.png", png).await?;
+                let file = client
+                    .upload("avatar.png", png)
+                    .await
+                    .map_err(|e| describe(&e))?;
                 client
                     .request::<SetAvatar>(SetImageParams {
                         file_id: Some(file.id),

@@ -87,6 +87,17 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+        id: rust-cache
+      # A partial restore can leave empty lib directories and a cached build
+      # script result. Sherpa treats the directory alone as a complete download.
+      - name: Refresh Sherpa native libraries after a partial cache restore
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: |
+          $prebuilt = Join-Path $env:CARGO_TARGET_DIR sherpa-onnx-prebuilt
+          if (Test-Path $prebuilt) {
+            Remove-Item -Recurse -Force $prebuilt
+            cargo clean --locked -p sherpa-onnx-sys
+          }
       - run: cargo test --locked -p ripcord-desktop --lib
       - name: Test desktop media against LiveKit 1.14.0
         env:
@@ -150,6 +161,13 @@ jobs:
           # another Xcode fails to link.
           prefix-key: v0-rust-xcode-27.2
           cache-on-failure: true
+      # A failed clippy run can leave even an exact hit without the libraries.
+      - name: Refresh cached Sherpa native libraries
+        run: |
+          if [[ -d "$CARGO_TARGET_DIR/sherpa-onnx-prebuilt" ]]; then
+            rm -rf "$CARGO_TARGET_DIR/sherpa-onnx-prebuilt"
+            cargo clean --locked -p sherpa-onnx-sys
+          fi
       - run: scripts/check.sh
       - run: scripts/e2e.sh
       - name: Disk left

@@ -33,6 +33,7 @@ pub struct AppState {
 
 /// The v2.8 limits. `login_ip` also covers `/verify-2fa`.
 pub struct Limits {
+    pub diagnostics: RateLimiter,
     pub login_ip: RateLimiter,
     pub login_account: RateLimiter,
     pub two_factor_account: RateLimiter,
@@ -65,6 +66,7 @@ impl AppState {
         let minute = Duration::from_secs(60);
         let quarter_hour = Duration::from_secs(15 * 60);
         let limits = Limits {
+            diagnostics: RateLimiter::new(20, Duration::from_secs(5)),
             login_ip: RateLimiter::new(config.login_attempts_per_minute, minute),
             login_account: RateLimiter::new(10, quarter_hour),
             two_factor_account: RateLimiter::new(10, quarter_hour),

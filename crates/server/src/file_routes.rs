@@ -231,7 +231,10 @@ async fn stream_to(
     let mut hash = Md5::new();
     let mut size: i64 = 0;
     while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(|e| ApiError::new(ErrorCode::BadRequest, e.to_string()))?;
+        let chunk = chunk.map_err(|e| {
+            crate::diagnostics::cause(ripcord_protocol::diagnostics::Reason::Interrupted);
+            ApiError::new(ErrorCode::BadRequest, e.to_string())
+        })?;
         size += chunk.len() as i64;
         if size > max {
             return Ok(None);

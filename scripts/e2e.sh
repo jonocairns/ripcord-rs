@@ -147,15 +147,17 @@ RIPCORD_E2E_URL="$fresh_url" \
   RIPCORD_E2E_WORK="$work" \
   RIPCORD_E2E_VOICE_PEER_BIN="$bin/ripcord-voice-peer" \
   RIPCORD_E2E_LIVEKIT_DEBUG_URL="http://127.0.0.1:$debug_port" \
-  "$bin/ripcord-e2e"
+  "$bin/ripcord-e2e" 2>"$work/client-json.log"
 
 # The desktop app's headless GPUI flows against the fresh server, with a
 # tone for the mic, and its media session against a bare livekit-server.
 # RIPCORD_SKIP_DESKTOP=1 skips them (see check.sh).
 if [ "${RIPCORD_SKIP_DESKTOP:-}" != 1 ]; then
   RIPCORD_E2E_URL="$fresh_url" \
+    RIPCORD_E2E_SERVER_LOG="$work/fresh.log" \
     RIPCORD_E2E_SERVER_BIN="$bin/ripcord-server" \
     RIPCORD_FAKE_AUDIO=1 cargo test --locked -p ripcord-desktop --features ripcord-client/test-loopback --test flows --test media -- --ignored --test-threads 1
+  python3 scripts/check-diagnostics.py --voice "$work/fresh.log" desktop
 fi
 
 if $ios; then

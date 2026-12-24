@@ -15,6 +15,7 @@ extension FileRef {
 final class AttachmentLoader: NSObject, @preconcurrency AVAssetResourceLoaderDelegate {
     private let file: FileRef
     private let client: Client
+    private var started = false
     private var reads: [ObjectIdentifier: Task<Void, Never>] = [:]
     let player: AVPlayer
 
@@ -57,6 +58,10 @@ final class AttachmentLoader: NSObject, @preconcurrency AVAssetResourceLoaderDel
                     let count = UInt32(min(256 * 1024, end - data.currentOffset))
                     let bytes = try await client.readAttachmentRange(file: file, offset: data.currentOffset, count: count)
                     guard !Task.isCancelled, !request.isCancelled else { return }
+                    if let self, !self.started {
+                        self.started = true
+                        client.attachmentStreamStarted()
+                    }
                     data.respond(with: bytes)
                 }
                 request.finishLoading()

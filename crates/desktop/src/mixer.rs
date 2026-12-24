@@ -2,7 +2,7 @@
 //! room or a particular set of devices. The component library uses no file.
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 use gpui::{
@@ -18,6 +18,10 @@ use gpui_component::{
     v_flex,
 };
 use gpui_kit_assets::IconName;
+use ripcord_client::{
+    Client,
+    diagnostics::{Reason, Stage},
+};
 
 use crate::{
     media::audio::{Channel, Level, Mix},
@@ -29,10 +33,12 @@ use crate::{
 pub(crate) struct Output {
     pub mix: Arc<Mutex<Mix>>,
     path: Option<PathBuf>,
+    client: Weak<Client>,
 }
 
 impl Output {
-    pub fn load(dir: &Path, state: &ripcord_client::State) -> Self {
+    pub fn load(dir: &Path, client: &Arc<Client>) -> Self {
+        let state = client.state();
         // Server IDs come from the network. Encode them before using them
         // in a filename, including on servers upgraded from v2.
         let server: String = state
@@ -49,6 +55,7 @@ impl Output {
         Self {
             mix: Arc::new(Mutex::new(mix)),
             path: Some(path),
+            client: Arc::downgrade(client),
         }
     }
 
@@ -68,8 +75,11 @@ impl Output {
         self.level(&Channel::Stream(identity(user))).gain() == 0
     }
 
-    fn save(&self) {
+    fn save(&self, channel: &Channel) {
         let Some(path) = &self.path else { return };
+        let action = self.client.upgrade().map(|client| {
+            client.action("voice.mix", client.state().my_voice().map(|v| v.channel_id))
+        });
         let mix = self.mix.lock().unwrap().clone();
         let write = || -> std::io::Result<()> {
             std::fs::create_dir_all(path.parent().unwrap())?;
@@ -77,8 +87,18 @@ impl Output {
             std::fs::write(&tmp, serde_json::to_vec(&mix)?)?;
             std::fs::rename(tmp, path)
         };
-        if let Err(error) = write() {
-            tracing::warn!(%error, "saving output levels");
+        let stage = match channel {
+            Channel::Master => Stage::MixMaster,
+            Channel::Voice(_) => Stage::MixVoice,
+            Channel::Stream(_) => Stage::MixStream,
+        };
+        let reason = match write() {
+            Err(_) => Reason::Storage,
+            Ok(()) if mix.level(channel).gain() == 0 => Reason::Muted,
+            Ok(()) => Reason::Ok,
+        };
+        if let Some(action) = action {
+            action.stage(stage, reason);
         }
     }
 }
@@ -128,9 +148,11 @@ impl RenderOnce for Volume {
             .detach();
             let output = output.clone();
             let key = channel.clone();
+            let mut before_drag = None;
             cx.subscribe_self(move |_, event, cx| {
                 output.update(cx, |output, cx| match event {
                     SliderEvent::Change(value) => {
+                        before_drag.get_or_insert_with(|| output.level(&key));
                         let percent = value.end() as u8;
                         let next = if percent == 0 {
                             Level {
@@ -146,7 +168,14 @@ impl RenderOnce for Volume {
                         output.mix.lock().unwrap().set(&key, next);
                         cx.notify();
                     }
-                    SliderEvent::Release(_) => output.save(),
+                    SliderEvent::Release(_) => {
+                        if before_drag
+                            .take()
+                            .is_some_and(|old| old != output.level(&key))
+                        {
+                            output.save(&key);
+                        }
+                    }
                 });
             })
             .detach();
@@ -188,7 +217,7 @@ impl RenderOnce for Volume {
                             let mut level = output.level(&channel);
                             level.muted = !level.muted;
                             output.mix.lock().unwrap().set(&channel, level);
-                            output.save();
+                            output.save(&channel);
                             cx.notify();
                         });
                     }),

@@ -2127,7 +2127,7 @@ impl OwnServer {
             .env("RIPCORD_PORT", self.port.to_string())
             .env("RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE", "1000")
             .stdout(std::fs::File::create(self.data.0.join("startup")).unwrap())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::fs::File::create(self.data.0.join("server.log")).unwrap())
             .spawn()
             .unwrap();
         self.child = Some(child);
@@ -3037,7 +3037,37 @@ fn seat(
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn listener_mix_keeps_voice_stream_and_master_independent() {
+    use gpui::MouseButton;
+    use serde_json::Value;
+
     let server = OwnServer::start();
+    let records = |operation: &str| {
+        std::fs::read_to_string(server.data.0.join("server.log"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .map(|mut row| row["fields"].take())
+            .filter(|f| {
+                f["username"] == "listener"
+                    && f["source"] == "client"
+                    && f["operation"] == operation
+            })
+            .collect::<Vec<_>>()
+    };
+    let playout = |operation: &str| {
+        records(operation)
+            .into_iter()
+            .filter(|f| f["stage"] == "playback")
+            .map(|f| {
+                // A successful join retry labels subsequent playback as recovered.
+                match (f["reason"].as_str(), f["outcome"].as_str()) {
+                    (Some("ok"), Some("success" | "recovered")) => "playing",
+                    (Some("muted"), Some("suppressed")) => "suppressed",
+                    _ => panic!("unexpected playback diagnostic: {f}"),
+                }
+            })
+            .collect::<Vec<_>>()
+    };
     let mut h = open_app();
     h.sign_in_at(&server.url(), "listener");
     let chat = h.chat_view();
@@ -3112,14 +3142,26 @@ fn listener_mix_keeps_voice_stream_and_master_independent() {
         });
     };
     audible(&mut h);
+    h.wait_until("microphone playback at the API", |_| {
+        playout("voice.join") == ["playing"]
+    });
     h.cx.simulate_accessibility_activation();
     h.click("stage-mixer");
     let slider =
         h.cx.debug_bounds(format!("volume-voice-user-{user}").leak())
             .unwrap();
     let mut at = slider.center();
-    at.x += slider.size.width * 0.25;
-    h.cx.simulate_click(at, Default::default());
+    h.cx.simulate_click(at, Default::default()); // no change
+    h.cx.run_until_parked();
+    h.cx.simulate_mouse_down(at, MouseButton::Left, Default::default());
+    for _ in 0..5 {
+        at.x += slider.size.width * 0.05;
+        h.cx.simulate_mouse_move(at, Some(MouseButton::Left), Default::default());
+        h.cx.run_until_parked();
+    }
+    h.cx.simulate_mouse_up(at, MouseButton::Left, Default::default());
+    h.cx.run_until_parked();
+    h.cx.simulate_click(slider.center(), Default::default());
     h.cx.run_until_parked();
     h.cx.simulate_keystrokes("end");
     h.click(mic);
@@ -3129,6 +3171,9 @@ fn listener_mix_keeps_voice_stream_and_master_independent() {
     voice_cues(&mut h);
     h.click(format!("tile-watch-screen-{user}").leak());
     audible(&mut h); // Only the stream can be heard.
+    h.wait_until("stream playback at the API", |_| {
+        playout("voice.streamAudio") == ["playing"]
+    });
     h.click("mixer");
     h.click(format!("volume-stream-user-{user}").leak());
     h.click(game);
@@ -3155,6 +3200,23 @@ fn listener_mix_keeps_voice_stream_and_master_independent() {
     h.click(mic);
     h.click("mute-master");
     h.cx.simulate_keystrokes("escape");
+    let expected = [
+        ("mix_voice", "ok"), // one drag, despite five movements
+        ("mix_voice", "ok"), // track click sets keyboard focus
+        ("mix_voice", "ok"), // keyboard End
+        ("mix_voice", "muted"),
+        ("mix_stream", "ok"),
+        ("mix_stream", "muted"),
+        ("mix_voice", "ok"),
+        ("mix_master", "ok"),
+        ("mix_master", "muted"),
+        ("mix_master", "ok"),
+        ("mix_voice", "muted"),
+        ("mix_master", "muted"),
+    ];
+    h.wait_until("committed mixer changes at the API", |_| {
+        records("voice.mix").len() >= expected.len()
+    });
     h.click("stage-voice-leave");
     h.wait_until("seat released", |cx| {
         cx.update(|_, cx| chat.read(cx).state.my_voice().is_none())
@@ -3170,6 +3232,52 @@ fn listener_mix_keeps_voice_stream_and_master_independent() {
     reopened.accessible("Button", "Unmute alex’s stream at 50%");
     reopened.accessible("Button", "Unmute alex’s voice at 200%");
     reopened.accessible("Button", "Unmute Master output at 50%");
+    reopened.cx.simulate_keystrokes("escape");
+    reopened.wait_until("saved mute suppresses playback", |_| {
+        playout("voice.join") == ["playing", "suppressed"]
+    });
+    let changes = records("voice.mix");
+    assert_eq!(changes.len(), expected.len());
+    let mut traces = std::collections::HashSet::new();
+    for (event, (stage, reason)) in changes.iter().zip(expected) {
+        assert_eq!(event["stage"], stage);
+        assert_eq!(event["reason"], reason);
+        assert_eq!(event["channel_id"], room);
+        assert!(traces.insert(event["trace_id"].as_str().unwrap()));
+        let json = event.to_string();
+        for private in ["alex", "user-", "user_id", "percent", "volume"] {
+            assert!(!json.contains(private));
+        }
+    }
+    reopened.click("stage-mixer");
+    reopened.click("mute-master");
+    reopened.cx.simulate_keystrokes("escape");
+    reopened.click(format!("tile-watch-screen-{user}").leak());
+    reopened.wait_until("independent stream mute", |_| {
+        playout("voice.streamAudio") == ["playing", "suppressed"]
+    });
+    // Keep both sources muted beyond the ten-second media deadline.
+    let muted = Instant::now();
+    reopened.wait_until("the playback deadline while muted", |_| {
+        muted.elapsed() >= Duration::from_secs(11)
+    });
+    reopened.click("mixer");
+    reopened.click(game);
+    reopened.wait_until("stream playback resumes", |_| {
+        playout("voice.streamAudio") == ["playing", "suppressed", "playing"]
+    });
+    assert_eq!(playout("voice.join"), ["playing", "suppressed"]);
+    reopened.click(mic);
+    reopened.wait_until("microphone playback resumes", |_| {
+        playout("voice.join") == ["playing", "suppressed", "playing"]
+    });
+    for operation in ["voice.join", "voice.streamAudio"] {
+        for event in records(operation) {
+            if event["stage"] == "subscribe" || event["stage"] == "first_audio" {
+                assert_ne!(event["outcome"], "failed", "{event}");
+            }
+        }
+    }
     reopened.cx.simulate_keystrokes("escape");
     reopened.click("stage-voice-leave");
 }
@@ -3334,7 +3442,7 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
         "run with RIPCORD_FAKE_AUDIO=1"
     );
     let mut h = open_app();
-    let vera = unique("vera");
+    let vera = unique("verahear");
     h.sign_in(&vera);
     let chat = h.chat_view();
     let (me, channel_id) = h.cx.update(|_, cx| {
@@ -3411,6 +3519,22 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     h.wait_until("walt speaking", |cx| {
         cx.update(|_, cx| voice.read(cx).speaking(walt_id))
     });
+    // Speaking can precede both the second RTP sample and the batch flush.
+    // Keep the app in the call until its playback record reaches the API.
+    if let Ok(log) = std::env::var("RIPCORD_E2E_SERVER_LOG") {
+        let user = format!(r#""username":"{vera}""#);
+        h.wait_until("desktop voice.join playback at the API", |_| {
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .rev()
+                .any(|line| {
+                    line.contains(&user)
+                        && line.contains(r#""operation":"voice.join""#)
+                        && line.contains(r#""stage":"playback""#)
+                })
+        });
+    }
     h.wait_until("walt's stream announced", |cx| {
         cx.update(|_, cx| {
             chat.read(cx)
