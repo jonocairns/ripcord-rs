@@ -160,7 +160,7 @@ pub struct Voice {
     pub stage: Entity<Stage>,
     pub preview: Entity<Stage>,
     recording_key: bool,
-    push_keys: Option<(Task<()>, tokio::sync::watch::Sender<Duration>)>,
+    push_keys: Option<(Task<()>, tokio::sync::watch::Sender<ptt::Controls>)>,
     _session_events: Option<Task<()>>,
     _quit: gpui::Subscription,
 }
@@ -470,7 +470,7 @@ impl Voice {
         let epoch = session.read(|s| s.mic_epoch);
         if self.mic_epoch != epoch {
             self.mic_epoch = epoch;
-            self.reset_push_keys(cx);
+            self.disarm_talk();
             self.apply_audio(cx);
         }
         cx.notify();
@@ -513,7 +513,7 @@ impl Voice {
         // Unmuting while deafened undeafens too, as in v2.8.
         if !muted && self.deafened {
             self.deafened = false;
-            self.reset_push_keys(cx);
+            self.disarm_talk();
         }
         self.apply_audio(cx);
         if changed && let Some(session) = &self.session {
@@ -533,7 +533,7 @@ impl Voice {
                 cx,
             );
             self.deafened = deafened;
-            self.reset_push_keys(cx);
+            self.disarm_talk();
         }
         self.apply_audio(cx);
         cx.notify();
@@ -546,7 +546,7 @@ impl Voice {
         cx.notify();
     }
 
-    fn can_use_keys(&self) -> bool {
+    fn can_push_to_talk(&self) -> bool {
         !self.recording_key
             && !self.deafened
             && !self.joining
@@ -561,17 +561,25 @@ impl Voice {
     }
 
     pub fn set_push_held(&mut self, held: ptt::Held, cx: &mut Context<Self>) {
-        if self.can_use_keys() {
-            self.held = held;
-        } else {
-            self.held.talk = false;
+        // LiveKit can still carry speech while Ripcord is offline. Only
+        // opening a muted mic needs a current seat and a fresh talk press.
+        self.held.talk = held.talk && self.can_push_to_talk();
+        if !self.recording_key {
+            self.held.mute = held.mute;
         }
         self.apply_audio(cx);
         cx.notify();
     }
 
-    /// Forget talk immediately. Keep an active mute through recording or
-    /// interruption until we can check its primary before reopening the mic.
+    fn disarm_talk(&mut self) {
+        self.held.talk = false;
+        if let Some((_, controls)) = &self.push_keys {
+            controls.send_modify(|state| state.talk_epoch += 1);
+        }
+    }
+
+    /// Only replace the watcher when the bindings or recorder change.
+    /// Keep an active mute while the recorder owns the keyboard.
     fn reset_push_keys(&mut self, cx: &mut Context<Self>) {
         self.push_keys = None;
         self.held.talk = false;
@@ -579,7 +587,7 @@ impl Voice {
             self.held.mute = false;
             return;
         }
-        if !self.can_use_keys() {
+        if self.recording_key || self.session.is_none() {
             return;
         }
         let Some(mut keys) = ptt::Keys::new(
@@ -591,22 +599,39 @@ impl Voice {
             return;
         };
         self.held = keys.initial(self.held.mute);
-        let (delay, changes) =
-            tokio::sync::watch::channel(Duration::from_millis(self.prefs.push_release_delay_ms));
-        let (tx, mut rx) = tokio::sync::watch::channel(self.held);
+        let (controls, changes) = tokio::sync::watch::channel(ptt::Controls {
+            delay: Duration::from_millis(self.prefs.push_release_delay_ms),
+            talk_epoch: 0,
+        });
+        let (tx, mut rx) = tokio::sync::watch::channel((0, self.held));
         drop(net::spawn(cx, keys.watch(changes, tx)));
         let task = cx.spawn(async move |this, cx| {
             while rx.changed().await.is_ok() {
-                let held = *rx.borrow_and_update();
+                let (epoch, mut held) = *rx.borrow_and_update();
                 if this
-                    .update(cx, |this, cx| this.set_push_held(held, cx))
+                    .update(cx, |this, cx| {
+                        let Some((_, controls)) = &this.push_keys else {
+                            return;
+                        };
+                        held.talk &= controls.borrow().talk_epoch == epoch;
+                        this.set_push_held(held, cx);
+                    })
                     .is_err()
                 {
-                    break;
+                    return;
                 }
             }
+            // If the poller exits unexpectedly there is no reliable key-up.
+            this.update(cx, |this, cx| {
+                this.held.talk = false;
+                this.held.mute |= this.prefs.push_to_mute.is_some();
+                this.apply_audio(cx);
+                this.problem("Voice shortcuts stopped. Rejoin voice to restart them.", cx);
+                cx.notify();
+            })
+            .ok();
         });
-        self.push_keys = Some((task, delay));
+        self.push_keys = Some((task, controls));
     }
 
     /// Leaves voice on the server and locally.
@@ -670,8 +695,8 @@ impl Voice {
             && let Some(session) = &self.session
         {
             session.signalling_lost();
-            if self.push_keys.is_some() || self.held.talk {
-                self.reset_push_keys(cx);
+            if self.held.talk {
+                self.disarm_talk();
                 self.apply_audio(cx);
                 cx.notify();
             }
@@ -701,7 +726,7 @@ impl Voice {
         let generation = self.client.generation();
         self.joining = true;
         self.seated = false;
-        self.reset_push_keys(cx);
+        self.disarm_talk();
         self.apply_audio(cx);
         let params = VoiceJoinParams {
             channel_id,
@@ -782,7 +807,7 @@ impl Voice {
                 this.seated = true;
                 this.state_changed(&this.client.state(), cx);
                 this.sent = None;
-                this.reset_push_keys(cx);
+                this.disarm_talk();
                 this.apply_audio(cx);
                 if let Some(session) = &this.session {
                     session.resume();
@@ -900,8 +925,10 @@ impl Voice {
             if keys_changed {
                 self.reset_push_keys(cx);
                 self.apply_audio(cx);
-            } else if let Some((_, delay)) = &self.push_keys {
-                delay.send_replace(Duration::from_millis(self.prefs.push_release_delay_ms));
+            } else if let Some((_, controls)) = &self.push_keys {
+                controls.send_modify(|state| {
+                    state.delay = Duration::from_millis(self.prefs.push_release_delay_ms)
+                });
             }
         }
         cx.notify();

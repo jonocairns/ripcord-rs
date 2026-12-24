@@ -3833,7 +3833,7 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
         ))
         .unwrap();
     let (owner, ready, _events) = rt.block_on(auth.connect(&tokens.token)).unwrap();
-    let (proxy, online) = rt.block_on(signalling_proxy(host.port));
+    let (proxy, online) = rt.block_on(proxy_with_media(host.port, true));
     let mut h = open_app();
     h.sign_in_at(&proxy, &unique("speaker"));
     let chat = h.chat_view();
@@ -3909,6 +3909,7 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
         voice.update(cx, |v, cx| {
             let mut prefs = v.prefs.clone();
             prefs.push_to_talk = Some("Ctrl+F17".into());
+            prefs.push_to_mute = Some("F18".into());
             v.set_prefs(prefs, cx);
         })
     });
@@ -3963,16 +3964,80 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
     live(&mut h, false);
     talk(&mut h);
     live(&mut h, true);
+    let (peer, _) = rt
+        .block_on(Peer::join(
+            &owner,
+            &host.url(),
+            channel_id,
+            Media::default(),
+        ))
+        .unwrap();
+    let speaker = client.state().me.id;
+    let mic = || peer.received(speaker, TrackSource::Microphone);
+    let audible = |h: &mut Harness| {
+        let start = mic();
+        h.wait_until("fresh microphone at the peer", |_| {
+            mic().loud_since(&start) > 30
+        });
+    };
+    audible(&mut h);
     let generation = client.generation();
     online.send_replace(false);
-    h.wait_until("voice keys stopped offline", |cx| {
+    h.wait_until("talk override stopped offline", |cx| {
         client.status() != Status::Connected && cx.update(|_, cx| !voice.read(cx).transmitting())
     });
+    // Only Ripcord is offline. An old or new talk press must not open a
+    // muted microphone, but push-to-mute must still close an open one.
+    talk(&mut h);
+    assert!(!h.cx.update(|_, cx| voice.read(cx).transmitting()));
+    h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_muted(false, cx)));
+    audible(&mut h);
+    let push_mute = |h: &mut Harness, mute| {
+        h.cx.update(|_, cx| {
+            voice.update(cx, |v, cx| v.set_push_held(Held { talk: false, mute }, cx))
+        });
+    };
+    push_mute(&mut h, true);
+    std::thread::sleep(Duration::from_millis(500));
+    let before = mic();
+    std::thread::sleep(Duration::from_secs(1));
+    let loud = mic().loud_since(&before);
+    eprintln!("Offline push-to-mute: {loud} loud mic chunks per second");
+    assert_eq!(loud, 0);
+    assert!(!h.cx.update(|_, cx| voice.read(cx).transmitting()));
+    push_mute(&mut h, false);
+    audible(&mut h);
+    // A second press stays down through the restore, even when talk is
+    // pressed alongside it. Losing the mute latch would open the mic.
+    h.cx.update(|_, cx| {
+        voice.update(cx, |v, cx| {
+            v.set_push_held(
+                Held {
+                    talk: true,
+                    mute: true,
+                },
+                cx,
+            );
+        })
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let restoring = mic();
     online.send_replace(true);
     h.wait_until("restored seat", |cx| {
         client.generation() != generation && cx.update(|_, cx| !voice.read(cx).joining)
     });
+    assert!(!h.cx.update(|_, cx| voice.read(cx).transmitting()));
+    assert_eq!(mic().loud_since(&restoring), 0, "mute held through restore");
+    h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_muted(true, cx)));
+    push_mute(&mut h, false);
     live(&mut h, false);
+    let restored = mic();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(mic().loud_since(&restored), 0, "no stale talk on restore");
+    talk(&mut h);
+    live(&mut h, true);
+    audible(&mut h);
+    rt.block_on(peer.close());
     h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
     h.wait_until("seat released", |_| client.state().my_voice().is_none());
     rt.block_on(owner.request::<DeleteChannel>(ChannelIdParams { channel_id }))
@@ -3982,6 +4047,11 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
 /// Cut only the desktop's WebSocket and LiveKit signalling. The other peer
 /// stays on the server directly; no host network settings change.
 async fn signalling_proxy(port: u16) -> (String, tokio::sync::watch::Sender<bool>) {
+    proxy_with_media(port, false).await
+}
+
+async fn proxy_with_media(port: u16, keep_rtc: bool) -> (String, tokio::sync::watch::Sender<bool>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", proxy.local_addr().unwrap());
@@ -3994,6 +4064,18 @@ async fn signalling_proxy(port: u16) -> (String, tokio::sync::watch::Sender<bool
             }
             tokio::spawn(async move {
                 if let Ok(mut server) = TcpStream::connect(("127.0.0.1", port)).await {
+                    if keep_rtc {
+                        let mut prefix = [0; 8];
+                        if client.read_exact(&mut prefix).await.is_err()
+                            || server.write_all(&prefix).await.is_err()
+                        {
+                            return;
+                        }
+                        if &prefix == b"GET /rtc" {
+                            let _ = tokio::io::copy_bidirectional(&mut server, &mut client).await;
+                            return;
+                        }
+                    }
                     tokio::select! {
                         _ = connection.changed() => (),
                         _ = tokio::io::copy_bidirectional(&mut server, &mut client) => (),

@@ -212,6 +212,12 @@ pub struct Held {
     pub mute: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Controls {
+    pub delay: Duration,
+    pub talk_epoch: u64,
+}
+
 #[derive(Default)]
 struct Hold {
     armed: bool,
@@ -246,6 +252,7 @@ pub struct Keys {
     mute: Option<Keybind>,
     talking: Hold,
     muting: Hold,
+    talk_epoch: u64,
 }
 
 impl Keys {
@@ -272,6 +279,7 @@ impl Keys {
             mute,
             talking: Hold::default(),
             muting: Hold::default(),
+            talk_epoch: 0,
         })
     }
 
@@ -323,19 +331,31 @@ impl Keys {
         }
     }
 
+    /// Disarm only talk after an interruption. Mute keeps its primary latch
+    /// and its original release deadline even if the connection changed.
+    fn poll(&mut self, down: impl Fn(u16) -> bool, now: Instant, controls: Controls) -> Held {
+        if self.talk_epoch != controls.talk_epoch {
+            self.talk_epoch = controls.talk_epoch;
+            self.talking = Hold::default();
+        }
+        self.sample(down, now, controls.delay)
+    }
+
     /// Publish one snapshot for the pair so simultaneous transitions never
     /// briefly open the mic. Dropping the UI receiver retires this watcher.
-    pub async fn watch(
+    pub(crate) async fn watch(
         mut self,
-        delay: tokio::sync::watch::Receiver<Duration>,
-        tx: tokio::sync::watch::Sender<Held>,
+        controls: tokio::sync::watch::Receiver<Controls>,
+        tx: tokio::sync::watch::Sender<(u64, Held)>,
     ) {
         let mut tick = tokio::time::interval(Duration::from_millis(8));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while !tx.is_closed() {
             tick.tick().await;
-            let held = self.sample(down, Instant::now(), *delay.borrow());
-            tx.send_if_modified(|last| std::mem::replace(last, held) != held);
+            let current = *controls.borrow();
+            let held = self.poll(down, Instant::now(), current);
+            let sample = (self.talk_epoch, held);
+            tx.send_if_modified(|last| std::mem::replace(last, sample).1 != held);
         }
     }
 }
@@ -466,6 +486,33 @@ mod tests {
         assert_eq!(sample(&[space]), muted);
         assert_eq!(sample(&[]), Held::default());
         assert!(sample(&[space]).talk);
+    }
+
+    #[test]
+    fn reconnect_disarms_held_talk_but_keeps_the_mute_deadline() {
+        let mut keys = Keys::new(Some("KeyT"), Some("KeyM"), |_| unreachable!()).unwrap();
+        let t = code(0x11, 0x54);
+        let m = code(0x2E, 0x4D);
+        let start = Instant::now();
+        let mut poll = |ms, talk_epoch, pressed: &[u16]| {
+            let held = keys.poll(
+                |c| pressed.contains(&c),
+                start + Duration::from_millis(ms),
+                Controls {
+                    delay: Duration::from_millis(125),
+                    talk_epoch,
+                },
+            );
+            (held.talk, held.mute)
+        };
+        assert_eq!(poll(0, 0, &[]), (false, false));
+        assert_eq!(poll(10, 0, &[t]), (true, false));
+        assert_eq!(poll(20, 1, &[t, m]), (false, true));
+        assert_eq!(poll(30, 1, &[t]), (false, true));
+        assert_eq!(poll(154, 2, &[t]), (false, true));
+        assert_eq!(poll(155, 2, &[t]), (false, false));
+        assert_eq!(poll(160, 2, &[]), (false, false));
+        assert_eq!(poll(170, 2, &[t]), (true, false));
     }
 
     #[test]
