@@ -217,6 +217,7 @@ async fn main() -> Result<()> {
                         "width": r.width,
                         "height": r.height,
                         "peak": r.peak,
+                        "loud": r.loud,
                         "live": r.live,
                     }))
                     .collect();

@@ -40,7 +40,7 @@ final class VoiceRulesTests: XCTestCase {
         let sam: Int64 = 7
         let ava: Int64 = 9
         func screen(_ userId: Int64, watching: Int64?, muted: Bool = false) -> Bool {
-            VoiceRules.subscribe(.screen, of: userId, watching: watching, deafened: false, muted: muted)
+            VoiceRules.subscribe(.screen, of: userId, watching: watching, muted: muted)
         }
         XCTAssertTrue(screen(sam, watching: sam))
         XCTAssertFalse(screen(ava, watching: sam))
@@ -49,14 +49,12 @@ final class VoiceRulesTests: XCTestCase {
         XCTAssertFalse(screen(sam, watching: sam, muted: true))
     }
 
-    func testDeafenStopsMicrophonesAndShareAudioButNotTheVideo() {
+    func testOnlyTheWatchedShareAddsAudioToTheMicrophones() {
         let sam: Int64 = 7
-        XCTAssertTrue(VoiceRules.subscribe(.microphone, of: sam, watching: nil, deafened: false, muted: false))
-        XCTAssertFalse(VoiceRules.subscribe(.microphone, of: sam, watching: nil, deafened: true, muted: false))
-        XCTAssertTrue(VoiceRules.subscribe(.screenAudio, of: sam, watching: sam, deafened: false, muted: false))
-        XCTAssertFalse(VoiceRules.subscribe(.screenAudio, of: sam, watching: sam, deafened: true, muted: false))
-        XCTAssertFalse(VoiceRules.subscribe(.screenAudio, of: sam, watching: nil, deafened: false, muted: false))
-        XCTAssertTrue(VoiceRules.subscribe(.screen, of: sam, watching: sam, deafened: true, muted: false))
+        XCTAssertTrue(VoiceRules.subscribe(.microphone, of: sam, watching: nil, muted: false))
+        XCTAssertTrue(VoiceRules.subscribe(.screenAudio, of: sam, watching: sam, muted: false))
+        XCTAssertFalse(VoiceRules.subscribe(.screenAudio, of: sam, watching: nil, muted: false))
+        XCTAssertFalse(VoiceRules.subscribe(.screenAudio, of: sam, watching: 9, muted: false))
     }
 
     func testLiveKitConnectsToTheServerOriginWithWebSockets() {

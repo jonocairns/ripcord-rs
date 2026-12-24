@@ -203,6 +203,7 @@ stage "test ${RIPCORD_IOS_SHARD:-all}"
 xcode TEST_RUNNER_RIPCORD_SERVER_URL="$url" "${fixture_env[@]}" \
   TEST_RUNNER_RIPCORD_SYNTHETIC_AUDIO=1 \
   TEST_RUNNER_RIPCORD_E2E_SERVER_LOG="$work/server.log" \
+  TEST_RUNNER_RIPCORD_E2E_PEER_LOG="$work/peer.out" \
   TEST_RUNNER_RIPCORD_CONTROL_DIR="$work/control" \
   TEST_RUNNER_RIPCORD_SCREENSHOT_DIR="${RIPCORD_IOS_SCREENSHOT_DIR:-}" \
   xcodebuild test-without-building "${args[@]}" "${filter[@]}"

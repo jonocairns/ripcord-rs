@@ -8,7 +8,7 @@ import os
 /// carries its media.
 ///
 /// iOS publishes only the microphone, and only when the token allows it. It
-/// subscribes to every microphone unless deafened, and to one watched screen
+/// subscribes to every microphone and to one watched screen
 /// share with its audio. After the Ripcord connection comes back (its
 /// generation changes), it takes back its seat with `voice.restoreOrJoin`
 /// and keeps the room, whose media never stopped.
@@ -62,6 +62,9 @@ final class VoiceModel {
     // A channel can be left and rejoined while an earlier request is suspended.
     @ObservationIgnored private var callID = UUID()
     @ObservationIgnored private var signingOut = false
+    @ObservationIgnored private var applyingMic = false
+    @ObservationIgnored private var reportingState = false
+    @ObservationIgnored private var latestChange: VoiceTrace?
     #if DEBUG
         enum JoinStep { case admitted, connected }
         @ObservationIgnored var beforeResumingJoin: ((JoinStep) async throws -> Void)?
@@ -174,24 +177,37 @@ final class VoiceModel {
         if deafened && micMuted {
             deafened = false
             muteIntent = false
-            sync()
         } else {
             muteIntent.toggle()
         }
+        changedAudio(.mute, silenced: micMuted)
         InteractionSounds.play(muteIntent ? .mute : .unmute)
-        updateActivity()
-        let trace = client.beginVoice(operation: .mute, channelId: channelId)
-        Task { await applyMicrophone(change: trace, silenced: micMuted) }
     }
 
     /// Deafening stops all incoming audio and the microphone.
     func toggleDeafen() {
         guard channelId != nil else { return }
         deafened.toggle()
+        changedAudio(.deafen, silenced: deafened)
         InteractionSounds.play(deafened ? .deafen : .undeafen)
-        sync()
-        let trace = client.beginVoice(operation: .deafen, channelId: channelId)
-        Task { await applyMicrophone(change: trace, silenced: deafened) }
+    }
+
+    // Gate the existing signal paths before awaiting LiveKit, the server or
+    // a cue. The device still closes input on mute to release the indicator.
+    private func gateAudio() {
+        let mixer = AudioManager.shared.mixer
+        mixer.micVolume = micMuted ? 0 : 1
+        mixer.outputVolume = deafened ? 0 : 1
+    }
+
+    private func changedAudio(_ operation: VoiceOperation, silenced: Bool) {
+        defer { updateActivity() }
+        guard let room else { return }
+        let trace = client.beginVoice(operation: operation, channelId: channelId)
+        gateAudio()
+        trace?.record(step: silenced ? .muted : .applied)
+        latestChange = trace
+        Task { if self.room === room { await applyMicrophone() } }
     }
 
     func watch(_ userId: Int64) {
@@ -300,9 +316,11 @@ final class VoiceModel {
 
     /// The audio session for voice chat. On the simulator, with
     /// RIPCORD_SYNTHETIC_AUDIO=1, a tone replaces the host's audio devices.
-    private static let audioPrepared: Bool = {
+    private static let captureOptions: AudioCaptureOptions = {
+        var options = AudioCaptureOptions()
         #if DEBUG && targetEnvironment(simulator)
-            if SyntheticAudio.enableIfRequested() { return true }
+            // Noise suppression otherwise learns to remove the steady tone.
+            if SyntheticAudio.enableIfRequested() { options = .noProcessing }
         #endif
         AudioManager.shared.sessionConfiguration = AudioSessionConfiguration(
             category: .playAndRecord,
@@ -317,11 +335,10 @@ final class VoiceModel {
             Logger(subsystem: "nz.ripcord", category: "voice")
                 .error("setting the mute mode failed: \((error as NSError).code)")
         }
-        return true
+        return options
     }()
 
     private func connect(_ joined: VoiceJoinOutput, trace: VoiceTrace?) async throws {
-        _ = Self.audioPrepared
         guard let url = VoiceRules.livekitURL(serverURL) else {
             trace?.record(step: .connectFailed)
             throw RipcordError.Network(message: "no LiveKit URL for \(serverURL)")
@@ -333,11 +350,13 @@ final class VoiceModel {
             delegate: events,
             connectOptions: ConnectOptions(autoSubscribe: false),
             roomOptions: RoomOptions(
+                defaultAudioCaptureOptions: Self.captureOptions,
                 dataStreamOptions: DataStreamOptions(), reportRemoteTrackStatistics: true,
                 singlePeerConnection: false))
         self.room = room
         self.events = events
         sources = joined.sources
+        gateAudio()
         generation = client.generation()
         do {
             try await room.connect(url: url, token: joined.token)
@@ -390,6 +409,13 @@ final class VoiceModel {
     /// Detaches the room and its decoded media without ending the call.
     private func dropMedia() -> Room? {
         let room = room
+        if room != nil {
+            AudioManager.shared.mixer.micVolume = 0
+            AudioManager.shared.mixer.outputVolume = 0
+        }
+        applyingMic = false
+        reportingState = false
+        latestChange = nil
         audioProbe = nil
         videoProbe = nil
         reconnectTrace = nil
@@ -412,50 +438,72 @@ final class VoiceModel {
         return room
     }
 
-    /// Publishes, mutes, or unpublishes the microphone as the intent and
-    /// the token allow, then tells the server.
-    private func applyMicrophone(change: VoiceTrace? = nil, silenced: Bool = false) async {
+    /// Coalesce taps during a device restart. Only the current room may
+    /// reopen input, and only if the latest intent still needs it.
+    private func applyMicrophone() async {
         guard let room else { return }
+        gateAudio()
+        reportState(in: room)
+        guard !applyingMic else { return }
+        applyingMic = true
+        defer { if self.room === room { applyingMic = false } }
         let local = room.localParticipant
-        let trace = change ?? client.beginVoice(operation: .microphone, channelId: channelId)
-        do {
-            if canSpeak {
-                let enabled = !micMuted
-                let publication = try await local.setMicrophone(enabled: enabled)
-                guard self.room === room else { return }
-                if change == nil && enabled {
-                    if publication != nil {
-                        trace?.record(step: .captured)
-                        trace?.record(step: .published)
-                    } else {
-                        trace?.record(step: .publishFailed)
+        while self.room === room {
+            let enabled = !micMuted
+            let allowed = canSpeak
+            let trace = client.beginVoice(operation: .microphone, channelId: channelId)
+            do {
+                if !allowed {
+                    guard let mic = local.trackPublications.values.first(where: {
+                        $0.source == .microphone
+                    }) as? LocalTrackPublication else { return }
+                    try await local.unpublish(publication: mic)
+                } else if local.isMicrophoneEnabled() != enabled {
+                    let publication = try await local.setMicrophone(enabled: enabled)
+                    guard self.room === room else { return }
+                    if enabled {
+                        if publication != nil {
+                            trace?.record(step: .captured)
+                            trace?.record(step: .published)
+                        } else {
+                            trace?.record(step: .publishFailed)
+                        }
                     }
                 }
-            } else if let mic = local.trackPublications.values.first(where: {
-                $0.source == .microphone
-            }) as? LocalTrackPublication {
-                try await local.unpublish(publication: mic)
-            }
-            change?.record(step: silenced ? .muted : .applied)
-        } catch {
-            guard self.room === room else { return }
-            if change != nil {
-                trace?.record(step: .applyFailed)
-            } else {
+            } catch {
+                guard self.room === room else { return }
                 switch (error as? LiveKitError)?.type {
                 case .deviceAccessDenied?, .deviceNotFound?, .audioEngine?, .audioSession?:
                     trace?.record(step: .captureFailed)
                 default: trace?.record(step: .publishFailed)
                 }
+                log.error("updating the microphone failed: \((error as NSError).code)")
+                errorMessage = "Couldn't use the microphone."
             }
-            log.error("updating the microphone failed: \((error as NSError).code)")
-            errorMessage = "Couldn't use the microphone."
+            if enabled == !micMuted, allowed == canSpeak { return }
         }
-        guard self.room === room else { return }
-        do {
-            _ = try await client.voiceUpdateState(micMuted: micMuted, soundMuted: deafened, trace: change)
-        } catch {
-            log.error("reporting the voice state failed: \((error as NSError).code)")
+    }
+
+    /// Keep writes ordered without making a device restart wait on a reply.
+    private func reportState(in room: Room) {
+        guard !reportingState else { return }
+        reportingState = true
+        Task {
+            defer { if self.room === room { reportingState = false } }
+            while self.room === room {
+                let (muted, silent) = (micMuted, deafened)
+                let trace = latestChange
+                latestChange = nil
+                do {
+                    _ = try await client.voiceUpdateState(micMuted: muted, soundMuted: silent, trace: trace)
+                } catch {
+                    log.error("reporting the voice state failed: \((error as NSError).code)")
+                }
+                if muted == micMuted, silent == deafened {
+                    if self.room === room { latestChange = nil }
+                    return
+                }
+            }
         }
     }
 
@@ -534,7 +582,7 @@ final class VoiceModel {
                 default: .other
                 }
             let want = VoiceRules.subscribe(
-                feed, of: userId, watching: liveWatch, deafened: deafened, muted: publication.isMuted)
+                feed, of: userId, watching: liveWatch, muted: publication.isMuted)
             let sid = publication.sid.stringValue
             let key = ObjectIdentifier(publication)
             // A mute on the publication we were watching ends that share.

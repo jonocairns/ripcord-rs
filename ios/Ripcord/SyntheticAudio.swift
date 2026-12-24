@@ -23,7 +23,7 @@
                     .error("manual rendering mode failed: \((error as NSError).code)")
                 return false
             }
-            AudioManager.shared.set(engineObservers: [ToneInput()])
+            AudioManager.shared.set(engineObservers: [ToneInput(), AudioManager.shared.mixer])
             return true
         }
     }
@@ -65,11 +65,11 @@
             _ engine: AVAudioEngine, src: AVAudioNode?, dst: AVAudioNode, format: AVAudioFormat,
             context: [AnyHashable: Any]
         ) -> Int {
-            // Float samples at the engine's rate; the input mixer converts.
+            // Route the test tone through the same mic mixer as device input.
             let tone = AVAudioFormat(standardFormatWithSampleRate: format.sampleRate, channels: 1)
             phase.sampleRate = format.sampleRate
-            engine.connect(node, to: dst, format: tone)
-            return 0
+            return next?.engineWillConnectInput(
+                engine, src: node, dst: dst, format: tone ?? format, context: context) ?? 0
         }
     }
 
