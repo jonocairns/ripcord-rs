@@ -209,7 +209,7 @@ struct Flags {
     input_lost: AtomicBool,
     levels: Arc<Mutex<Mix>>,
     /// Silences remote tracks, not local effects.
-    deafened: AtomicBool,
+    deafened: Arc<AtomicBool>,
 }
 
 /// Ten-millisecond chunks at the fake speakers, after jitter buffering,
@@ -253,6 +253,7 @@ impl Audio {
         playback: Arc<Mutex<Playback>>,
         effects: Effects,
         levels: Arc<Mutex<Mix>>,
+        deafened: Arc<AtomicBool>,
     ) -> Result<Audio> {
         let fake = std::env::var_os("RIPCORD_FAKE_AUDIO").is_some_and(|v| v == "1");
         let (running, stop) = std::sync::mpsc::channel();
@@ -261,6 +262,7 @@ impl Audio {
             flags: Arc::new(Flags {
                 effects,
                 levels,
+                deafened,
                 ..Default::default()
             }),
             mic,
@@ -407,10 +409,6 @@ impl Audio {
 
     pub(super) fn set_transmitting(&self, permit: Option<tokio::sync::watch::Receiver<()>>) {
         self.gate.lock().unwrap().set(permit);
-    }
-
-    pub fn set_deafened(&self, on: bool) {
-        self.flags.deafened.store(on, Ordering::Relaxed);
     }
 
     /// Plays a subscribed remote audio track until it ends or the returned

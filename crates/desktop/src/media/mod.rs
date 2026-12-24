@@ -35,7 +35,10 @@ use ripcord_client::diagnostics::{Action, Reason, Stage};
 use std::ptr::NonNull;
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -454,6 +457,9 @@ enum Request {
 struct Shared {
     snapshot: Mutex<Snapshot>,
     playback: Arc<Mutex<audio::Playback>>,
+    /// Only Session::send writes this, so queued commands and replacement
+    /// devices cannot undo a newer deafen at the speakers.
+    deafened: Arc<AtomicBool>,
     effects: audio::Effects,
     changed: watch::Sender<()>,
     /// Wakes on each new frame of the watched video, apart from `changed`,
@@ -538,6 +544,7 @@ impl Session {
         let identity = room.local_participant().identity().to_string();
         let shared = Arc::new(Shared {
             playback: Arc::default(),
+            deafened: Arc::new(AtomicBool::new(join.deafened)),
             effects: audio::Effects::default(),
             snapshot: Mutex::new(Snapshot {
                 allowed: join.allowed,
@@ -603,6 +610,9 @@ impl Session {
             Cmd::Transmit(_) | Cmd::Deafen(_) | Cmd::PushToTalk(_) => {
                 if matches!(cmd, Cmd::Transmit(false) | Cmd::Deafen(true)) {
                     self.stop_mic.send_replace(());
+                }
+                if let Cmd::Deafen(on) = cmd {
+                    self.shared.deafened.store(on, Ordering::Relaxed);
                 }
                 Some(self.stop_mic.subscribe())
             }
@@ -1135,9 +1145,10 @@ impl Worker {
         let (devices, lost) = (self.devices.clone(), self.lost.clone());
         let playback = self.shared.playback.clone();
         let effects = self.shared.effects.clone();
+        let deafened = self.shared.deafened.clone();
         let mix = self.mix.clone();
         let opened = tokio::task::spawn_blocking(move || {
-            Audio::start(mic, &devices, lost, playback, effects, mix)
+            Audio::start(mic, &devices, lost, playback, effects, mix, deafened)
         })
         .await?
         .inspect_err(|error| {
@@ -1233,7 +1244,6 @@ impl Worker {
             audio.set_transmitting(
                 (transmitting && self.mic.is_some()).then(|| self.mic_permit.clone()),
             );
-            audio.set_deafened(self.deafened);
         }
         if let Some((mic, _)) = &self.mic {
             match (transmitting, mic.is_muted()) {

@@ -468,6 +468,63 @@ async fn mic_stops_while_the_media_worker_is_stalled() {
     viewer.room.close().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs livekit-server; run by scripts/e2e.sh"]
+async fn deafen_stops_playback_while_the_media_worker_is_stalled() {
+    let mut results = Vec::new();
+    for source in [TrackSource::Microphone, TrackSource::ScreenshareAudio] {
+        let (_livekit, viewer, session) = call(VideoCodec::H264, source).await;
+        if source == TrackSource::ScreenshareAudio {
+            watch(&session, &viewer).await;
+        }
+        wait_until("audible remote tone", || session.fake_playback().loud > 50).await;
+        let changes = session.subscribe();
+        let stall = changes.borrow();
+        session.send(Cmd::Share(None));
+        // A stale undeafen, then a device reopen, must not restore playback
+        // while the worker catches up to the latest command.
+        session.send(Cmd::Deafen(false));
+        session.send(Cmd::Devices(Devices::default()));
+        assert!(loud_in_a_second(&viewer).await > 50);
+        session.send(Cmd::Deafen(true));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let before = session.fake_playback();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let during = session.fake_playback();
+        assert!(during.chunks - before.chunks > 50);
+        assert!(matches!(
+            viewer.publication(TrackSource::Microphone),
+            Some((_, false))
+        ));
+        drop(stall);
+        wait_until("queued deafen applied", || {
+            matches!(viewer.publication(TrackSource::Microphone), Some((_, true)))
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let after = session.fake_playback();
+        results.push((
+            source,
+            during.nonzero - before.nonzero,
+            after.nonzero - during.nonzero,
+        ));
+        session.send(Cmd::Deafen(false));
+        wait_until("remote tone after undeafen", || {
+            session.fake_playback().loud > after.loud + 30
+        })
+        .await;
+        assert!(loud_in_a_second(&viewer).await > 50);
+        session.leave().await;
+        viewer.room.close().await.unwrap();
+    }
+    eprintln!("Nonzero speaker chunks during stall and recovery: {results:?}");
+    assert!(
+        results
+            .iter()
+            .all(|(_, during, after)| (*during, *after) == (0, 0))
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs livekit-server; run by scripts/e2e.sh"]
 async fn a_late_mic_grant_cannot_revive_a_previous_talk_press() {
