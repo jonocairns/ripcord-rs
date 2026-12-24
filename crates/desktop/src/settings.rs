@@ -819,6 +819,15 @@ impl SettingsView {
                 cx,
                 |p, v| p.output = v,
             ))
+            .when_some(self.voice(cx), |el, voice| {
+                el.child(wide_row(
+                    "Master output",
+                    "Adjusts voices, streams and sound effects immediately.",
+                    crate::mixer::Volume::master(&voice.read(cx).output),
+                    stacked,
+                    cx,
+                ))
+            })
             .when(capture::SUPPORTED, |row| {
                 row.child(device_menu(
                     "voice-camera",

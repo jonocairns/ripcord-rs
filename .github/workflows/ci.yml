@@ -161,6 +161,13 @@ jobs:
           # another Xcode fails to link.
           prefix-key: v0-rust-xcode-27.2
           cache-on-failure: true
+      # A failed clippy run can leave even an exact hit without the libraries.
+      - name: Refresh cached Sherpa native libraries
+        run: |
+          if [[ -d "$CARGO_TARGET_DIR/sherpa-onnx-prebuilt" ]]; then
+            rm -rf "$CARGO_TARGET_DIR/sherpa-onnx-prebuilt"
+            cargo clean --locked -p sherpa-onnx-sys
+          fi
       - run: scripts/check.sh
       - run: scripts/e2e.sh
       - name: Disk left

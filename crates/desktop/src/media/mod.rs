@@ -455,6 +455,7 @@ pub struct Join {
     pub transmitting: bool,
     pub deafened: bool,
     pub devices: Devices,
+    pub mix: Arc<Mutex<audio::Mix>>,
 }
 
 /// A connected voice session. Dropping it leaves the room.
@@ -526,10 +527,12 @@ impl Session {
         let (ended_tx, ended_rx) = mpsc::unbounded_channel();
         let mut worker = Worker {
             hearing: Probe::new(action, None),
+            stream_audio: None,
             viewing: None,
             device_retry: None,
             room,
             audio: None,
+            mix: join.mix,
             mic: None,
             screen: None,
             camera: None,
@@ -729,10 +732,12 @@ impl Video {
 
 struct Worker {
     hearing: Probe,
+    stream_audio: Option<(TrackSid, Probe)>,
     viewing: Option<Probe>,
     device_retry: Option<Action>,
     room: Arc<Room>,
     audio: Option<Audio>,
+    mix: Arc<Mutex<audio::Mix>>,
     /// The mic publication and its sender, kept across device changes:
     /// each republish leaves a transceiver behind in livekit 0.13.
     mic: Option<(LocalTrackPublication, PcmSender)>,
@@ -800,6 +805,7 @@ impl Worker {
                     Some(Request::SignallingLost) => self.signalling_lost = true,
                     Some(Request::Restore { url, token, allowed, restored, action, done }) => {
                         self.hearing = Probe::new(action.clone(), None);
+                        self.stream_audio = None;
                         self.check_captures().await;
                         if restored && self.room.connection_state() != ConnectionState::Disconnected {
                             if self.room.connection_state() == ConnectionState::Connected {
@@ -862,9 +868,13 @@ impl Worker {
                     };
                     self.problem(what.into());
                 }
-                _ = progress.tick(), if self.hearing.waiting() || self.viewing.as_ref().is_some_and(Probe::waiting) => {
+                _ = progress.tick(), if self.hearing.waiting() || self.viewing.as_ref().is_some_and(Probe::waiting)
+                    || self.stream_audio.as_ref().is_some_and(|(_, p)| p.waiting()) => {
                     if let Some(audio) = &self.audio {
-                        self.hearing.audio(&self.room, audio, self.deafened).await;
+                        self.hearing.audio(&self.room, audio, None).await;
+                        if let Some((sid, probe)) = &mut self.stream_audio {
+                            probe.audio(&self.room, audio, Some(sid)).await;
+                        }
                     }
                     if let Some(viewing) = &mut self.viewing {
                         viewing.check((false, false));
@@ -1002,6 +1012,7 @@ impl Worker {
 
     fn media_restored(&mut self) {
         self.hearing.action.stage(Stage::MediaConnect, Reason::Ok);
+        self.stream_audio = None;
         self.watch_probe();
     }
 
@@ -1024,11 +1035,20 @@ impl Worker {
         });
     }
 
-    fn play(&mut self, track: RemoteAudioTrack) {
+    fn play(
+        &mut self,
+        participant: &RemoteParticipant,
+        publication: &RemoteTrackPublication,
+        track: RemoteAudioTrack,
+    ) {
         if let Some(audio) = &self.audio {
-            self.hearing.subscribed();
-            let task = audio.play(track.clone());
-            self.track_task(track.sid(), task);
+            let channel =
+                audio::Channel::remote(participant.identity().to_string(), publication.source());
+            if publication.source() == TrackSource::Microphone {
+                self.hearing.subscribed();
+            }
+            let sid = track.sid();
+            self.track_task(sid, audio.play(track, channel));
         }
     }
 
@@ -1074,8 +1094,9 @@ impl Worker {
         let (devices, lost) = (self.devices.clone(), self.lost.clone());
         let playback = self.shared.playback.clone();
         let effects = self.shared.effects.clone();
+        let mix = self.mix.clone();
         let opened = tokio::task::spawn_blocking(move || {
-            Audio::start(mic, &devices, lost, playback, effects)
+            Audio::start(mic, &devices, lost, playback, effects, mix)
         })
         .await?
         .inspect_err(|error| {
@@ -1088,18 +1109,12 @@ impl Worker {
         action.stage(Stage::Output, opened.device_result(&self.devices, false));
         self.attach_audio(opened);
         // Tracks subscribed before a reopen play through the new mixer.
-        let subscribed: Vec<RemoteAudioTrack> = self
-            .room
-            .remote_participants()
-            .values()
-            .flat_map(|p| p.track_publications().into_values())
-            .filter_map(|publication| match publication.track() {
-                Some(RemoteTrack::Audio(track)) => Some(track),
-                _ => None,
-            })
-            .collect();
-        for track in subscribed {
-            self.play(track);
+        for participant in self.room.remote_participants().values() {
+            for publication in participant.track_publications().values() {
+                if let Some(RemoteTrack::Audio(track)) = publication.track() {
+                    self.play(participant, publication, track);
+                }
+            }
         }
         Ok(())
     }
@@ -1507,6 +1522,7 @@ impl Worker {
                 action.stage(Stage::Disconnect, Reason::Interrupted);
                 action.retry();
                 self.hearing = Probe::new(action, None);
+                self.stream_audio = None;
                 self.viewing = None;
                 self.shared.update(|s| {
                     s.reconnecting = true;
@@ -1572,13 +1588,20 @@ impl Worker {
             }
             RoomEvent::TrackSubscribed {
                 track: RemoteTrack::Audio(track),
-                ..
-            } => self.play(track),
+                participant,
+                publication,
+            } => self.play(&participant, &publication, track),
             RoomEvent::TrackSubscriptionFailed { track_sid, .. } => {
                 if self.shared.snapshot.lock().unwrap().watching.as_ref() == Some(&track_sid) {
                     if let Some(probe) = &mut self.viewing {
                         probe.failed();
                     }
+                } else if let Some((_, probe)) = self
+                    .stream_audio
+                    .as_mut()
+                    .filter(|(sid, _)| *sid == track_sid)
+                {
+                    probe.failed();
                 } else {
                     self.hearing.failed();
                 }
@@ -1742,6 +1765,7 @@ impl Worker {
     fn sync_remote(&mut self, reconnected: bool) {
         let mut watching = None;
         let mut expect_audio = false;
+        let mut stream_audio = None;
         let mut videos = Vec::new();
         let participants = self.room.remote_participants();
         for participant in participants.values() {
@@ -1774,7 +1798,12 @@ impl Worker {
                         expect_audio |= !publication.is_muted();
                         true
                     }
-                    TrackSource::ScreenshareAudio => watched_screen,
+                    TrackSource::ScreenshareAudio => {
+                        if watched_screen {
+                            stream_audio = Some((publication.sid(), !publication.is_muted()));
+                        }
+                        watched_screen
+                    }
                     _ => watching.as_ref() == Some(&publication.sid()),
                 };
                 // Desired survives a reconnect even when the SFU lost the
@@ -1785,6 +1814,24 @@ impl Worker {
             }
         }
         self.hearing.expect_audio(expect_audio);
+        if let Some((sid, expected)) = stream_audio {
+            if self
+                .stream_audio
+                .as_ref()
+                .is_some_and(|(old, _)| *old != sid)
+            {
+                self.stream_audio = None;
+            }
+            let (_, probe) = self.stream_audio.get_or_insert_with(|| {
+                (
+                    sid,
+                    Probe::new(self.hearing.action.fresh("voice.streamAudio"), None),
+                )
+            });
+            probe.expect_audio(expected);
+        } else {
+            self.stream_audio = None;
+        }
         videos.sort_by(|a, b| (&a.identity, a.sid.as_str()).cmp(&(&b.identity, b.sid.as_str())));
         let watched_live = watching
             .as_ref()

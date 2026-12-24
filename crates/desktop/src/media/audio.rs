@@ -34,6 +34,7 @@ use livekit::{
     },
 };
 use ripcord_client::diagnostics::{Reason, Stage};
+use serde::{Deserialize, Serialize};
 
 pub const RATE: u32 = 48_000;
 /// 10 ms of mono audio, the unit the APM and the audio sources work in.
@@ -90,8 +91,86 @@ pub fn list_devices() -> (Vec<String>, Vec<String>) {
     )
 }
 
-#[derive(Default)]
+/// A publication SID changes on reconnect. The publisher's identity and the
+/// distinction between microphone and shared audio survive it.
+#[derive(Clone)]
+pub(crate) enum Channel {
+    Master,
+    Voice(String),
+    Stream(String),
+}
+
+impl Channel {
+    pub(super) fn remote(identity: String, source: TrackSource) -> Self {
+        match source {
+            TrackSource::ScreenshareAudio => Self::Stream(identity),
+            _ => Self::Voice(identity),
+        }
+    }
+
+    pub(crate) fn max(&self) -> u8 {
+        if matches!(self, Self::Voice(_)) {
+            200
+        } else {
+            100
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Level {
+    pub percent: u8,
+    pub muted: bool,
+}
+
+impl Default for Level {
+    fn default() -> Self {
+        Self {
+            percent: 100,
+            muted: false,
+        }
+    }
+}
+
+impl Level {
+    pub(crate) fn gain(self) -> u8 {
+        if self.muted { 0 } else { self.percent }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Mix {
+    master: Level,
+    voices: HashMap<String, Level>,
+    streams: HashMap<String, Level>,
+}
+
+impl Mix {
+    pub(crate) fn level(&self, channel: &Channel) -> Level {
+        let mut level = match channel {
+            Channel::Master => self.master,
+            Channel::Voice(id) => self.voices.get(id).copied().unwrap_or_default(),
+            Channel::Stream(id) => self.streams.get(id).copied().unwrap_or_default(),
+        };
+        level.percent = level.percent.min(channel.max());
+        level
+    }
+
+    pub(crate) fn set(&mut self, channel: &Channel, level: Level) {
+        match channel {
+            Channel::Master => self.master = level,
+            Channel::Voice(id) => {
+                self.voices.insert(id.clone(), level);
+            }
+            Channel::Stream(id) => {
+                self.streams.insert(id.clone(), level);
+            }
+        }
+    }
+}
+
 struct Jitter {
+    channel: Channel,
     buf: VecDeque<i16>,
     playing: bool,
     decoded: u64,
@@ -107,19 +186,19 @@ type Mixer = Arc<Mutex<HashMap<TrackSid, Jitter>>>;
 /// Mono 48 kHz effects. Overlay rather than append so a burst never queues
 /// more than the longest clip. Decode on the sound thread, not in cpal.
 #[derive(Clone, Default)]
-pub(crate) struct Effects(Arc<Mutex<VecDeque<i16>>>);
+pub(crate) struct Effects(Arc<Mutex<VecDeque<i32>>>);
 
 impl Effects {
     pub fn add(&self, clip: impl rodio::Source + 'static) {
         let samples: Vec<_> = rodio::source::UniformSourceIterator::new(clip, 1, RATE)
-            .map(|s| (s * i16::MAX as f32) as i16)
+            .map(|s| (s * i16::MAX as f32) as i32)
             .collect();
         let mut queue = self.0.lock().unwrap();
         if queue.len() < samples.len() {
             queue.resize(samples.len(), 0);
         }
         for (out, sample) in queue.iter_mut().zip(samples) {
-            *out = out.saturating_add(sample);
+            *out += sample;
         }
     }
 }
@@ -128,6 +207,7 @@ impl Effects {
 struct Flags {
     effects: Effects,
     input_lost: AtomicBool,
+    levels: Arc<Mutex<Mix>>,
     /// Silences remote tracks, not local effects.
     deafened: AtomicBool,
 }
@@ -172,6 +252,7 @@ impl Audio {
         lost: Arc<tokio::sync::Notify>,
         playback: Arc<Mutex<Playback>>,
         effects: Effects,
+        levels: Arc<Mutex<Mix>>,
     ) -> Result<Audio> {
         let fake = std::env::var_os("RIPCORD_FAKE_AUDIO").is_some_and(|v| v == "1");
         let (running, stop) = std::sync::mpsc::channel();
@@ -179,6 +260,7 @@ impl Audio {
             mixer: Mixer::default(),
             flags: Arc::new(Flags {
                 effects,
+                levels,
                 ..Default::default()
             }),
             mic,
@@ -249,6 +331,13 @@ impl Audio {
 
     pub(super) fn input_lost(&self) -> bool {
         self.flags.input_lost.swap(false, Ordering::Relaxed)
+    }
+
+    pub(super) fn silenced(&self, channel: &Channel) -> bool {
+        let mix = self.flags.levels.lock().unwrap();
+        self.flags.deafened.load(Ordering::Relaxed)
+            || mix.master.gain() == 0
+            || mix.level(channel).gain() == 0
     }
 
     pub(super) fn progress(&self, sid: &TrackSid) -> (u64, u64) {
@@ -326,14 +415,30 @@ impl Audio {
 
     /// Plays a subscribed remote audio track until it ends or the returned
     /// handle aborts it.
-    pub fn play(&self, track: RemoteAudioTrack) -> tokio::task::AbortHandle {
+    pub(super) fn play(
+        &self,
+        track: RemoteAudioTrack,
+        channel: Channel,
+    ) -> tokio::task::AbortHandle {
         let mixer = self.mixer.clone();
+        let sid = track.sid();
+        mixer.lock().unwrap().insert(
+            sid.clone(),
+            Jitter {
+                channel,
+                buf: VecDeque::new(),
+                playing: false,
+                decoded: 0,
+                played: 0,
+            },
+        );
         let task = tokio::spawn(async move {
-            let sid = track.sid();
             let mut stream = NativeAudioStream::new(track.rtc_track(), RATE as i32, 1);
             while let Some(frame) = stream.next().await {
                 let mut mixer = mixer.lock().unwrap();
-                let jitter = mixer.entry(sid.clone()).or_default();
+                let Some(jitter) = mixer.get_mut(&sid) else {
+                    return;
+                };
                 let queue = &mut jitter.buf;
                 queue.extend(frame.data.iter());
                 jitter.decoded += frame.data.len() as u64;
@@ -455,30 +560,38 @@ impl Resample {
 fn mix(mixer: &Mixer, flags: &Flags) -> Vec<i16> {
     let mut mixer = mixer.lock().unwrap();
     let deafened = flags.deafened.load(Ordering::Relaxed);
+    let levels = flags.levels.lock().unwrap();
+    let master = i64::from(levels.level(&Channel::Master).gain());
+    // Sum in hundredths of a sample. Apply master before the only clip,
+    // so a boosted voice still has headroom when listening quietly.
+    let mut sum = [0i64; CHUNK];
+    for jitter in mixer.values_mut() {
+        if !jitter.playing && jitter.buf.len() < 2 * CHUNK {
+            continue;
+        }
+        let gain = if deafened {
+            0
+        } else {
+            levels.level(&jitter.channel).gain()
+        };
+        // Drain even a silent track so unmuting never replays old audio.
+        let count = jitter.buf.len().min(CHUNK);
+        jitter.playing = count == CHUNK;
+        for (out, sample) in sum.iter_mut().zip(jitter.buf.drain(..count)) {
+            *out += i64::from(sample) * i64::from(gain);
+        }
+        // Draining a muted track keeps it current, but is not playout.
+        if count > 0 && gain > 0 && master > 0 {
+            jitter.played = jitter.decoded - jitter.buf.len() as u64;
+        }
+    }
+    drop(levels);
     let mut effects = flags.effects.0.lock().unwrap();
-    (0..CHUNK)
-        .map(|_| {
-            let mut sum = 0i32;
-            for jitter in mixer.values_mut() {
-                // Start each track once 20 ms is buffered, and rebuffer after
-                // an underrun.
-                jitter.playing = jitter.playing || jitter.buf.len() >= 960;
-                match jitter.buf.pop_front() {
-                    Some(sample) if jitter.playing => {
-                        if !deafened {
-                            jitter.played = jitter.decoded - jitter.buf.len() as u64;
-                        }
-                        sum += sample as i32;
-                    }
-                    Some(sample) => jitter.buf.push_front(sample),
-                    None => jitter.playing = false,
-                }
-            }
-            if deafened {
-                sum = 0;
-            }
-            sum += i32::from(effects.pop_front().unwrap_or_default());
-            sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+    sum.into_iter()
+        .map(|remote| {
+            let effect = i64::from(effects.pop_front().unwrap_or_default());
+            let sample = (remote + effect * 100) * master / 10_000;
+            sample.clamp(i16::MIN as i64, i16::MAX as i64) as i16
         })
         .collect()
 }
@@ -617,6 +730,104 @@ fn run_devices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_drains_and_empty_callbacks_do_not_advance_playout() {
+        let flags = Flags::default();
+        let mixer = Mixer::default();
+        let sid = TrackSid::try_from("TR_mic".to_owned()).unwrap();
+        let voice = Channel::Voice("alex".into());
+        mixer.lock().unwrap().insert(
+            sid.clone(),
+            Jitter {
+                channel: voice.clone(),
+                buf: vec![1000; 5 * CHUNK].into(),
+                playing: false,
+                decoded: (5 * CHUNK) as u64,
+                played: 0,
+            },
+        );
+        let played = || mixer.lock().unwrap()[&sid].played;
+        let zero = Level {
+            percent: 0,
+            muted: false,
+        };
+        flags.levels.lock().unwrap().set(&voice, zero);
+        assert_eq!(mix(&mixer, &flags), vec![0; CHUNK]);
+        flags.levels.lock().unwrap().set(&voice, Level::default());
+        flags.levels.lock().unwrap().set(&Channel::Master, zero);
+        assert_eq!(mix(&mixer, &flags), vec![0; CHUNK]);
+        flags
+            .levels
+            .lock()
+            .unwrap()
+            .set(&Channel::Master, Level::default());
+        flags.deafened.store(true, Ordering::Relaxed);
+        assert_eq!(mix(&mixer, &flags), vec![0; CHUNK]);
+        assert_eq!(played(), 0);
+        flags.deafened.store(false, Ordering::Relaxed);
+        assert_eq!(mix(&mixer, &flags), vec![1000; CHUNK]);
+        assert_eq!(played(), (4 * CHUNK) as u64);
+        flags.levels.lock().unwrap().set(
+            &voice,
+            Level {
+                muted: true,
+                ..Level::default()
+            },
+        );
+        assert_eq!(mix(&mixer, &flags), vec![0; CHUNK]);
+        flags.levels.lock().unwrap().set(&voice, Level::default());
+        assert_eq!(mix(&mixer, &flags), vec![0; CHUNK]);
+        assert_eq!(played(), (4 * CHUNK) as u64);
+    }
+
+    #[test]
+    fn master_scales_the_combined_mix_before_clipping_and_muted_tracks_keep_up() {
+        let flags = Flags::default();
+        let mixer = Mixer::default();
+        let voice = Channel::Voice("alex".into());
+        let stream = Channel::Stream("alex".into());
+        for (sid, channel, sample) in [
+            ("TR_mic", voice.clone(), 20_000),
+            ("TR_game", stream.clone(), 8_000),
+            ("TR_other", Channel::Voice("sam".into()), -4_000),
+        ] {
+            mixer.lock().unwrap().insert(
+                TrackSid::try_from(sid.to_owned()).unwrap(),
+                Jitter {
+                    channel,
+                    buf: vec![sample; 6 * CHUNK].into(),
+                    playing: false,
+                    decoded: (6 * CHUNK) as u64,
+                    played: 0,
+                },
+            );
+        }
+        let set = |key, percent, muted| {
+            flags
+                .levels
+                .lock()
+                .unwrap()
+                .set(key, Level { percent, muted });
+        };
+        set(&voice, 200, false);
+        set(&stream, 25, false);
+        set(&Channel::Master, 50, false);
+        flags.effects.0.lock().unwrap().extend(vec![2_000; CHUNK]);
+        assert_eq!(mix(&mixer, &flags), vec![20_000; CHUNK]);
+        set(&voice, 200, true);
+        assert_eq!(mix(&mixer, &flags), vec![-1_000; CHUNK]);
+        set(&stream, 25, true);
+        assert_eq!(mix(&mixer, &flags), vec![-2_000; CHUNK]);
+        set(&voice, 200, false);
+        assert_eq!(mix(&mixer, &flags), vec![18_000; CHUNK]);
+        set(&Channel::Master, 100, true);
+        flags.effects.0.lock().unwrap().extend(vec![2_000; CHUNK]);
+        assert_eq!(mix(&mixer, &flags), vec![0; CHUNK]);
+        set(&Channel::Master, 100, false);
+        assert_eq!(mix(&mixer, &flags), vec![i16::MAX; CHUNK]);
+        assert_eq!(mix(&mixer, &flags), vec![0; CHUNK]);
+    }
 
     #[test]
     fn effects_reach_the_speaker_and_echo_mix_even_when_deafened() {

@@ -145,6 +145,9 @@ pub enum Stage {
     FirstVideo,
     Playback,
     Apply,
+    MixMaster,
+    MixVoice,
+    MixStream,
     Disconnect,
     Deliver,
     Start,
@@ -308,6 +311,7 @@ pub fn client_operation(op: &str) -> bool {
                 | "voice.input"
                 | "voice.output"
                 | "voice.mix"
+                | "voice.streamAudio"
                 | "voice.subscribe"
                 | "voice.microphone"
                 | "voice.camera"
@@ -374,6 +378,7 @@ impl Record {
             {
                 ("INFO", "recovered")
             }
+            Reason::Muted if self.stage == Stage::Playback => ("INFO", "suppressed"),
             Reason::Ok | Reason::Muted => ("INFO", "success"),
             Reason::DeviceFallback | Reason::Slow | Reason::RestartRequested => {
                 ("WARN", "degraded")

@@ -131,6 +131,7 @@ pub struct Voice {
     origin: String,
     dir: PathBuf,
     pub prefs: Prefs,
+    pub(crate) output: Entity<crate::mixer::Output>,
     /// The channel the user is in or joining.
     pub channel_id: Option<i64>,
     pub session: Option<Session>,
@@ -170,6 +171,7 @@ impl Voice {
     pub fn new(client: Arc<Client>, origin: String, dir: PathBuf, cx: &mut Context<Self>) -> Self {
         Self {
             prefs: Prefs::load(&dir),
+            output: cx.new(|_| crate::mixer::Output::load(&dir, &client)),
             client,
             origin,
             dir,
@@ -229,6 +231,7 @@ impl Voice {
                 sound,
                 self.prefs.output.clone(),
                 self.session.as_ref().map(Session::effects),
+                self.output.read(cx).mix.clone(),
             );
         }
     }
@@ -338,6 +341,7 @@ impl Voice {
             transmitting: false,
             deafened: self.deafened,
             devices: self.prefs.devices(),
+            mix: self.output.read(cx).mix.clone(),
         };
         let url = media::livekit_url(&self.origin);
         let connected = net::spawn(cx, async move {

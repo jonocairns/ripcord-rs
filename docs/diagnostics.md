@@ -20,11 +20,16 @@ The API may receive a batch after the server response. Compare `duration_ms` (ti
 | --- | --- |
 | `permission` failed with `forbidden` | Check channel and role permissions. The server refused admission. |
 | `subscribe` succeeded, then `first_audio` failed with `no_audio` | Check the media path. An unmuted microphone was expected, but fresh packets and decoded samples did not both arrive. |
+| `playback` reports `muted` with outcome `suppressed` | Check deafen, master volume and the individual voice or stream control. Intentional silence pauses the playback deadline. |
 | `first_audio` succeeded, then `playback` failed with `output_unavailable` | The client received audio. Check its output device. |
 | `media_connect` timed out, then `playback` recovered with `retries=1` | The second attempt started playback. The timeout and delay remain visible. |
 | Admission succeeded, no client evidence followed | Check disconnects and `diagnostics.drop`. The log cannot identify the cause. |
 
-Audio evidence covers the call. One unmuted microphone supplying fresh packets and decoded samples is enough. It cannot confirm that every participant came through. Desktop playback confirms that the output callback consumed new samples. iOS checks decoded buffers, the running engine and output route, or the simulator's manual rendering mode. Neither proves audibility. A successful `muted` result means an intentional mute or deafen. The audio deadline pauses while deafened or when every publisher is muted.
+One microphone supplying fresh packets and decoded samples can satisfy `voice.join`. It cannot confirm that every participant came through. Desktop playback confirms the output callback consumed new samples with both master and voice volume above zero. For a watched screen share, check `voice.streamAudio` separately. iOS checks decoded buffers, the running engine and output route, or the simulator's manual rendering mode. Neither platform proves the listener heard sound.
+
+For desktop mixer changes, search for `voice.mix` around the same time under the listener’s username. Each committed change has its own trace. `mix_master` affects all output, `mix_voice` affects one person’s microphone and `mix_stream` affects their share audio independently. `muted` includes zero volume. `storage` means the change took effect locally but the app could not save it. The event omits the other person’s identity and the exact volume.
+
+Restoring saved levels does not emit a new `voice.mix` event. If playback is `suppressed` at join, check earlier sessions for mixer changes. The playback event alone cannot tell you which control silenced the audio.
 
 `first_video` confirms decoding only. Neither client can confirm that the display presented a frame. Streaming attachments report one first transfer per playback plus failures, rather than every successful range request.
 

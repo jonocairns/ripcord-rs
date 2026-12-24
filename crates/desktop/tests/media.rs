@@ -382,6 +382,7 @@ async fn call(codec: VideoCodec, audio: TrackSource) -> (LiveKit, Viewer, Sessio
         transmitting: true,
         deafened: false,
         devices: Devices::default(),
+        mix: Default::default(),
     };
     let session = Session::connect(&url, &token("desktop"), join)
         .await

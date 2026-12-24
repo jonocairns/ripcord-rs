@@ -78,6 +78,7 @@ pub(super) struct Probe {
     expected: bool,
     subscribed: bool,
     received: bool,
+    reported_silence: bool,
     late: bool,
     done: bool,
     video: Option<watch::Receiver<()>>,
@@ -94,6 +95,7 @@ impl Probe {
             expected: false,
             subscribed: false,
             received: false,
+            reported_silence: false,
             late: false,
             done: false,
         }
@@ -125,21 +127,47 @@ impl Probe {
         }
     }
 
-    pub async fn audio(&mut self, room: &Room, audio: &super::Audio, deafened: bool) {
+    pub async fn audio(&mut self, room: &Room, audio: &super::Audio, stream: Option<&TrackSid>) {
         if !self.waiting() {
             return;
         }
-        let tracks: Vec<_> = room
-            .remote_participants()
-            .values()
-            .flat_map(|p| p.track_publications().into_values())
-            .filter(|p| !p.is_muted() && p.source() == TrackSource::Microphone)
-            .filter_map(|p| match p.track() {
-                Some(RemoteTrack::Audio(t)) => Some(t),
-                _ => None,
-            })
-            .collect();
-        if deafened || room.connection_state() != ConnectionState::Connected {
+        if room.connection_state() != ConnectionState::Connected {
+            self.pause();
+            return;
+        }
+        let mut tracks = Vec::new();
+        let mut enabled = false;
+        let mut silenced = false;
+        for participant in room.remote_participants().values() {
+            for publication in participant.track_publications().values() {
+                let wanted = match stream {
+                    Some(sid) => *sid == publication.sid(),
+                    None => publication.source() == TrackSource::Microphone,
+                };
+                if !wanted || publication.is_muted() {
+                    continue;
+                }
+                let channel = super::audio::Channel::remote(
+                    participant.identity().to_string(),
+                    publication.source(),
+                );
+                if audio.silenced(&channel) {
+                    silenced = true;
+                    continue;
+                }
+                enabled = true;
+                if let Some(RemoteTrack::Audio(track)) = publication.track() {
+                    tracks.push(track);
+                }
+            }
+        }
+        // An unmuted publication with no track is a pending subscription.
+        // An intentionally silent mix instead suspends the playout deadline.
+        if !enabled {
+            if silenced && !self.reported_silence {
+                self.action.stage(Stage::Playback, Reason::Muted);
+                self.reported_silence = true;
+            }
             self.pause();
             return;
         }

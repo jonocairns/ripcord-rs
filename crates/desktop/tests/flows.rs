@@ -122,7 +122,7 @@ impl Harness {
         Store::with_vault(self._dir.0.clone(), self.vault.clone())
     }
 
-    fn accessible(&mut self, role: &str, expected: &str) {
+    fn accessible(&mut self, role: &str, expected: &str) -> usize {
         self.cx.update(|window, _| window.refresh());
         self.cx.run_until_parked();
         let tree: serde_json::Value = self.cx.update(|window, _| {
@@ -135,12 +135,16 @@ impl Harness {
             .map(|node| &node["aria"])
             .filter(|aria| aria["role"] == role)
             .collect();
-        assert!(
-            nodes.iter().any(|aria| ["label", "value"]
-                .iter()
-                .any(|key| aria[*key].as_str().is_some_and(|s| s.contains(expected)))),
-            "expected {role} with {expected} in {nodes:?}"
-        );
+        let count = nodes
+            .iter()
+            .filter(|aria| {
+                ["label", "value"]
+                    .iter()
+                    .any(|key| aria[*key].as_str().is_some_and(|s| s.contains(expected)))
+            })
+            .count();
+        assert!(count > 0, "expected {role} with {expected} in {nodes:?}");
+        count
     }
 
     fn click(&mut self, selector: &'static str) {
@@ -2123,7 +2127,7 @@ impl OwnServer {
             .env("RIPCORD_PORT", self.port.to_string())
             .env("RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE", "1000")
             .stdout(std::fs::File::create(self.data.0.join("startup")).unwrap())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::fs::File::create(self.data.0.join("server.log")).unwrap())
             .spawn()
             .unwrap();
         self.child = Some(child);
@@ -3028,6 +3032,254 @@ fn seat(
     user_id: i64,
 ) -> Option<ripcord_client::protocol::voice::VoiceMember> {
     h.cx.update(|_, cx| chat.read(cx).state.voice.get(&user_id).copied())
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn listener_mix_keeps_voice_stream_and_master_independent() {
+    use gpui::MouseButton;
+    use serde_json::Value;
+
+    let server = OwnServer::start();
+    let records = |operation: &str| {
+        std::fs::read_to_string(server.data.0.join("server.log"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .map(|mut row| row["fields"].take())
+            .filter(|f| {
+                f["username"] == "listener"
+                    && f["source"] == "client"
+                    && f["operation"] == operation
+            })
+            .collect::<Vec<_>>()
+    };
+    let playout = |operation: &str| {
+        records(operation)
+            .into_iter()
+            .filter(|f| f["stage"] == "playback")
+            .map(|f| {
+                // A successful join retry labels subsequent playback as recovered.
+                match (f["reason"].as_str(), f["outcome"].as_str()) {
+                    (Some("ok"), Some("success" | "recovered")) => "playing",
+                    (Some("muted"), Some("suppressed")) => "suppressed",
+                    _ => panic!("unexpected playback diagnostic: {f}"),
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut h = open_app();
+    h.sign_in_at(&server.url(), "listener");
+    let chat = h.chat_view();
+    let (room, voice) = h.cx.update(|window, cx| {
+        window.activate_window();
+        let chat = chat.read(cx);
+        let room = chat
+            .ordered_channels()
+            .into_iter()
+            .find(|c| c.kind == ChannelKind::Voice)
+            .unwrap();
+        (room.id, chat.voice.clone())
+    });
+    let rt = tokio();
+    let auth = Auth::new(&server.url());
+    let tokens = register(&auth, &rt, "alex");
+    let (conn, _, _events) = rt.block_on(auth.connect(&tokens.token)).unwrap();
+    rt.block_on(conn.request::<UpdateProfile>(UpdateProfileParams {
+        name: Some("alex".into()),
+        ..Default::default()
+    }))
+    .unwrap();
+    let (peer, _) = rt
+        .block_on(Peer::join(
+            &conn,
+            &server.url(),
+            room,
+            Media {
+                mic: Some(440.),
+                screen: Some((640, 360)),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    rt.block_on(peer.publish_screen_audio(880.)).unwrap();
+    let user = peer.user_id;
+    let room_row: &'static str = format!("channel-{room}").leak();
+    let mic: &'static str = format!("mute-voice-user-{user}").leak();
+    let game: &'static str = format!("mute-stream-user-{user}").leak();
+    let voice_cues = |h: &mut Harness| {
+        h.accessible("ListItem", "alex, Muted for you");
+        h.accessible("Status", "alex, Muted for you");
+    };
+    let master_cues = |h: &mut Harness| {
+        // Both the account strip and the stage explain the silence.
+        assert_eq!(h.accessible("Button", "Audio mixer, output muted"), 2);
+    };
+    h.click(room_row);
+    h.wait_until("share available", |cx| {
+        cx.update(|_, cx| {
+            voice
+                .read(cx)
+                .video_of(user, TrackSource::Screenshare)
+                .is_some()
+        })
+    });
+    let playback = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| voice.read(cx).session.as_ref().unwrap().fake_playback())
+    };
+    let audible = |h: &mut Harness| {
+        let before = playback(h.cx);
+        h.wait_until("audible output", |cx| playback(cx).loud >= before.loud + 10);
+    };
+    let silent = |h: &mut Harness| {
+        let mut start = playback(h.cx);
+        h.wait_until("200 ms of silent output", |cx| {
+            let now = playback(cx);
+            if now.nonzero != start.nonzero {
+                start = now;
+            }
+            now.chunks >= start.chunks + 20
+        });
+    };
+    audible(&mut h);
+    h.wait_until("microphone playback at the API", |_| {
+        playout("voice.join") == ["playing"]
+    });
+    h.cx.simulate_accessibility_activation();
+    h.click("stage-mixer");
+    let slider =
+        h.cx.debug_bounds(format!("volume-voice-user-{user}").leak())
+            .unwrap();
+    let mut at = slider.center();
+    h.cx.simulate_click(at, Default::default()); // no change
+    h.cx.run_until_parked();
+    h.cx.simulate_mouse_down(at, MouseButton::Left, Default::default());
+    for _ in 0..5 {
+        at.x += slider.size.width * 0.05;
+        h.cx.simulate_mouse_move(at, Some(MouseButton::Left), Default::default());
+        h.cx.run_until_parked();
+    }
+    h.cx.simulate_mouse_up(at, MouseButton::Left, Default::default());
+    h.cx.run_until_parked();
+    h.cx.simulate_click(slider.center(), Default::default());
+    h.cx.run_until_parked();
+    h.cx.simulate_keystrokes("end");
+    h.click(mic);
+    h.accessible("Button", "Unmute alex’s voice at 200%");
+    silent(&mut h);
+    h.cx.simulate_keystrokes("escape");
+    voice_cues(&mut h);
+    h.click(format!("tile-watch-screen-{user}").leak());
+    audible(&mut h); // Only the stream can be heard.
+    h.wait_until("stream playback at the API", |_| {
+        playout("voice.streamAudio") == ["playing"]
+    });
+    h.click("mixer");
+    h.click(format!("volume-stream-user-{user}").leak());
+    h.click(game);
+    h.accessible("Button", "Unmute alex’s stream at 50%");
+    let frames =
+        h.cx.update(|_, cx| voice.read(cx).session.as_ref().unwrap().subscribe_frames());
+    silent(&mut h);
+    h.wait_until("video continues with stream muted", |_| {
+        frames.has_changed().unwrap()
+    });
+    h.cx.simulate_keystrokes("escape");
+    h.accessible("Status", "Stream muted for you");
+    h.click("mixer");
+    h.click(mic);
+    audible(&mut h); // Only the microphone can be heard.
+    h.click("volume-master");
+    h.click("mute-master");
+    silent(&mut h);
+    h.cx.simulate_keystrokes("escape");
+    master_cues(&mut h);
+    h.click("stage-mixer");
+    h.click("mute-master");
+    audible(&mut h);
+    h.click(mic);
+    h.click("mute-master");
+    h.cx.simulate_keystrokes("escape");
+    let expected = [
+        ("mix_voice", "ok"), // one drag, despite five movements
+        ("mix_voice", "ok"), // track click sets keyboard focus
+        ("mix_voice", "ok"), // keyboard End
+        ("mix_voice", "muted"),
+        ("mix_stream", "ok"),
+        ("mix_stream", "muted"),
+        ("mix_voice", "ok"),
+        ("mix_master", "ok"),
+        ("mix_master", "muted"),
+        ("mix_master", "ok"),
+        ("mix_voice", "muted"),
+        ("mix_master", "muted"),
+    ];
+    h.wait_until("committed mixer changes at the API", |_| {
+        records("voice.mix").len() >= expected.len()
+    });
+    h.click("stage-voice-leave");
+    h.wait_until("seat released", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.my_voice().is_none())
+    });
+
+    let mut reopened = h.relaunch();
+    reopened.chat_view();
+    reopened.cx.simulate_accessibility_activation();
+    reopened.click(room_row);
+    voice_cues(&mut reopened);
+    master_cues(&mut reopened);
+    reopened.click("stage-mixer");
+    reopened.accessible("Button", "Unmute alex’s stream at 50%");
+    reopened.accessible("Button", "Unmute alex’s voice at 200%");
+    reopened.accessible("Button", "Unmute Master output at 50%");
+    reopened.cx.simulate_keystrokes("escape");
+    reopened.wait_until("saved mute suppresses playback", |_| {
+        playout("voice.join") == ["playing", "suppressed"]
+    });
+    let changes = records("voice.mix");
+    assert_eq!(changes.len(), expected.len());
+    let mut traces = std::collections::HashSet::new();
+    for (event, (stage, reason)) in changes.iter().zip(expected) {
+        assert_eq!(event["stage"], stage);
+        assert_eq!(event["reason"], reason);
+        assert_eq!(event["channel_id"], room);
+        assert!(traces.insert(event["trace_id"].as_str().unwrap()));
+        let json = event.to_string();
+        for private in ["alex", "user-", "user_id", "percent", "volume"] {
+            assert!(!json.contains(private));
+        }
+    }
+    reopened.click("stage-mixer");
+    reopened.click("mute-master");
+    reopened.cx.simulate_keystrokes("escape");
+    reopened.click(format!("tile-watch-screen-{user}").leak());
+    reopened.wait_until("independent stream mute", |_| {
+        playout("voice.streamAudio") == ["playing", "suppressed"]
+    });
+    // Keep both sources muted beyond the ten-second media deadline.
+    let muted = Instant::now();
+    reopened.wait_until("the playback deadline while muted", |_| {
+        muted.elapsed() >= Duration::from_secs(11)
+    });
+    reopened.click("mixer");
+    reopened.click(game);
+    reopened.wait_until("stream playback resumes", |_| {
+        playout("voice.streamAudio") == ["playing", "suppressed", "playing"]
+    });
+    assert_eq!(playout("voice.join"), ["playing", "suppressed"]);
+    reopened.click(mic);
+    reopened.wait_until("microphone playback resumes", |_| {
+        playout("voice.join") == ["playing", "suppressed", "playing"]
+    });
+    for operation in ["voice.join", "voice.streamAudio"] {
+        for event in records(operation) {
+            if event["stage"] == "subscribe" || event["stage"] == "first_audio" {
+                assert_ne!(event["outcome"], "failed", "{event}");
+            }
+        }
+    }
+    reopened.cx.simulate_keystrokes("escape");
+    reopened.click("stage-voice-leave");
 }
 
 #[test]

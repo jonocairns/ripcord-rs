@@ -26,6 +26,18 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        id: rust-cache
+      # Sherpa treats an empty lib directory as a complete download. Invalidate
+      # its cached build script result too, so Cargo reruns extraction.
+      - &refresh-sherpa
+        name: Refresh Sherpa native libraries after a partial cache restore
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          if [[ -d target/sherpa-onnx-prebuilt ]]; then
+            rm -rf target/sherpa-onnx-prebuilt
+            cargo clean --release --locked -p sherpa-onnx-sys
+          fi
       - run: cargo build --release --locked -p ripcord-desktop --bin ripcord-desktop --features preview
       - name: Compile the release tests for the packaging runner
         run: |
@@ -91,10 +103,12 @@ jobs:
       - run: sudo xcode-select -s /Applications/Xcode_27.2.app
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        id: rust-cache
         with:
           # Build outputs record the Xcode toolchain's path, so a cache from
           # another Xcode fails to link.
           prefix-key: v0-rust-xcode-27.2
+      - *refresh-sherpa
       - run: cargo build --release --locked -p ripcord-desktop --bin ripcord-desktop --features preview
       - run: |
           media=$(otool -l target/release/ripcord-desktop | awk '$1 == "path" && $2 ~ /\/out$/ { print $2 }')
