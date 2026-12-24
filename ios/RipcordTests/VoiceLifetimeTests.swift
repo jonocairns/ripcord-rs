@@ -5,9 +5,10 @@ import XCTest
 
 @MainActor
 final class VoiceLifetimeTests: XCTestCase {
-    private func signedIn() async throws -> (SessionModel, VoiceModel, Int64) {
+    private func signedIn(proxy: Bool = false) async throws -> (SessionModel, VoiceModel, Int64) {
         let session = SessionModel(store: KeychainStore(service: UUID().uuidString))
-        session.serverURL = try XCTUnwrap(ProcessInfo.processInfo.environment["RIPCORD_SERVER_URL"])
+        let key = proxy ? "RIPCORD_PROXY_URL" : "RIPCORD_SERVER_URL"
+        session.serverURL = try XCTUnwrap(ProcessInfo.processInfo.environment[key])
         session.identity = "ios-race-\(UUID().uuidString.prefix(8).lowercased())"
         session.password = "\(session.identity)-password"
         await session.signIn()
@@ -68,6 +69,54 @@ final class VoiceLifetimeTests: XCTestCase {
             return (room, track)
         }
 
+        private func waitFor(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !condition(), .now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+            XCTAssertTrue(condition(), file: file, line: line)
+        }
+
+        func testLostSeatStopsMediaWithoutLiveKitRemoval() async throws {
+            let (session, voice, _) = try await signedIn(proxy: true)
+            let client = try XCTUnwrap(session.client)
+            let channel = try XCTUnwrap(client.state().channels.first { $0.name == "stage" }).id
+            let control = URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["RIPCORD_CONTROL_DIR"]))
+            let flag = control.appendingPathComponent("stage-speaker")
+            let down = control.appendingPathComponent("rtc-down")
+            defer {
+                try? FileManager.default.removeItem(at: down)
+                try? FileManager.default.removeItem(at: flag)
+                voice.beforeMicEnable = nil
+                voice.close()
+            }
+            func hasSeat() -> Bool {
+                client.state().voice.contains { $0.userId == voice.myId && $0.channelId == channel }
+            }
+            func hasVideo() -> Bool {
+                client.state().channelPermissions.contains { $0.channelId == channel && $0.permissions.contains(.webcam) }
+            }
+            try Data("\(voice.myId) video".utf8).write(to: flag, options: .atomic)
+            try await waitFor { hasVideo() }
+            var connected: Room?
+            voice.beforeMicEnable = { connected = $0 }
+            await voice.join(channel)
+            let original = try XCTUnwrap(connected)
+            let generation = client.generation()
+            XCTAssertTrue(hasSeat())
+            XCTAssertTrue(voice.sources.contains(.camera))
+            XCTAssertTrue(original.localParticipant.isMicrophoneEnabled())
+            try Data().write(to: down)
+            try await waitFor { original.connectionState == .reconnecting }
+            try Data("\(voice.myId) no-join".utf8).write(to: flag, options: .atomic)
+            try await waitFor { !hasVideo() && !hasSeat() }
+            try await waitFor { voice.channelId == nil && !SyntheticAudio.recording.withLock { $0 } }
+            XCTAssertEqual(AudioManager.shared.mixer.micVolume, 0)
+            XCTAssertEqual(AudioManager.shared.mixer.outputVolume, 0)
+            XCTAssertFalse(voice.publishing)
+            XCTAssertEqual(client.generation(), generation)
+            XCTAssertEqual(client.status(), .connected)
+            await session.signOut()
+        }
+
         func testSpeakRegrantAfterServerUnpublishOpensMicInSameRoom() async throws {
             let (session, voice, _) = try await signedIn()
             let client = try XCTUnwrap(session.client)
@@ -78,11 +127,6 @@ final class VoiceLifetimeTests: XCTestCase {
             defer {
                 try? FileManager.default.removeItem(at: flag)
                 voice.close()
-            }
-            func waitFor(_ condition: () -> Bool) async throws {
-                let deadline = ContinuousClock.now + .seconds(5)
-                while !condition(), .now < deadline { try await Task.sleep(for: .milliseconds(50)) }
-                XCTAssertTrue(condition())
             }
             try speaker.write(to: flag, options: .atomic)
             try await waitFor {

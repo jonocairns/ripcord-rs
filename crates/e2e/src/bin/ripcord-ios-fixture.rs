@@ -15,7 +15,8 @@
 //! connections from the proxy URL to the server until killed. While
 //! `<control-dir>/proxy-down` exists, it drops every proxied connection and
 //! refuses new ones, so a test can cut the app off from the server while the
-//! second member keeps a direct connection.
+//! second member keeps a direct connection. `rtc-down` cuts just LiveKit
+//! signalling, leaving the app's seat and permission updates online.
 
 use std::{path::PathBuf, time::Duration};
 
@@ -36,7 +37,7 @@ use ripcord_client::{
     },
 };
 use tokio::{
-    io::copy_bidirectional,
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, copy_bidirectional},
     net::{TcpListener, TcpStream},
     sync::watch,
 };
@@ -305,59 +306,94 @@ async fn main() -> Result<()> {
     let speaker = stage_speaker(&auth, &owner_tokens, stage, control.join("stage-speaker"));
     tokio::pin!(speaker);
     let flag = control.join("proxy-down");
-    let (down_tx, down) = watch::channel(false);
+    let rtc_flag = control.join("rtc-down");
+    let (down_tx, down) = watch::channel((false, false));
     tokio::spawn(async move {
         loop {
-            let is_down = flag.exists();
+            let is_down = (flag.exists(), rtc_flag.exists());
             down_tx.send_if_modified(|down| std::mem::replace(down, is_down) != is_down);
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
     loop {
-        let (mut inbound, _) = tokio::select! {
+        let (inbound, _) = tokio::select! {
             result = &mut speaker => return result,
             accepted = listener.accept() => accepted?,
         };
-        if *down.borrow() {
+        if down.borrow().0 {
             continue;
         }
         let (server, mut down) = (server.clone(), down.clone());
         tokio::spawn(async move {
+            // URLSession can send an absolute URL in the upgrade request.
+            let mut inbound = BufReader::new(inbound);
+            let mut request = String::new();
+            if inbound.read_line(&mut request).await.is_err() {
+                return;
+            }
+            let is_rtc = request
+                .split_whitespace()
+                .nth(1)
+                .and_then(|url| url.parse::<axum::http::Uri>().ok())
+                .is_some_and(|url| url.path().starts_with("/rtc"));
+            let blocked = |&(all, rtc): &(bool, bool)| all || (rtc && is_rtc);
+            if blocked(&down.borrow()) {
+                return;
+            }
             let Ok(mut outbound) = TcpStream::connect(&server).await else {
                 return;
             };
+            if outbound.write_all(request.as_bytes()).await.is_err() {
+                return;
+            }
             tokio::select! {
                 _ = copy_bidirectional(&mut inbound, &mut outbound) => {}
-                _ = down.wait_for(|down| *down) => {}
+                _ = down.wait_for(blocked) => {}
             }
         });
     }
 }
 
-/// Grant Speak on the listen-only stage to the user named in the control
-/// file. Removing it restores the role's normal permissions.
+/// `stage-speaker` holds a user ID and optionally a grant change. Removing
+/// it restores the role's normal listen-only permissions.
 async fn stage_speaker(auth: &Auth, tokens: &Tokens, stage: i64, flag: PathBuf) -> Result<()> {
-    use ChannelPermission::{Join, Speak, ViewChannel};
+    use ChannelPermission::{Join, Speak, ViewChannel, Webcam};
+    let mut previous = None;
     loop {
-        while !flag.exists() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let current = match std::fs::read_to_string(&flag) {
+            Ok(value) => Some(value),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if current == previous {
+            continue;
         }
+        let (owner, _, _) = auth.connect(&tokens.token).await?;
+        let command = current.as_ref().or(previous.as_ref()).unwrap();
+        let (id, mode) = command.split_once(' ').unwrap_or((command, ""));
         let subject = ChannelOverrideSubject {
             channel_id: stage,
-            user_id: Some(std::fs::read_to_string(&flag)?.parse()?),
+            user_id: Some(id.parse()?),
             role_id: None,
         };
-        let (owner, _, _) = auth.connect(&tokens.token).await?;
-        owner
-            .request::<SetChannelOverride>(SetChannelOverrideParams {
-                subject,
-                permissions: vec![ViewChannel, Join, Speak],
-            })
-            .await?;
-        while flag.exists() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        if current.is_some() {
+            let permissions = match mode {
+                "" => vec![ViewChannel, Join, Speak],
+                "video" => vec![ViewChannel, Join, Speak, Webcam],
+                "no-join" => vec![ViewChannel],
+                _ => bail!("unknown stage grant"),
+            };
+            owner
+                .request::<SetChannelOverride>(SetChannelOverrideParams {
+                    subject,
+                    permissions,
+                })
+                .await?;
+        } else {
+            owner.request::<DeleteChannelOverride>(subject).await?;
         }
-        owner.request::<DeleteChannelOverride>(subject).await?;
+        previous = current;
     }
 }
 

@@ -81,6 +81,7 @@ final class VoiceModel {
     #endif
     /// The client generation the seat was last taken at.
     @ObservationIgnored private var generation: UInt64 = 0
+    @ObservationIgnored private var seatedGeneration: UInt64?
     @ObservationIgnored private var restoring = false
     @ObservationIgnored private var restoreTrace: VoiceTrace?
     @ObservationIgnored private var reconnectTrace: VoiceTrace?
@@ -256,6 +257,17 @@ final class VoiceModel {
         channelName = state.channels.first { $0.id == channelId }?.name ?? "Voice"
         updateActivity()
         guard status == .connected else { return }
+        let current = client.generation()
+        // A fresh snapshot may be empty until restoreOrJoin takes the seat
+        // back. Once observed, its removal is final even if /rtc is down.
+        if state.voice.contains(where: { $0.userId == myId && $0.channelId == channelId }) {
+            seatedGeneration = current
+        } else if seatedGeneration == current {
+            close()
+            InteractionSounds.play(.leave)
+            errorMessage = "You were removed from voice."
+            return
+        }
         confirmWatch()
         if watching != nil,
             !client.hasChannelPermission(channelId: channelId, permission: .joinVoiceChannels)
@@ -263,10 +275,14 @@ final class VoiceModel {
             stopWatching()
         }
         guard !restoring else { return }
-        let current = client.generation()
         guard current != generation || room == nil else { return }
         generation = current
-        Task { await recover() }
+        scheduleRecovery()
+    }
+
+    private func scheduleRecovery() {
+        let id = callID
+        Task { if id == callID { await recover() } }
     }
 
     private var republishExpired: Bool {
@@ -373,6 +389,9 @@ final class VoiceModel {
         sources = joined.sources
         gateAudio()
         generation = client.generation()
+        if client.state().voice.contains(where: { $0.userId == myId && $0.channelId == joined.channelId }) {
+            seatedGeneration = generation
+        }
         do {
             try await room.connect(url: url, token: joined.token)
             #if DEBUG
@@ -392,7 +411,8 @@ final class VoiceModel {
         }
         mediaRestored(trace)
         channelId = joined.channelId
-        channelName = client.state().channels.first { $0.id == joined.channelId }?.name ?? "Voice"
+        connectionChanged(client.status(), state: client.state())
+        guard self.room === room else { return }
         startTicker()
         sync()
         await applyMicrophone()
@@ -410,6 +430,7 @@ final class VoiceModel {
     /// End the call before suspending so an in-flight restore can't resume it.
     private func clearCall() {
         callID = UUID()
+        seatedGeneration = nil
         joiningChannel = nil
         restoring = false
         restoreTrace = nil
@@ -861,7 +882,7 @@ final class VoiceModel {
                 $0.userId == myId && $0.channelId == channelId
             }
             if seatHeld {
-                Task { await recover() }
+                scheduleRecovery()
             } else {
                 InteractionSounds.play(.leave)
                 clearCall()
