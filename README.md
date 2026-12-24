@@ -8,6 +8,8 @@ A self-hosted, Discord-like chat app with voice, video and screen share, built f
 
 To run a server, see [docs/self-hosting.md](docs/self-hosting.md). For the design and its reasons, see [docs/plan.md](docs/plan.md) and [docs/stack-decision.md](docs/stack-decision.md).
 
+See [Ripcord v2.9 feature parity](docs/feature-parity.md) for the ranked gaps and what to test before switching from Electron.
+
 ## Development
 
 Everything runs through the Nix shell, which provides rustup; `rust-toolchain.toml` pins Rust.

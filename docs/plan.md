@@ -19,9 +19,13 @@ We are rebuilding Ripcord in Rust as a self-hosted, Discord-like app with a low 
 - `/public/<name>` and its private-channel access-token HMAC, because stored messages link to it.
 - The behaviour in `apps/server/src/routers/__tests__`, which serves as the spec for permissions, voice visibility, and message semantics. Port the cases that matter, not every test.
 
+## Required diagnostics
+
+Desktop, iOS and the server must trace routine interactions and failures with OpenTelemetry before switching. Clients send approved events to the API, which writes them alongside its own events in [Docker logs](diagnostics.md#client-and-server-events-in-docker-logs). Follow the [privacy requirements and verification steps](../PRD.md). This supersedes the original inventory’s recommendation to defer tracing.
+
 ## Dropped or deferred in v1
 
-The served browser client, threads, expiring attachment links, link previews, plugins, IPTV, the PlainTransport app-audio ingest (replaced by a screen-share-audio track), APNs voice alerts, server self-update, Sentry and OTel relay, and the activity-log viewer. The activity log is still written.
+The served browser client, threads, expiring attachment links, plugins, IPTV, the PlainTransport app-audio ingest (replaced by a screen-share-audio track), APNs voice alerts, server self-update, Sentry, and the activity-log viewer. The activity log is still written.
 
 ## Protocol shape
 

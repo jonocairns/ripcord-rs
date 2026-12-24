@@ -1,5 +1,7 @@
 # Ripcord feature inventory for the Rust port
 
+This is the original v2.8 inventory. See [Ripcord v2.9 feature parity](feature-parity.md) for what the Rust apps support and which gaps to close first.
+
 The source checkout was read on 2026-12-11. All paths are relative to the repo root. "Perm" means a
 global `Permission` checked with `ctx.needsPermission`. "ChPerm" means a `ChannelPermission`
 checked with `ctx.needsChannelPermission`. "Owner" means `requireOwner`
