@@ -58,7 +58,8 @@ grep -q 'Unexpected release PR author' "$work/error"
 # A new feature at main must not displace a tag. A later release must.
 curl() {
   case ${!#} in
-    */contents/version.txt?ref=main) jq -nc --arg v "${current:-0.2.0}" '{content:($v|@base64)}' ;;
+    # GitHub terminates the encoded content as well as the version file with a newline.
+    */contents/version.txt?ref=main) jq -nc --arg v "${current:-0.2.0}" '{content:((($v + "\n") | @base64) + "\n")}' ;;
     */releases/tags/v0.2.0) echo '{"tag_name":"v0.2.0","draft":false,"prerelease":false}' ;;
     */git/ref/tags/v0.2.0) jq -nc --arg sha "$GITHUB_SHA" '{object:{type:"commit",sha:$sha}}' ;;
     *) return 22 ;;
