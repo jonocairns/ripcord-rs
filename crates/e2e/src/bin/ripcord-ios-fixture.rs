@@ -27,11 +27,11 @@ use ripcord_client::{
         http::{LoginRequest, LoginResponse},
         methods::{
             ChannelOverrideSubject, CreateCategory, CreateCategoryParams, CreateChannel,
-            CreateChannelParams, CreateEmoji, CreateEmojiParams, MarkChannelRead, MarkReadParams,
-            RemoveUserRole, SendMessage, SendMessageParams, SetChannelOverride,
-            SetChannelOverrideParams, SetStatus, SetStatusParams, ToggleReaction,
-            ToggleReactionParams, UpdateChannel, UpdateChannelParams, UpdateProfile,
-            UpdateProfileParams, UserRoleParams,
+            CreateChannelParams, CreateEmoji, CreateEmojiParams, DeleteChannelOverride,
+            MarkChannelRead, MarkReadParams, RemoveUserRole, SendMessage, SendMessageParams,
+            SetChannelOverride, SetChannelOverrideParams, SetStatus, SetStatusParams,
+            ToggleReaction, ToggleReactionParams, UpdateChannel, UpdateChannelParams,
+            UpdateProfile, UpdateProfileParams, UserRoleParams,
         },
     },
 };
@@ -301,7 +301,10 @@ async fn main() -> Result<()> {
     println!("RIPCORD_VOICE_PEER_PASSWORD={}", VOICE_PEER.1);
     println!("RIPCORD_PROXY_URL=http://{}", listener.local_addr()?);
 
-    let flag = PathBuf::from(control_dir).join("proxy-down");
+    let control = PathBuf::from(control_dir);
+    let speaker = stage_speaker(&auth, &owner_tokens, stage, control.join("stage-speaker"));
+    tokio::pin!(speaker);
+    let flag = control.join("proxy-down");
     let (down_tx, down) = watch::channel(false);
     tokio::spawn(async move {
         loop {
@@ -311,7 +314,10 @@ async fn main() -> Result<()> {
         }
     });
     loop {
-        let (mut inbound, _) = listener.accept().await?;
+        let (mut inbound, _) = tokio::select! {
+            result = &mut speaker => return result,
+            accepted = listener.accept() => accepted?,
+        };
         if *down.borrow() {
             continue;
         }
@@ -325,6 +331,33 @@ async fn main() -> Result<()> {
                 _ = down.wait_for(|down| *down) => {}
             }
         });
+    }
+}
+
+/// Grant Speak on the listen-only stage to the user named in the control
+/// file. Removing it restores the role's normal permissions.
+async fn stage_speaker(auth: &Auth, tokens: &Tokens, stage: i64, flag: PathBuf) -> Result<()> {
+    use ChannelPermission::{Join, Speak, ViewChannel};
+    loop {
+        while !flag.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let subject = ChannelOverrideSubject {
+            channel_id: stage,
+            user_id: Some(std::fs::read_to_string(&flag)?.parse()?),
+            role_id: None,
+        };
+        let (owner, _, _) = auth.connect(&tokens.token).await?;
+        owner
+            .request::<SetChannelOverride>(SetChannelOverrideParams {
+                subject,
+                permissions: vec![ViewChannel, Join, Speak],
+            })
+            .await?;
+        while flag.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        owner.request::<DeleteChannelOverride>(subject).await?;
     }
 }
 

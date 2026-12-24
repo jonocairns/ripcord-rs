@@ -519,8 +519,13 @@ final class VoiceModel {
                 guard self.room === room, !micMuted else { continue }
             }
             let mic = local.trackPublications.values.first { $0.source == .microphone } as? LocalTrackPublication
-            if mic == nil, !enabled {
+            if !allowed {
+                // TrackUnpublished can arrive before Speak is revoked. The
+                // old track is no longer waiting for an SDK republish.
+                microphone = nil
                 republishDeadline = nil
+            }
+            if mic == nil, !enabled {
                 if Self.recordingOwner === room {
                     await releaseRecording(in: room)
                     if micNeedsUpdate { continue }
@@ -536,7 +541,6 @@ final class VoiceModel {
             let trace = client.beginVoice(operation: .microphone, channelId: channelId)
             do {
                 if !allowed, let mic {
-                    microphone = nil
                     try await local.unpublish(publication: mic)
                 } else if (mic?.isMuted ?? true) != micMuted {
                     #if DEBUG

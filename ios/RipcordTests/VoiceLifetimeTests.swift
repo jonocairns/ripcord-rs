@@ -54,10 +54,7 @@ final class VoiceLifetimeTests: XCTestCase {
     }
 
     #if targetEnvironment(simulator)
-        // Split the SDK's republishAllTracks at the add-track response. It
-        // removes the old publication, then starts the same track before it
-        // attaches a sender. None of this goes through applyMicrophone.
-        private func beginRepublish(_ voice: VoiceModel, in channel: Int64) async throws -> (Room, LocalAudioTrack) {
+        private func unpublishMic(_ voice: VoiceModel, in channel: Int64) async throws -> (Room, LocalAudioTrack) {
             var connected: Room?
             voice.beforeMicEnable = { connected = $0 }
             await voice.join(channel)
@@ -67,8 +64,52 @@ final class VoiceLifetimeTests: XCTestCase {
             let mic = try XCTUnwrap(local.trackPublications.values.first as? LocalTrackPublication)
             let track = try XCTUnwrap(mic.track as? LocalAudioTrack)
             try await local.unpublish(publication: mic)
-            try await track.start()
             XCTAssertTrue(local.trackPublications.isEmpty)
+            return (room, track)
+        }
+
+        func testSpeakRegrantAfterServerUnpublishOpensMicInSameRoom() async throws {
+            let (session, voice, _) = try await signedIn()
+            let client = try XCTUnwrap(session.client)
+            let channel = try XCTUnwrap(client.state().channels.first { $0.name == "stage" }).id
+            let control = try XCTUnwrap(ProcessInfo.processInfo.environment["RIPCORD_CONTROL_DIR"])
+            let flag = URL(fileURLWithPath: control).appendingPathComponent("stage-speaker")
+            let speaker = Data(String(voice.myId).utf8)
+            defer {
+                try? FileManager.default.removeItem(at: flag)
+                voice.close()
+            }
+            func waitFor(_ condition: () -> Bool) async throws {
+                let deadline = ContinuousClock.now + .seconds(5)
+                while !condition(), .now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+                XCTAssertTrue(condition())
+            }
+            try speaker.write(to: flag, options: .atomic)
+            try await waitFor {
+                client.state().channelPermissions.contains { $0.channelId == channel && $0.permissions.contains(.speak) }
+            }
+            // Make TrackUnpublished win the race against the live grant
+            // update, keeping the SDK's unmuted track alive across both.
+            let (room, oldTrack) = try await unpublishMic(voice, in: channel)
+            let local = room.localParticipant
+            try FileManager.default.removeItem(at: flag)
+            try await waitFor { !voice.canSpeak && !SyntheticAudio.recording.withLock { $0 } }
+            try speaker.write(to: flag, options: .atomic)
+            try await waitFor { voice.canSpeak && local.isMicrophoneEnabled() }
+            XCTAssertFalse(oldTrack.isMuted)
+            XCTAssertEqual(room.connectionState, .connected)
+            XCTAssertEqual(local.trackPublications.count, 1)
+            XCTAssertTrue(SyntheticAudio.recording.withLock { $0 })
+            XCTAssertEqual(voice.channelId, channel)
+            await session.signOut()
+        }
+
+        // Split the SDK's republishAllTracks at the add-track response. It
+        // removes the old publication, then starts the same track before it
+        // attaches a sender. None of this goes through applyMicrophone.
+        private func beginRepublish(_ voice: VoiceModel, in channel: Int64) async throws -> (Room, LocalAudioTrack) {
+            let (room, track) = try await unpublishMic(voice, in: channel)
+            try await track.start()
             XCTAssertTrue(SyntheticAudio.recording.withLock { $0 })
             return (room, track)
         }
