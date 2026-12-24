@@ -909,12 +909,19 @@ mod tests {
     fn media_port_is_reserved_on_both_ip_families() {
         let mut reservations = PortReservations::default();
         let port = reservations.reserve(true, [0, 0]).unwrap();
-        for ip in ["127.0.0.1", "::1"] {
+        for ip in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
             if std::net::TcpListener::bind((ip, 0)).is_err() {
                 continue;
             }
+            // TcpListener sets SO_REUSEADDR on Unix, which lets macOS bind
+            // a specific address over a wildcard reservation.
+            let addr = SocketAddr::new(ip, port);
+            let tcp = Socket::new(Domain::for_address(addr), Type::STREAM, None).unwrap();
             assert_eq!(
-                std::net::TcpListener::bind((ip, port)).unwrap_err().kind(),
+                tcp.bind(&addr.into()).unwrap_err().kind(),
                 std::io::ErrorKind::AddrInUse
             );
             assert_eq!(
