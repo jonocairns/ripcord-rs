@@ -179,3 +179,21 @@ impl Method for VoiceWatch {
     type Params = VoiceWatchParams;
     type Output = Empty;
 }
+
+/// Changes one source without replacing the caller's other viewing choices.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceWatchTrackParams {
+    pub publisher_id: i64,
+    pub source: VoiceSource,
+    pub watching: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct VoiceWatchTrack;
+
+impl Method for VoiceWatchTrack {
+    const NAME: &'static str = "voice.watchTrack";
+    type Params = VoiceWatchTrackParams;
+    type Output = Empty;
+}

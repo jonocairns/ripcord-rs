@@ -3,8 +3,7 @@
 //! deafen and global voice keys in step with the server. It starts and stops the
 //! screen share and camera, picks what to watch, takes the seat back with
 //! `voice.restoreOrJoin` after a reconnect, and leaves when the server
-//! removes the seat. [`Stage`] draws the watched video and redraws only on
-//! new frames.
+//! removes the seat. Each watched video has its own [`Stage`].
 
 use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
@@ -31,7 +30,8 @@ use ripcord_client::{
         Empty, ErrorCode,
         voice::{
             VoiceJoin, VoiceJoinOutput, VoiceJoinParams, VoiceLeave, VoiceRestoreOrJoin,
-            VoiceSource, VoiceUpdateState, VoiceUpdateStateParams, VoiceWatch, VoiceWatchParams,
+            VoiceSource, VoiceUpdateState, VoiceUpdateStateParams, VoiceWatchTrack,
+            VoiceWatchTrackParams,
         },
     },
 };
@@ -127,6 +127,29 @@ fn allowed(sources: &[VoiceSource]) -> Allowed {
 /// Something went wrong that the user should hear about.
 pub struct Problem(pub String);
 
+/// Ordered by selection, independent of LiveKit's publication order and SIDs.
+pub struct Watch {
+    pub user: i64,
+    pub source: TrackSource,
+    pub stage: Entity<Stage>,
+    live: bool,
+    reported: bool,
+}
+
+impl Watch {
+    fn report(&self, watching: bool) -> VoiceWatchTrackParams {
+        VoiceWatchTrackParams {
+            publisher_id: self.user,
+            source: if self.source == TrackSource::Camera {
+                VoiceSource::Camera
+            } else {
+                VoiceSource::ScreenShare
+            },
+            watching,
+        }
+    }
+}
+
 pub struct Voice {
     client: Arc<Client>,
     origin: String,
@@ -141,7 +164,7 @@ pub struct Voice {
     pub deafened: bool,
     /// Last confirmed screen and camera states, independent of button intent.
     publishing: [bool; 2],
-    pending_watch: Option<TrackSid>,
+    watch_reports: Option<tokio::sync::mpsc::UnboundedSender<VoiceWatchTrackParams>>,
     held: ptt::Held,
     /// The server has listed the seat in `channel_id` since the last join or
     /// reconnect, so its disappearance means the user was removed.
@@ -158,7 +181,7 @@ pub struct Voice {
     pub share_preset: Preset,
     /// The picker's name for what is shared, while the share lasts.
     pub share_name: Option<String>,
-    pub stage: Entity<Stage>,
+    pub watches: Vec<Watch>,
     pub preview: Entity<Stage>,
     recording_key: bool,
     push_keys: Option<(Task<()>, tokio::sync::watch::Sender<ptt::Controls>)>,
@@ -183,7 +206,7 @@ impl Voice {
             mic_muted: false,
             deafened: false,
             publishing: [false; 2],
-            pending_watch: None,
+            watch_reports: None,
             held: ptt::Held::default(),
             seated: false,
             sent: None,
@@ -192,7 +215,7 @@ impl Voice {
             call_id: 0,
             share_preset: media::P1080_60,
             share_name: None,
-            stage: cx.new(|_| Stage::default()),
+            watches: Vec::new(),
             preview: cx.new(|_| Stage::default()),
             recording_key: false,
             push_keys: None,
@@ -385,6 +408,18 @@ impl Voice {
         self.session = Some(session);
         self.reset_push_keys(cx);
         self.apply_audio(cx);
+        // Keep quick stop/start cues in click order, including across tiles.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        self.watch_reports = Some(tx);
+        let client = self.client.clone();
+        drop(net::spawn(cx, async move {
+            while let Some(report) = rx.recv().await {
+                if rx.is_closed() {
+                    break;
+                }
+                client.request::<VoiceWatchTrack>(report).await.ok();
+            }
+        }));
         enum Event {
             Session,
             Watched,
@@ -400,12 +435,7 @@ impl Voice {
                 let Ok(event) = event else { break };
                 let alive = this.update_in(cx, |this, window, cx| match event {
                     Event::Session => this.session_changed(window, cx),
-                    Event::Watched => {
-                        let frame = this.read(|s| s.frame.clone()).flatten();
-                        this.stage
-                            .update(cx, |stage, cx| stage.set_frame(frame, cx));
-                        this.confirm_watch(cx);
-                    }
+                    Event::Watched => this.update_videos(cx),
                     Event::Preview => {
                         let frame = this.read(media::Snapshot::preview).flatten();
                         if frame.is_some() != this.preview.read(cx).frame.is_some() {
@@ -468,17 +498,8 @@ impl Voice {
             }
         }
         self.publishing = publishing;
-        let (watching, fps) = session.read(|s| (s.watching.clone(), s.watched_fps));
-        let frame_cleared = session.read(|s| s.frame.is_none());
-        self.stage.update(cx, |stage, cx| {
-            stage.fps = fps;
-            if watching.is_none() || frame_cleared {
-                stage.set_frame(None, cx);
-            } else {
-                cx.notify();
-            }
-        });
         let epoch = session.read(|s| s.mic_epoch);
+        self.update_videos(cx);
         if self.mic_epoch != epoch {
             self.mic_epoch = epoch;
             self.disarm_talk();
@@ -672,7 +693,7 @@ impl Voice {
 
     /// Stops the media session without telling the server.
     fn drop_session(&mut self, switching: bool, cx: &mut Context<Self>) {
-        self.pending_watch = None;
+        self.watch_reports = None;
         self.publishing = [false; 2];
         self.call_id += 1;
         self.push_keys = None;
@@ -682,11 +703,11 @@ impl Voice {
         self.sent = None;
         self.preview
             .update(cx, |stage, cx| stage.set_frame(None, cx));
-        self.stage.update(cx, |stage, cx| {
-            stage.set_frame(None, cx);
-            stage.fps = 0.0;
-            stage.watching = false;
-        });
+        for watch in self.watches.drain(..) {
+            watch
+                .stage
+                .update(cx, |stage, cx| stage.set_frame(None, cx));
+        }
         // Leaving while still connecting ends the call the Join cue started.
         let in_call = self.session.is_some() || self.joining;
         if let Some(session) = self.session.take() {
@@ -718,7 +739,9 @@ impl Voice {
         }
         if state.my_voice().map(|v| v.channel_id) == Some(channel_id) {
             self.seated = true;
-            self.confirm_watch(cx);
+            if self.client.status() == Status::Connected {
+                self.sync_watches(state, cx);
+            }
         } else if self.seated {
             self.drop_session(false, cx);
             self.channel_id = None;
@@ -770,6 +793,12 @@ impl Voice {
                 match restored {
                     Ok(output) => {
                         let session = this.session.as_ref()?;
+                        if !output.restored {
+                            // After a server restart peers can reclaim their seats later than us.
+                            for watch in &mut this.watches {
+                                watch.live = false;
+                            }
+                        }
                         return Some(session.restore(
                             media::livekit_url(&this.origin),
                             output.token,
@@ -854,67 +883,125 @@ impl Voice {
         cx.notify();
     }
 
-    fn report_watch(&self, publisher_id: Option<i64>, source: VoiceSource, cx: &mut Context<Self>) {
-        let client = self.client.clone();
-        drop(net::spawn(cx, async move {
-            client
-                .request::<VoiceWatch>(VoiceWatchParams {
-                    publisher_id,
-                    source,
-                })
-                .await
-                .ok();
-        }));
+    fn update_videos(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        for watch in &mut self.watches {
+            let (frame, fps) = session.read(|s| {
+                s.videos
+                    .iter()
+                    .find(|v| {
+                        user_id_of(&v.identity) == Some(watch.user) && v.source == watch.source
+                    })
+                    .and_then(|v| s.watching.get(&v.sid))
+                    .map(|v| (v.frame.clone(), v.fps))
+                    .unwrap_or_default()
+            });
+            let stage = watch.stage.read(cx);
+            // One decoder waking the UI shouldn't repaint all the other tiles.
+            if stage.fps == fps
+                && match (&stage.frame, &frame) {
+                    (Some(old), Some(new)) => std::ptr::eq(&*old.0, &*new.0),
+                    (None, None) => true,
+                    _ => false,
+                }
+            {
+                continue;
+            }
+            watch.stage.update(cx, |stage, cx| {
+                stage.fps = fps;
+                stage.set_frame(frame, cx);
+            });
+        }
+        self.confirm_watches(cx);
     }
 
     // The first decoded frame and the server's video poll can arrive in either order.
-    fn confirm_watch(&mut self, cx: &mut Context<Self>) {
-        let Some(sid) = &self.pending_watch else {
+    fn confirm_watches(&mut self, cx: &Context<Self>) {
+        let Some(reports) = &self.watch_reports else {
             return;
         };
-        let Some((id, source)) = self
-            .read(|s| {
-                if s.watching.as_ref() != Some(sid) || s.frame.is_none() {
-                    return None;
-                }
-                let video = s.videos.iter().find(|v| &v.sid == sid)?;
-                Some((user_id_of(&video.identity)?, video.source))
-            })
-            .flatten()
-        else {
-            return;
-        };
-        let state = self.client.state();
-        let Some(seat) = state.voice.get(&id) else {
-            return;
-        };
-        let source = match source {
-            TrackSource::Camera if seat.state.webcam_enabled => VoiceSource::Camera,
-            TrackSource::Screenshare if seat.state.sharing_screen => VoiceSource::ScreenShare,
-            _ => return,
-        };
-        self.pending_watch = None;
-        self.report_watch(Some(id), source, cx);
-    }
-
-    pub fn watch(&mut self, sid: Option<TrackSid>, cx: &mut Context<Self>) {
-        if let Some(session) = &self.session {
-            self.pending_watch = sid.clone();
-            if sid.is_none() {
-                self.report_watch(None, VoiceSource::Unknown, cx);
+        for watch in &mut self.watches {
+            if watch.live && !watch.reported && watch.stage.read(cx).frame.is_some() {
+                watch.reported = true;
+                reports.send(watch.report(true)).ok();
             }
-            session.send(Cmd::Watch(sid.clone()));
         }
-        self.stage.update(cx, |stage, cx| {
-            stage.set_frame(None, cx);
-            stage.fps = 0.0;
-            stage.watching = sid.is_some();
-        });
-        cx.notify();
     }
 
-    pub fn watching(&self) -> Option<TrackSid> {
-        self.read(|s| s.watching.clone()).flatten()
+    fn sync_watches(&mut self, state: &ripcord_client::State, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        self.watches.retain_mut(|watch| {
+            let live = state.voice.get(&watch.user).is_some_and(|seat| {
+                Some(seat.channel_id) == self.channel_id
+                    && match watch.source {
+                        TrackSource::Camera => seat.state.webcam_enabled,
+                        _ => seat.state.sharing_screen,
+                    }
+            });
+            if watch.live && !live {
+                // Publisher stopped or left. No explicit viewer-leave cue.
+                session.send(Cmd::Watch {
+                    identity: identity(watch.user),
+                    source: watch.source,
+                    watching: false,
+                });
+                watch
+                    .stage
+                    .update(cx, |stage, cx| stage.set_frame(None, cx));
+                cx.notify();
+                return false;
+            }
+            watch.live = live;
+            true
+        });
+        self.confirm_watches(cx);
+    }
+
+    pub fn watch(
+        &mut self,
+        user: i64,
+        source: TrackSource,
+        watching: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = &self.session else { return };
+        let index = self
+            .watches
+            .iter()
+            .position(|w| w.user == user && w.source == source);
+        match (watching, index) {
+            (true, None) => self.watches.push(Watch {
+                user,
+                source,
+                stage: cx.new(|_| Stage {
+                    watching: true,
+                    ..Default::default()
+                }),
+                live: false,
+                reported: false,
+            }),
+            (false, Some(index)) => {
+                let watch = self.watches.remove(index);
+                watch
+                    .stage
+                    .update(cx, |stage, cx| stage.set_frame(None, cx));
+                if watch.reported
+                    && let Some(reports) = &self.watch_reports
+                {
+                    reports.send(watch.report(false)).ok();
+                }
+            }
+            _ => return,
+        }
+        session.send(Cmd::Watch {
+            identity: identity(user),
+            source,
+            watching,
+        });
+        if watching {
+            self.sync_watches(&self.client.state(), cx);
+        }
+        cx.notify();
     }
 
     pub fn set_prefs(&mut self, prefs: Prefs, cx: &mut Context<Self>) {

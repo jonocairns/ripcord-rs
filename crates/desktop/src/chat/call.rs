@@ -273,8 +273,8 @@ impl ChatView {
                             })),
                     ),
             )
-            .children(self.render_media(cx))
-            .when(!voice.stage.read(cx).watching, |el| {
+            .children(self.render_media(width, cx))
+            .when(voice.watches.is_empty(), |el| {
                 el.child(
                     v_flex()
                         .id("voice-tiles")
@@ -360,7 +360,10 @@ impl ChatView {
     ) -> Button {
         let voice = self.voice.read(cx);
         let sid = voice.video_of(user, source);
-        let watching = sid.is_some() && sid == voice.watching();
+        let watching = voice
+            .watches
+            .iter()
+            .any(|w| w.user == user && w.source == source);
         let (id, what, badge) = if source == TrackSource::Camera {
             ("watch-camera", "camera", "CAM")
         } else {
@@ -394,15 +397,14 @@ impl ChatView {
             .when(watching, |b| b.primary())
             .when(!watching, |b| b.danger())
             // Outside the call, the badge still reports who's streaming.
-            .when(sid.is_none(), |b| {
+            .when(sid.is_none() && !watching, |b| {
                 let colors = palette(cx);
                 b.disabled(true).bg(colors.raised).text_color(colors.danger)
             })
             .tooltip(label)
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.voice.update(cx, |voice, cx| {
-                    voice.watch(if watching { None } else { sid.clone() }, cx)
-                })
+                this.voice
+                    .update(cx, |voice, cx| voice.watch(user, source, !watching, cx))
             }))
     }
 

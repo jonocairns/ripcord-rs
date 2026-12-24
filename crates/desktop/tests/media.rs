@@ -55,9 +55,11 @@ impl Drop for LiveKit {
 
 fn free_port() -> u16 {
     loop {
-        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // LiveKit binds RTC on all interfaces, even with loopback signalling.
+        // A port free on localhost may be in TIME_WAIT on another interface.
+        let tcp = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
         let port = tcp.local_addr().unwrap().port();
-        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+        if std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok() {
             return port;
         }
     }
@@ -391,13 +393,21 @@ async fn call(codec: VideoCodec, audio: TrackSource) -> (LiveKit, Viewer, Sessio
     (livekit, viewer, session)
 }
 
+fn watch_viewer(watching: bool) -> Cmd {
+    Cmd::Watch {
+        identity: "viewer".into(),
+        source: TrackSource::Screenshare,
+        watching,
+    }
+}
+
 async fn watch(session: &Session, viewer: &Viewer) {
     let theirs = viewer.own_screen_sid();
     wait_until("the viewer's share to be listed", || {
         session.read(|s| s.videos.iter().any(|v| v.sid == theirs))
     })
     .await;
-    session.send(Cmd::Watch(Some(theirs)));
+    session.send(watch_viewer(true));
     watched_frames(session, viewer).await;
 }
 
@@ -408,8 +418,10 @@ async fn watched_frames(session: &Session, viewer: &Viewer) {
         for _ in 0..15 {
             frames.changed().await.unwrap();
             assert!(session.read(|s| {
-                s.watching.as_ref() == Some(&sid)
-                    && s.frame.as_ref().is_some_and(|f| frame_width(f) == 320)
+                s.watching[&sid]
+                    .frame
+                    .as_ref()
+                    .is_some_and(|f| frame_width(f) == 320)
             }));
         }
     })
@@ -808,12 +820,16 @@ async fn mic_mute_deafen_share_watch_and_revoke() {
     // The restart test also watches while publishing both video sources.
     watch(&session, &viewer).await;
     wait_until("decoded frames of the watched share", || {
-        session.read(|s| s.frame.is_some() && s.watched_fps > 10.0)
+        session.read(|s| {
+            s.watching
+                .values()
+                .any(|v| v.frame.is_some() && v.fps > 10.0)
+        })
     })
     .await;
-    session.send(Cmd::Watch(None));
+    session.send(watch_viewer(false));
     wait_until("the watched frame to clear", || {
-        session.read(|s| s.frame.is_none())
+        session.read(|s| s.watching.is_empty())
     })
     .await;
 
@@ -969,7 +985,7 @@ async fn camera_preview_and_remote_decode_are_independent_of_watching() {
         session.read(|s| s.preview().is_some())
     })
     .await;
-    assert!(session.read(|s| s.frame.is_none() && s.watching.is_none()));
+    assert!(session.read(|s| s.watching.is_empty()));
     watch(&session, &viewer).await;
     wait_until("first camera decode on the peer", || {
         viewer.received(TrackSource::Camera).frames > 0
@@ -1091,7 +1107,7 @@ async fn livekit_restart_preserves_media_and_controls() {
         stopped(&viewer).await;
         watched_frames(&session, &viewer).await;
     }
-    session.send(Cmd::Watch(None));
+    session.send(watch_viewer(false));
     tokio::time::sleep(Duration::from_millis(500)).await;
     let before = session.fake_playback();
     wait_until("another half second of playback", || {

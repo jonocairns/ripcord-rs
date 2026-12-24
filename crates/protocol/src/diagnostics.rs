@@ -98,6 +98,7 @@ pub fn rpc_name(name: &str) -> &'static str {
         VoiceLeave::NAME,
         VoiceUpdateState::NAME,
         VoiceWatch::NAME,
+        VoiceWatchTrack::NAME,
     ];
     RPC.iter()
         .copied()

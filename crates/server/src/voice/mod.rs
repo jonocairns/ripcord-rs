@@ -20,7 +20,7 @@
 pub mod livekit;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -35,7 +35,7 @@ use axum::{
 use ripcord_protocol::{
     Channel, ChannelKind, ChannelOverride, ChannelPermission, Event, MemberGrants, Permission,
     VoiceLeft, VoiceMember, VoiceSource, VoiceState, close,
-    voice::{VoiceWatchParams, VoiceWatcher},
+    voice::{VoiceWatchParams, VoiceWatchTrackParams, VoiceWatcher},
 };
 
 use crate::{
@@ -79,31 +79,36 @@ struct Seat {
     /// When a webhook last changed `video`, so an older poll leaves it alone.
     video_at: Instant,
     screen_generation: u64,
-    watching: Option<Audience>,
+    camera_generation: u64,
+    watching: HashSet<Audience>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Audience {
     publisher: i64,
     seat: u64,
-    /// Webcam viewers survive camera toggles. Each share has a new audience,
-    /// even when the publisher reuses the same muted LiveKit track.
-    screen: Option<u64>,
+    source: VoiceSource,
+    /// Only legacy camera viewers survive camera toggles. Grid viewers
+    /// select a specific broadcast, even if the publisher reuses its SID.
+    generation: Option<u64>,
 }
 
 type Video = HashMap<String, (VoiceSource, bool)>;
 
 impl Seat {
-    fn audience(&self, publisher: i64, source: VoiceSource) -> Option<Audience> {
-        let screen = match source {
+    fn audience(&self, publisher: i64, source: VoiceSource, legacy: bool) -> Option<Audience> {
+        let generation = match source {
             VoiceSource::ScreenShare if self.state.sharing_screen => Some(self.screen_generation),
-            VoiceSource::Camera if self.state.webcam_enabled => None,
+            VoiceSource::Camera if self.state.webcam_enabled => {
+                (!legacy).then_some(self.camera_generation)
+            }
             _ => return None,
         };
         Some(Audience {
             publisher,
             seat: self.incarnation,
-            screen,
+            source,
+            generation,
         })
     }
 
@@ -118,6 +123,9 @@ impl Seat {
         let before = self.state;
         if !before.sharing_screen && sharing {
             self.screen_generation += 1;
+        }
+        if !before.webcam_enabled && webcam {
+            self.camera_generation += 1;
         }
         self.state.webcam_enabled = webcam;
         self.state.sharing_screen = sharing;
@@ -328,7 +336,8 @@ impl Voice {
                     video,
                     video_at,
                     screen_generation: 0,
-                    watching: None,
+                    camera_generation: 0,
+                    watching: HashSet::new(),
                 };
                 seat.sync_video();
                 events.push((channel_id, Event::VoiceJoined(member(user_id, &seat))));
@@ -470,9 +479,14 @@ pub async fn take_seat(
     Ok(Some(Ok(taken)))
 }
 
+pub enum Watch {
+    Replace(VoiceWatchParams),
+    Track(VoiceWatchTrackParams),
+}
+
 /// Only explicit changes cue publishers. Dropping a seat or reconnecting
 /// already has its own feedback and must not sound like a viewer action.
-pub fn watch(state: &AppState, user_id: i64, conn: ConnId, request: VoiceWatchParams) {
+pub fn watch(state: &AppState, user_id: i64, conn: ConnId, request: Watch) {
     let mut seats = state.voice.seats();
     let Some(viewer) = seats
         .get(&user_id)
@@ -481,29 +495,50 @@ pub fn watch(state: &AppState, user_id: i64, conn: ConnId, request: VoiceWatchPa
         return;
     };
     let channel_id = viewer.channel_id;
-    let old = viewer.watching.filter(|a| {
+    let mut old = viewer.watching.clone();
+    old.retain(|a| {
         seats.get(&a.publisher).is_some_and(|s| {
-            s.incarnation == a.seat
-                && a.screen
-                    .is_none_or(|n| s.state.sharing_screen && n == s.screen_generation)
+            if a.generation.is_none() {
+                s.incarnation == a.seat
+            } else {
+                s.audience(a.publisher, a.source, false) == Some(*a)
+            }
         })
     });
-    let next = request.publisher_id.and_then(|id| {
+    let legacy = matches!(request, Watch::Replace(_));
+    let audience = |id, source| {
         seats
             .get(&id)
             .filter(|s| id != user_id && s.channel_id == channel_id)?
-            .audience(id, request.source)
-    });
-    seats.get_mut(&user_id).unwrap().watching = next;
-    drop(seats);
-    if old != next {
-        for (target, joined) in [(old, false), (next, true)] {
-            if let Some(audience) = target {
-                state.hub.send_to_user(
-                    audience.publisher,
-                    Event::VoiceWatcher(VoiceWatcher { channel_id, joined }),
-                );
+            .audience(id, source, legacy)
+    };
+    let next = match request {
+        Watch::Replace(p) => p
+            .publisher_id
+            .and_then(|id| audience(id, p.source))
+            .into_iter()
+            .collect(),
+        Watch::Track(p) => {
+            let mut next = old.clone();
+            if p.watching {
+                next.extend(audience(p.publisher_id, p.source));
+            } else {
+                next.retain(|a| a.publisher != p.publisher_id || a.source != p.source);
             }
+            next
+        }
+    };
+    seats.get_mut(&user_id).unwrap().watching.clone_from(&next);
+    drop(seats);
+    for (changes, joined) in [
+        (old.difference(&next), false),
+        (next.difference(&old), true),
+    ] {
+        for audience in changes {
+            state.hub.send_to_user(
+                audience.publisher,
+                Event::VoiceWatcher(VoiceWatcher { channel_id, joined }),
+            );
         }
     }
 }
@@ -1008,7 +1043,8 @@ mod tests {
             video: Video::new(),
             video_at: Instant::now(),
             screen_generation: 0,
-            watching: None,
+            camera_generation: 0,
+            watching: HashSet::new(),
         };
         seat.video = video_tracks(&[
             track("TR_mic", TrackSource::Microphone, false),
@@ -1017,7 +1053,8 @@ mod tests {
         ]);
         assert!(seat.sync_video());
         assert!(seat.state.webcam_enabled && !seat.state.sharing_screen);
-        let camera = seat.audience(7, VoiceSource::Camera).unwrap();
+        let camera = seat.audience(7, VoiceSource::Camera, true).unwrap();
+        let tile = seat.audience(7, VoiceSource::Camera, false).unwrap();
         // A second, unmuted share counts even beside the muted one.
         seat.video = video_tracks(&[
             track("TR_screen", TrackSource::ScreenShare, true),
@@ -1026,7 +1063,7 @@ mod tests {
         assert!(seat.sync_video());
         assert!(!seat.state.webcam_enabled && seat.state.sharing_screen);
         assert!(!seat.sync_video());
-        let screen = seat.audience(7, VoiceSource::ScreenShare).unwrap();
+        let screen = seat.audience(7, VoiceSource::ScreenShare, false).unwrap();
         seat.video.clear();
         seat.sync_video();
         seat.video = video_tracks(&[
@@ -1034,8 +1071,12 @@ mod tests {
             track("TR_cam", TrackSource::Camera, false),
         ]);
         seat.sync_video();
-        assert_eq!(seat.audience(7, VoiceSource::Camera), Some(camera));
-        assert_ne!(seat.audience(7, VoiceSource::ScreenShare).unwrap(), screen);
+        assert_eq!(seat.audience(7, VoiceSource::Camera, true), Some(camera));
+        assert_ne!(seat.audience(7, VoiceSource::Camera, false).unwrap(), tile);
+        assert_ne!(
+            seat.audience(7, VoiceSource::ScreenShare, false).unwrap(),
+            screen
+        );
     }
 
     #[test]

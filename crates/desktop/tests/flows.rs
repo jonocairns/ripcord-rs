@@ -3038,6 +3038,37 @@ fn seat(
     h.cx.update(|_, cx| chat.read(cx).state.voice.get(&user_id).copied())
 }
 
+fn speakers(h: &mut Harness) -> impl Fn() -> ripcord_desktop::media::audio::Playback + use<> {
+    let chat = h.chat_view();
+    h.cx.update(|_, cx| {
+        chat.read(cx)
+            .voice
+            .read(cx)
+            .session
+            .as_ref()
+            .unwrap()
+            .fake_playback_meter()
+    })
+}
+
+fn audible(h: &mut Harness) {
+    let playback = speakers(h);
+    let before = playback();
+    h.wait_until("audible output", |_| playback().loud >= before.loud + 15);
+}
+
+fn silent(h: &mut Harness) {
+    let playback = speakers(h);
+    let mut start = playback();
+    h.wait_until("200 ms of silent output", |_| {
+        let now = playback();
+        if now.nonzero != start.nonzero {
+            start = now;
+        }
+        now.chunks >= start.chunks + 20
+    });
+}
+
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn listener_mix_keeps_voice_stream_and_master_independent() {
@@ -3128,23 +3159,6 @@ fn listener_mix_keeps_voice_stream_and_master_independent() {
                 .is_some()
         })
     });
-    let playback = |cx: &mut VisualTestContext| {
-        cx.update(|_, cx| voice.read(cx).session.as_ref().unwrap().fake_playback())
-    };
-    let audible = |h: &mut Harness| {
-        let before = playback(h.cx);
-        h.wait_until("audible output", |cx| playback(cx).loud >= before.loud + 10);
-    };
-    let silent = |h: &mut Harness| {
-        let mut start = playback(h.cx);
-        h.wait_until("200 ms of silent output", |cx| {
-            let now = playback(cx);
-            if now.nonzero != start.nonzero {
-                start = now;
-            }
-            now.chunks >= start.chunks + 20
-        });
-    };
     audible(&mut h);
     h.wait_until("microphone playback at the API", |_| {
         playout("voice.join") == ["playing"]
@@ -3286,6 +3300,198 @@ fn listener_mix_keeps_voice_stream_and_master_independent() {
     reopened.click("stage-voice-leave");
 }
 
+async fn watcher(events: &mut ripcord_client::Events, joined: bool) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::VoiceWatcher(viewer) = events.next().await.unwrap().event {
+                assert_eq!(viewer.joined, joined);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("publisher hears watcher cue");
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn voice_grid_keeps_two_shares_and_a_camera_independent() {
+    use TrackSource::{Camera, Screenshare};
+    let server = OwnServer::start();
+    let mut h = open_app();
+    h.sign_in_at(&server.url(), "viewer");
+    let chat = h.chat_view();
+    let (room, voice, client) = h.cx.update(|window, cx| {
+        window.activate_window();
+        let chat = chat.read(cx);
+        let room = chat
+            .ordered_channels()
+            .into_iter()
+            .find(|c| c.kind == ChannelKind::Voice)
+            .unwrap();
+        (room.id, chat.voice.clone(), chat.client.clone())
+    });
+    let rt = tokio();
+    let auth = Auth::new(&server.url());
+    let publisher = |name, size, camera, tone| {
+        let tokens = register(&auth, &rt, name);
+        let (conn, _, events) = rt.block_on(auth.connect(&tokens.token)).unwrap();
+        let (peer, _) = rt
+            .block_on(Peer::join(
+                &conn,
+                &server.url(),
+                room,
+                Media {
+                    screen: Some(size),
+                    camera,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        rt.block_on(peer.publish_screen_audio(tone)).unwrap();
+        (peer, conn, events)
+    };
+    let (alex, _alex_conn, mut a_events) = publisher("alex", (640, 360), Some((320, 240)), 440.);
+    let (bea, _bea_conn, mut b_events) = publisher("bea", (480, 270), None, 880.);
+    let (a, b) = (alex.user_id, bea.user_id);
+    h.click(format!("channel-{room}").leak());
+    let a_screen: &'static str = format!("watch-screen-{a}").leak();
+    let b_screen: &'static str = format!("watch-screen-{b}").leak();
+    let a_camera: &'static str = format!("watch-camera-{a}").leak();
+    h.wait_until("all sources available", |cx| {
+        [a_screen, b_screen, a_camera]
+            .iter()
+            .all(|id| cx.debug_bounds(id).is_some())
+            && cx.update(|_, cx| voice.read(cx).read(|s| s.videos.len()) == Some(3))
+    });
+    // Hold the previous buffers so a frozen picture or another tile's wake-up
+    // can't pass for a fresh frame. The three sources have distinct sizes.
+    let frames = |h: &mut Harness, expected: &[(i64, TrackSource, usize)]| {
+        let mut last = vec![None::<ripcord_desktop::media::Frame>; expected.len()];
+        let mut fresh = vec![0; expected.len()];
+        h.wait_until("fresh frames in every remaining tile", |cx| {
+            cx.update(|_, cx| {
+                let v = voice.read(cx);
+                if v.watches.len() != expected.len()
+                    || v.read(|s| s.watching.len()) != Some(expected.len())
+                {
+                    return false;
+                }
+                for (i, (watch, &(user, source, width))) in
+                    v.watches.iter().zip(expected).enumerate()
+                {
+                    assert_eq!((watch.user, watch.source), (user, source));
+                    let Some(frame) = &watch.stage.read(cx).frame else {
+                        return false;
+                    };
+                    #[cfg(target_os = "macos")]
+                    let actual = objc2_core_video::CVPixelBufferGetWidth(&frame.0);
+                    #[cfg(not(target_os = "macos"))]
+                    let actual: usize = frame.0.size(0).width.into();
+                    assert_eq!(actual, width);
+                    if last[i]
+                        .as_ref()
+                        .is_none_or(|f| !std::ptr::eq(&*f.0, &*frame.0))
+                    {
+                        last[i] = Some(frame.clone());
+                        fresh[i] += 1;
+                    }
+                }
+                fresh.iter().all(|&n| n >= 5)
+            })
+        });
+    };
+    let mute = |h: &mut Harness, user| {
+        h.click("stage-mixer");
+        h.click(format!("mute-stream-user-{user}").leak());
+        h.cx.simulate_keystrokes("escape");
+    };
+    let first = (a, Screenshare, 640);
+    let second = (b, Screenshare, 480);
+    let camera = (a, Camera, 320);
+    h.click(a_screen);
+    h.click(b_screen);
+    frames(&mut h, &[first, second]);
+    rt.block_on(watcher(&mut a_events, true));
+    rt.block_on(watcher(&mut b_events, true));
+    mute(&mut h, a);
+    audible(&mut h); // Bea only
+    mute(&mut h, b);
+    silent(&mut h);
+    mute(&mut h, a);
+    audible(&mut h); // Alex only
+    mute(&mut h, b);
+    h.click("stage-voice-deafen");
+    silent(&mut h);
+    frames(&mut h, &[first, second]);
+    h.click("stage-voice-deafen");
+    audible(&mut h);
+    mute(&mut h, b);
+    h.click(a_camera);
+    frames(&mut h, &[first, second, camera]);
+    rt.block_on(watcher(&mut a_events, true));
+    h.click(format!("stop-watching-screen-{a}").leak());
+    frames(&mut h, &[second, camera]);
+    rt.block_on(watcher(&mut a_events, false));
+    silent(&mut h); // A camera must not keep the share's audio alive.
+    mute(&mut h, b);
+    audible(&mut h);
+    h.click(a_camera);
+    frames(&mut h, &[second]);
+    rt.block_on(watcher(&mut a_events, false));
+    h.click(b_screen);
+    frames(&mut h, &[]);
+    rt.block_on(watcher(&mut b_events, false));
+    silent(&mut h);
+
+    // Existing clients replace their one target rather than accumulating it.
+    for publisher_id in [Some(a), Some(a), Some(b), None] {
+        rt.block_on(client.request::<VoiceWatch>(VoiceWatchParams {
+            publisher_id,
+            source: VoiceSource::ScreenShare,
+        }))
+        .unwrap();
+    }
+    for events in [&mut a_events, &mut b_events] {
+        rt.block_on(watcher(events, true));
+        rt.block_on(watcher(events, false));
+    }
+
+    h.click(a_screen);
+    h.click(b_screen);
+    frames(&mut h, &[first, second]);
+    rt.block_on(watcher(&mut a_events, true));
+    rt.block_on(watcher(&mut b_events, true));
+    mute(&mut h, b);
+    audible(&mut h);
+    rt.block_on(async { alex.set_muted(Screenshare, true) });
+    frames(&mut h, &[second]);
+    silent(&mut h);
+    mute(&mut h, b);
+    audible(&mut h);
+
+    // Ending a broadcast closes just that tile without a viewer-leave cue.
+    // A later broadcast on the same camera needs a fresh viewing choice.
+    h.click(a_camera);
+    frames(&mut h, &[second, camera]);
+    rt.block_on(watcher(&mut a_events, true));
+    rt.block_on(async { alex.set_muted(Camera, true) });
+    frames(&mut h, &[second]);
+    rt.block_on(async { alex.set_muted(Camera, false) });
+    h.wait_until("camera available again", |cx| {
+        cx.debug_bounds(a_camera).is_some()
+            && cx.update(|_, cx| voice.read(cx).video_of(a, Camera).is_some())
+    });
+    frames(&mut h, &[second]);
+    h.click(a_camera);
+    frames(&mut h, &[second, camera]);
+    rt.block_on(watcher(&mut a_events, true));
+    audible(&mut h);
+    h.click("stage-voice-leave");
+    assert!(h.cx.update(|_, cx| voice.read(cx).watches.is_empty()));
+    assert!(h.cx.debug_bounds("watched-video").is_none());
+}
+
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn voice_stage_keeps_chat_and_watched_media() {
@@ -3408,7 +3614,6 @@ fn voice_stage_keeps_chat_and_watched_media() {
     h.wait_until("chat behind the stage has unread messages", |cx| {
         unread(cx) > 0
     });
-    let stage = h.cx.update(|_, cx| voice.read(cx).stage.clone());
     for (button, source) in [
         (format!("tile-watch-camera-{user}"), TrackSource::Camera),
         (format!("watch-screen-{user}"), TrackSource::Screenshare),
@@ -3421,21 +3626,42 @@ fn voice_stage_keeps_chat_and_watched_media() {
         h.click(button);
         h.wait_until("selected stream playing", |cx| {
             cx.update(|_, cx| {
-                let v = voice.read(cx);
-                v.watching().is_some()
-                    && v.watching() == v.video_of(user, source)
-                    && stage.read(cx).frame.is_some()
+                voice.read(cx).watches.iter().any(|w| {
+                    w.user == user && w.source == source && w.stage.read(cx).frame.is_some()
+                })
             })
         });
     }
+    let camera: &'static str = format!("video-camera-{user}").leak();
+    let screen: &'static str = format!("video-screen-{user}").leak();
+    h.cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(760.)));
+    h.cx.run_until_parked();
+    assert!(
+        h.cx.debug_bounds(camera).unwrap().right() <= h.cx.debug_bounds(screen).unwrap().left()
+    );
+    h.click(format!("stage-fps-camera-{user}").leak());
+    h.cx.update(|_, cx| {
+        let watches = &voice.read(cx).watches;
+        assert_eq!(watches.len(), 2);
+        assert!(watches[0].stage.read(cx).show_fps);
+        assert!(!watches[1].stage.read(cx).show_fps);
+    });
     assert!(unread(h.cx) > 0);
     h.click("back-to-chat");
     h.wait_until("visible chat marked read", |cx| unread(cx) == 0);
     assert_eq!(h.cx.update(|_, cx| input.read(cx).value()), "Unsent");
     assert!(h.cx.debug_bounds("watched-video").is_some());
     assert!(h.cx.debug_bounds("chat-pane").is_some());
+    h.cx.simulate_resize(gpui::size(gpui::px(680.), gpui::px(760.)));
+    h.cx.run_until_parked();
+    assert!(
+        h.cx.debug_bounds(camera).unwrap().bottom() <= h.cx.debug_bounds(screen).unwrap().top()
+    );
+    h.click(format!("stop-watching-screen-{user}").leak());
+    assert!(h.cx.debug_bounds(screen).is_none());
+    assert!(h.cx.debug_bounds(camera).is_some());
     h.click(room_row);
-    h.click("stop-watching");
+    h.click(format!("watch-camera-{user}").leak());
     assert!(h.cx.debug_bounds(tile).is_some());
     h.click("stage-voice-leave");
     h.wait_until("leave returns to chat", |cx| {
@@ -3778,36 +4004,29 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
                 .is_some_and(|s| s.state.sharing_screen)
         })
     });
-    let sid =
-        h.cx.update(|_, cx| voice.read(cx).video_of(walt_id, TrackSource::Screenshare));
-    assert!(sid.is_some(), "walt's share is listed");
-    h.cx.update(|_, cx| voice.update(cx, |v, cx| v.watch(sid, cx)));
-    let stage = h.cx.update(|_, cx| voice.read(cx).stage.clone());
+    h.cx.update(|_, cx| {
+        voice.update(cx, |v, cx| {
+            v.watch(walt_id, TrackSource::Screenshare, true, cx)
+        })
+    });
+    let stage = h.cx.update(|_, cx| voice.read(cx).watches[0].stage.clone());
     h.wait_until("walt's share on the stage", |cx| {
         cx.update(|_, cx| stage.read(cx).frame.is_some())
     });
     // The frame rate is a detail the viewer turns on.
     assert!(!h.cx.update(|_, cx| stage.read(cx).show_fps));
-    click(h.cx, "stage-fps");
+    click(h.cx, format!("stage-fps-screen-{walt_id}").leak());
     assert!(h.cx.update(|_, cx| stage.read(cx).show_fps));
-    h.cx.update(|_, cx| voice.update(cx, |v, cx| v.watch(None, cx)));
+    h.cx.update(|_, cx| {
+        voice.update(cx, |v, cx| {
+            v.watch(walt_id, TrackSource::Screenshare, false, cx)
+        })
+    });
     h.wait_until("the stage cleared", |cx| {
         cx.update(|_, cx| stage.read(cx).frame.is_none())
     });
-    rt.block_on(async {
-        for expected in [true, false] {
-            tokio::time::timeout(WAIT, async {
-                loop {
-                    if let Event::VoiceWatcher(viewer) = events.next().await.unwrap().event {
-                        assert_eq!(viewer.joined, expected);
-                        break;
-                    }
-                }
-            })
-            .await
-            .unwrap();
-        }
-    });
+    rt.block_on(watcher(&mut events, true));
+    rt.block_on(watcher(&mut events, false));
 
     // Leaving frees the seat.
     h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
@@ -4421,7 +4640,7 @@ fn recovery_call(outage_secs: u64) {
             v.share(ShareSource::Synthetic, ShareSound::System, cx);
             v.prefs.camera = Some("ripcord:synthetic".into());
             v.set_camera(true, cx);
-            v.watch(v.video_of(walt.user_id, TrackSource::Screenshare), cx);
+            v.watch(walt.user_id, TrackSource::Screenshare, true, cx);
         })
     });
     let check = |h: &mut Harness, peer: &Peer| {
@@ -4471,7 +4690,11 @@ fn recovery_call(outage_secs: u64) {
         h.wait_until("fresh watched frames", |cx| {
             cx.update(|_, cx| {
                 let v = voice.read(cx);
-                if frames.has_changed().unwrap() && v.stage.read(cx).frame.is_some() {
+                if frames.has_changed().unwrap()
+                    && v.watches
+                        .first()
+                        .is_some_and(|w| w.stage.read(cx).frame.is_some())
+                {
                     frames.borrow_and_update();
                     fresh += 1;
                 }
@@ -4579,6 +4802,7 @@ fn recovery_call(outage_secs: u64) {
     // Stop while offline. The caller and channel are unchanged, but the
     // earlier media choices no longer apply to the replacement room.
     let generation = client.generation();
+    let walt_id = walt.user_id;
     rt.block_on(walt.close());
     drop((conn, events));
     server.stop();
@@ -4587,7 +4811,7 @@ fn recovery_call(outage_secs: u64) {
         voice.update(cx, |v, cx| {
             v.stop_sharing(cx);
             v.set_camera(false, cx);
-            v.watch(None, cx);
+            v.watch(walt_id, TrackSource::Screenshare, false, cx);
             v.set_muted(true, cx);
         })
     });
@@ -4620,8 +4844,7 @@ fn recovery_call(outage_secs: u64) {
                 s.camera.is_none()
                     && s.preview().is_none()
                     && s.sharing.is_none()
-                    && s.watching.is_none()
-                    && s.frame.is_none()
+                    && s.watching.is_empty()
             })
             .unwrap()
     }));

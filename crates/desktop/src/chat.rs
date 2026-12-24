@@ -2410,8 +2410,8 @@ impl ChatView {
             )
     }
 
-    /// Keep the same live controls and watched video on stage and in chat.
-    fn render_media(&self, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
+    /// Keep the same live controls and video grid on stage and in chat.
+    fn render_media(&self, width: gpui::Pixels, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
         let voice = self.voice.read(cx);
         let colors = palette(cx);
         let call = voice
@@ -2475,136 +2475,168 @@ impl ChatView {
                     .into_any_element(),
             );
         }
-        let stage = voice.stage.read(cx);
-        if !stage.watching {
+        let watches = &voice.watches;
+        if watches.is_empty() {
             return parts;
         }
-        let show_fps = stage.show_fps;
-        let watched = voice
-            .read(|s| {
-                let sid = s.watching.clone()?;
-                let video = s.videos.iter().find(|v| v.sid == sid)?;
-                let user_id = crate::voice::user_id_of(&video.identity)?;
-                Some((user_id, video.source))
-            })
-            .flatten();
-        let stream_muted = watched.is_some_and(|(user, source)| {
-            source == TrackSource::Screenshare && voice.output.read(cx).stream_muted(user)
-        });
-        let title = watched.map_or_else(
-            || "Stream paused".to_owned(),
-            |(user_id, source)| {
-                let what = match source {
-                    TrackSource::Camera => "camera",
-                    _ => "screen",
-                };
-                format!("{}'s {what}", self.member_name(user_id))
-            },
-        );
+        let columns = ((watches.len() as f32).sqrt().ceil() as usize)
+            .min((width / logical(ui(264.))) as usize)
+            .max(1);
+        let compact = width / (columns as f32) < logical(ui(380.));
         parts.push(
             v_flex()
                 .id("stage")
                 .debug_selector(|| "watched-video".into())
                 .role(gpui::Role::Group)
-                .aria_label(if watched.is_some() {
-                    format!("Watching {title}")
-                } else {
-                    title.clone()
-                })
+                .aria_label(format!("Videos in {call}"))
                 .flex_1()
                 .flex_grow(1.6)
                 .min_h(ui(120.))
+                .overflow_y_scroll()
+                .bg(colors.stage)
+                .gap(space::XS)
                 .border_b_1()
                 .border_color(colors.rule)
-                .child(
+                .children(watches.chunks(columns).map(|row| {
                     h_flex()
-                        .flex_none()
-                        .px(space::LG)
-                        .py(space::SM)
-                        .gap(space::SM)
-                        .bg(colors.chat)
-                        .children(watched.map(|(user_id, _)| {
-                            let member = self.state.members.get(&user_id);
-                            let name = self.member_name(user_id);
-                            member_avatar(member, &name, user_id, &self.server_url, 24.)
-                        }))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .type_role(Role::Label)
-                                        .truncate()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(title),
-                                )
-                                .when(stream_muted, |el| {
-                                    el.child(
-                                        h_flex()
-                                            .id("stream-muted")
-                                            .role(gpui::Role::Status)
-                                            .aria_label("Stream muted for you")
-                                            .tooltip(|window, cx| {
-                                                Tooltip::new("Stream muted for you")
-                                                    .build(window, cx)
-                                            })
-                                            .type_role(Role::Timestamp)
-                                            .gap(space::XS)
-                                            .text_color(colors.silenced)
-                                            .child(Icon::new(IconName::VolumeX).size(ui(14.)))
-                                            .child(div().truncate().child("Stream muted for you")),
-                                    )
-                                })
-                                .when(!stream_muted, |el| {
-                                    el.child(
-                                        div()
-                                            .type_role(Role::Timestamp)
-                                            .truncate()
-                                            .text_color(colors.secondary)
-                                            .child(call),
-                                    )
-                                }),
+                        .w_full()
+                        .flex_1()
+                        .min_h(ui(120.))
+                        .gap(space::XS)
+                        .children(
+                            row.iter()
+                                .map(|watch| self.video_tile(watch, compact, &call, cx)),
                         )
-                        .child(
-                            Button::new("stage-fps")
-                                .cursor_pointer()
-                                .debug_selector(|| "stage-fps".into())
-                                .small()
-                                .icon(IconName::Gauge)
-                                .when(show_fps, |b| b.primary())
-                                .when(!show_fps, |b| b.ghost())
-                                .toggled(show_fps)
-                                .accessibility_label("Frame rate")
-                                .tooltip(if show_fps {
-                                    "Hide frame rate"
-                                } else {
-                                    "Show frame rate"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let stage = this.voice.read(cx).stage.clone();
-                                    stage.update(cx, |stage, cx| {
-                                        stage.show_fps = !stage.show_fps;
-                                        cx.notify();
-                                    });
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("stop-watching")
-                                .debug_selector(|| "stop-watching".into())
-                                .outline()
-                                .small()
-                                .label("Stop watching")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.voice.update(cx, |voice, cx| voice.watch(None, cx))
-                                })),
-                        ),
-                )
-                .child(div().flex_1().min_h_0().child(voice.stage.clone()))
+                }))
                 .into_any_element(),
         );
         parts
+    }
+
+    fn video_tile(
+        &self,
+        watch: &crate::voice::Watch,
+        compact: bool,
+        call: &str,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let colors = palette(cx);
+        let user = watch.user;
+        let source = watch.source;
+        let stage = watch.stage.clone();
+        let show_fps = stage.read(cx).show_fps;
+        let camera = source == TrackSource::Camera;
+        let what = if camera { "camera" } else { "screen" };
+        let title = format!("{}’s {what}", self.member_name(user));
+        let stop = format!("Stop watching {title}");
+        let stream_muted = !camera && self.voice.read(cx).output.read(cx).stream_muted(user);
+        v_flex()
+            .id((what, user as u64))
+            .debug_selector(move || format!("video-{what}-{user}"))
+            .role(gpui::Role::Group)
+            .aria_label(format!("Watching {title}"))
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .flex_none()
+                    .px(space::SM)
+                    .py(space::SM)
+                    .gap(space::SM)
+                    .bg(colors.chat)
+                    .child(
+                        Icon::new(if camera {
+                            IconName::Video
+                        } else {
+                            IconName::Monitor
+                        })
+                        .size(ui(18.))
+                        .text_color(colors.secondary),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .type_role(Role::Label)
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title.clone()),
+                            )
+                            .when(stream_muted, |el| {
+                                el.child(
+                                    h_flex()
+                                        .id("stream-muted")
+                                        .role(gpui::Role::Status)
+                                        .aria_label("Stream muted for you")
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Stream muted for you").build(window, cx)
+                                        })
+                                        .type_role(Role::Timestamp)
+                                        .gap(space::XS)
+                                        .text_color(colors.silenced)
+                                        .child(Icon::new(IconName::VolumeX).size(ui(14.)))
+                                        .child(div().truncate().child("Stream muted for you")),
+                                )
+                            })
+                            .when(!stream_muted, |el| {
+                                el.child(
+                                    div()
+                                        .type_role(Role::Timestamp)
+                                        .truncate()
+                                        .text_color(colors.secondary)
+                                        .child(call.to_owned()),
+                                )
+                            }),
+                    )
+                    .child(
+                        Button::new("stage-fps")
+                            .cursor_pointer()
+                            .debug_selector(move || format!("stage-fps-{what}-{user}"))
+                            .small()
+                            .icon(IconName::Gauge)
+                            .when(show_fps, |b| b.primary())
+                            .when(!show_fps, |b| b.ghost())
+                            .toggled(show_fps)
+                            .accessibility_label(format!("Frame rate for {title}"))
+                            .tooltip(if show_fps {
+                                "Hide frame rate"
+                            } else {
+                                "Show frame rate"
+                            })
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                stage.update(cx, |stage, cx| {
+                                    stage.show_fps = !stage.show_fps;
+                                    cx.notify();
+                                });
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("stop-watching")
+                            .debug_selector(move || format!("stop-watching-{what}-{user}"))
+                            .outline()
+                            .small()
+                            .accessibility_label(stop.clone())
+                            .tooltip(stop)
+                            .when(compact, |b| b.icon(gpui_component::IconName::Close))
+                            .when(!compact, |b| b.label("Stop watching"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.voice
+                                    .update(cx, |voice, cx| voice.watch(user, source, false, cx))
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(watch.stage.clone()),
+            )
     }
 
     fn render_members(&self, window: &Window, cx: &Context<Self>) -> (gpui::Div, impl IntoElement) {
@@ -2857,7 +2889,15 @@ impl ChatView {
                     // Reserve the final space once. Only the rail moves, so long
                     // messages and previews don't re-wrap on every frame.
                     .when(use_rail && self.members_open, |el| el.pr(rail_width))
-                    .child(self.render_conversation(window, cx))
+                    .child(self.render_conversation(
+                        if use_rail && self.members_open {
+                            width - members_width
+                        } else {
+                            width
+                        },
+                        window,
+                        cx,
+                    ))
                     .when(use_rail && (self.members_open || slide > 0.), |el| {
                         let (_, list) = self.render_members(window, cx);
                         el.child(
@@ -2887,14 +2927,19 @@ impl ChatView {
             .into_any_element()
     }
 
-    fn render_conversation(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+    fn render_conversation(
+        &self,
+        width: gpui::Pixels,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let colors = palette(cx);
         v_flex()
             .debug_selector(|| "chat-pane".into())
             .flex_1()
             .min_w_0()
             .h_full()
-            .children(self.render_media(cx))
+            .children(self.render_media(width, cx))
             .child(match self.destination {
                 Some(_) => div()
                     .flex_1()
