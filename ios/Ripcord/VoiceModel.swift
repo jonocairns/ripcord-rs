@@ -64,6 +64,10 @@ final class VoiceModel {
     @ObservationIgnored private var signingOut = false
     @ObservationIgnored private var applyingMic = false
     @ObservationIgnored private var micNeedsUpdate = false
+    // A full reconnect removes the publication but retains its unmuted
+    // track until the SDK's detached republish succeeds or fails.
+    @ObservationIgnored private weak var microphone: LocalAudioTrack?
+    @ObservationIgnored private var republishDeadline: ContinuousClock.Instant?
     // LiveKit starts process-wide recording before it has a sender to
     // unpublish. A replacement Room may belong to another SessionModel.
     private static weak var recordingOwner: Room?
@@ -265,11 +269,16 @@ final class VoiceModel {
         Task { await recover() }
     }
 
+    private var republishExpired: Bool {
+        guard let republishDeadline, !micMuted, let room, room.connectionState == .connected else { return false }
+        return .now >= republishDeadline && room.localParticipant.trackPublications.isEmpty
+    }
+
     /// Takes back the seat with `voice.restoreOrJoin`. A restored seat keeps
-    /// its room. A new seat, after a server restart or a long time away,
+    /// its room unless its microphone failed to republish. A new seat
     /// comes with a new token the old room cannot use, so the media
     /// reconnects with it. Mute, deafen and watching carry over.
-    private func recover() async {
+    func recover() async {
         guard let channelId, !restoring else { return }
         let id = callID
         restoring = true
@@ -290,7 +299,7 @@ final class VoiceModel {
             let joined = try await client.voiceRestoreOrJoin(
                 channelId: channelId, micMuted: micMuted, soundMuted: deafened, trace: trace)
             guard id == callID else { return }
-            if joined.restored, let room, room.connectionState != .disconnected {
+            if joined.restored, let room, room.connectionState != .disconnected, !republishExpired {
                 sources = joined.sources
                 if room.connectionState == .connected {
                     mediaRestored(trace)
@@ -394,6 +403,7 @@ final class VoiceModel {
         clearCall()
         let id = callID
         await dropMedia()?.disconnect()
+        await Self.waitForRecordingStop()
         return id == callID
     }
 
@@ -420,9 +430,11 @@ final class VoiceModel {
             AudioManager.shared.mixer.outputVolume = 0
             if Self.recordingOwner === room {
                 Self.recordingOwner = nil
-                if applyingMic { Self.stopUnownedRecording() }
+                Self.stopUnownedRecording()
             }
         }
+        microphone = nil
+        republishDeadline = nil
         applyingMic = false
         reportingState = false
         latestChange = nil
@@ -448,8 +460,23 @@ final class VoiceModel {
         return room
     }
 
-    // Track.stop only detaches LiveKit's frame watcher. Stop the audio
-    // device too if publication failed before WebRTC took ownership.
+    // SDK-managed republish can start capture even after disconnect. Hold
+    // input closed until a live room claims it, without disabling playout.
+    private static func setInputAvailable(_ available: Bool) {
+        recordingQueue.async {
+            do {
+                let audio = AudioManager.shared
+                // Manual rendering has no output device. An output-only
+                // render loop would pull from a disconnected input graph.
+                try audio.setEngineAvailability(.init(
+                    isInputAvailable: available, isOutputAvailable: available || !audio.isManualRenderingMode))
+            } catch {
+                Logger(subsystem: "nz.ripcord", category: "voice")
+                    .error("setting input availability failed: \((error as NSError).code)")
+            }
+        }
+    }
+
     private static func stopUnownedRecording() {
         guard recordingOwner == nil else { return }
         recordingQueue.async {
@@ -459,6 +486,7 @@ final class VoiceModel {
                     .error("stopping capture failed: \((error as NSError).code)")
             }
         }
+        setInputAvailable(false)
     }
 
     private static func waitForRecordingStop() async {
@@ -484,19 +512,33 @@ final class VoiceModel {
             micNeedsUpdate = false
             let enabled = !micMuted
             let allowed = canSpeak
+            if enabled, Self.recordingOwner !== room {
+                Self.recordingOwner = room
+                Self.setInputAvailable(true)
+                await Self.waitForRecordingStop()
+                guard self.room === room, !micMuted else { continue }
+            }
+            let mic = local.trackPublications.values.first { $0.source == .microphone } as? LocalTrackPublication
+            if mic == nil, !enabled {
+                republishDeadline = nil
+                if Self.recordingOwner === room {
+                    await releaseRecording(in: room)
+                    if micNeedsUpdate { continue }
+                }
+                return
+            }
+            if mic == nil, microphone?.isMuted == false {
+                // LiveKit waits up to 10s for add-track and 5s for audio.
+                // Creating a track in this room would race the SDK sender.
+                if republishDeadline == nil { republishDeadline = .now + .seconds(15) }
+                return
+            }
             let trace = client.beginVoice(operation: .microphone, channelId: channelId)
             do {
-                if !allowed {
-                    guard let mic = local.trackPublications.values.first(where: {
-                        $0.source == .microphone
-                    }) as? LocalTrackPublication else { return }
+                if !allowed, let mic {
+                    microphone = nil
                     try await local.unpublish(publication: mic)
-                } else if local.isMicrophoneEnabled() != enabled {
-                    if enabled {
-                        Self.recordingOwner = room
-                        await Self.waitForRecordingStop()
-                        guard self.room === room, !micMuted else { continue }
-                    }
+                } else if (mic?.isMuted ?? true) != micMuted {
                     #if DEBUG
                         if enabled { try await beforeMicEnable?(room) }
                     #endif
@@ -506,7 +548,8 @@ final class VoiceModel {
                     }
                     guard self.room === room else { return }
                     if enabled {
-                        if publication != nil {
+                        if let publication {
+                            microphone = publication.track as? LocalAudioTrack
                             errorMessage = nil
                             trace?.record(step: .captured)
                             trace?.record(step: .published)
@@ -534,6 +577,14 @@ final class VoiceModel {
         if Self.recordingOwner === room { Self.recordingOwner = nil }
         Self.stopUnownedRecording()
         await Self.waitForRecordingStop()
+    }
+
+    fileprivate func microphonePublished(in room: Room) async {
+        guard self.room === room, room.localParticipant.trackPublications.values.contains(where: {
+            $0.source == .microphone
+        }) else { return }
+        republishDeadline = nil
+        if micMuted { await applyMicrophone() }
     }
 
     /// Keep writes ordered without making a device restart wait on a reply.
@@ -706,6 +757,11 @@ final class VoiceModel {
 
     private func tick() {
         guard let room else { return }
+        // There is no failed-republish callback. Retire the old room before
+        // retrying so even a late SDK completion cannot add a second sender.
+        if republishExpired, !restoring, client.status() == .connected {
+            Task { if self.room === room, republishExpired { await recover() } }
+        }
         // Desktop can back off for 36 seconds before rejoining. Allow time
         // to republish after that, counting only while we're connected.
         if let watching, !sharers.contains(watching), !restoring,
@@ -833,6 +889,12 @@ private final class RoomEvents: NSObject, RoomDelegate, Sendable {
     ) { changed() }
     func room(_ room: Room, participantDidConnect participant: RemoteParticipant) { changed() }
     func room(_ room: Room, participantDidDisconnect participant: RemoteParticipant) { changed() }
+    func room(
+        _ room: Room, participant: LocalParticipant, didPublishTrack publication: LocalTrackPublication
+    ) {
+        guard publication.source == .microphone else { return }
+        Task { @MainActor [model] in await model?.microphonePublished(in: room) }
+    }
     func room(
         _ room: Room, participant: RemoteParticipant, didPublishTrack publication: RemoteTrackPublication
     ) { changed() }

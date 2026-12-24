@@ -54,6 +54,118 @@ final class VoiceLifetimeTests: XCTestCase {
     }
 
     #if targetEnvironment(simulator)
+        // Split the SDK's republishAllTracks at the add-track response. It
+        // removes the old publication, then starts the same track before it
+        // attaches a sender. None of this goes through applyMicrophone.
+        private func beginRepublish(_ voice: VoiceModel, in channel: Int64) async throws -> (Room, LocalAudioTrack) {
+            var connected: Room?
+            voice.beforeMicEnable = { connected = $0 }
+            await voice.join(channel)
+            voice.beforeMicEnable = nil
+            let room = try XCTUnwrap(connected)
+            let local = room.localParticipant
+            let mic = try XCTUnwrap(local.trackPublications.values.first as? LocalTrackPublication)
+            let track = try XCTUnwrap(mic.track as? LocalAudioTrack)
+            try await local.unpublish(publication: mic)
+            try await track.start()
+            XCTAssertTrue(local.trackPublications.isEmpty)
+            XCTAssertTrue(SyntheticAudio.recording.withLock { $0 })
+            return (room, track)
+        }
+
+        func testLeaveDuringSDKRepublishStopsUnpublishedCapture() async throws {
+            let (session, voice, channel) = try await signedIn()
+            let (_, track) = try await beginRepublish(voice, in: channel)
+            await voice.leave()
+            try await track.stop()
+            XCTAssertFalse(SyntheticAudio.recording.withLock { $0 }, "SDK capture survived leave")
+            try await track.start()
+            XCTAssertFalse(SyntheticAudio.recording.withLock { $0 }, "A late SDK start reopened input")
+            try await track.stop()
+            await session.signOut()
+        }
+
+        func testMuteDuringSDKRepublishClosesCaptureAndMutesTheNewPublication() async throws {
+            let (session, voice, channel) = try await signedIn()
+            defer { voice.close() }
+            let (room, track) = try await beginRepublish(voice, in: channel)
+            voice.toggleMute()
+            XCTAssertEqual(AudioManager.shared.mixer.micVolume, 0)
+            let stopped = ContinuousClock.now + .seconds(2)
+            while SyntheticAudio.recording.withLock({ $0 }), .now < stopped {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertFalse(SyntheticAudio.recording.withLock { $0 }, "Recording while waiting for a sender")
+            let mic = try await room.localParticipant.publish(audioTrack: track)
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !mic.isMuted, .now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertTrue(mic.isMuted, "SDK republished an open mic")
+            XCTAssertFalse(SyntheticAudio.recording.withLock { $0 })
+            voice.toggleMute()
+            let opened = ContinuousClock.now + .seconds(3)
+            while (mic.isMuted || !SyntheticAudio.recording.withLock({ $0 })), .now < opened {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertFalse(mic.isMuted)
+            XCTAssertTrue(SyntheticAudio.recording.withLock { $0 })
+            await session.signOut()
+        }
+
+        func testRestoreDuringSDKRepublishCannotCreateASecondMicrophone() async throws {
+            let (session, voice, channel) = try await signedIn()
+            defer { voice.close() }
+            let (room, track) = try await beginRepublish(voice, in: channel)
+            await voice.recover()
+            XCTAssertTrue(room.localParticipant.trackPublications.isEmpty, "Restore raced the SDK sender")
+            _ = try await room.localParticipant.publish(audioTrack: track)
+            XCTAssertEqual(room.localParticipant.trackPublications.count, 1)
+            XCTAssertTrue(room.localParticipant.isMicrophoneEnabled())
+            XCTAssertNil(voice.errorMessage)
+            await session.signOut()
+        }
+
+        func testRestoreCanRetryAfterTheSDKAbandonsRepublish() async throws {
+            let (session, voice, channel) = try await signedIn()
+            defer { voice.beforeMicEnable = nil; voice.close() }
+            let (room, track) = try await beginRepublish(voice, in: channel)
+            var replacement: Room?
+            voice.beforeMicEnable = { replacement = $0 }
+            await voice.recover()
+            XCTAssertTrue(room.localParticipant.trackPublications.isEmpty)
+            try await track.stop()
+            let deadline = ContinuousClock.now + .seconds(22)
+            while replacement?.localParticipant.isMicrophoneEnabled() != true, .now < deadline {
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            XCTAssertEqual(room.connectionState, .disconnected)
+            XCTAssertEqual(replacement?.localParticipant.trackPublications.count, 1)
+            XCTAssertTrue(replacement?.localParticipant.isMicrophoneEnabled() == true)
+            XCTAssertEqual(voice.channelId, channel)
+            await session.signOut()
+        }
+
+        func testFullReconnectWithMicOpen() async throws {
+            let (session, voice, channel) = try await signedIn()
+            defer { voice.close() }
+            var connected: Room?
+            voice.beforeMicEnable = { connected = $0 }
+            await voice.join(channel)
+            voice.beforeMicEnable = nil
+            let room = try XCTUnwrap(connected)
+            let local = room.localParticipant
+            let old = try XCTUnwrap(local.trackPublications.values.first)
+            try await room.debug_simulate(scenario: .fullReconnect)
+            let deadline = ContinuousClock.now + .seconds(10)
+            while (local.trackPublications.isEmpty || local.trackPublications.values.first === old), .now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(local.trackPublications.values.first !== old)
+            XCTAssertEqual(local.trackPublications.count, 1)
+            XCTAssertTrue(local.isMicrophoneEnabled())
+            XCTAssertTrue(SyntheticAudio.recording.withLock { $0 })
+            await session.signOut()
+        }
+
         func testSignOutAfterCaptureBeforePublication() async throws {
             let (session, voice, channel) = try await signedIn()
             defer { voice.beforeMicEnable = nil; voice.close() }
