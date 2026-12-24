@@ -354,7 +354,8 @@ impl Frame {
         let (width, height) = (buffer.width(), buffer.height());
         let mut bgra = vec![0; width as usize * height as usize * 4];
         buffer.to_argb(
-            VideoFormatType::BGRA,
+            // libyuv names the 32-bit word. ARGB is BGRA in memory on LE.
+            VideoFormatType::ARGB,
             &mut bgra,
             width * 4,
             width as i32,
@@ -1993,6 +1994,23 @@ fn render(track: RemoteVideoTrack, shared: Arc<Shared>) -> tokio::task::AbortHan
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn video_frames_are_opaque_bgra_for_gpui() {
+        let mut buffer = livekit::webrtc::video_frame::I420Buffer::new(16, 16);
+        let (y, u, v) = buffer.data_mut();
+        // BT.601 limited-range red.
+        y.fill(81);
+        u.fill(90);
+        v.fill(240);
+        let frame = Frame::new(&buffer).unwrap();
+        let pixel = &frame.0.as_bytes(0).unwrap()[..4];
+        assert!(
+            pixel[0] < 3 && pixel[1] < 3 && pixel[2] > 252 && pixel[3] == 255,
+            "{pixel:?}"
+        );
+    }
 
     #[test]
     fn bitrates_follow_v2_8s_tables() {
