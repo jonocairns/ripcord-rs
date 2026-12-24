@@ -239,7 +239,7 @@ pub struct Audio {
 
 impl Drop for Audio {
     fn drop(&mut self) {
-        self.set_transmitting(false);
+        self.set_transmitting(None);
     }
 }
 
@@ -278,7 +278,7 @@ impl Audio {
     /// Reopens on other devices, or the same ones after a failure. The old
     /// streams close first; the mixer, and the tracks playing into it, stay.
     pub fn set_devices(&mut self, devices: &Devices) -> Result<()> {
-        self.set_transmitting(false);
+        self.set_transmitting(None);
         self.gate = Default::default();
         let (running, stop) = std::sync::mpsc::channel();
         self._running = running;
@@ -405,8 +405,8 @@ impl Audio {
         ready_rx.recv()?
     }
 
-    pub fn set_transmitting(&self, on: bool) {
-        self.gate.lock().unwrap().set(on);
+    pub(super) fn set_transmitting(&self, permit: Option<tokio::sync::watch::Receiver<()>>) {
+        self.gate.lock().unwrap().set(permit);
     }
 
     pub fn set_deafened(&self, on: bool) {

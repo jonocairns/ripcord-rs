@@ -425,6 +425,49 @@ fn frame_width(frame: &Frame) -> usize {
     frame.0.size(0).width.into()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs livekit-server; run by scripts/e2e.sh"]
+async fn mic_stops_while_the_media_worker_is_stalled() {
+    let (_livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
+    wait_until("live mic", || {
+        viewer.received(TrackSource::Microphone).loud > 50
+    })
+    .await;
+    let changes = session.subscribe();
+    let mut results = Vec::new();
+    for (name, stop, resume) in [
+        ("mute", Cmd::Transmit(false), Cmd::PushToTalk(0)),
+        ("PTT release", Cmd::Transmit(false), Cmd::Transmit(true)),
+        ("deafen", Cmd::Deafen(true), Cmd::Deafen(false)),
+    ] {
+        // Stop-share always notifies the UI. Hold that notification so the
+        // worker cannot take the next command, but both audio paths run.
+        let stall = changes.borrow();
+        session.send(Cmd::Share(None));
+        assert!(loud_in_a_second(&viewer).await > 50, "silent before {name}");
+        session.send(stop);
+        results.push((name, loud_in_a_second(&viewer).await));
+        assert!(matches!(
+            viewer.publication(TrackSource::Microphone),
+            Some((_, false))
+        ));
+        drop(stall);
+        session.send(resume);
+        assert!(loud_in_a_second(&viewer).await > 50, "silent after {name}");
+    }
+    let stall = changes.borrow();
+    session.send(Cmd::Share(None));
+    assert!(loud_in_a_second(&viewer).await > 50);
+    let left = tokio::spawn(session.leave());
+    results.push(("leave", loud_in_a_second(&viewer).await));
+    assert!(!left.is_finished());
+    drop(stall);
+    left.await.unwrap();
+    eprintln!("Loud mic chunks per second during stall: {results:?}");
+    assert!(results.iter().all(|(_, loud)| *loud == 0));
+    viewer.room.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs livekit-server; run by scripts/e2e.sh"]
 async fn advanced_noise_suppression_switches_on_the_live_mic() {

@@ -205,7 +205,7 @@ impl Voice {
         &mut self,
         cx: &mut Context<Self>,
     ) -> impl std::future::Future<Output = ()> + use<> {
-        let session = self.session.take();
+        let leaving = self.session.take().map(Session::leave);
         let client = self.client.clone();
         let seated = self.channel_id.take().is_some();
         net::spawn(cx, async move {
@@ -215,8 +215,8 @@ impl Voice {
                 }
             };
             let media = async {
-                if let Some(session) = session {
-                    session.leave().await;
+                if let Some(leaving) = leaving {
+                    leaving.await;
                 }
             };
             tokio::join!(server, media);

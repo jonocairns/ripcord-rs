@@ -461,6 +461,7 @@ pub struct Join {
 /// A connected voice session. Dropping it leaves the room.
 pub struct Session {
     cmds: mpsc::UnboundedSender<Request>,
+    stop_mic: watch::Sender<()>,
     stop_camera: watch::Sender<()>,
     stop_share: watch::Sender<()>,
     shared: Arc<Shared>,
@@ -525,6 +526,7 @@ impl Session {
             frames: watch::Sender::new(()),
         });
         let (ended_tx, ended_rx) = mpsc::unbounded_channel();
+        let (stop_mic, mic_permit) = watch::channel(());
         let mut worker = Worker {
             hearing: Probe::new(action, None),
             stream_audio: None,
@@ -540,6 +542,7 @@ impl Session {
             paused: false,
             signalling_lost: false,
             transmit: join.transmitting,
+            mic_permit,
             talk_epoch: None,
             deafened: join.deafened,
             devices: join.devices,
@@ -561,6 +564,7 @@ impl Session {
         let task = tokio::spawn(worker.run(events, cmd_rx, ended_rx));
         Ok(Session {
             cmds,
+            stop_mic,
             stop_camera: watch::Sender::new(()),
             stop_share: watch::Sender::new(()),
             shared,
@@ -572,8 +576,14 @@ impl Session {
     pub fn send(&self, cmd: Cmd) {
         // Stop delivery immediately even when the worker is awaiting a
         // driver or a publish. Only starts requested after Stop get a new
-        // subscription. Dropping the session invalidates both subscriptions.
+        // subscription. Dropping the session invalidates all subscriptions.
         let stop = match cmd {
+            Cmd::Transmit(_) | Cmd::Deafen(_) | Cmd::PushToTalk(_) => {
+                if matches!(cmd, Cmd::Transmit(false) | Cmd::Deafen(true)) {
+                    self.stop_mic.send_replace(());
+                }
+                Some(self.stop_mic.subscribe())
+            }
             Cmd::Camera(Some(_)) | Cmd::SwitchCamera(_) => Some(self.stop_camera.subscribe()),
             Cmd::Share(Some(_)) => Some(self.stop_share.subscribe()),
             Cmd::Camera(None) => {
@@ -651,12 +661,13 @@ impl Session {
         self.shared.frames.subscribe()
     }
 
-    /// Stops capture and leaves the room, waiting until both are done.
-    pub async fn leave(self) {
-        drop(self.stop_camera);
-        drop(self.stop_share);
-        drop(self.cmds);
-        let _ = self.task.await;
+    /// Stop delivery on the caller's thread, before scheduling teardown.
+    pub fn leave(self) -> impl Future<Output = ()> {
+        self.stop_mic.send_replace(());
+        let task = self.task;
+        async move {
+            let _ = task.await;
+        }
     }
 }
 
@@ -750,6 +761,8 @@ struct Worker {
     signalling_lost: bool,
     /// What the UI wants: sending the mic, and deafened.
     transmit: bool,
+    /// Invalidated at the next stop, including during a device reopen.
+    mic_permit: watch::Receiver<()>,
     talk_epoch: Option<u64>,
     deafened: bool,
     devices: Devices,
@@ -1179,6 +1192,7 @@ impl Worker {
             && !self.deafened
             && self.allowed.mic
             && self.transmit
+            && !self.mic_permit.has_changed().unwrap_or(true)
             && self
                 .talk_epoch
                 .is_none_or(|epoch| self.shared.snapshot.lock().unwrap().mic_epoch == epoch)
@@ -1188,7 +1202,9 @@ impl Worker {
     fn apply_audio(&self) {
         let transmitting = self.transmitting();
         if let Some(audio) = &self.audio {
-            audio.set_transmitting(transmitting && self.mic.is_some());
+            audio.set_transmitting(
+                (transmitting && self.mic.is_some()).then(|| self.mic_permit.clone()),
+            );
             audio.set_deafened(self.deafened);
         }
         if let Some((mic, _)) = &self.mic {
@@ -1201,7 +1217,11 @@ impl Worker {
     }
 
     async fn command(&mut self, cmd: Cmd, stop: Option<watch::Receiver<()>>) {
-        if stop
+        // Always apply both parts of audio intent in order. Only the most
+        // recent stop generation can open the gate, even on a later retry.
+        if matches!(cmd, Cmd::Transmit(_) | Cmd::PushToTalk(_) | Cmd::Deafen(_)) {
+            self.mic_permit = stop.as_ref().unwrap().clone();
+        } else if stop
             .as_ref()
             .is_some_and(|s| s.has_changed().unwrap_or(true))
         {

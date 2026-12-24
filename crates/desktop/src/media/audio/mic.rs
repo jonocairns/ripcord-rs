@@ -10,6 +10,7 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use sherpa_onnx::{OnlineSpeechDenoiser, OnlineSpeechDenoiserConfig};
+use tokio::sync::watch;
 
 use super::{AudioProcessingModule, CHUNK, RATE, Resample};
 
@@ -20,7 +21,7 @@ pub(super) struct Gate {
     advanced: bool,
     reference: VecDeque<[i16; CHUNK]>,
     delay_ms: i32,
-    transmitting: bool,
+    permit: Option<watch::Receiver<()>>,
     generation: u64,
     dropped: u32,
     was_slow: bool,
@@ -54,9 +55,9 @@ impl Gate {
         let _ = apm.process_reverse_stream(&mut frame, RATE as i32, 1);
     }
 
-    pub fn set(&mut self, on: bool) {
-        if !on || self.transmitting {
-            self.transmitting = on;
+    pub fn set(&mut self, permit: Option<watch::Receiver<()>>) {
+        if permit.is_none() || self.current().is_some() {
+            self.permit = permit;
             return;
         }
         let Some(apm) = &mut self.apm else { return };
@@ -76,11 +77,11 @@ impl Gate {
             }
         }
         self.generation += 1;
-        self.transmitting = true;
+        self.permit = permit;
     }
 
     pub fn current(&self) -> Option<u64> {
-        self.transmitting.then_some(self.generation)
+        (!self.permit.as_ref()?.has_changed().unwrap_or(true)).then_some(self.generation)
     }
 }
 
@@ -187,9 +188,10 @@ pub(super) fn start(
                         }
                     }
                 }
-                // Serialize only the final synchronous handoff with mute. A mute
-                // can take effect immediately, even mid-inference.
+                // Serialize only the final synchronous handoff with both
+                // device shutdown and a stop sent directly from the UI.
                 let gate = gate.lock().unwrap();
+                let _handoff = gate.permit.as_ref().map(watch::Receiver::borrow);
                 if gate.current() == Some(generation) {
                     publish(chunk);
                 }
@@ -256,9 +258,12 @@ mod tests {
         let mut history = VecDeque::from([[0; CHUNK]; 3]);
         let mut out = Vec::new();
         let mut low = 0;
+        let stop = watch::Sender::new(());
         for i in 0..700 {
             if i == 0 || i == 500 || i == 600 {
-                gate.lock().unwrap().set(i != 500);
+                gate.lock()
+                    .unwrap()
+                    .set((i != 500).then(|| stop.subscribe()));
             }
             let mut far = std::array::from_fn(|_| {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -328,9 +333,10 @@ mod tests {
                 .max()
                 .unwrap()
         };
+        let stop = watch::Sender::new(());
         for muted_frames in [20, 0] {
-            gate.lock().unwrap().set(false);
-            gate.lock().unwrap().set(true);
+            gate.lock().unwrap().set(None);
+            gate.lock().unwrap().set(Some(stop.subscribe()));
             let mut peak = 0;
             for (i, frame) in frames.iter().enumerate() {
                 gate.lock().unwrap().render(&[0; CHUNK]);
@@ -342,11 +348,14 @@ mod tests {
             assert!(peak > 10, "the filter must actually produce audio: {peak}");
             capture(&tone[..100], 20);
             let stale = gate.lock().unwrap().current().unwrap();
-            gate.lock().unwrap().set(false);
+            let queued_open = stop.subscribe();
+            stop.send_replace(());
+            gate.lock().unwrap().set(Some(queued_open));
+            assert!(gate.lock().unwrap().current().is_none());
             for frame in &frames[..muted_frames] {
                 capture(frame, 20);
             }
-            gate.lock().unwrap().set(true);
+            gate.lock().unwrap().set(Some(stop.subscribe()));
             input.send((stale, vec![30000; CHUNK])).unwrap();
             capture(&tone[..240], 20); // one device buffer straddles the gate
             for i in 0..18 {
