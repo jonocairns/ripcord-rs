@@ -270,6 +270,7 @@ final class SessionModel {
             phase = .signedIn
             refresh()
             if let me = state?.me {
+                InteractionSounds.warmJoin()
                 voice = VoiceModel(client: client, serverURL: clientURL, myId: me.id)
             }
         case .failed(let error, let tokens):
