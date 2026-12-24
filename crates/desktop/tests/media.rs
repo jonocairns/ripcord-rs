@@ -678,7 +678,9 @@ async fn mic_mute_deafen_share_watch_and_revoke() {
     session.send(Cmd::Share(Some((ShareSource::Synthetic, P1440_30))));
     sample_share(&viewer, 2560, 1440, Some(&old_audio)).await;
 
-    // Revoking screen sharing unpublishes the share and its audio.
+    // Revoking video unpublishes both sources and clears the preview.
+    session.send(Cmd::Camera(Some("ripcord:synthetic".into())));
+    wait_until("camera preview", || session.read(|s| s.preview().is_some())).await;
     let rooms = RoomClient::with_api_key(
         &format!("http://127.0.0.1:{}", livekit.port),
         "devkey",
@@ -703,7 +705,13 @@ async fn mic_mute_deafen_share_watch_and_revoke() {
     wait_until("the revoked share to be unpublished", || {
         viewer.publication(TrackSource::Screenshare).is_none()
             && viewer.publication(TrackSource::ScreenshareAudio).is_none()
-            && session.read(|s| !s.allowed.screen && s.sharing.is_none())
+            && viewer.publication(TrackSource::Camera).is_none()
+            && session.read(|s| {
+                !s.allowed.screen
+                    && s.sharing.is_none()
+                    && s.camera.is_none()
+                    && s.preview().is_none()
+            })
     })
     .await;
     assert!(viewer.publication(TrackSource::Microphone).is_some());
@@ -792,6 +800,55 @@ async fn stopped(viewer: &Viewer) {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs livekit-server; run by scripts/e2e.sh"]
+async fn camera_preview_and_remote_decode_are_independent_of_watching() {
+    let (_livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
+    session.send(Cmd::Camera(Some("ripcord:synthetic".into())));
+    wait_until("preview without watching", || {
+        session.read(|s| s.preview().is_some())
+    })
+    .await;
+    assert!(session.read(|s| s.frame.is_none() && s.watching.is_none()));
+    watch(&session, &viewer).await;
+    wait_until("first camera decode on the peer", || {
+        viewer.received(TrackSource::Camera).frames > 0
+    })
+    .await;
+    let mut previews = session.subscribe_preview();
+    let before = viewer.received(TrackSource::Camera).frames;
+    let start = Instant::now();
+    tokio::time::timeout(WAIT, async {
+        for _ in 0..15 {
+            previews.changed().await.unwrap();
+            let preview = session.read(|s| s.preview()).unwrap();
+            assert_eq!(
+                frame_width(&preview),
+                if cfg!(target_os = "macos") { 1280 } else { 320 }
+            );
+        }
+    })
+    .await
+    .expect("fresh preview while watching");
+    let remote = viewer.received(TrackSource::Camera);
+    eprintln!(
+        "Camera: 15 preview frames in {:?}, {} remote frames at {}x{}",
+        start.elapsed(),
+        remote.frames - before,
+        remote.width,
+        remote.height
+    );
+    assert_eq!((remote.width, remote.height), (1280, 720));
+    assert!(remote.frames > before + 1);
+    session.send(Cmd::Camera(None));
+    assert!(session.read(|s| s.preview().is_none()));
+    wait_until("camera stopped", || session.read(|s| s.camera.is_none())).await;
+    watched_frames(&session, &viewer).await;
+    assert!(session.read(|s| s.preview().is_none()));
+    session.leave().await;
+    viewer.room.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs livekit-server; run by scripts/e2e.sh"]
 async fn switching_active_sources_and_stopping_on_failure() {
     let (_livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
     video(&session, true);
@@ -805,10 +862,11 @@ async fn switching_active_sources_and_stopping_on_failure() {
     )
     .await;
     assert!(session.read(|s| s.camera.as_deref() == Some("ripcord:synthetic")));
+    assert!(session.read(|s| s.preview().is_some()));
     assert_eq!(session.take_problem(), None);
     session.send(Cmd::SwitchCamera("\0".into()));
     wait_until("failed camera switch", || session.take_problem().is_some()).await;
-    assert!(session.read(|s| s.camera.is_none() && s.sharing.is_some()));
+    assert!(session.read(|s| s.camera.is_none() && s.preview().is_none() && s.sharing.is_some()));
     // A preference change after failure is not permission to start again.
     session.send(Cmd::SwitchCamera("ripcord:synthetic".into()));
     session.send(Cmd::Share(Some((ShareSource::Window(0), SMALL))));

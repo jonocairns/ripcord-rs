@@ -158,6 +158,7 @@ pub struct Voice {
     /// The picker's name for what is shared, while the share lasts.
     pub share_name: Option<String>,
     pub stage: Entity<Stage>,
+    pub preview: Entity<Stage>,
     recording_key: bool,
     push_keys: Option<(Task<()>, tokio::sync::watch::Sender<Duration>)>,
     _session_events: Option<Task<()>>,
@@ -191,6 +192,7 @@ impl Voice {
             share_preset: media::P1080_60,
             share_name: None,
             stage: cx.new(|_| Stage::default()),
+            preview: cx.new(|_| Stage::default()),
             recording_key: false,
             push_keys: None,
             _session_events: None,
@@ -376,30 +378,40 @@ impl Voice {
     fn attach(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
         let mut changes = session.subscribe();
         let mut frames = session.subscribe_frames();
+        let mut previews = session.subscribe_preview();
         self.mic_epoch = session.read(|s| s.mic_epoch);
         self.generation = self.client.generation();
         self.session = Some(session);
         self.reset_push_keys(cx);
         self.apply_audio(cx);
-        let stage = self.stage.clone();
+        enum Event {
+            Session,
+            Watched,
+            Preview,
+        }
         self._session_events = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
-                let frame = tokio::select! {
-                    changed = changes.changed() => {
-                        if changed.is_err() { break; }
-                        false
-                    }
-                    changed = frames.changed() => {
-                        if changed.is_err() { break; }
-                        true
-                    }
+                let event = tokio::select! {
+                    result = changes.changed() => result.map(|_| Event::Session),
+                    result = frames.changed() => result.map(|_| Event::Watched),
+                    result = previews.changed() => result.map(|_| Event::Preview),
                 };
-                let alive = this.update(cx, |this, cx| {
-                    if frame {
-                        this.show_frame(&stage, cx);
+                let Ok(event) = event else { break };
+                let alive = this.update(cx, |this, cx| match event {
+                    Event::Session => this.session_changed(cx),
+                    Event::Watched => {
+                        let frame = this.read(|s| s.frame.clone()).flatten();
+                        this.stage
+                            .update(cx, |stage, cx| stage.set_frame(frame, cx));
                         this.confirm_watch(cx);
-                    } else {
-                        this.session_changed(cx);
+                    }
+                    Event::Preview => {
+                        let frame = this.read(media::Snapshot::preview).flatten();
+                        if frame.is_some() != this.preview.read(cx).frame.is_some() {
+                            cx.notify();
+                        }
+                        this.preview
+                            .update(cx, |stage, cx| stage.set_frame(frame, cx));
                     }
                 });
                 if alive.is_err() {
@@ -408,14 +420,6 @@ impl Voice {
             }
         }));
         cx.notify();
-    }
-
-    fn show_frame(&self, stage: &Entity<Stage>, cx: &mut Context<Self>) {
-        let frame = self.read(|s| s.frame.clone()).flatten();
-        stage.update(cx, |stage, cx| {
-            stage.frame = frame;
-            cx.notify();
-        });
     }
 
     fn session_changed(&mut self, cx: &mut Context<Self>) {
@@ -458,9 +462,10 @@ impl Voice {
         self.stage.update(cx, |stage, cx| {
             stage.fps = fps;
             if watching.is_none() || frame_cleared {
-                stage.frame = None;
+                stage.set_frame(None, cx);
+            } else {
+                cx.notify();
             }
-            cx.notify();
         });
         let epoch = session.read(|s| s.mic_epoch);
         if self.mic_epoch != epoch {
@@ -638,11 +643,12 @@ impl Voice {
         self._session_events = None;
         self.seated = false;
         self.sent = None;
+        self.preview
+            .update(cx, |stage, cx| stage.set_frame(None, cx));
         self.stage.update(cx, |stage, cx| {
-            stage.frame = None;
+            stage.set_frame(None, cx);
             stage.fps = 0.0;
             stage.watching = false;
-            cx.notify();
         });
         // Leaving while still connecting ends the call the Join cue started.
         let in_call = self.session.is_some() || self.joining;
@@ -864,10 +870,9 @@ impl Voice {
             session.send(Cmd::Watch(sid.clone()));
         }
         self.stage.update(cx, |stage, cx| {
-            stage.frame = None;
+            stage.set_frame(None, cx);
             stage.fps = 0.0;
             stage.watching = sid.is_some();
-            cx.notify();
         });
         cx.notify();
     }
@@ -1133,7 +1138,7 @@ pub fn open_picker(
     });
 }
 
-/// The watched video, drawn at its own aspect ratio.
+/// The watched video or local camera, drawn at its own aspect ratio.
 #[derive(Default)]
 pub struct Stage {
     pub frame: Option<Frame>,
@@ -1145,6 +1150,20 @@ pub struct Stage {
     /// replaces it on screen. Frames are images outside macOS.
     #[cfg(not(target_os = "macos"))]
     drawn: Option<Frame>,
+}
+
+impl Stage {
+    fn set_frame(&mut self, frame: Option<Frame>, cx: &mut Context<Self>) {
+        // The last image won't get another render when the panel disappears.
+        #[cfg(not(target_os = "macos"))]
+        if frame.is_none()
+            && let Some(drawn) = self.drawn.take()
+        {
+            cx.drop_image(drawn.0, None);
+        }
+        self.frame = frame;
+        cx.notify();
+    }
 }
 
 impl Render for Stage {

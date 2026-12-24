@@ -16,9 +16,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use anyhow::Result;
 #[cfg(not(windows))]
-use anyhow::anyhow;
+use anyhow::{Result, anyhow};
 use futures_util::FutureExt;
 #[cfg(target_os = "macos")]
 use livekit::webrtc::video_frame::native::NativeBuffer;
@@ -31,7 +30,7 @@ use livekit::webrtc::{
 use tokio::sync::watch;
 
 use super::audio::{CHUNK, RATE};
-use super::{Preset, ShareSource};
+use super::{Frame, Preset, ShareSource};
 
 /// Whether this platform can share a screen or window or send a camera.
 pub const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
@@ -170,6 +169,10 @@ pub struct Sink {
     pub frames: AtomicU64,
     /// Frames libwebrtc's adapter refused.
     pub dropped: AtomicU64,
+    /// Only camera sinks notify the local preview. A late driver can only
+    /// write to its own slot, never to the replacement camera's.
+    pub(super) preview_frames: Option<watch::Sender<()>>,
+    latest: Mutex<Option<Frame>>,
     /// Called once if capture stops on its own: a closed window, an unplugged
     /// camera, or revoked permission. Runs on a capture thread.
     on_end: Box<dyn Fn() + Send + Sync>,
@@ -193,6 +196,8 @@ impl Sink {
             audio,
             frames: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            preview_frames: None,
+            latest: Mutex::default(),
             on_end: Box::new(ended),
             ended: AtomicBool::new(false),
             stop,
@@ -217,20 +222,37 @@ impl Sink {
 
     fn end(&self) {
         if !self.ended.swap(true, Ordering::AcqRel) {
+            if let Some(frames) = &self.preview_frames {
+                frames.send_replace(());
+            }
             (self.on_end)();
         }
+    }
+
+    pub(super) fn preview(&self) -> Option<Frame> {
+        if !self.active() {
+            return None;
+        }
+        self.latest.lock().unwrap().clone()
     }
 
     fn video(&self, buffer: impl AsRef<dyn VideoBuffer>) {
         if !self.active() {
             return;
         }
-        self.frames.fetch_add(1, Ordering::Relaxed);
-        if !self
-            .video
-            .capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buffer))
-        {
+        let index = self.frames.fetch_add(1, Ordering::Relaxed);
+        let frame = VideoFrame::new(VideoRotation::VideoRotation0, buffer);
+        if !self.video.capture_frame(&frame) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        // The small preview needs only every other frame of the 30 fps camera.
+        if let Some(frames) = &self.preview_frames
+            && index.is_multiple_of(2)
+            && self.active()
+        {
+            let preview = Frame::thumbnail(frame.buffer.as_ref());
+            *self.latest.lock().unwrap() = preview;
+            frames.send_replace(());
         }
     }
 

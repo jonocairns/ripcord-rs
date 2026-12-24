@@ -4284,6 +4284,10 @@ fn recovery_call(outage_secs: u64) {
                 fresh >= 10
             })
         });
+        h.wait_until("local camera alongside the watched share", |cx| {
+            cx.debug_bounds("camera-preview").is_some()
+                && cx.debug_bounds("watched-video").is_some()
+        });
     };
     check(&mut h, &walt);
     // A changed preference must never redirect the active camera during
@@ -4346,6 +4350,8 @@ fn recovery_call(outage_secs: u64) {
     if outage_secs >= 60 {
         h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
         h.wait_until("seat released", |_| client.state().my_voice().is_none());
+        assert!(h.cx.debug_bounds("camera-preview").is_none());
+        assert!(h.cx.update(|_, cx| voice.read(cx).preview.read(cx).frame.is_none()));
         rt.block_on(walt.close());
         return;
     }
@@ -4418,12 +4424,14 @@ fn recovery_call(outage_secs: u64) {
             .read(cx)
             .read(|s| {
                 s.camera.is_none()
+                    && s.preview().is_none()
                     && s.sharing.is_none()
                     && s.watching.is_none()
                     && s.frame.is_none()
             })
             .unwrap()
     }));
+    assert!(h.cx.debug_bounds("camera-preview").is_none());
     assert_eq!(walt.received(me, TrackSource::Camera).frames, 0);
     assert_eq!(walt.received(me, TrackSource::Screenshare).frames, 0);
     assert_eq!(walt.received(me, TrackSource::ScreenshareAudio).frames, 0);

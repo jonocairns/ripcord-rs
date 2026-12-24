@@ -249,7 +249,7 @@ impl Allowed {
     };
 }
 
-/// A decoded remote frame for GPUI's `surface` element.
+/// A video frame for GPUI's `surface` element.
 #[cfg(target_os = "macos")]
 #[derive(Clone)]
 pub struct Frame(pub CFRetained<CVPixelBuffer>);
@@ -258,13 +258,24 @@ pub struct Frame(pub CFRetained<CVPixelBuffer>);
 #[cfg(target_os = "macos")]
 unsafe impl Send for Frame {}
 
-/// A decoded remote frame as a BGRA image. Each one takes a slot in the
+/// A video frame as a BGRA image. Each one takes a slot in the
 /// window's sprite atlas until [`crate::voice::Stage`] drops it.
 #[cfg(not(target_os = "macos"))]
 #[derive(Clone)]
 pub struct Frame(pub Arc<gpui::RenderImage>);
 
 impl Frame {
+    /// Keep native camera surfaces on macOS. Elsewhere scale before BGRA
+    /// conversion so a small preview never uploads a full-size texture.
+    fn thumbnail(buffer: &dyn VideoBuffer) -> Option<Frame> {
+        #[cfg(not(target_os = "macos"))]
+        if buffer.width() > 320 {
+            let height = (buffer.height() * 320 / buffer.width()).max(1);
+            return Self::new(&buffer.to_i420().scale(320, height as i32));
+        }
+        Self::new(buffer)
+    }
+
     /// VideoToolbox decodes straight into a CVPixelBuffer. After a reconnect
     /// the negotiated codec can change to VP8 and deliver software frames.
     #[cfg(target_os = "macos")]
@@ -390,6 +401,7 @@ pub struct Snapshot {
     pub sharing: Option<(ShareSource, Preset)>,
     /// The camera's device id while on (empty for the default camera).
     pub camera: Option<String>,
+    camera_sink: std::sync::Weak<Sink>,
     pub allowed: Allowed,
     /// A voice key held before an interruption cannot open a new mic.
     pub(crate) mic_epoch: u64,
@@ -398,6 +410,13 @@ pub struct Snapshot {
     pub problem: Option<String>,
     /// Set once LiveKit ends the session for good.
     pub ended: Option<String>,
+}
+
+impl Snapshot {
+    /// Latest local camera frame, independent of any remote subscription.
+    pub fn preview(&self) -> Option<Frame> {
+        self.camera_sink.upgrade()?.preview()
+    }
 }
 
 pub enum Cmd {
@@ -440,6 +459,7 @@ struct Shared {
     /// Wakes on each new frame of the watched video, apart from `changed`,
     /// so the UI redraws only the video.
     frames: watch::Sender<()>,
+    preview_frames: watch::Sender<()>,
 }
 
 impl Shared {
@@ -525,6 +545,7 @@ impl Session {
             }),
             changed: watch::Sender::new(()),
             frames: watch::Sender::new(()),
+            preview_frames: watch::Sender::new(()),
         });
         let (ended_tx, ended_rx) = mpsc::unbounded_channel();
         let (stop_mic, mic_permit) = watch::channel(());
@@ -589,6 +610,7 @@ impl Session {
             Cmd::Share(Some(_)) => Some(self.stop_share.subscribe()),
             Cmd::Camera(None) => {
                 self.stop_camera.send_replace(());
+                self.shared.preview_frames.send_replace(());
                 None
             }
             Cmd::Share(None) => {
@@ -660,6 +682,11 @@ impl Session {
     /// Wakes on every new frame of the watched video.
     pub fn subscribe_frames(&self) -> watch::Receiver<()> {
         self.shared.frames.subscribe()
+    }
+
+    /// Wakes when a camera preview frame arrives or is cleared.
+    pub fn subscribe_preview(&self) -> watch::Receiver<()> {
+        self.shared.preview_frames.subscribe()
     }
 
     /// Stop delivery on the caller's thread, before scheduling teardown.
@@ -1490,7 +1517,8 @@ impl Worker {
             self.ensure_video(Kind::Camera, CAMERA).await,
         )?;
         let video = self.camera.as_ref().expect("published above");
-        let sink = self.sink(Kind::Camera, video, stop);
+        let mut sink = self.sink(Kind::Camera, video, stop);
+        sink.preview_frames = Some(self.shared.preview_frames.clone());
         if !sink.active() {
             action.stage(Stage::Capture, Reason::Cancelled);
             return Ok(());
@@ -1501,14 +1529,27 @@ impl Worker {
             Reason::CaptureFailed,
             Capture::camera(id.clone(), CAMERA, sink).await,
         )?;
+        if !capture.sink.active() {
+            capture.stop().await;
+            anyhow::bail!("The camera stopped during startup.");
+        }
+        let camera_sink = Arc::downgrade(&capture.sink);
         let video = self.camera.as_mut().expect("published above");
         video.capture = Some(capture);
         video.resume();
-        self.shared.update(|s| s.camera = Some(id));
+        self.shared.update(|s| {
+            s.camera = Some(id);
+            s.camera_sink = camera_sink;
+        });
+        self.shared.preview_frames.send_replace(());
         Ok(())
     }
 
     async fn stop_video(&mut self, kind: Kind) {
+        if kind == Kind::Camera {
+            self.shared.snapshot.lock().unwrap().camera_sink = Default::default();
+            self.shared.preview_frames.send_replace(());
+        }
         if let Some(video) = self.slot(kind) {
             video.mute();
             if let Some(capture) = video.capture.take() {
