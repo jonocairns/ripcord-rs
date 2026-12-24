@@ -835,6 +835,25 @@ fn spawn_video(
             y[..w * h].copy_from_slice(&base);
             u.fill(128);
             v.fill(128);
+            // Solid corner targets right up to the edges make cropping and
+            // mirroring visible even in a small preview. BT.601 limited range.
+            let side = w.min(h) / 20;
+            for (x, y0, luma, cb, cr) in [
+                (0, 0, 82, 90, 240),                        // red
+                (w / 2 - side, 0, 145, 54, 34),             // green
+                (0, h / 2 - side, 41, 240, 110),            // blue
+                (w / 2 - side, h / 2 - side, 210, 16, 146), // yellow
+            ] {
+                for row in y0..y0 + side {
+                    let start = row * w.div_ceil(2) + x;
+                    u[start..start + side].fill(cb);
+                    v[start..start + side].fill(cr);
+                    for line in [row * 2, row * 2 + 1] {
+                        let start = line * w + x * 2;
+                        y[start..start + side * 2].fill(luma);
+                    }
+                }
+            }
             let left = (frame_no * 8) % (w - noise_w);
             let top = (h - noise_h) / 2;
             for row in top..top + noise_h {

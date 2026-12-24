@@ -39,7 +39,7 @@ struct ScreenSharePlayer: View {
                     .tint(colors.mediaInk).foregroundStyle(colors.mediaInk)
             }
         }
-        .ignoresSafeArea()
+        .clipped()
         .contentShape(Rectangle())
         .gesture(
             MagnificationGesture()
@@ -52,63 +52,66 @@ struct ScreenSharePlayer: View {
             lastInteraction = Date()
         }
         .onTapGesture { showControls.toggle() }
-        .overlay {
+        .safeAreaInset(edge: .top, spacing: 0) {
             if showControls || voiceOverEnabled {
-                VStack(spacing: 0) {
-                    HStack(spacing: RipcordTheme.Space.sm) {
-                        Label(name, systemImage: "rectangle.on.rectangle")
-                            .lineLimit(1).truncationMode(.middle)
-                        Spacer(minLength: 0)
-                        Button {
-                            dismiss()
-                        } label: {
-                            Image(systemName: "chevron.down")
-                                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                                .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel("Minimise screen share")
-                        .accessibilityIdentifier("closeScreenPlayer")
-                    }
-                    .padding(.horizontal, RipcordTheme.Space.lg).padding(.vertical, RipcordTheme.Space.sm)
-                    .foregroundStyle(colors.mediaInk)
-                    .background { colors.mediaScrim.ignoresSafeArea(edges: .top) }
+                HStack(spacing: RipcordTheme.Space.sm) {
+                    Label(name, systemImage: "rectangle.on.rectangle")
+                        .lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 0)
-                    let stacked = dynamicTypeSize.isAccessibilitySize
-                    let layout = stacked
-                        ? AnyLayout(VStackLayout(spacing: RipcordTheme.Space.sm))
-                        : AnyLayout(HStackLayout(spacing: RipcordTheme.Space.sm))
-                    layout {
-                        if zoom > 1 {
-                            Button {
-                                zoom = 1
-                                lastInteraction = Date()
-                            } label: {
-                                Text("Reset zoom")
-                                    .frame(minHeight: RipcordTheme.Size.touch).padding(.horizontal, RipcordTheme.Space.lg)
-                                    .foregroundStyle(colors.mediaInk)
-                                    .background(colors.mediaScrim, in: Capsule())
-                                    .contentShape(Rectangle())
-                            }
-                        }
-                        if !stacked { Spacer(minLength: 0) }
-                        Button(role: .destructive) {
-                            voice.stopWatching()
-                            dismiss()
-                        } label: {
-                            Label("Stop watching", systemImage: "xmark")
-                                .frame(minHeight: RipcordTheme.Size.touch).padding(.horizontal, RipcordTheme.Space.lg)
-                                .foregroundStyle(colors.onDangerFill)
-                                .background(colors.dangerFill, in: Capsule())
-                                .contentShape(Rectangle())
-                        }
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                            .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
+                            .contentShape(Rectangle())
                     }
-                    .padding(.horizontal, RipcordTheme.Space.lg).padding(.vertical, RipcordTheme.Space.sm)
+                    .accessibilityLabel("Minimise screen share")
+                    .accessibilityIdentifier("closeScreenPlayer")
                 }
-                .buttonStyle(.plain).font(RipcordTheme.Typography.title)
+                .padding(.horizontal, RipcordTheme.Space.lg).padding(.vertical, RipcordTheme.Space.sm)
+                .foregroundStyle(colors.mediaInk)
+                .background { colors.mediaScrim.ignoresSafeArea(edges: .top) }
             }
         }
-        .background(colors.mediaBackdrop).statusBarHidden()
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if showControls || voiceOverEnabled {
+                let stacked = dynamicTypeSize.isAccessibilitySize
+                let layout =
+                    stacked
+                    ? AnyLayout(VStackLayout(spacing: RipcordTheme.Space.sm))
+                    : AnyLayout(HStackLayout(spacing: RipcordTheme.Space.sm))
+                layout {
+                    if zoom > 1 {
+                        Button {
+                            zoom = 1
+                            lastInteraction = Date()
+                        } label: {
+                            Text("Reset zoom")
+                                .frame(minHeight: RipcordTheme.Size.touch).padding(.horizontal, RipcordTheme.Space.lg)
+                                .foregroundStyle(colors.mediaInk)
+                                .background(colors.mediaScrim, in: Capsule())
+                                .contentShape(Rectangle())
+                        }
+                    }
+                    if !stacked { Spacer(minLength: 0) }
+                    Button(role: .destructive) {
+                        voice.stopWatching()
+                        dismiss()
+                    } label: {
+                        Label("Stop watching", systemImage: "xmark")
+                            .frame(minHeight: RipcordTheme.Size.touch).padding(.horizontal, RipcordTheme.Space.lg)
+                            .foregroundStyle(colors.onDangerFill)
+                            .background(colors.dangerFill, in: Capsule())
+                            .contentShape(Rectangle())
+                    }
+                }
+                .padding(.horizontal, RipcordTheme.Space.lg).padding(.vertical, RipcordTheme.Space.sm)
+            }
+        }
+        .buttonStyle(.plain).font(RipcordTheme.Typography.title)
+        .background { colors.mediaBackdrop.ignoresSafeArea() }
+        .statusBarHidden()
         .persistentSystemOverlays(.hidden)
         .onChange(of: showControls) { _, _ in lastInteraction = Date() }
         .task(id: lastInteraction) {
