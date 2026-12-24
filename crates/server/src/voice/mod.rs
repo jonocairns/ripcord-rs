@@ -530,6 +530,9 @@ pub fn watch(state: &AppState, user_id: i64, conn: ConnId, request: Watch) {
     };
     seats.get_mut(&user_id).unwrap().watching.clone_from(&next);
     drop(seats);
+    if matches!(request, Watch::Track(p) if p.automatic) {
+        return;
+    }
     for (changes, joined) in [
         (old.difference(&next), false),
         (next.difference(&old), true),

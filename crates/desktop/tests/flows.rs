@@ -3326,11 +3326,14 @@ fn video_window(h: &mut Harness, action: &'static str) -> VisualTestContext {
     video
 }
 
-#[test]
-#[ignore = "needs a server; run by scripts/e2e.sh"]
-fn voice_grid_keeps_two_shares_and_a_camera_independent() {
-    use TrackSource::{Camera, Screenshare};
-    let server = OwnServer::start();
+fn grid_viewer(
+    server: &OwnServer,
+) -> (
+    Harness,
+    i64,
+    Entity<ripcord_desktop::voice::Voice>,
+    Arc<Client>,
+) {
     let mut h = open_app();
     h.sign_in_at(&server.url(), "viewer");
     let chat = h.chat_view();
@@ -3344,6 +3347,55 @@ fn voice_grid_keeps_two_shares_and_a_camera_independent() {
             .unwrap();
         (room.id, chat.voice.clone(), chat.client.clone())
     });
+    (h, room, voice, client)
+}
+
+// Hold the previous buffers so a frozen picture or another tile's wake-up
+// can't pass for a fresh frame. The sources have distinct sizes.
+fn grid_frames(
+    h: &mut Harness,
+    voice: &Entity<ripcord_desktop::voice::Voice>,
+    expected: &[(i64, TrackSource, usize)],
+) {
+    let mut last = vec![None::<ripcord_desktop::media::Frame>; expected.len()];
+    let mut fresh = vec![0; expected.len()];
+    h.wait_until("fresh frames in every remaining tile", |cx| {
+        cx.update(|_, cx| {
+            let v = voice.read(cx);
+            if v.watches.len() != expected.len()
+                || v.read(|s| s.watching.len()) != Some(expected.len())
+            {
+                return false;
+            }
+            for (i, (watch, &(user, source, width))) in v.watches.iter().zip(expected).enumerate() {
+                assert_eq!((watch.user, watch.source), (user, source));
+                let Some(frame) = &watch.stage.read(cx).frame else {
+                    return false;
+                };
+                #[cfg(target_os = "macos")]
+                let actual = objc2_core_video::CVPixelBufferGetWidth(&frame.0);
+                #[cfg(not(target_os = "macos"))]
+                let actual: usize = frame.0.size(0).width.into();
+                assert_eq!(actual, width);
+                if last[i]
+                    .as_ref()
+                    .is_none_or(|f| !std::ptr::eq(&*f.0, &*frame.0))
+                {
+                    last[i] = Some(frame.clone());
+                    fresh[i] += 1;
+                }
+            }
+            fresh.iter().all(|&n| n >= 5)
+        })
+    });
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn voice_grid_keeps_two_shares_and_a_camera_independent() {
+    use TrackSource::{Camera, Screenshare};
+    let server = OwnServer::start();
+    let (mut h, room, voice, client) = grid_viewer(&server);
     let rt = tokio();
     let auth = Auth::new(&server.url());
     let publisher = |name, size, camera, tone| {
@@ -3377,43 +3429,8 @@ fn voice_grid_keeps_two_shares_and_a_camera_independent() {
             .all(|id| cx.debug_bounds(id).is_some())
             && cx.update(|_, cx| voice.read(cx).read(|s| s.videos.len()) == Some(3))
     });
-    // Hold the previous buffers so a frozen picture or another tile's wake-up
-    // can't pass for a fresh frame. The three sources have distinct sizes.
-    let frames = |h: &mut Harness, expected: &[(i64, TrackSource, usize)]| {
-        let mut last = vec![None::<ripcord_desktop::media::Frame>; expected.len()];
-        let mut fresh = vec![0; expected.len()];
-        h.wait_until("fresh frames in every remaining tile", |cx| {
-            cx.update(|_, cx| {
-                let v = voice.read(cx);
-                if v.watches.len() != expected.len()
-                    || v.read(|s| s.watching.len()) != Some(expected.len())
-                {
-                    return false;
-                }
-                for (i, (watch, &(user, source, width))) in
-                    v.watches.iter().zip(expected).enumerate()
-                {
-                    assert_eq!((watch.user, watch.source), (user, source));
-                    let Some(frame) = &watch.stage.read(cx).frame else {
-                        return false;
-                    };
-                    #[cfg(target_os = "macos")]
-                    let actual = objc2_core_video::CVPixelBufferGetWidth(&frame.0);
-                    #[cfg(not(target_os = "macos"))]
-                    let actual: usize = frame.0.size(0).width.into();
-                    assert_eq!(actual, width);
-                    if last[i]
-                        .as_ref()
-                        .is_none_or(|f| !std::ptr::eq(&*f.0, &*frame.0))
-                    {
-                        last[i] = Some(frame.clone());
-                        fresh[i] += 1;
-                    }
-                }
-                fresh.iter().all(|&n| n >= 5)
-            })
-        });
-    };
+    let frames =
+        |h: &mut Harness, expected: &[(i64, TrackSource, usize)]| grid_frames(h, &voice, expected);
     let mute = |h: &mut Harness, user| {
         h.click("stage-mixer");
         h.click(format!("mute-stream-user-{user}").leak());
@@ -3583,6 +3600,120 @@ fn voice_grid_keeps_two_shares_and_a_camera_independent() {
     assert_eq!(h.cx.windows().len(), 1);
     assert!(h.cx.update(|_, cx| voice.read(cx).watches.is_empty()));
     assert!(h.cx.debug_bounds("watched-video").is_none());
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn voice_grid_resumes_after_livekit_restart() {
+    use TrackSource::{Camera, Screenshare};
+    use ripcord_client::protocol::{Empty, voice::VoiceLeave};
+
+    let server = OwnServer::start();
+    let (mut h, room, voice, client) = grid_viewer(&server);
+    let rt = tokio();
+    let auth = Auth::new(&server.url());
+    let tokens = register(&auth, &rt, "alex");
+    let (conn, _, mut events) = rt.block_on(auth.connect(&tokens.token)).unwrap();
+    let (peer, _) = rt
+        .block_on(Peer::join(
+            &conn,
+            &server.url(),
+            room,
+            Media {
+                screen: Some((640, 360)),
+                camera: Some((320, 240)),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let user = peer.user_id;
+    h.click(format!("channel-{room}").leak());
+    for (name, source) in [("screen", Screenshare), ("camera", Camera)] {
+        let button: &'static str = format!("watch-{name}-{user}").leak();
+        h.wait_until("published video", |cx| {
+            cx.debug_bounds(button).is_some()
+                && cx.update(|_, cx| voice.read(cx).video_of(user, source).is_some())
+        });
+        h.click(button);
+    }
+    let both = [(user, Screenshare, 640), (user, Camera, 320)];
+    grid_frames(&mut h, &voice, &both);
+    rt.block_on(watcher(&mut events, true));
+    rt.block_on(watcher(&mut events, true));
+    let generation = client.generation();
+    let sids = || [Screenshare, Camera].map(|s| peer.published_track(s).unwrap().sid());
+    let before = sids();
+    // Only this disposable server's media child. Both Ripcord seats stay up.
+    let pid_file = server.data.0.join("livekit-server.pid");
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pid > 1);
+    #[cfg(unix)]
+    let killed = std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status();
+    #[cfg(windows)]
+    let killed = std::process::Command::new("taskkill")
+        .args(["/pid", &pid.to_string(), "/f"])
+        .status();
+    assert!(killed.unwrap().success());
+    h.wait_until("server cleared both video flags", |_| {
+        let state = client.state().voice[&user].state;
+        !state.sharing_screen && !state.webcam_enabled
+    });
+    h.wait_until("both replacement publications", |cx| {
+        cx.update(|_, cx| {
+            let v = voice.read(cx);
+            assert_eq!(
+                v.watches.len(),
+                2,
+                "lost the viewer's choices during restart"
+            );
+            [Screenshare, Camera]
+                .into_iter()
+                .zip(&before)
+                .all(|(source, old)| v.video_of(user, source).is_some_and(|sid| sid != *old))
+        })
+    });
+    grid_frames(&mut h, &voice, &both);
+    assert_eq!(client.generation(), generation);
+    assert_eq!(client.status(), Status::Connected);
+    assert_ne!(before, sids());
+
+    // Recovery must be silent, but the next explicit stop must still cue.
+    let camera = format!("watch-camera-{user}").leak();
+    h.wait_until("camera live again on the server", |_| {
+        client.state().voice[&user].state.webcam_enabled
+    });
+    h.click(camera);
+    grid_frames(&mut h, &voice, &both[..1]);
+    rt.block_on(watcher(&mut events, false));
+    h.click(camera);
+    grid_frames(&mut h, &voice, &both);
+    rt.block_on(watcher(&mut events, true));
+
+    // A source that disappears without a mute gets a bounded republish
+    // window of its own. The recovered camera must not time out with it.
+    rt.block_on(peer.unpublish(Screenshare)).unwrap();
+    h.wait_until("screen missing while still seated", |cx| {
+        cx.update(|_, cx| {
+            let v = voice.read(cx);
+            v.video_of(user, Screenshare).is_none() && v.watches[0].stage.read(cx).frame.is_none()
+        })
+    });
+    h.cx.executor().advance_clock(Duration::from_secs(44));
+    h.cx.run_until_parked();
+    assert_eq!(h.cx.update(|_, cx| voice.read(cx).watches.len()), 2);
+    h.cx.executor().advance_clock(Duration::from_secs(2));
+    grid_frames(&mut h, &voice, &both[1..]);
+    rt.block_on(conn.request::<VoiceLeave>(Empty {})).unwrap();
+    h.wait_until("publisher departure removes the camera", |cx| {
+        cx.update(|_, cx| voice.read(cx).watches.is_empty())
+    });
+    h.click("stage-voice-leave");
 }
 
 #[test]

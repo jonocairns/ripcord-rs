@@ -132,6 +132,9 @@ pub struct Watch {
     pub user: i64,
     pub source: TrackSource,
     pub stage: Entity<Stage>,
+    sid: Option<TrackSid>,
+    seated: bool,
+    missing: Option<Task<()>>,
     live: bool,
     reported: bool,
 }
@@ -146,6 +149,7 @@ impl Watch {
                 VoiceSource::ScreenShare
             },
             watching,
+            automatic: false,
         }
     }
 }
@@ -499,6 +503,7 @@ impl Voice {
         }
         self.publishing = publishing;
         let epoch = session.read(|s| s.mic_epoch);
+        self.sync_watches(&self.client.state(), cx);
         self.update_videos(cx);
         if self.mic_epoch != epoch {
             self.mic_epoch = epoch;
@@ -727,6 +732,9 @@ impl Voice {
         if self.client.status() != Status::Connected
             && let Some(session) = &self.session
         {
+            for watch in &mut self.watches {
+                watch.missing = None;
+            }
             session.signalling_lost();
             if self.held.talk {
                 self.disarm_talk();
@@ -796,6 +804,8 @@ impl Voice {
                         if !output.restored {
                             // After a server restart peers can reclaim their seats later than us.
                             for watch in &mut this.watches {
+                                watch.seated = false;
+                                watch.sid = None;
                                 watch.live = false;
                             }
                         }
@@ -887,12 +897,10 @@ impl Voice {
         let Some(session) = &self.session else { return };
         for watch in &mut self.watches {
             let (frame, fps) = session.read(|s| {
-                s.videos
-                    .iter()
-                    .find(|v| {
-                        user_id_of(&v.identity) == Some(watch.user) && v.source == watch.source
-                    })
-                    .and_then(|v| s.watching.get(&v.sid))
+                watch
+                    .sid
+                    .as_ref()
+                    .and_then(|sid| s.watching.get(sid))
                     .map(|v| (v.frame.clone(), v.fps))
                     .unwrap_or_default()
             });
@@ -930,15 +938,52 @@ impl Voice {
 
     fn sync_watches(&mut self, state: &ripcord_client::State, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
+        if self.joining
+            || self.client.status() != Status::Connected
+            || self.client.generation() != self.generation
+        {
+            return;
+        }
         self.watches.retain_mut(|watch| {
-            let live = state.voice.get(&watch.user).is_some_and(|seat| {
-                Some(seat.channel_id) == self.channel_id
-                    && match watch.source {
-                        TrackSource::Camera => seat.state.webcam_enabled,
-                        _ => seat.state.sharing_screen,
-                    }
+            let seat = state
+                .voice
+                .get(&watch.user)
+                .filter(|seat| Some(seat.channel_id) == self.channel_id);
+            let (sid, muted, reconnecting) = session.read(|s| {
+                let sid = s
+                    .videos
+                    .iter()
+                    .find(|v| {
+                        user_id_of(&v.identity) == Some(watch.user) && v.source == watch.source
+                    })
+                    .map(|v| v.sid.clone());
+                let muted = watch
+                    .sid
+                    .as_ref()
+                    .is_some_and(|old| s.muted_videos.contains(old));
+                (sid, muted, s.reconnecting)
             });
-            if watch.live && !live {
+            let ended = (watch.seated && seat.is_none()) || (muted && sid.is_none());
+            let live = !ended
+                && seat.is_some_and(|seat| match watch.source {
+                    TrackSource::Camera => seat.state.webcam_enabled,
+                    _ => seat.state.sharing_screen,
+                });
+            // A quick mute can fall between server polls; a restart can
+            // replace the broadcast generation. Keep the audience in sync
+            // without making either sound like an explicit click.
+            if watch.reported
+                && watch.live != live
+                && let Some(reports) = &self.watch_reports
+            {
+                reports
+                    .send(VoiceWatchTrackParams {
+                        automatic: true,
+                        ..watch.report(live)
+                    })
+                    .ok();
+            }
+            if ended {
                 // Publisher stopped or left. No explicit viewer-leave cue.
                 session.send(Cmd::Watch {
                     identity: identity(watch.user),
@@ -951,7 +996,22 @@ impl Voice {
                 cx.notify();
                 return false;
             }
+            watch.seated = seat.is_some();
             watch.live = live;
+            watch.sid = sid;
+            // The server clears both flags before LiveKit republishes. Like iOS,
+            // allow 36s of desktop backoff plus republish time while connected.
+            if reconnecting || watch.sid.is_some() {
+                watch.missing = None;
+            } else if watch.missing.is_none() {
+                let (user, source) = (watch.user, watch.source);
+                let deadline = cx.background_executor().timer(Duration::from_secs(45));
+                watch.missing = Some(cx.spawn(async move |this, cx| {
+                    deadline.await;
+                    this.update(cx, |this, cx| this.watch(user, source, false, cx))
+                        .ok();
+                }));
+            }
             true
         });
         self.confirm_watches(cx);
@@ -977,6 +1037,9 @@ impl Voice {
                     watching: true,
                     ..Default::default()
                 }),
+                sid: None,
+                seated: false,
+                missing: None,
                 live: false,
                 reported: false,
             }),

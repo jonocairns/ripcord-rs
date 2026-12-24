@@ -412,6 +412,9 @@ pub struct Snapshot {
     /// Identities speaking now, from LiveKit's active speakers.
     pub speaking: HashSet<String>,
     pub videos: Vec<RemoteVideo>,
+    /// A mute of the current publication ends a watch. An absent publication
+    /// may just be waiting for LiveKit to republish it after a restart.
+    pub(crate) muted_videos: HashSet<TrackSid>,
     pub watching: HashMap<TrackSid, WatchedVideo>,
     pub sharing: Option<(ShareSource, Preset)>,
     /// The camera's device id while on (empty for the default camera).
@@ -592,7 +595,7 @@ impl Session {
             deafened: join.deafened,
             devices: join.devices,
             watch: Vec::new(),
-            watched: HashMap::new(),
+            subscribed: HashMap::new(),
             last_frames: HashMap::new(),
             lost: Arc::default(),
             audio_failed: false,
@@ -829,7 +832,9 @@ struct Worker {
     devices: Devices,
     /// Watch the same participant and source even if LiveKit replaces its SID.
     watch: Vec<(String, TrackSource)>,
-    watched: HashMap<TrackSid, RemoteVideoTrack>,
+    /// TrackUnsubscribed fires before publication.track() is cleared. Only
+    /// subscription events can tell us which receiver to start for a reused SID.
+    subscribed: HashMap<TrackSid, RemoteTrack>,
     /// Counter readings per track sid at the last stats tick.
     last_frames: HashMap<TrackSid, (u64, u64, u64)>,
     /// Signalled by the audio streams when a device fails or goes away.
@@ -1027,7 +1032,7 @@ impl Worker {
         self.allowed = allowed;
         self.audio = None;
         self.mic = None;
-        self.watched.clear();
+        self.subscribed.clear();
         self.viewing.clear();
         self.last_frames.clear();
         for (_, task) in self.tasks.drain() {
@@ -1037,6 +1042,7 @@ impl Worker {
             s.allowed = allowed;
             s.speaking.clear();
             s.videos.clear();
+            s.muted_videos.clear();
             s.watching.clear();
         });
     }
@@ -1165,9 +1171,9 @@ impl Worker {
         for participant in self.room.remote_participants().values() {
             for publication in participant.track_publications().values() {
                 if publication.is_enabled()
-                    && let Some(RemoteTrack::Audio(track)) = publication.track()
+                    && let Some(RemoteTrack::Audio(track)) = self.subscribed.get(&publication.sid())
                 {
-                    self.play(participant, publication, track);
+                    self.play(participant, publication, track.clone());
                 }
             }
         }
@@ -1693,8 +1699,12 @@ impl Worker {
                     self.hearing.failed();
                 }
             }
+            RoomEvent::TrackSubscribed { track, .. } => {
+                self.subscribed.insert(track.sid(), track);
+            }
             RoomEvent::TrackUnsubscribed { track, .. } => {
                 let sid = track.sid();
+                self.subscribed.remove(&sid);
                 self.stop_remote(&sid);
                 if matches!(track, RemoteTrack::Video(_)) {
                     self.shared.update(|s| {
@@ -1831,7 +1841,6 @@ impl Worker {
 
     fn stop_remote(&mut self, sid: &TrackSid) {
         self.last_frames.remove(sid);
-        self.watched.remove(sid);
         if let Some(task) = self.tasks.remove(sid) {
             task.abort();
         }
@@ -1848,10 +1857,16 @@ impl Worker {
         let mut stream_audio = HashSet::new();
         let mut start = Vec::new();
         let mut videos = Vec::new();
+        let mut muted_videos = HashSet::new();
         let participants = self.room.remote_participants();
         for participant in participants.values() {
             for publication in participant.track_publications().values() {
-                if publication.kind() == TrackKind::Video && !publication.is_muted() {
+                if publication.kind() != TrackKind::Video {
+                    continue;
+                }
+                if publication.is_muted() {
+                    muted_videos.insert(publication.sid());
+                } else {
                     videos.push(RemoteVideo {
                         sid: publication.sid(),
                         identity: participant.identity().to_string(),
@@ -1907,9 +1922,9 @@ impl Worker {
                     self.stop_remote(&sid);
                 } else if wanted
                     && !self.tasks.contains_key(&sid)
-                    && let Some(track) = publication.track()
+                    && let Some(track) = self.subscribed.get(&sid)
                 {
-                    start.push((participant, publication, track));
+                    start.push((participant, publication, track.clone()));
                 }
             }
         }
@@ -1922,6 +1937,7 @@ impl Worker {
         let count = snapshot.watching.len();
         snapshot.watching.retain(|sid, _| selected(sid));
         let changed = snapshot.videos != videos
+            || snapshot.muted_videos != muted_videos
             || count != snapshot.watching.len()
             || count != watching.len();
         for video in watching {
@@ -1935,13 +1951,14 @@ impl Worker {
                 let action = self.hearing.action.fresh(name);
                 action.stage(Stage::Request, Reason::Ok);
                 let mut probe = Probe::new(action, Some(tile.frames.subscribe()));
-                if self.watched.contains_key(&video.sid) {
+                if self.subscribed.contains_key(&video.sid) {
                     probe.subscribed();
                 }
                 probe
             });
         }
         snapshot.videos = videos;
+        snapshot.muted_videos = muted_videos;
         drop(snapshot);
         for (participant, publication, track) in start {
             match track {
@@ -1951,7 +1968,6 @@ impl Worker {
                     if let Some(probe) = self.viewing.get_mut(&sid) {
                         probe.subscribed();
                     }
-                    self.watched.insert(sid.clone(), track.clone());
                     self.track_task(sid, render(track, self.shared.clone()));
                 }
             }
@@ -1964,7 +1980,10 @@ impl Worker {
     /// Every 2 s, at debug level: logs receiver fps for each watched video,
     /// source against encoded frames for our own, and memory.
     async fn stats(&mut self) {
-        for (sid, track) in &self.watched {
+        for sid in self.viewing.keys() {
+            let Some(RemoteTrack::Video(track)) = self.subscribed.get(sid) else {
+                continue;
+            };
             for stat in track.get_stats().await.unwrap_or_default() {
                 let RtcStats::InboundRtp(s) = stat else {
                     continue;

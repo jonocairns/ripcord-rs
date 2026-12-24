@@ -187,6 +187,9 @@ pub struct VoiceWatchTrackParams {
     pub publisher_id: i64,
     pub source: VoiceSource,
     pub watching: bool,
+    /// A publisher mute or media recovery, rather than a viewer action.
+    #[serde(default)]
+    pub automatic: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
