@@ -407,6 +407,23 @@ async fn send_left(state: &AppState, channel_id: i64, user_id: i64) {
     .await;
 }
 
+/// A displaced client may never send `voice.leave`. Order the departure
+/// before any new join, without asking LiveKit to remove the identity again.
+async fn displaced(state: &AppState, channel_id: i64, user_id: i64, incarnation: u64) {
+    let _lock = state.visibility.write().await;
+    {
+        let mut seats = state.voice.seats();
+        if !seats
+            .get(&user_id)
+            .is_some_and(|seat| seat.channel_id == channel_id && seat.incarnation == incarnation)
+        {
+            return;
+        }
+        seats.remove(&user_id);
+    }
+    send_left(state, channel_id, user_id).await;
+}
+
 /// `voice.join` and `voice.restoreOrJoin`. Checks access with fresh grants;
 /// `Ok(None)` means the user may not join this channel. Caller holds visibility.
 #[allow(clippy::too_many_arguments)]

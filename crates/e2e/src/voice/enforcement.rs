@@ -11,7 +11,7 @@ use axum::{
 use ripcord_client::protocol::methods::{SendMessage, SendMessageParams};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -22,6 +22,7 @@ type Intercept = (String, oneshot::Sender<bool>);
 struct Proxy {
     next: Arc<Mutex<Option<oneshot::Sender<Intercept>>>>,
     offline: Arc<AtomicBool>,
+    hung_removals: Arc<AtomicUsize>,
     server: tokio::task::JoinSet<()>,
 }
 
@@ -44,6 +45,7 @@ impl Proxy {
         let addr = listener.local_addr()?;
         let next = self.next.clone();
         let offline = self.offline.clone();
+        let hung_removals = self.hung_removals.clone();
         let http = reqwest::Client::builder().no_proxy().build()?;
         let router = Router::new().route(
             "/twirp/livekit.RoomService/{method}",
@@ -51,14 +53,19 @@ impl Proxy {
                 let next = next.clone();
                 let http = http.clone();
                 let offline = offline.clone();
+                let hung_removals = hung_removals.clone();
                 async move {
                     if uri.host() != Some("127.0.0.1") {
                         return Err(StatusCode::FORBIDDEN);
                     }
+                    let method = uri.path().rsplit('/').next().unwrap();
                     if offline.load(Ordering::Relaxed) {
+                        if method == "RemoveParticipant" {
+                            hung_removals.fetch_add(1, Ordering::Relaxed);
+                            return std::future::pending().await;
+                        }
                         return Err(StatusCode::SERVICE_UNAVAILABLE);
                     }
-                    let method = uri.path().rsplit('/').next().unwrap();
                     if matches!(method, "UpdateParticipant" | "RemoveParticipant") {
                         let stall = next.lock().unwrap().take();
                         if let Some(tx) = stall {
@@ -296,7 +303,7 @@ pub async fn run(env: &Env) -> Result<()> {
     // still work, so an uncooperative peer can keep publishing or listening.
     let pid = livekit_pid(&log);
     let (observer, _) = Peer::join(&owner, &url, channel, TONE).await?;
-    let (control, c, _) = user(&auth, "venforce-control").await?;
+    let (control, c, mut control_events) = user(&auth, "venforce-control").await?;
     set_override(&owner, channel, c.me.id, &all).await?;
     let (unaffected, _) = Peer::join(&control, &url, channel, TONE).await?;
     observer
@@ -330,11 +337,32 @@ pub async fn run(env: &Env) -> Result<()> {
     )
     .await
     .context("chat blocked during prolonged failure")??;
+    // Before displacement the same seat is still live. Its original token
+    // must fail on the revoked sources, not just an obsolete incarnation.
+    let response = reqwest::Client::new()
+        .get(format!("{url}/rtc/validate"))
+        .bearer_auth(&joined.token)
+        .send()
+        .await?;
+    ensure(response.status() == 401, "overprivileged token accepted")?;
+    observer.wait_more_frames(id, share, 30, within).await?;
     listener
         .wait_more_frames(ready.me.id, mic, 30, within)
         .await?;
-    let cutoff = Duration::from_secs(14);
-    timeout(cutoff, async {
+    // Reserve a replacement while removal of the old listener is hung.
+    set_override(&owner, channel, b.me.id, &all).await?;
+    let reserved = bob
+        .request::<VoiceJoin>(VoiceJoinParams {
+            channel_id: channel,
+            ..Default::default()
+        })
+        .await?;
+    ensure(
+        reserved.members.iter().any(|m| m.user_id == id),
+        "publisher seat was already gone during the stale token check",
+    )?;
+    let cutoff = Duration::from_secs(17);
+    timeout(cutoff.saturating_sub(start.elapsed()), async {
         observer
             .wait_received(id, share, cutoff, "share stopped", |r| !r.live)
             .await?;
@@ -344,19 +372,30 @@ pub async fn run(env: &Env) -> Result<()> {
     })
     .await
     .context("media outlived the revocation deadline")??;
+    ensure(
+        proxy.hung_removals.load(Ordering::Relaxed) >= 2,
+        "removal did not hang through a retry",
+    )?;
     println!(
-        "      whole admin API offline: revoked share stopped and removed listener disconnected after {:?}",
+        "      updates returned 503 and removals hung: revoked share stopped and removed listener disconnected after {:?}",
         start.elapsed()
     );
 
-    // Alice still holds the same seat. Reject her original publisher token
-    // before forwarding, even though its incarnation still matches.
-    let response = reqwest::Client::new()
-        .get(format!("{url}/rtc/validate"))
-        .bearer_auth(&joined.token)
-        .send()
+    // A duplicate-identity disconnect need not prompt the client to send
+    // VoiceLeave. Both existing observers and fresh snapshots must agree.
+    let (_fresh, snapshot, _) = auth.connect(&tokens.token).await?;
+    ensure(
+        !snapshot.voice.iter().any(|m| m.user_id == id),
+        "displaced publisher still listed in voice",
+    )?;
+    left(&mut control_events, channel, id).await?;
+    let new_speaker = Peer::connect(&url, &reserved, TONE).await?;
+    observer
+        .wait_more_frames(b.me.id, mic, 40, MEDIA_WAIT)
         .await?;
-    ensure(response.status() == 401, "overprivileged token accepted")?;
+    println!(
+        "      observer saw publisher leave, fresh roster excluded it, and the reserved replacement was audible"
+    );
     ensure(
         Peer::connect(&url, &joined, Media::default())
             .await
@@ -370,8 +409,6 @@ pub async fn run(env: &Env) -> Result<()> {
     limited
         .wait_publish_permission(share, false, within)
         .await?;
-    set_override(&owner, channel, b.me.id, &all).await?;
-    let (new_speaker, _) = Peer::join(&bob, &url, channel, TONE).await?;
     limited
         .wait_more_frames(b.me.id, mic, 40, MEDIA_WAIT)
         .await?;
@@ -395,6 +432,9 @@ pub async fn run(env: &Env) -> Result<()> {
     limited.publish_screen_audio(660.0).await?;
     new_speaker
         .wait_more_frames(id, share, 60, MEDIA_WAIT)
+        .await?;
+    unaffected
+        .wait_more_frames(id, share, 30, MEDIA_WAIT)
         .await?;
     ensure(
         livekit_pid(&log) == pid && observer.disconnected().is_none(),

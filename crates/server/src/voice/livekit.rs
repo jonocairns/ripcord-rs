@@ -27,7 +27,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::atomic::{AtomicU32, Ordering},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -54,7 +54,10 @@ use sha2::{Digest, Sha256};
 use socket2::{Domain, Socket, Type};
 use tokio::sync::{Notify, watch};
 
-use crate::{config::Setting, state::SharedState};
+use crate::{
+    config::Setting,
+    state::{AppState, SharedState},
+};
 
 pub const VERSION: &str = "1.14.0";
 
@@ -124,6 +127,8 @@ const REVOKE_GRACE: Duration = Duration::from_secs(8);
 /// Until a write is confirmed, either the old or new sources might be live.
 #[derive(Default)]
 struct MediaSession {
+    // The seat that actually opened signalling, not a later reservation.
+    admitted: Option<(Weak<AppState>, u64)>,
     possible: Vec<VoiceSource>,
     pending: Option<watch::Sender<Grant>>,
     revoke_by: Option<Instant>,
@@ -475,9 +480,16 @@ logging:
                 let result =
                     tokio::time::timeout(Duration::from_secs(2), self.displace(&room, &identity))
                         .await;
-                let mut sessions = self.sessions.lock().unwrap();
                 if matches!(result, Ok(Ok(()))) {
-                    sessions.remove(&key);
+                    // Keep replacement signalling gated until the seat and
+                    // its departure event agree. No lock spans the network.
+                    let admitted = self.sessions.lock().unwrap()[&key].admitted.clone();
+                    if let Some((state, incarnation)) = admitted
+                        && let Some(state) = state.upgrade()
+                    {
+                        super::displaced(&state, channel_id, user_id, incarnation).await;
+                    }
+                    self.sessions.lock().unwrap().remove(&key);
                     tracing::warn!(
                         channel_id,
                         removing,
@@ -486,6 +498,7 @@ logging:
                     );
                     return;
                 }
+                let mut sessions = self.sessions.lock().unwrap();
                 let session = sessions.get_mut(&key).unwrap();
                 session.displacing = false;
                 if session.revoke_by.is_some() && !session.cutoff_failed {
@@ -1011,6 +1024,7 @@ fn current_seat(state: &SharedState, claims: &Claims, upgraded: bool) -> Option<
         if session.blocked() {
             return None;
         }
+        session.admitted = Some((Arc::downgrade(state), seat.incarnation));
         session.possible.clone_from(&seat.sources);
     }
     Some(key)
