@@ -1,20 +1,14 @@
 # Ripcord v2.9 feature parity
 
-**Voice reliability comes next.** The diagnostics and desktop mixer at ranks 1–4 are on `main`. A merge does not deliver a build to testers. See [Preview deployments](preview.md) for how releases work.
+**Desktop sharing now covers ranks 5–9.** Check audio isolation and playback on real devices before a group game night. A merge does not deliver a build to testers. See [Preview deployments](preview.md) for how releases work.
 
-This compares [Ripcord v2.9.0](https://github.com/jonocairns/ripcord/releases/tag/v2.9.0) with [ripcord-rs on 24 December 2026](https://github.com/jonocairns/ripcord-rs/commit/225f221a8c331a267b253df55101856165b14de7). The [original inventory](feature-inventory.md) describes v2.8. Ranks stay stable so earlier plans still make sense.
+This compares [Ripcord v2.9.0](https://github.com/jonocairns/ripcord/releases/tag/v2.9.0) with this checkout. The [original inventory](feature-inventory.md) describes v2.8. Ranks stay stable so earlier plans still make sense.
 
 ## Before the next Preview
 
-Test these three risks by deliberately delaying or failing an operation. They came from code review and still need reproduction.
+[Voice recovery tests](https://github.com/jonocairns/ripcord-rs/pull/66) cover stalled desktop media, failed LiveKit permission changes and iOS sign-out during a join. Check the reported call problems on real devices too. Verify camera self-view and remote reception separately. On iOS, measure both button response and actual mute and deafen timing, listen for clipped or late cues, and check all four corners of a shared screen at 1× in both orientations.
 
-1. Stall desktop media work. Mute or release push-to-talk and check that the peer stops receiving microphone audio after any configured release delay.
-2. Fail a LiveKit permission update or removal. Verify that the server enforces the new permissions without blocking unrelated calls.
-3. Sign out on iOS while joining voice. A late response must not start the microphone or restore the call.
-
-Also check the reported call problems on real devices. Verify camera self-view and remote reception separately. On iOS, measure both button response and actual mute and deafen timing, listen for clipped or late cues, and check all four corners of a shared screen at 1× in both orientations.
-
-## Already on main
+## Implemented features
 
 | Rank | Feature | What works |
 | ---: | --- | --- |
@@ -22,22 +16,17 @@ Also check the reported call problems on real devices. Verify camera self-view a
 | 2 | [Desktop mixer](https://github.com/jonocairns/ripcord-rs/pull/61): voice | Set each friend to 0–200% or mute them locally without silencing their share. |
 | 3 | Stream volume and mute | Turn a game down or off without changing its owner's voice or stopping the video. |
 | 4 | Master output volume | Adjust voices, shares and sound effects together without losing their relative levels. |
-
-## Remaining features
-
-This order assumes a small group playing games and watching shares on Windows and macOS, with iOS as a companion. Desktop is the default unless a row names another platform. **Try a group game night after ranks 5–9 and the checks below.** Move Linux or browser access up if someone needs it to join.
-
-### Choose what to share and how to watch
-
-| Rank | Feature | What changes for the group |
-| ---: | --- | --- |
-| 5 | Share audio selection | See what others will hear before sharing. Choose no audio, system audio or a specific app independently of the picture. Today a display normally sends system audio and a window sends its app. |
+| 5 | [Share audio selection](c3-desktop-voice.md#every-share-starts-with-no-audio-selected) | Each share starts with No audio. Choose system audio or a specific app independently of the picture. Quitting the selected audio app ends the share. |
 | 6 | Multiple videos and grid | Watch two shares or a camera and a share at once. Stopping one leaves the other playing. |
 | 7 | Pop-out video | Move a stream to another monitor, control its audio and return it to the call without duplicate playback. |
 | 8 | Fullscreen video | Fill the screen with one stream and return to the previous layout without stopping it. |
 | 9 | Pin a video | Keep one stream large while the other cameras and shares stay visible. |
 
-The [share picker](../crates/desktop/src/voice.rs) currently offers a source and two quality presets. Audio selection ranks above more presets because sharing the wrong sound can expose an unrelated conversation.
+Update the server before desktop clients for [per-stream viewer sounds](c3-desktop-voice.md#watch-several-streams-in-one-call).
+
+## Remaining features
+
+This order assumes a small group playing games and watching shares on Windows and macOS, with iOS as a companion. Desktop is the default unless a row names another platform. Move Linux or browser access up if someone needs it to join.
 
 ### People need to tune calls to their devices and connection
 
@@ -121,7 +110,7 @@ Run these checks alongside the feature work. A passing synthetic call does not e
 
 - [ ] Pass the [OpenTelemetry privacy checks](../PRD.md) on desktop, iOS and server. Diagnose a slow voice join and a refused message from `docker logs ripcord` alone, using at most the authenticated username and channel ID for identity context.
 - [ ] Compare v2.9 and the candidate on the same Windows PC, game replay and receiver. Follow the [Windows capture procedure](windows-capture.md) for ten minutes per preset. Check for at least 54 received fps at 1080p60 and 27 at 1440p30, and compare game frame times, CPU, freezes and memory over 20 share cycles.
-- [ ] On Windows and macOS, check app-audio isolation with an unrelated sound playing, echo through speakers, short push-to-talk presses with a game focused, device changes and reconnect. Repeat with two simultaneous videos once supported. Check that deafen silences both voices and shares.
+- [ ] On Windows and macOS, check app-audio isolation with an unrelated sound playing, echo through speakers, short push-to-talk presses with a game focused, device changes and reconnect. Repeat with two simultaneous videos. Pin one, move it to another monitor, enter fullscreen and return. Check that neither sound doubles and deafen silences both voices and shares.
 - [ ] Rehearse the switch on a backup copy. Check existing sign-in and 2FA, history, private attachments and voice from another device. The [upgrade guide](self-hosting.md) covers v2.8 data. Old clients cannot connect to the Rust server. Verify trusted HTTPS and the advertised media address before moving the group.
 
 The [Mac measurements](c3-desktop-voice.md) reached 59.97 and 30.00 fps on test content. The [Windows spike](https://github.com/jonocairns/ripcord-rs/pull/2) met both targets on a desktop workload with software encoding. Neither measured the current Windows capture path during gameplay.
