@@ -3551,7 +3551,7 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     );
     assert!(seat(&mut h, &chat, walt_id).is_some_and(|s| s.channel_id == channel_id));
 
-    // Mute and deafen reach the server; undeafening restores the mic.
+    // Mute and deafen reach the server; undeafening respects push-to-mute.
     let my_state = |h: &mut Harness| seat(h, &chat, me).map(|s| s.state).unwrap_or_default();
     h.click("voice-mute");
     let c = chat.clone();
@@ -3610,14 +3610,16 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
         })
     });
     h.click("voice-deafen");
-    h.wait_until("undeafened on the server", |cx| {
+    h.wait_until("undeafened with push-to-mute still held", |cx| {
         cx.update(|_, cx| {
             c.read(cx)
                 .state
                 .my_voice()
-                .is_some_and(|v| !v.state.sound_muted && !v.state.mic_muted)
+                .is_some_and(|v| !v.state.sound_muted && v.state.mic_muted)
         })
     });
+    assert!(!h.cx.update(|_, cx| voice.read(cx).transmitting()));
+    hold(&mut h, false, false, true, "Mute");
     assert!(!my_state(&mut h).sharing_screen);
     // Push-to-talk and server echoes are silent.
     assert_eq!(
