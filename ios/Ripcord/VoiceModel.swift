@@ -59,6 +59,13 @@ final class VoiceModel {
     @ObservationIgnored private let serverURL: String
     @ObservationIgnored private var room: Room?
     @ObservationIgnored private var events: RoomEvents?
+    // A channel can be left and rejoined while an earlier request is suspended.
+    @ObservationIgnored private var callID = UUID()
+    @ObservationIgnored private var signingOut = false
+    #if DEBUG
+        enum JoinStep { case admitted, connected }
+        @ObservationIgnored var beforeResumingJoin: ((JoinStep) async throws -> Void)?
+    #endif
     /// The client generation the seat was last taken at.
     @ObservationIgnored private var generation: UInt64 = 0
     @ObservationIgnored private var restoring = false
@@ -91,32 +98,40 @@ final class VoiceModel {
     /// Takes a seat in `channelId` and connects its media, leaving any other
     /// call first.
     func join(_ channelId: Int64) async {
-        guard joiningChannel == nil, self.channelId != channelId else { return }
+        guard !signingOut, joiningChannel == nil, self.channelId != channelId else { return }
+        let previous = dropMedia()
+        clearCall()
+        let id = callID
         joiningChannel = channelId
-        defer { joiningChannel = nil }
+        defer { if id == callID { joiningChannel = nil } }
         errorMessage = nil
         // Leaving the old room deactivates the audio session, which would
         // cut the cue, so it plays after that but before the network.
         // `joiningChannel` shows that the connection is still under way.
-        if self.channelId != nil { await disconnect() }
+        await previous?.disconnect()
+        guard id == callID else { return }
         InteractionSounds.play(.join)
+        let trace = client.beginVoice(operation: .join, channelId: channelId)
         do {
-            let trace = client.beginVoice(operation: .join, channelId: channelId)
             let joined = try await client.voiceJoin(
                 channelId: channelId, micMuted: muteIntent || deafened, soundMuted: deafened, trace: trace)
+            #if DEBUG
+                try await beforeResumingJoin?(.admitted)
+            #endif
+            guard id == callID else { trace?.record(step: .cancelled); return }
             try await connect(joined, trace: trace)
         } catch {
+            guard id == callID else { trace?.record(step: .cancelled); return }
             log.error("joining voice failed: \((error as NSError).code)")
             errorMessage = Self.message(for: error)
-            await disconnect()
-            try? await client.voiceLeave()
+            if await disconnect() { try? await client.voiceLeave() }
         }
     }
 
     /// Ends the call: the media stops first, then the seat.
     func leave() async {
-        guard channelId != nil || room != nil else { return }
-        await disconnect()
+        guard channelId != nil || joiningChannel != nil else { return }
+        guard await disconnect() else { return }
         // Also while still connecting, which ends the call the Join cue
         // started. After the disconnect, because LiveKit then deactivates
         // the audio session, which would cut a clip already playing.
@@ -131,7 +146,8 @@ final class VoiceModel {
     /// Leaves on sign-out, so others do not see the seat for its grace
     /// period. Waits at most a second for the server.
     func leaveForSignOut() async {
-        guard channelId != nil else { return }
+        signingOut = true
+        guard channelId != nil || joiningChannel != nil else { return }
         close()
         let left = OSAllocatedUnfairLock(initialState: false)
         Task {
@@ -233,11 +249,14 @@ final class VoiceModel {
     /// reconnects with it. Mute, deafen and watching carry over.
     private func recover() async {
         guard let channelId, !restoring else { return }
+        let id = callID
         restoring = true
         updateActivity()
         defer {
-            restoring = false
-            updateActivity()
+            if id == callID {
+                restoring = false
+                updateActivity()
+            }
         }
         if restoreTrace == nil {
             restoreTrace = client.beginVoice(operation: .restore, channelId: channelId)
@@ -248,7 +267,7 @@ final class VoiceModel {
         do {
             let joined = try await client.voiceRestoreOrJoin(
                 channelId: channelId, micMuted: micMuted, soundMuted: deafened, trace: trace)
-            guard self.channelId == channelId else { return }
+            guard id == callID else { return }
             if joined.restored, let room, room.connectionState != .disconnected {
                 sources = joined.sources
                 if room.connectionState == .connected {
@@ -260,21 +279,20 @@ final class VoiceModel {
                 await applyMicrophone()
             } else {
                 await dropMedia()?.disconnect()
-                guard self.channelId == channelId else { return }
+                guard id == callID else { return }
                 try await connect(joined, trace: trace)
             }
-            restoreTrace = nil
+            if id == callID { restoreTrace = nil }
         } catch RipcordError.Network, RipcordError.Closed {
             // The connection dropped again; try after the next reconnect.
-            guard self.channelId == channelId else { return }
+            guard id == callID else { return }
             generation = 0
         } catch {
-            guard self.channelId == channelId else { return }
+            guard id == callID else { return }
             log.error("restoring the voice seat failed: \((error as NSError).code)")
             errorMessage = Self.message(for: error)
             InteractionSounds.play(.leave)
-            await disconnect()
-            try? await client.voiceLeave()
+            if await disconnect() { try? await client.voiceLeave() }
         }
     }
 
@@ -323,13 +341,21 @@ final class VoiceModel {
         generation = client.generation()
         do {
             try await room.connect(url: url, token: joined.token)
+            #if DEBUG
+                try await beforeResumingJoin?(.connected)
+            #endif
         } catch {
+            guard self.room === room else { trace?.record(step: .cancelled); return }
             let timeout = (error as? LiveKitError)?.type == .timedOut || (error as? URLError)?.code == .timedOut
             trace?.record(step: timeout ? .timedOut : .connectFailed)
             throw error
         }
         // Left while connecting.
-        guard self.room === room else { trace?.record(step: .cancelled); return }
+        guard self.room === room else {
+            trace?.record(step: .cancelled)
+            await room.disconnect()
+            return
+        }
         mediaRestored(trace)
         channelId = joined.channelId
         channelName = client.state().channels.first { $0.id == joined.channelId }?.name ?? "Voice"
@@ -338,13 +364,19 @@ final class VoiceModel {
         await applyMicrophone()
     }
 
-    private func disconnect() async {
+    /// Only the call that still owns the seat can send voice.leave.
+    private func disconnect() async -> Bool {
         clearCall()
+        let id = callID
         await dropMedia()?.disconnect()
+        return id == callID
     }
 
     /// End the call before suspending so an in-flight restore can't resume it.
     private func clearCall() {
+        callID = UUID()
+        joiningChannel = nil
+        restoring = false
         restoreTrace = nil
         channelId = nil
         reconnectDelay.reset()
@@ -390,6 +422,7 @@ final class VoiceModel {
             if canSpeak {
                 let enabled = !micMuted
                 let publication = try await local.setMicrophone(enabled: enabled)
+                guard self.room === room else { return }
                 if change == nil && enabled {
                     if publication != nil {
                         trace?.record(step: .captured)
@@ -405,6 +438,7 @@ final class VoiceModel {
             }
             change?.record(step: silenced ? .muted : .applied)
         } catch {
+            guard self.room === room else { return }
             if change != nil {
                 trace?.record(step: .applyFailed)
             } else {
@@ -417,6 +451,7 @@ final class VoiceModel {
             log.error("updating the microphone failed: \((error as NSError).code)")
             errorMessage = "Couldn't use the microphone."
         }
+        guard self.room === room else { return }
         do {
             _ = try await client.voiceUpdateState(micMuted: micMuted, soundMuted: deafened, trace: change)
         } catch {
@@ -629,8 +664,8 @@ final class VoiceModel {
         updateActivity()
         // The initial grant arrives before the publisher exists. connect()
         // applies it once the new room can actually publish.
-        guard room.connectionState != .connecting else { return }
-        Task { await applyMicrophone() }
+        guard channelId != nil, room.connectionState != .connecting else { return }
+        Task { if self.room === room { await applyMicrophone() } }
     }
 
     /// LiveKit's session ended without the app leaving. A removal or a

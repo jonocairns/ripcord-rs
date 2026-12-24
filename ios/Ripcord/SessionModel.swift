@@ -241,10 +241,11 @@ final class SessionModel {
     func signOut() async {
         guard !busy else { return }
         // Others would see the voice seat for its grace period otherwise.
-        if let voice, voice.channelId != nil {
+        if let voice {
             busy = true
             await voice.leaveForSignOut()
             busy = false
+            guard self.voice === voice else { return }
         }
         // Closing freezes the client's tokens, so a refresh cannot replace
         // the pair this revokes.
