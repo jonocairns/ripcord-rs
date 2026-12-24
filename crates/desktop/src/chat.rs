@@ -150,6 +150,7 @@ pub struct ChatView {
     pub voice: Entity<Voice>,
     /// Placement belongs to the view. The call still owns every watch and decoder.
     video_windows: std::collections::HashSet<gpui::EntityId>,
+    pinned_video: Option<gpui::EntityId>,
     /// The conversation stays loaded behind the stage, including its draft.
     stage_open: bool,
     current_password: Entity<InputState>,
@@ -782,7 +783,12 @@ impl ChatView {
                 window.push_notification(Notification::error(problem.0.clone()), cx)
             }),
             cx.observe_in(&voice, window, |this, voice, window, cx| {
-                if this.stage_open && voice.read(cx).channel_id.is_none() {
+                let voice = voice.read(cx);
+                // Keep the pin while detached, but never carry it into a new watch.
+                this.pinned_video = this
+                    .pinned_video
+                    .filter(|&id| voice.watches.iter().any(|w| w.stage.entity_id() == id));
+                if this.stage_open && voice.channel_id.is_none() {
                     this.stage_open = false;
                     this.mark_read(window, cx);
                 }
@@ -856,6 +862,7 @@ impl ChatView {
             offline_open: true,
             voice,
             video_windows: Default::default(),
+            pinned_video: None,
             stage_open: false,
             current_password: password("Current password", window, cx),
             new_password: password("New password", window, cx),
@@ -2479,14 +2486,54 @@ impl ChatView {
                     .into_any_element(),
             );
         }
-        let watches: Vec<_> = self.inline_watches(cx).collect();
+        let mut watches: Vec<_> = self.inline_watches(cx).collect();
         if watches.is_empty() {
             return parts;
         }
+        let pinned = watches
+            .iter()
+            .position(|w| Some(w.stage.entity_id()) == self.pinned_video)
+            .filter(|_| watches.len() > 1)
+            .map(|i| watches.remove(i));
+        // Only the other videos scroll. Put them below the pin when a side
+        // column would leave too little room for the large picture.
+        let rail = pinned.is_some() && width >= logical(ui(768.));
+        let stacked = pinned.is_some() && !rail;
+        let tile_width = if stacked { ui(216.) } else { ui(264.) };
+        let grid_width = if rail { logical(tile_width) } else { width };
         let columns = ((watches.len() as f32).sqrt().ceil() as usize)
-            .min((width / logical(ui(264.))) as usize)
+            .min((grid_width / logical(tile_width)) as usize)
             .max(1);
-        let compact = width / (columns as f32) < logical(ui(440.));
+        let rows = watches.len().div_ceil(columns);
+        let compact = grid_width / (columns as f32) < logical(ui(440.));
+        let grid = v_flex()
+            .id(if pinned.is_some() {
+                "other-videos"
+            } else {
+                "video-grid"
+            })
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap(space::XS)
+            .when(pinned.is_none(), |el| el.flex_1())
+            .when(rail, |el| el.flex_none().w(tile_width))
+            .when(stacked, |el| {
+                el.flex_none()
+                    .h(ui(144. * rows as f32))
+                    .max_h(gpui::relative(if rows == 1 { 0.38 } else { 0.58 }))
+            })
+            .children(watches.chunks(columns).map(|row| {
+                h_flex()
+                    .w_full()
+                    .flex_1()
+                    .min_h(if pinned.is_some() { ui(96.) } else { ui(120.) })
+                    .when(rail, |el| el.max_h(ui(240.)))
+                    .gap(space::XS)
+                    .children(
+                        row.iter()
+                            .map(|watch| self.video_tile(watch, compact, &call, cx)),
+                    )
+            }));
         parts.push(
             v_flex()
                 .id("stage")
@@ -2494,24 +2541,18 @@ impl ChatView {
                 .role(gpui::Role::Group)
                 .aria_label(format!("Videos in {call}"))
                 .flex_1()
-                .flex_grow(1.6)
+                // In chat, make room for a second thumbnail row above the messages.
+                .flex_grow(if stacked && rows > 1 { 3.5 } else { 1.6 })
                 .min_h(ui(120.))
-                .overflow_y_scroll()
                 .bg(colors.stage)
                 .gap(space::XS)
                 .border_b_1()
                 .border_color(colors.rule)
-                .children(watches.chunks(columns).map(|row| {
-                    h_flex()
-                        .w_full()
-                        .flex_1()
-                        .min_h(ui(120.))
-                        .gap(space::XS)
-                        .children(
-                            row.iter()
-                                .map(|watch| self.video_tile(watch, compact, &call, cx)),
-                        )
-                }))
+                .when(rail, |el| el.flex_row())
+                .when_some(pinned, |el, watch| {
+                    el.child(self.video_tile(watch, width < logical(ui(440.)), &call, cx))
+                })
+                .child(grid)
                 .into_any_element(),
         );
         parts
@@ -2530,6 +2571,8 @@ impl ChatView {
         let stage_id = watch.stage.entity_id();
         let camera = source == TrackSource::Camera;
         let what = if camera { "camera" } else { "screen" };
+        let pinned = self.pinned_video == Some(stage_id);
+        let pin = if pinned { "Unpin" } else { "Pin" };
         let name = self.member_name(user);
         let title = format!("{name}’s {what}");
         let subtitle = match (compact, camera) {
@@ -2545,6 +2588,7 @@ impl ChatView {
             .aria_label(format!("Watching {title}"))
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .h_full()
             .overflow_hidden()
             .child(
@@ -2609,6 +2653,20 @@ impl ChatView {
                     .child(
                         video::fps_button(&watch.stage, &title, cx)
                             .debug_selector(move || format!("stage-fps-{what}-{user}")),
+                    )
+                    .child(
+                        Button::new("pin-video")
+                            .debug_selector(move || format!("pin-{what}-{user}"))
+                            .small()
+                            .when(pinned, |b| b.primary().icon(IconName::PinOff))
+                            .when(!pinned, |b| b.ghost().icon(IconName::Pin))
+                            .toggled(pinned)
+                            .accessibility_label(format!("{pin} {title}"))
+                            .tooltip(format!("{pin} {title}"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pinned_video = (!pinned).then_some(stage_id);
+                                cx.notify();
+                            })),
                     )
                     .child(
                         Button::new("pop-out")

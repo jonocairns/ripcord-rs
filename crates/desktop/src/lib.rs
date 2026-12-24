@@ -37,6 +37,8 @@ gpui_kit_assets::icon_assets!(
         ChevronDown,
         Ellipsis,
         AppWindow,
+        Pin,
+        PinOff,
         PictureInPicture2,
         CornerDownLeft,
         CircleStop,

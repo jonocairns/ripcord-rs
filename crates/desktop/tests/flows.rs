@@ -3455,8 +3455,17 @@ fn voice_grid_keeps_two_shares_and_a_camera_independent() {
     let pop: &'static str = format!("pop-out-screen-{a}").leak();
     let tile: &'static str = format!("video-screen-{a}").leak();
     let other: &'static str = format!("video-screen-{b}").leak();
+    let pin_screen: &'static str = format!("pin-screen-{a}").leak();
+    let pin_camera: &'static str = format!("pin-camera-{a}").leak();
+    let cam_tile: &'static str = format!("video-camera-{a}").leak();
+    h.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(820.)));
+    h.cx.run_until_parked();
     let original = h.cx.debug_bounds(tile).unwrap();
     let stage = h.cx.update(|_, cx| voice.read(cx).watches[0].stage.clone());
+    h.click(pin_screen);
+    let large = h.cx.debug_bounds(tile).unwrap();
+    assert!(large.size.width > original.size.width);
+    assert!(large.right() <= h.cx.debug_bounds(other).unwrap().left());
     let click = |video: &mut VisualTestContext, id| {
         let at = video.debug_bounds(id).unwrap().center();
         video.simulate_click(at, Default::default());
@@ -3479,7 +3488,7 @@ fn voice_grid_keeps_two_shares_and_a_camera_independent() {
     assert!(h.cx.debug_bounds(tile).is_none());
     click(&mut video, "return-video");
     assert_eq!(h.cx.windows().len(), 1);
-    assert_eq!(h.cx.debug_bounds(tile), Some(original));
+    assert_eq!(h.cx.debug_bounds(tile), Some(large));
     h.cx.update(|_, cx| {
         assert_eq!(voice.read(cx).watches[0].stage, stage);
         assert!(stage.read(cx).show_fps);
@@ -3498,11 +3507,13 @@ fn voice_grid_keeps_two_shares_and_a_camera_independent() {
     full.simulate_keystrokes("escape");
     h.cx.run_until_parked();
     assert_eq!(h.cx.windows().len(), 1);
-    assert_eq!(h.cx.debug_bounds(tile), Some(original));
+    assert_eq!(h.cx.debug_bounds(tile), Some(large));
     let mut full = video_window(&mut h, format!("fullscreen-screen-{a}").leak());
     full.update(|w, _| w.toggle_fullscreen()); // native exit
     h.cx.run_until_parked();
     assert_eq!(h.cx.windows().len(), 1);
+    assert_eq!(h.cx.debug_bounds(tile), Some(large));
+    h.click(pin_screen);
     assert_eq!(h.cx.debug_bounds(tile), Some(original));
     let mut video = video_window(&mut h, pop);
     // Native close can happen right after the pop-out drew, before chat redraws.
@@ -3527,9 +3538,37 @@ fn voice_grid_keeps_two_shares_and_a_camera_independent() {
     h.click(a_camera);
     frames(&mut h, &[first, second, camera]);
     rt.block_on(watcher(&mut a_events, true));
+    // The screen and camera share an owner, but not a pin. Neither moving
+    // the pin nor returning a detached video should change the watch order.
+    let grid = [tile, other, cam_tile].map(|id| h.cx.debug_bounds(id).unwrap());
+    h.click(pin_screen);
+    assert_eq!(h.cx.debug_bounds(tile), Some(large));
+    h.click(pin_camera);
+    assert_eq!(h.cx.debug_bounds(cam_tile), Some(large));
+    assert_eq!(h.accessible("Button", "Unpin"), 1);
+    let top = h.cx.debug_bounds(tile).unwrap();
+    let bottom = h.cx.debug_bounds(other).unwrap();
+    assert!(large.right() <= top.left() && top.bottom() <= bottom.top());
+    assert!(bottom.bottom() <= large.bottom());
+    frames(&mut h, &[first, second, camera]);
+    audible(&mut h);
+    h.click(pin_camera);
+    assert_eq!(
+        [tile, other, cam_tile].map(|id| h.cx.debug_bounds(id).unwrap()),
+        grid
+    );
+    // A pin chosen while the old one is detached wins on return.
+    h.click(pin_camera);
+    let mut detached = video_window(&mut h, format!("pop-out-camera-{a}").leak());
+    assert_eq!(h.cx.debug_bounds(tile), Some(original));
+    h.click(pin_screen);
+    click(&mut detached, "return-video");
+    assert_eq!(h.cx.debug_bounds(tile), Some(large));
+    assert_eq!(h.accessible("Button", "Unpin"), 1);
     let mut video = video_window(&mut h, pop);
     click(&mut video, "window-stop");
     assert_eq!(h.cx.windows().len(), 1);
+    assert_eq!(h.cx.debug_bounds(other), Some(original));
     frames(&mut h, &[second, camera]);
     rt.block_on(watcher(&mut a_events, false));
     silent(&mut h); // A camera must not keep the share's audio alive.
@@ -3576,6 +3615,8 @@ fn voice_grid_keeps_two_shares_and_a_camera_independent() {
     h.click(a_camera);
     frames(&mut h, &[second, camera]);
     rt.block_on(watcher(&mut a_events, true));
+    h.click(pin_camera);
+    assert_eq!(h.cx.debug_bounds(cam_tile), Some(large));
     rt.block_on(async { alex.set_muted(Camera, true) });
     frames(&mut h, &[second]);
     rt.block_on(async { alex.set_muted(Camera, false) });
@@ -3588,6 +3629,8 @@ fn voice_grid_keeps_two_shares_and_a_camera_independent() {
     frames(&mut h, &[second, camera]);
     rt.block_on(watcher(&mut a_events, true));
     audible(&mut h);
+    assert_eq!(h.cx.debug_bounds(other), Some(original));
+    h.click(pin_camera);
     video_window(&mut h, format!("pop-out-screen-{b}").leak());
     let mut camera = video_window(&mut h, format!("fullscreen-camera-{a}").leak());
     assert!(
@@ -3870,6 +3913,7 @@ fn voice_stage_keeps_chat_and_watched_media() {
         assert!(watches[0].stage.read(cx).show_fps);
         assert!(!watches[1].stage.read(cx).show_fps);
     });
+    h.click(format!("pin-camera-{user}").leak());
     assert!(unread(h.cx) > 0);
     h.click("back-to-chat");
     h.wait_until("visible chat marked read", |cx| unread(cx) == 0);
@@ -3878,9 +3922,12 @@ fn voice_stage_keeps_chat_and_watched_media() {
     assert!(h.cx.debug_bounds("chat-pane").is_some());
     h.cx.simulate_resize(gpui::size(gpui::px(680.), gpui::px(760.)));
     h.cx.run_until_parked();
-    assert!(
-        h.cx.debug_bounds(camera).unwrap().bottom() <= h.cx.debug_bounds(screen).unwrap().top()
-    );
+    let large = h.cx.debug_bounds(camera).unwrap();
+    let small = h.cx.debug_bounds(screen).unwrap();
+    assert!(large.bottom() <= small.top() && large.size.height > small.size.height);
+    h.click(format!("pin-screen-{user}").leak());
+    assert_eq!(h.cx.debug_bounds(screen), Some(large));
+    assert_eq!(h.cx.debug_bounds(camera), Some(small));
     h.click(format!("stop-watching-screen-{user}").leak());
     assert!(h.cx.debug_bounds(screen).is_none());
     assert!(h.cx.debug_bounds(camera).is_some());
