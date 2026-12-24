@@ -27,7 +27,9 @@ Schedule the server and client updates together. Keep a separate pre-upgrade bac
 
 ## Configure GitHub
 
-Before enabling Release Please, finish any outstanding legacy Preview run. Keep the owner-only ruleset for `main`. Create a `release` environment restricted to `main` and install a dedicated GitHub App on this repository only, with Contents, Issues and Pull requests read/write. Store `RELEASE_BOT_APP_ID` and `RELEASE_BOT_PRIVATE_KEY` as secrets in that environment. Set repository variable `RELEASE_BOT_USER_ID` to the numeric **bot user** ID from `gh api 'users/APP-SLUG[bot]' --jq .id`, not the App or installation ID. The App opens PRs so they trigger regular CI. The workflow token publishes releases.
+Before enabling Release Please, finish any outstanding legacy Preview run. Keep the owner-only ruleset for `main`. Create a `release` environment restricted to `main` and install a dedicated GitHub App on this repository only, with Contents, Issues, Pull requests and Workflows read/write. Store `RELEASE_BOT_APP_ID` and `RELEASE_BOT_PRIVATE_KEY` as secrets in that environment. Set repository variable `RELEASE_BOT_USER_ID` to the numeric **bot user** ID from `gh api 'users/APP-SLUG[bot]' --jq .id`, not the App or installation ID.
+
+The App opens PRs so they trigger regular CI. Only the publication job requests Workflows write: [GitHub requires it](https://docs.github.com/en/rest/releases/releases#create-a-release) to tag the approved commit if a subsequent merge changed a workflow. The job publishes the checked-in version and first changelog entry at the exact merge SHA. It ignores edits to the PR title and body.
 
 Before merging the first release PR, install the reviewed `release-sha.sh` and updated `receive.sh` together on Tycho as described below. Keep the existing Preview environment and Tailscale identity. The setup PR itself does not deploy.
 
@@ -75,6 +77,10 @@ The private ZIP, DMG and `revision` are in `/mnt/cache/appdata/ripcord-preview-d
 ## Recover a failed deployment
 
 Retry only the release merge matching `version.txt` on `main`. If a CI check failed transiently, use **Re-run failed jobs** on the Preview packages run. If the tag already exists, confirm `bash scripts/preview/release-sha.sh` prints that run’s commit. A tagged PR can resume delivery without republishing. If the bot missed a subsequent feature merge, rerun Release Please to refresh the PR.
+
+If the release exists but labelling failed, retry the failed job. It verifies the tag and repairs the labels. Stop if the tag points elsewhere or lacks a published release. Never move a published tag.
+
+If CI cannot pass on the merge, first confirm that neither the tag nor the GitHub Release exists and no publishing job is running. To abandon that unpublished batch, the owner should revert just the release PR’s version and changelog changes through a reviewed PR, remove `autorelease: pending` from the failed release PR, then merge the fix and rerun Release Please. Check that the replacement PR includes the entire unreleased batch. Leaving a merged PR marked pending blocks the next release PR.
 
 For a failed transfer, check the `deploy` job and Unraid's syslog for `ripcord-preview`. Fix the cause and rerun just `deploy` while the artifacts are available. An identical healthy image requires no restart. After the one-day retention window, cut a new release for fresh packages and a new TestFlight build number. Never rerun a successful TestFlight upload.
 
