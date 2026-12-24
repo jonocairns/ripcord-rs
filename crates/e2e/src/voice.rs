@@ -588,11 +588,16 @@ async fn livekit_heap_mb(debug_url: &str) -> Result<f64> {
 const VIDEO: [TrackSource; 2] = [TrackSource::Screenshare, TrackSource::Camera];
 
 /// Waits for `count` more frames from each current publication.
-async fn both_flowing(watcher: &Peer, publisher: &Peer, count: u64) -> Result<()> {
+async fn both_flowing(
+    watcher: &Peer,
+    publisher: &Peer,
+    count: u64,
+    within: Duration,
+) -> Result<()> {
     for source in VIDEO {
         let (sid, cid) = publisher.video_ids(source)?;
         let received = watcher
-            .wait_more_frames(publisher.user_id, source, count, Duration::from_secs(5))
+            .wait_more_frames(publisher.user_id, source, count, within)
             .await
             .with_context(|| format!("expected {source:?} {sid} (WebRTC {cid})"))?;
         ensure(
@@ -633,7 +638,9 @@ pub async fn video_churn_stays_flat(env: &Env) -> Result<()> {
     };
     let (vic_peer, _) = Peer::join(&vic, &env.url, channel.id, media).await?;
     let (wil_peer, _) = Peer::join(&wil, &env.url, channel.id, TONE).await?;
-    both_flowing(&wil_peer, &vic_peer, 15).await?;
+    // Both encoders can take longer to ramp up on a new connection than
+    // to resume on an established one. Use the normal media startup budget.
+    both_flowing(&wil_peer, &vic_peer, 15, MEDIA_WAIT).await?;
     vic_peer
         .wait_received(wil_id, TrackSource::Microphone, MEDIA_WAIT, "audio", |r| {
             r.frames >= 50
@@ -668,7 +675,7 @@ pub async fn video_churn_stays_flat(env: &Env) -> Result<()> {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
-        both_flowing(&wil_peer, &vic_peer, 5).await
+        both_flowing(&wil_peer, &vic_peer, 5, Duration::from_secs(5)).await
     };
     // Muted video reads as off; unmuted as on again.
     vic_peer.set_muted(TrackSource::Screenshare, true);
@@ -751,7 +758,7 @@ pub async fn video_churn_stays_flat(env: &Env) -> Result<()> {
                 )
                 .await?;
         }
-        both_flowing(&wil_peer, &vic_peer, 10)
+        both_flowing(&wil_peer, &vic_peer, 10, Duration::from_secs(5))
             .await
             .with_context(|| format!("regrant {round}"))?;
     }
