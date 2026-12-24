@@ -470,7 +470,7 @@ async fn mic_stops_while_the_media_worker_is_stalled() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs livekit-server; run by scripts/e2e.sh"]
-async fn deafen_stops_playback_while_the_media_worker_is_stalled() {
+async fn deafen_and_leave_stop_playback_while_the_media_worker_is_stalled() {
     let mut results = Vec::new();
     for source in [TrackSource::Microphone, TrackSource::ScreenshareAudio] {
         let (_livekit, viewer, session) = call(VideoCodec::H264, source).await;
@@ -503,25 +503,43 @@ async fn deafen_stops_playback_while_the_media_worker_is_stalled() {
         .await;
         tokio::time::sleep(Duration::from_millis(250)).await;
         let after = session.fake_playback();
-        results.push((
-            source,
-            during.nonzero - before.nonzero,
-            after.nonzero - during.nonzero,
-        ));
         session.send(Cmd::Deafen(false));
         wait_until("remote tone after undeafen", || {
             session.fake_playback().loud > after.loud + 30
         })
         .await;
         assert!(loud_in_a_second(&viewer).await > 50);
-        session.leave().await;
+
+        let playback = session.fake_playback_meter();
+        let stall = changes.borrow();
+        session.send(Cmd::Share(None));
+        let playing = playback();
+        wait_until("remote tone during stall", || {
+            playback().loud > playing.loud + 30
+        })
+        .await;
+        let left = tokio::spawn(session.leave());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let leaving = playback();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let stopped = playback();
+        assert!(stopped.chunks - leaving.chunks > 50);
+        assert!(!left.is_finished());
+        drop(stall);
+        left.await.unwrap();
+        results.push((
+            source,
+            during.nonzero - before.nonzero,
+            after.nonzero - during.nonzero,
+            stopped.nonzero - leaving.nonzero,
+        ));
         viewer.room.close().await.unwrap();
     }
-    eprintln!("Nonzero speaker chunks during stall and recovery: {results:?}");
+    eprintln!("Nonzero speaker chunks on deafen, recovery and leave: {results:?}");
     assert!(
         results
             .iter()
-            .all(|(_, during, after)| (*during, *after) == (0, 0))
+            .all(|(_, during, after, left)| (*during, *after, *left) == (0, 0, 0))
     );
 }
 

@@ -457,8 +457,8 @@ enum Request {
 struct Shared {
     snapshot: Mutex<Snapshot>,
     playback: Arc<Mutex<audio::Playback>>,
-    /// Only Session::send writes this, so queued commands and replacement
-    /// devices cannot undo a newer deafen at the speakers.
+    /// Only the session handle writes this, so queued commands and
+    /// replacement devices cannot undo a newer deafen or leave.
     deafened: Arc<AtomicBool>,
     effects: audio::Effects,
     changed: watch::Sender<()>,
@@ -679,6 +679,12 @@ impl Session {
         *self.shared.playback.lock().unwrap()
     }
 
+    /// Observe the fake speakers after leave consumes the session.
+    pub fn fake_playback_meter(&self) -> impl Fn() -> audio::Playback + use<> {
+        let meter = self.shared.playback.clone();
+        move || *meter.lock().unwrap()
+    }
+
     /// Clears the problem the UI has shown.
     pub fn take_problem(&self) -> Option<String> {
         self.shared.snapshot.lock().unwrap().problem.take()
@@ -701,6 +707,7 @@ impl Session {
 
     /// Stop delivery on the caller's thread, before scheduling teardown.
     pub fn leave(self) -> impl Future<Output = ()> {
+        self.shared.deafened.store(true, Ordering::Relaxed);
         self.stop_mic.send_replace(());
         let task = self.task;
         async move {
