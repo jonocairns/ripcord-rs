@@ -22,7 +22,7 @@ pub mod livekit;
 use std::{
     collections::HashMap,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -142,7 +142,7 @@ fn video_source(source: i32) -> Option<VoiceSource> {
 }
 
 pub struct Voice {
-    pub livekit: livekit::LiveKit,
+    pub livekit: Arc<livekit::LiveKit>,
     seats: Mutex<HashMap<i64, Seat>>,
     kick_blocks: Mutex<HashMap<i64, Instant>>,
     next_incarnation: AtomicU64,
@@ -194,8 +194,6 @@ pub struct Taken {
     pub restored: bool,
     /// Events to publish, each with the channel it is about.
     events: Vec<(i64, Event)>,
-    /// The channel the seat moved from.
-    moved_from: Option<i64>,
 }
 
 /// Why a seat could not be taken.
@@ -208,7 +206,7 @@ pub enum TakeError {
 impl Voice {
     pub fn new(data_dir: &std::path::Path) -> anyhow::Result<Voice> {
         Ok(Voice {
-            livekit: livekit::LiveKit::new(data_dir)?,
+            livekit: Arc::new(livekit::LiveKit::new(data_dir)?),
             seats: Mutex::default(),
             kick_blocks: Mutex::default(),
             next_incarnation: AtomicU64::new(1),
@@ -271,7 +269,6 @@ impl Voice {
         }
         let mut seats = self.seats();
         let mut events = Vec::new();
-        let mut moved_from = None;
         let mut restored = false;
         match seats.get_mut(&user_id) {
             Some(seat) if restore && seat.channel_id != channel_id => {
@@ -289,6 +286,8 @@ impl Voice {
                 seat.conn = Connection::Open(conn);
                 seat.instance = instance.map(str::to_string);
                 seat.sources = sources.clone();
+                self.livekit
+                    .enforce(channel_id, user_id, Some(sources.clone()));
                 let before = seat.state;
                 seat.state.mic_muted = mic_muted;
                 seat.state.sound_muted = sound_muted;
@@ -306,7 +305,7 @@ impl Voice {
                 if let Some(old) = old
                     && old.channel_id != channel_id
                 {
-                    moved_from = Some(old.channel_id);
+                    self.livekit.enforce(old.channel_id, user_id, None);
                     events.push((
                         old.channel_id,
                         Event::VoiceLeft(VoiceLeft {
@@ -347,7 +346,6 @@ impl Voice {
             members,
             restored,
             events,
-            moved_from,
         })
     }
 
@@ -358,7 +356,9 @@ impl Voice {
         if !keep(seat) {
             return None;
         }
-        seats.remove(&user_id).map(|s| s.channel_id)
+        let channel_id = seats.remove(&user_id)?.channel_id;
+        self.livekit.enforce(channel_id, user_id, None);
+        Some(channel_id)
     }
 
     fn block_restore(&self, user_id: i64) {
@@ -450,14 +450,6 @@ pub async fn take_seat(
     for (channel_id, event) in std::mem::take(&mut taken.events) {
         send(state, channel_id, user_id, event).await;
     }
-    let lk = &state.voice.livekit;
-    if let Some(old) = taken.moved_from {
-        lk.remove(&room(old), &identity(user_id)).await;
-    } else if taken.restored {
-        // The grant may have changed while the connection was away.
-        lk.set_sources(&room(channel_id), &identity(user_id), &taken.sources)
-            .await;
-    }
     Ok(Some(Ok(taken)))
 }
 
@@ -510,11 +502,6 @@ pub async fn leave(state: &AppState, user_id: i64, conn: ConnId) -> bool {
     });
     if let Some(channel_id) = removed {
         send_left(state, channel_id, user_id).await;
-        state
-            .voice
-            .livekit
-            .remove(&room(channel_id), &identity(user_id))
-            .await;
     }
     had_seat
 }
@@ -569,11 +556,6 @@ pub async fn disconnected(state: &SharedState, conn: ConnId, user_id: i64, code:
             .remove_if(user_id, |seat| seat.conn == Connection::Open(conn))
         {
             send_left(state, channel_id, user_id).await;
-            state
-                .voice
-                .livekit
-                .remove(&room(channel_id), &identity(user_id))
-                .await;
         }
         return;
     }
@@ -598,11 +580,6 @@ pub async fn disconnected(state: &SharedState, conn: ConnId, user_id: i64, code:
         {
             tracing::info!(channel_id, "voice seat grace expired");
             send_left(&state, channel_id, user_id).await;
-            state
-                .voice
-                .livekit
-                .remove(&room(channel_id), &identity(user_id))
-                .await;
         }
     });
 }
@@ -630,20 +607,14 @@ async fn remove_seat(state: &AppState, user_id: i64) -> bool {
         return false;
     };
     send_left(state, channel_id, user_id).await;
-    state
-        .voice
-        .livekit
-        .remove(&room(channel_id), &identity(user_id))
-        .await;
     true
 }
 
 /// Brings every seat in line with current permissions: removes users who
 /// can no longer join their channel, and updates the LiveKit grant of those
 /// whose sources changed, which stops a track whose source was revoked.
-/// Losing the microphone also mutes the seat. Run it after any change to
-/// roles, role permissions, channel overrides, or channels, while holding
-/// `AppState::visibility` or after releasing it, never while waiting for it.
+/// Losing the microphone also mutes the seat. The caller holds visibility
+/// for writing through the local decisions and broadcasts, never admin I/O.
 pub async fn revalidate(state: &AppState) -> sqlx::Result<()> {
     let seats: Vec<(i64, Seat)> = state
         .voice
@@ -675,7 +646,6 @@ pub async fn revalidate(state: &AppState) -> sqlx::Result<()> {
                 if let Some(channel_id) = state.voice.remove_if(user_id, same) {
                     tracing::info!(channel_id, "voice access lost; removing");
                     send_left(state, channel_id, user_id).await;
-                    lk.remove(&room(channel_id), &identity(user_id)).await;
                 }
             }
             Some(sources) if sources != old.sources => {
@@ -687,11 +657,10 @@ pub async fn revalidate(state: &AppState) -> sqlx::Result<()> {
                     seat.sources = sources.clone();
                     let mute = !sources.contains(&VoiceSource::Microphone) && !seat.state.mic_muted;
                     seat.state.mic_muted |= mute;
+                    lk.enforce(old.channel_id, user_id, Some(sources));
                     mute.then(|| member(user_id, seat))
                 };
                 tracing::info!(channel_id = old.channel_id, "voice grant changed");
-                lk.set_sources(&room(old.channel_id), &identity(user_id), &sources)
-                    .await;
                 if let Some(seat) = muted {
                     send(
                         state,
@@ -773,22 +742,16 @@ pub async fn webhook(
     };
     let _lock = state.visibility.read().await;
     let lk = &state.voice.livekit;
-    let seat = state
-        .voice
-        .seats()
-        .get(&user_id)
-        .filter(|s| s.channel_id == channel_id)
-        .cloned();
-    let Some(seat) = seat else {
+    let seat = {
+        let seats = state.voice.seats();
+        let Some(seat) = seats.get(&user_id).filter(|s| s.channel_id == channel_id) else {
+            if event.event == "participant_joined" {
+                tracing::info!(channel_id, "removing a LiveKit participant with no seat");
+                lk.enforce(channel_id, user_id, None);
+            }
+            return StatusCode::OK;
+        };
         if event.event == "participant_joined" {
-            tracing::info!(channel_id, "removing a LiveKit participant with no seat");
-            lk.remove(&room_name, &participant.identity).await;
-        }
-        return StatusCode::OK;
-    };
-    let mut video = seat.video.clone();
-    match event.event.as_str() {
-        "participant_joined" => {
             let granted: Vec<i32> = participant
                 .permission
                 .map(|p| p.can_publish_sources)
@@ -800,10 +763,14 @@ pub async fn webhook(
                 .collect();
             if granted.len() != wanted.len() || granted.iter().any(|g| !wanted.contains(g)) {
                 // A token minted before a permission change.
-                lk.set_sources(&room_name, &participant.identity, &seat.sources)
-                    .await;
+                lk.enforce(channel_id, user_id, Some(seat.sources.clone()));
             }
+            return StatusCode::OK;
         }
+        seat.clone()
+    };
+    let mut video = seat.video.clone();
+    match event.event.as_str() {
         "track_published" => {
             if let Some(track) = event.track
                 && let Some(source) = video_source(track.source)

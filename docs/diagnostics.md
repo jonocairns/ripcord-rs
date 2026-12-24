@@ -41,6 +41,8 @@ The API accepts up to 8 KiB per batch and 20 batches per five seconds per accoun
 
 ## When calls fail
 
+`retrying LiveKit voice enforcement` means the server changed a seat but LiveKit has not confirmed the grant change or removal (`removing: true`). Media may still flow. The server retries automatically. Look for `LiveKit voice enforcement recovered` and the retry count in that channel. A replacement connection for the same user and room waits up to five seconds for an outstanding removal before signalling returns `503`.
+
 1. Look for `livekit-server ready`. If the child repeatedly exits before readiness, check that `RIPCORD_LIVEKIT_BIN` is executable and that no other service occupies `RIPCORD_RTC_PORT` on TCP or UDP.
 2. If joining fails, check that the HTTPS proxy passes WebSocket upgrades for `/rtc`. If people join but hear nothing, check `RIPCORD_RTC_IP` from the affected network. Forward the **same** media port on TCP and UDP through the firewall, router and container, outside the HTTP proxy. Restart after changing the announced address or its DNS record.
 3. Reproduce with two disposable accounts. For video, set `RUST_LOG=info,ripcord_desktop::stats=debug` on both desktops. Compare sender `source`, `encoded` and `sent` rates with receiver `fps`, `lost` and `freezes`. Healthy sending with rising receiver loss points to the network.

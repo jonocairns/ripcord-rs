@@ -89,6 +89,7 @@ pub async fn create((state, session): Ctx<'_>) -> ApiResult<Role> {
 }
 
 pub async fn update((state, session): Ctx<'_>, p: UpdateRoleParams) -> ApiResult<Role> {
+    let _visibility = state.visibility.write().await;
     let grants = access::require(&state.db.read, session.user_id, Permission::ManageRoles).await?;
     super::check_len("name", &p.name, 1, 26)?;
     if !is_hex_color(&p.color) {

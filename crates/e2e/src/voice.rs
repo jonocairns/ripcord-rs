@@ -492,6 +492,9 @@ pub async fn revoke_share(env: &Env) -> Result<()> {
 
     set_override(&owner, channel.id, sue, &all).await?;
     sharer_peer
+        .wait_publish_permission(TrackSource::Screenshare, true, Duration::from_secs(3))
+        .await?;
+    sharer_peer
         .publish_screen()
         .await
         .context("republishing the regranted share")?;
@@ -718,6 +721,9 @@ pub async fn video_churn_stays_flat(env: &Env) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         set_override(&owner, channel.id, vic_id, &all).await?;
+        vic_peer
+            .wait_publish_permission(TrackSource::Screenshare, true, Duration::from_secs(3))
+            .await?;
         vic_peer
             .publish_screen()
             .await

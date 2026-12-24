@@ -22,10 +22,12 @@
 //! port picked at start. Clients reach signalling through `/rtc` on our port.
 
 use std::{
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     process::Stdio,
     sync::atomic::{AtomicU32, Ordering},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -43,6 +45,7 @@ use hyper_util::{
 use livekit_api::{
     access_token::{AccessToken, TokenVerifier, VideoGrants},
     services::room::{RemoveParticipantOptions, RoomClient, UpdateParticipantOptions},
+    services::{ServerError, ServiceError, ServiceResult},
     webhooks::WebhookReceiver,
 };
 use livekit_protocol::{ParticipantInfo, ParticipantPermission, TrackSource};
@@ -110,6 +113,9 @@ fn pin() -> Option<&'static Pin> {
 const IDLE_RESTART_RSS_KB: u64 = 80 * 1024;
 const TOKEN_TTL: Duration = Duration::from_secs(6 * 3600);
 
+type Participant = (i64, i64); // channel, user
+type Grant = Option<Vec<VoiceSource>>; // None removes; Some([]) listens only.
+
 pub struct LiveKit {
     api_key: String,
     api_secret: String,
@@ -120,6 +126,7 @@ pub struct LiveKit {
     binary: PathBuf,
     pid_file: PathBuf,
     rooms: RoomClient,
+    pending: Mutex<HashMap<Participant, watch::Sender<Grant>>>,
     pub webhooks: WebhookReceiver,
     proxy: Client<HttpConnector, Body>,
     child_pid: AtomicU32,
@@ -245,6 +252,7 @@ impl LiveKit {
         Ok(LiveKit {
             webhooks: WebhookReceiver::new(TokenVerifier::with_api_key(&api_key, &api_secret)),
             rooms,
+            pending: Mutex::default(),
             api_key,
             api_secret,
             http_port,
@@ -321,10 +329,77 @@ logging:
             .to_jwt()?)
     }
 
+    /// Called under the seat lock, in decision order. One worker per LiveKit
+    /// identity in a room serializes writes and retains only the newest grant.
+    /// A removal outlives the seat: the proxy holds back replacement media
+    /// until it completes, so there is nothing to update in the meantime.
+    pub(super) fn enforce(self: &Arc<Self>, channel: i64, user: i64, grant: Grant) {
+        let key = (channel, user);
+        let mut pending = self.pending.lock().unwrap();
+        if let Some(tx) = pending.get(&key) {
+            // A seatless arrival can race an earlier not_found response.
+            if grant.is_none() || tx.borrow().is_some() {
+                tx.send_replace(grant);
+            }
+            return;
+        }
+        let (tx, rx) = watch::channel(grant);
+        pending.insert(key, tx);
+        tokio::spawn(self.clone().reconcile(key, rx));
+    }
+
+    async fn reconcile(self: Arc<Self>, key: Participant, mut rx: watch::Receiver<Grant>) {
+        let (channel_id, user_id) = key;
+        let room = super::room(channel_id);
+        let identity = super::identity(user_id);
+        let mut retries = 0u32;
+        loop {
+            let grant = rx.borrow_and_update().clone();
+            let result = match &grant {
+                Some(sources) => self.set_sources(&room, &identity, sources).await,
+                None => self.remove(&room, &identity).await,
+            };
+            // An absent participant needs no write. A later arrival is
+            // checked by the signed proxy and participant_joined webhook.
+            if result.is_ok()
+                || matches!(result, Err(ServiceError::Twirp(ServerError::Twirp(e))) if e.code == "not_found")
+            {
+                let mut pending = self.pending.lock().unwrap();
+                if rx.has_changed().unwrap() {
+                    continue;
+                }
+                pending.remove(&key);
+                if retries > 0 {
+                    tracing::info!(channel_id, retries, "LiveKit voice enforcement recovered");
+                }
+                return;
+            }
+            if retries == 0 {
+                tracing::warn!(
+                    channel_id,
+                    removing = grant.is_none(),
+                    code = "livekit_error",
+                    "retrying LiveKit voice enforcement"
+                );
+            }
+            let delay = Duration::from_millis(250 << retries.min(4));
+            retries = retries.saturating_add(1);
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {},
+                _ = rx.changed() => {},
+            }
+        }
+    }
+
     /// Replaces a live participant's publish sources. LiveKit unpublishes
     /// any track of a removed source in the same call, muted or not, so a
     /// muted share cannot be unmuted after its source is revoked.
-    pub async fn set_sources(&self, room: &str, identity: &str, sources: &[VoiceSource]) {
+    async fn set_sources(
+        &self,
+        room: &str,
+        identity: &str,
+        sources: &[VoiceSource],
+    ) -> ServiceResult<()> {
         let permission = ParticipantPermission {
             can_subscribe: true,
             can_publish: !sources.is_empty(),
@@ -336,34 +411,24 @@ logging:
             permission: Some(permission),
             ..Default::default()
         };
-        if self
-            .rooms
+        self.rooms
             .update_participant(room, identity, options)
             .await
-            .is_err()
-        {
-            // Not connected to the room: the next join reconciles the grant.
-            tracing::debug!(code = "livekit_error", "updating a participant's grant");
-        }
+            .map(|_| ())
     }
 
     /// Removes a participant. A rejoin with a token issued earlier is not
     /// refused by LiveKit: 1.14.0 does not enforce `revoke_token_ts`. The
     /// signalling proxy checks the signed seat before forwarding a join.
-    pub async fn remove(&self, room: &str, identity: &str) {
+    async fn remove(&self, room: &str, identity: &str) -> ServiceResult<()> {
         // livekit-server 1.14.0 takes Unix seconds here, though the crate's
         // docs say milliseconds; it refuses times more than 60 s off.
         let options = RemoveParticipantOptions {
             revoke_token_ts: crate::db::now_ms() / 1000,
         };
-        if self
-            .rooms
+        self.rooms
             .remove_participant_with_options(room, identity, options)
             .await
-            .is_err()
-        {
-            tracing::warn!(code = "livekit_error", "removing a participant");
-        }
     }
 
     /// A room's participants with their tracks, or `None` if LiveKit could
@@ -689,7 +754,7 @@ async fn wait_ready(port: u16) -> bool {
 
 /// LiveKit keeps participant metadata in its refreshed reconnect tokens.
 /// A new seat for the same user and room must not revive the old device.
-fn current_seat(state: &SharedState, req: &Request) -> bool {
+fn current_seat(state: &SharedState, req: &Request) -> Option<Participant> {
     let mut tokens = req
         .headers()
         .get_all("authorization")
@@ -707,29 +772,50 @@ fn current_seat(state: &SharedState, req: &Request) -> bool {
                 .filter_map(|(k, v)| (k == "access_token").then_some(v)),
         );
     let (Some(token), None) = (tokens.next(), tokens.next()) else {
-        return false;
+        return None;
     };
     let lk = &state.voice.livekit;
-    let Ok(claims) = TokenVerifier::with_api_key(&lk.api_key, &lk.api_secret).verify(&token) else {
-        return false;
-    };
-    let Some(user_id) = super::parse_id(&claims.sub, "user-") else {
-        return false;
-    };
-    state.voice.seats().get(&user_id).is_some_and(|seat| {
-        claims.video.room_join
-            && claims.video.room == super::room(seat.channel_id)
-            && claims.metadata == seat.incarnation.to_string()
-    })
+    let claims = TokenVerifier::with_api_key(&lk.api_key, &lk.api_secret)
+        .verify(&token)
+        .ok()?;
+    let user_id = super::parse_id(&claims.sub, "user-")?;
+    let seats = state.voice.seats();
+    let seat = seats.get(&user_id)?;
+    (claims.video.room_join
+        && claims.video.room == super::room(seat.channel_id)
+        && claims.metadata == seat.incarnation.to_string())
+    .then_some((seat.channel_id, user_id))
 }
 
 /// Forwards signalling (`/rtc`, `/rtc/v1`, `/rtc/validate`) to LiveKit,
 /// including the WebSocket upgrade.
 pub async fn proxy(State(state): State<SharedState>, mut req: Request) -> Response {
-    if req.method() != axum::http::Method::GET || !current_seat(&state, &req) {
+    let Some(key) = current_seat(&state, &req).filter(|_| req.method() == axum::http::Method::GET)
+    else {
         return StatusCode::UNAUTHORIZED.into_response();
-    }
+    };
     let lk = &state.voice.livekit;
+    // RemoveParticipant addresses the identity, not its incarnation. Only
+    // this room and user need to wait. Recheck the signed seat after waiting.
+    let removal = lk
+        .pending
+        .lock()
+        .unwrap()
+        .get(&key)
+        .filter(|tx| tx.borrow().is_none())
+        .map(watch::Sender::subscribe);
+    if let Some(mut removal) = removal {
+        let settled = async { while removal.changed().await.is_ok() {} };
+        if tokio::time::timeout(Duration::from_secs(5), settled)
+            .await
+            .is_err()
+        {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        if current_seat(&state, &req).is_none() {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+    }
     let path = req
         .uri()
         .path_and_query()

@@ -13,19 +13,29 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-#[derive(Clone, Default)]
+type Intercept = (String, oneshot::Sender<bool>);
+
+#[derive(Default)]
 struct Proxy {
-    next: Arc<Mutex<Option<oneshot::Sender<(String, oneshot::Sender<bool>)>>>>,
+    next: Arc<Mutex<Option<oneshot::Sender<Intercept>>>>,
+    server: tokio::task::JoinSet<()>,
 }
 
 impl Proxy {
-    fn stall(&self) -> oneshot::Receiver<(String, oneshot::Sender<bool>)> {
+    /// Pause the next write until the test chooses to forward it or send 503.
+    fn stall(&self, expected: &'static str) -> impl Future<Output = Result<oneshot::Sender<bool>>> {
         let (tx, rx) = oneshot::channel();
         *self.next.lock().unwrap() = Some(tx);
-        rx
+        async move {
+            let (method, release) = timeout(Duration::from_secs(8), rx)
+                .await
+                .with_context(|| format!("no {expected} call"))??;
+            ensure(method == expected, format!("unexpected {method}"))?;
+            Ok(release)
+        }
     }
 
-    async fn listen(&self) -> Result<String> {
+    async fn listen(&mut self) -> Result<String> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let next = self.next.clone();
@@ -67,7 +77,8 @@ impl Proxy {
                 }
             }),
         );
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        self.server
+            .spawn(async move { axum::serve(listener, router).await.unwrap() });
         Ok(format!("http://{addr}"))
     }
 }
@@ -78,7 +89,7 @@ pub async fn run(env: &Env) -> Result<()> {
     let port = std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
         .port();
-    let proxy = Proxy::default();
+    let mut proxy = Proxy::default();
     let addr = proxy.listen().await?;
     let server = start_server(
         &env.server_bin,
@@ -100,7 +111,7 @@ pub async fn run(env: &Env) -> Result<()> {
         .find(|c| c.kind == ChannelKind::Text)
         .context("text channel")?
         .id;
-    let all = [ViewChannel, Join, Speak];
+    let all = [ViewChannel, Join, Speak, ShareScreen, Webcam];
     let id = a.me.id;
     let channel = voice_channel(
         &owner,
@@ -110,25 +121,48 @@ pub async fn run(env: &Env) -> Result<()> {
     )
     .await?
     .id;
-    let (speaker, _) = Peer::join(&alice, &url, channel, TONE).await?;
+    let (speaker, _) = Peer::join(
+        &alice,
+        &url,
+        channel,
+        Media {
+            screen: Some((640, 360)),
+            camera: Some((320, 180)),
+            ..TONE
+        },
+    )
+    .await?;
+    speaker.publish_screen_audio(660.0).await?;
     let (listener, _) = Peer::join(&bob, &url, channel, TONE).await?;
     let mic = TrackSource::Microphone;
-    listener.wait_more_frames(id, mic, 30, MEDIA_WAIT).await?;
+    let sources = [
+        mic,
+        TrackSource::Camera,
+        TrackSource::Screenshare,
+        TrackSource::ScreenshareAudio,
+    ];
+    for source in sources {
+        listener
+            .wait_more_frames(id, source, 10, MEDIA_WAIT)
+            .await?;
+    }
     speaker.keep_revoked_tracks();
-    let mut passed = true;
+    let within = Duration::from_secs(3);
     for (method, permissions) in [
         ("UpdateParticipant", &[ViewChannel, Join][..]),
         ("RemoveParticipant", &[ViewChannel][..]),
     ] {
-        let stalled = proxy.stall();
+        let stalled = proxy.stall(method);
         let change = set_override(&owner, channel, id, permissions);
         let exercise = async {
-            let (actual, release) = timeout(Duration::from_secs(4), stalled)
-                .await
-                .context("no admin call")??;
-            ensure(actual == method, format!("unexpected {actual}"))?;
+            let release = stalled.await?;
+            if method == "UpdateParticipant" {
+                voice_state(&mut events, id, |m| m.state.mic_muted).await?;
+            } else {
+                left(&mut events, channel, id).await?;
+            }
             let start = Instant::now();
-            let chat = timeout(Duration::from_secs(1), async {
+            timeout(Duration::from_secs(1), async {
                 let m = bob
                     .request::<SendMessage>(SendMessageParams {
                         channel_id: text,
@@ -141,19 +175,13 @@ pub async fn run(env: &Env) -> Result<()> {
                 })
                 .await
             })
-            .await;
+            .await
+            .with_context(|| format!("chat blocked by {method}"))??;
             println!(
-                "      {method} stalled: chat delivered={} in {:?}",
-                chat.is_ok(),
+                "      {method} stalled: chat delivered in {:?}",
                 start.elapsed()
             );
-            match chat {
-                Ok(r) => r?,
-                Err(_) => passed = false,
-            }
-            speaker
-                .wait_more_frames(b.me.id, mic, 25, Duration::from_secs(2))
-                .await?;
+            speaker.wait_more_frames(b.me.id, mic, 25, within).await?;
             release
                 .send(false)
                 .map_err(|_| anyhow::anyhow!("admin call ended before injection"))?;
@@ -161,36 +189,81 @@ pub async fn run(env: &Env) -> Result<()> {
         };
         tokio::try_join!(change, exercise)?;
         let start = Instant::now();
-        let within = Duration::from_secs(3);
         if method == "UpdateParticipant" {
-            let stopped = listener
-                .wait_received(id, mic, within, "revoked mic", |r| !r.live)
-                .await
-                .is_ok();
+            for source in sources {
+                listener
+                    .wait_received(id, source, within, "revoked track to stop", |r| !r.live)
+                    .await?;
+            }
             println!(
-                "      after 503: mic stopped={stopped} in {:?}",
+                "      after 503: four tracks stopped in {:?}",
                 start.elapsed()
             );
-            passed &= stopped;
-            if !stopped {
-                listener.wait_more_frames(id, mic, 30, within).await?;
-            }
             speaker.wait_more_frames(b.me.id, mic, 30, within).await?;
         } else {
-            let gone = speaker.wait_disconnected(within).await.is_ok();
-            println!(
-                "      after 503: disconnected={gone} in {:?}",
-                start.elapsed()
-            );
-            passed &= gone;
-            if !gone {
-                speaker.wait_more_frames(b.me.id, mic, 30, within).await?;
-            }
+            speaker.wait_disconnected(within).await?;
+            println!("      after 503: disconnected in {:?}", start.elapsed());
         }
     }
-    stop_server(server).await?;
-    ensure(
-        passed,
-        "chat stalled or LiveKit failed to enforce the change after recovery",
-    )
+    speaker.close().await;
+
+    // A seat that never connected returns not_found. It must not hold the
+    // next connection behind an endless series of removals.
+    set_override(&owner, channel, id, &all).await?;
+    join(&alice, channel).await?;
+    alice.request::<VoiceLeave>(Empty {}).await?;
+    let (old, _) = Peer::join(&alice, &url, channel, TONE).await?;
+    listener.wait_more_frames(id, mic, 30, MEDIA_WAIT).await?;
+
+    // Leave the first removal unanswered past the SDK timeout, then hold
+    // its retry across a new seat for the very same LiveKit identity.
+    let first = proxy.stall("RemoveParticipant");
+    set_override(&owner, channel, id, &[ViewChannel]).await?;
+    let unanswered = first.await?;
+    let release = proxy.stall("RemoveParticipant").await?;
+    drop(unanswered);
+    set_override(&owner, channel, id, &all).await?;
+    let joined = alice
+        .request::<VoiceJoin>(VoiceJoinParams {
+            channel_id: channel,
+            ..Default::default()
+        })
+        .await?;
+    let (replacement, ()) = tokio::try_join!(Peer::connect(&url, &joined, TONE), async {
+        old.wait_more_frames(b.me.id, mic, 40, within).await?;
+        ensure(release.send(true).is_ok(), "removal timed out")?;
+        old.wait_disconnected(within).await?;
+        Ok(())
+    })?;
+    listener.wait_more_frames(id, mic, 60, MEDIA_WAIT).await?;
+    replacement
+        .wait_more_frames(b.me.id, mic, 30, within)
+        .await?;
+    println!("      replacement exchanged fresh audio after the delayed removal");
+
+    // Let a delayed revoke succeed *after* the owner regranted publishing.
+    // Hold the next write until the peer has observed the older revoke.
+    let revoke = proxy.stall("UpdateParticipant");
+    set_override(&owner, channel, id, &[ViewChannel, Join]).await?;
+    let release = revoke.await?;
+    set_override(&owner, channel, id, &all).await?;
+    let regrant = proxy.stall("UpdateParticipant");
+    ensure(release.send(true).is_ok(), "revoke timed out")?;
+    let release = regrant.await?;
+    listener
+        .wait_received(id, mic, within, "delayed revoke", |r| !r.live)
+        .await?;
+    replacement
+        .wait_publish_permission(TrackSource::ScreenshareAudio, false, within)
+        .await?;
+    ensure(release.send(true).is_ok(), "regrant timed out")?;
+    replacement
+        .wait_publish_permission(TrackSource::ScreenshareAudio, true, within)
+        .await?;
+    replacement.publish_screen_audio(880.0).await?;
+    listener
+        .wait_more_frames(id, TrackSource::ScreenshareAudio, 60, MEDIA_WAIT)
+        .await?;
+    println!("      regranted share audio decoded after the delayed revoke");
+    stop_server(server).await
 }

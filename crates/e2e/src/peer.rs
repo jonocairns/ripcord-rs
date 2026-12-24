@@ -411,6 +411,25 @@ impl Peer {
         self.shared.keep_revoked.store(true, Ordering::SeqCst);
     }
 
+    /// Wait for LiveKit's own permission update, independently of Ripcord.
+    pub async fn wait_publish_permission(
+        &self,
+        source: TrackSource,
+        allowed: bool,
+        within: Duration,
+    ) -> Result<()> {
+        let deadline = Instant::now() + within;
+        while !self.room.local_participant().permission().is_some_and(|p| {
+            (p.can_publish && p.can_publish_sources.contains(&code(source))) == allowed
+        }) {
+            if Instant::now() >= deadline {
+                bail!("LiveKit did not set {source:?} permission to {allowed} within {within:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    }
+
     pub fn published_track(&self, source: TrackSource) -> Result<LocalTrack> {
         self.room
             .local_participant()
