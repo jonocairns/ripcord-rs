@@ -13,6 +13,7 @@ pub mod connect;
 mod library;
 pub mod media;
 pub mod messages;
+mod mixer;
 pub mod net;
 pub mod settings;
 mod sounds;
@@ -55,6 +56,8 @@ gpui_kit_assets::icon_assets!(
         SendHorizontal,
         FileText,
         Volume2,
+        VolumeX,
+        SlidersHorizontal,
         Mic,
         MicOff,
         Headphones,

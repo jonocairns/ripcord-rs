@@ -122,7 +122,7 @@ impl Harness {
         Store::with_vault(self._dir.0.clone(), self.vault.clone())
     }
 
-    fn accessible(&mut self, role: &str, expected: &str) {
+    fn accessible(&mut self, role: &str, expected: &str) -> usize {
         self.cx.update(|window, _| window.refresh());
         self.cx.run_until_parked();
         let tree: serde_json::Value = self.cx.update(|window, _| {
@@ -135,12 +135,16 @@ impl Harness {
             .map(|node| &node["aria"])
             .filter(|aria| aria["role"] == role)
             .collect();
-        assert!(
-            nodes.iter().any(|aria| ["label", "value"]
-                .iter()
-                .any(|key| aria[*key].as_str().is_some_and(|s| s.contains(expected)))),
-            "expected {role} with {expected} in {nodes:?}"
-        );
+        let count = nodes
+            .iter()
+            .filter(|aria| {
+                ["label", "value"]
+                    .iter()
+                    .any(|key| aria[*key].as_str().is_some_and(|s| s.contains(expected)))
+            })
+            .count();
+        assert!(count > 0, "expected {role} with {expected} in {nodes:?}");
+        count
     }
 
     fn click(&mut self, selector: &'static str) {
@@ -3028,6 +3032,146 @@ fn seat(
     user_id: i64,
 ) -> Option<ripcord_client::protocol::voice::VoiceMember> {
     h.cx.update(|_, cx| chat.read(cx).state.voice.get(&user_id).copied())
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn listener_mix_keeps_voice_stream_and_master_independent() {
+    let server = OwnServer::start();
+    let mut h = open_app();
+    h.sign_in_at(&server.url(), "listener");
+    let chat = h.chat_view();
+    let (room, voice) = h.cx.update(|window, cx| {
+        window.activate_window();
+        let chat = chat.read(cx);
+        let room = chat
+            .ordered_channels()
+            .into_iter()
+            .find(|c| c.kind == ChannelKind::Voice)
+            .unwrap();
+        (room.id, chat.voice.clone())
+    });
+    let rt = tokio();
+    let auth = Auth::new(&server.url());
+    let tokens = register(&auth, &rt, "alex");
+    let (conn, _, _events) = rt.block_on(auth.connect(&tokens.token)).unwrap();
+    rt.block_on(conn.request::<UpdateProfile>(UpdateProfileParams {
+        name: Some("alex".into()),
+        ..Default::default()
+    }))
+    .unwrap();
+    let (peer, _) = rt
+        .block_on(Peer::join(
+            &conn,
+            &server.url(),
+            room,
+            Media {
+                mic: Some(440.),
+                screen: Some((640, 360)),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    rt.block_on(peer.publish_screen_audio(880.)).unwrap();
+    let user = peer.user_id;
+    let room_row: &'static str = format!("channel-{room}").leak();
+    let mic: &'static str = format!("mute-voice-user-{user}").leak();
+    let game: &'static str = format!("mute-stream-user-{user}").leak();
+    let voice_cues = |h: &mut Harness| {
+        h.accessible("ListItem", "alex, Muted for you");
+        h.accessible("Status", "alex, Muted for you");
+    };
+    let master_cues = |h: &mut Harness| {
+        // Both the account strip and the stage explain the silence.
+        assert_eq!(h.accessible("Button", "Audio mixer, output muted"), 2);
+    };
+    h.click(room_row);
+    h.wait_until("share available", |cx| {
+        cx.update(|_, cx| {
+            voice
+                .read(cx)
+                .video_of(user, TrackSource::Screenshare)
+                .is_some()
+        })
+    });
+    let playback = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| voice.read(cx).session.as_ref().unwrap().fake_playback())
+    };
+    let audible = |h: &mut Harness| {
+        let before = playback(h.cx);
+        h.wait_until("audible output", |cx| playback(cx).loud >= before.loud + 10);
+    };
+    let silent = |h: &mut Harness| {
+        let mut start = playback(h.cx);
+        h.wait_until("200 ms of silent output", |cx| {
+            let now = playback(cx);
+            if now.nonzero != start.nonzero {
+                start = now;
+            }
+            now.chunks >= start.chunks + 20
+        });
+    };
+    audible(&mut h);
+    h.cx.simulate_accessibility_activation();
+    h.click("stage-mixer");
+    let slider =
+        h.cx.debug_bounds(format!("volume-voice-user-{user}").leak())
+            .unwrap();
+    let mut at = slider.center();
+    at.x += slider.size.width * 0.25;
+    h.cx.simulate_click(at, Default::default());
+    h.cx.run_until_parked();
+    h.cx.simulate_keystrokes("end");
+    h.click(mic);
+    h.accessible("Button", "Unmute alex’s voice at 200%");
+    silent(&mut h);
+    h.cx.simulate_keystrokes("escape");
+    voice_cues(&mut h);
+    h.click(format!("tile-watch-screen-{user}").leak());
+    audible(&mut h); // Only the stream can be heard.
+    h.click("mixer");
+    h.click(format!("volume-stream-user-{user}").leak());
+    h.click(game);
+    h.accessible("Button", "Unmute alex’s stream at 50%");
+    let frames =
+        h.cx.update(|_, cx| voice.read(cx).session.as_ref().unwrap().subscribe_frames());
+    silent(&mut h);
+    h.wait_until("video continues with stream muted", |_| {
+        frames.has_changed().unwrap()
+    });
+    h.cx.simulate_keystrokes("escape");
+    h.accessible("Status", "Stream muted for you");
+    h.click("mixer");
+    h.click(mic);
+    audible(&mut h); // Only the microphone can be heard.
+    h.click("volume-master");
+    h.click("mute-master");
+    silent(&mut h);
+    h.cx.simulate_keystrokes("escape");
+    master_cues(&mut h);
+    h.click("stage-mixer");
+    h.click("mute-master");
+    audible(&mut h);
+    h.click(mic);
+    h.click("mute-master");
+    h.cx.simulate_keystrokes("escape");
+    h.click("stage-voice-leave");
+    h.wait_until("seat released", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.my_voice().is_none())
+    });
+
+    let mut reopened = h.relaunch();
+    reopened.chat_view();
+    reopened.cx.simulate_accessibility_activation();
+    reopened.click(room_row);
+    voice_cues(&mut reopened);
+    master_cues(&mut reopened);
+    reopened.click("stage-mixer");
+    reopened.accessible("Button", "Unmute alex’s stream at 50%");
+    reopened.accessible("Button", "Unmute alex’s voice at 200%");
+    reopened.accessible("Button", "Unmute Master output at 50%");
+    reopened.cx.simulate_keystrokes("escape");
+    reopened.click("stage-voice-leave");
 }
 
 #[test]

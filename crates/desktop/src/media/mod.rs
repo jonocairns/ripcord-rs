@@ -448,6 +448,7 @@ pub struct Join {
     pub transmitting: bool,
     pub deafened: bool,
     pub devices: Devices,
+    pub mix: Arc<Mutex<audio::Mix>>,
 }
 
 /// A connected voice session. Dropping it leaves the room.
@@ -509,6 +510,7 @@ impl Session {
         let mut worker = Worker {
             room,
             audio: None,
+            mix: join.mix,
             mic: None,
             screen: None,
             camera: None,
@@ -706,6 +708,7 @@ impl Video {
 struct Worker {
     room: Arc<Room>,
     audio: Option<Audio>,
+    mix: Arc<Mutex<audio::Mix>>,
     /// The mic publication and its sender, kept across device changes:
     /// each republish leaves a transceiver behind in livekit 0.13.
     mic: Option<(LocalTrackPublication, PcmSender)>,
@@ -945,10 +948,20 @@ impl Worker {
         }
     }
 
-    fn play(&mut self, track: RemoteAudioTrack) {
+    fn play(
+        &mut self,
+        participant: &RemoteParticipant,
+        publication: &RemoteTrackPublication,
+        track: RemoteAudioTrack,
+    ) {
         if let Some(audio) = &self.audio {
-            let task = audio.play(track.clone());
-            self.track_task(track.sid(), task);
+            let identity = participant.identity().to_string();
+            let channel = match publication.source() {
+                TrackSource::ScreenshareAudio => audio::Channel::Stream(identity),
+                _ => audio::Channel::Voice(identity),
+            };
+            let sid = track.sid();
+            self.track_task(sid, audio.play(track, channel));
         }
     }
 
@@ -991,24 +1004,19 @@ impl Worker {
         let (devices, lost) = (self.devices.clone(), self.lost.clone());
         let playback = self.shared.playback.clone();
         let effects = self.shared.effects.clone();
+        let mix = self.mix.clone();
         let opened = tokio::task::spawn_blocking(move || {
-            Audio::start(mic, &devices, lost, playback, effects)
+            Audio::start(mic, &devices, lost, playback, effects, mix)
         })
         .await??;
         self.attach_audio(opened);
         // Tracks subscribed before a reopen play through the new mixer.
-        let subscribed: Vec<RemoteAudioTrack> = self
-            .room
-            .remote_participants()
-            .values()
-            .flat_map(|p| p.track_publications().into_values())
-            .filter_map(|publication| match publication.track() {
-                Some(RemoteTrack::Audio(track)) => Some(track),
-                _ => None,
-            })
-            .collect();
-        for track in subscribed {
-            self.play(track);
+        for participant in self.room.remote_participants().values() {
+            for publication in participant.track_publications().values() {
+                if let Some(RemoteTrack::Audio(track)) = publication.track() {
+                    self.play(participant, publication, track);
+                }
+            }
         }
         Ok(())
     }
@@ -1376,8 +1384,9 @@ impl Worker {
             }
             RoomEvent::TrackSubscribed {
                 track: RemoteTrack::Audio(track),
-                ..
-            } => self.play(track),
+                participant,
+                publication,
+            } => self.play(&participant, &publication, track),
             RoomEvent::TrackSubscribed {
                 track: RemoteTrack::Video(track),
                 ..

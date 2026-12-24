@@ -28,7 +28,7 @@ use ripcord_client::{
 use crate::{
     chat::{
         avatar,
-        call::{CallTone, call_control, voice_tile},
+        call::{CallTone, call_control, mixer_control, voice_tile},
         channel_row, member_row,
     },
     composer::{Composer, ComposerBar, Submit},
@@ -63,6 +63,7 @@ struct Library {
     selected: i64,
     reacted: [bool; 2],
     voice: VoiceState,
+    output: Entity<crate::mixer::Output>,
     status: PresenceStatus,
     show_avatar: bool,
     show_errors: bool,
@@ -123,6 +124,7 @@ impl Library {
             selected: 1,
             reacted: [true, false],
             voice: VoiceState::default(),
+            output: cx.new(|_| crate::mixer::Output::default()),
             status: PresenceStatus::Online,
             show_avatar: true,
             show_errors: true,
@@ -311,6 +313,7 @@ impl Library {
                         avatar("Maya", 3, 88.).into_any_element(),
                         self.voice,
                         !self.voice.mic_muted,
+                        self.output.read(cx).voice_muted(3),
                         cx,
                     )))
                     .child(
@@ -326,6 +329,16 @@ impl Library {
                                     this.voice.mic_muted = !this.voice.mic_muted;
                                     cx.notify();
                                 }),
+                            ))
+                            .child(crate::mixer::popover(
+                                mixer_control(
+                                    "sample-mixer",
+                                    self.output.read(cx).master_muted(),
+                                    false,
+                                    cx,
+                                ),
+                                self.output.clone(),
+                                vec![(3, "Maya".into(), true)],
                             ))
                             .child(
                                 call_control(
