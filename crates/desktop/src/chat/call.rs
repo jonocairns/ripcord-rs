@@ -178,7 +178,8 @@ impl ChatView {
         let colors = palette(cx);
         let voice = self.voice.read(cx);
         let buttons = self.call_buttons(false, window, cx);
-        let compact = width < super::CHAT_WIDTH && crate::app::windows_frame(window, cx);
+        let compact = width < logical(ui(320.))
+            || (width < super::CHAT_WIDTH && crate::app::windows_frame(window, cx));
         let channel = self.state.channels.get(&id).map_or("Voice", |c| &c.name);
         let mut seats = self.state.voice_members(id);
         seats.sort_by_cached_key(|seat| self.member_name(seat.user_id).to_lowercase());
@@ -274,7 +275,7 @@ impl ChatView {
                     ),
             )
             .children(self.render_media(width, cx))
-            .when(voice.watches.is_empty(), |el| {
+            .when(self.inline_watches(cx).next().is_none(), |el| {
                 el.child(
                     v_flex()
                         .id("voice-tiles")

@@ -3313,6 +3313,19 @@ async fn watcher(events: &mut ripcord_client::Events, joined: bool) {
     .expect("publisher hears watcher cue");
 }
 
+fn video_window(h: &mut Harness, action: &'static str) -> VisualTestContext {
+    let before = h.cx.windows();
+    h.click(action);
+    let after = h.cx.windows();
+    assert_eq!(after.len(), before.len() + 1);
+    let handle = after.into_iter().find(|w| !before.contains(w)).unwrap();
+    let mut video = VisualTestContext::from_window(handle, h.cx);
+    video.update(|window, cx| window.simulate_next_frame(cx));
+    video.run_until_parked();
+    assert!(video.debug_bounds("window-video").is_some());
+    video
+}
+
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn voice_grid_keeps_two_shares_and_a_camera_independent() {
@@ -3420,6 +3433,73 @@ fn voice_grid_keeps_two_shares_and_a_camera_independent() {
     silent(&mut h);
     mute(&mut h, a);
     audible(&mut h); // Alex only
+
+    // Moving the picture must keep both decoders and the same stream mixer.
+    let pop: &'static str = format!("pop-out-screen-{a}").leak();
+    let tile: &'static str = format!("video-screen-{a}").leak();
+    let other: &'static str = format!("video-screen-{b}").leak();
+    let original = h.cx.debug_bounds(tile).unwrap();
+    let stage = h.cx.update(|_, cx| voice.read(cx).watches[0].stage.clone());
+    let click = |video: &mut VisualTestContext, id| {
+        let at = video.debug_bounds(id).unwrap().center();
+        video.simulate_click(at, Default::default());
+        video.run_until_parked();
+    };
+    let mut video = video_window(&mut h, pop);
+    assert!(h.cx.debug_bounds(tile).is_none());
+    assert!(h.cx.debug_bounds(other).unwrap().size.width > original.size.width);
+    frames(&mut h, &[first, second]);
+    click(&mut video, format!("volume-stream-user-{a}").leak());
+    click(&mut video, format!("mute-stream-user-{a}").leak());
+    silent(&mut h);
+    click(&mut video, "window-fps");
+    click(&mut video, "window-fullscreen");
+    assert!(video.update(|w, _| w.is_fullscreen()));
+    frames(&mut h, &[first, second]);
+    video.simulate_keystrokes("escape");
+    video.run_until_parked();
+    assert!(!video.update(|w, _| w.is_fullscreen()));
+    assert!(h.cx.debug_bounds(tile).is_none());
+    click(&mut video, "return-video");
+    assert_eq!(h.cx.windows().len(), 1);
+    assert_eq!(h.cx.debug_bounds(tile), Some(original));
+    h.cx.update(|_, cx| {
+        assert_eq!(voice.read(cx).watches[0].stage, stage);
+        assert!(stage.read(cx).show_fps);
+    });
+    h.cx.simulate_accessibility_activation();
+    h.click("stage-mixer");
+    h.accessible("Button", "stream at 50%");
+    h.click(format!("mute-stream-user-{a}").leak());
+    h.cx.simulate_keystrokes("escape");
+    audible(&mut h);
+
+    let mut full = video_window(&mut h, format!("fullscreen-screen-{b}").leak());
+    assert!(full.update(|w, _| w.is_fullscreen()));
+    assert!(h.cx.debug_bounds(other).is_none());
+    frames(&mut h, &[first, second]);
+    full.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    assert_eq!(h.cx.windows().len(), 1);
+    assert_eq!(h.cx.debug_bounds(tile), Some(original));
+    let mut full = video_window(&mut h, format!("fullscreen-screen-{a}").leak());
+    full.update(|w, _| w.toggle_fullscreen()); // native exit
+    h.cx.run_until_parked();
+    assert_eq!(h.cx.windows().len(), 1);
+    assert_eq!(h.cx.debug_bounds(tile), Some(original));
+    let mut video = video_window(&mut h, pop);
+    // Native close can happen right after the pop-out drew, before chat redraws.
+    // The session's update_in must still deliver frames to the call window.
+    let main = h.cx.update(|w, _| w.window_handle());
+    video.update(|w, cx| w.draw(cx).clear(cx));
+    assert_eq!(
+        h.cx.with_window(voice.entity_id(), |w, _| w.window_handle()),
+        Some(main)
+    );
+    video.update(|w, _| w.remove_window()); // native close
+    h.cx.run_until_parked();
+    assert_eq!(h.cx.debug_bounds(tile), Some(original));
+    frames(&mut h, &[first, second]);
     mute(&mut h, b);
     h.click("stage-voice-deafen");
     silent(&mut h);
@@ -3430,7 +3510,9 @@ fn voice_grid_keeps_two_shares_and_a_camera_independent() {
     h.click(a_camera);
     frames(&mut h, &[first, second, camera]);
     rt.block_on(watcher(&mut a_events, true));
-    h.click(format!("stop-watching-screen-{a}").leak());
+    let mut video = video_window(&mut h, pop);
+    click(&mut video, "window-stop");
+    assert_eq!(h.cx.windows().len(), 1);
     frames(&mut h, &[second, camera]);
     rt.block_on(watcher(&mut a_events, false));
     silent(&mut h); // A camera must not keep the share's audio alive.
@@ -3464,8 +3546,10 @@ fn voice_grid_keeps_two_shares_and_a_camera_independent() {
     rt.block_on(watcher(&mut b_events, true));
     mute(&mut h, b);
     audible(&mut h);
+    video_window(&mut h, pop);
     rt.block_on(async { alex.set_muted(Screenshare, true) });
     frames(&mut h, &[second]);
+    assert_eq!(h.cx.windows().len(), 1);
     silent(&mut h);
     mute(&mut h, b);
     audible(&mut h);
@@ -3487,7 +3571,16 @@ fn voice_grid_keeps_two_shares_and_a_camera_independent() {
     frames(&mut h, &[second, camera]);
     rt.block_on(watcher(&mut a_events, true));
     audible(&mut h);
+    video_window(&mut h, format!("pop-out-screen-{b}").leak());
+    let mut camera = video_window(&mut h, format!("fullscreen-camera-{a}").leak());
+    assert!(
+        camera
+            .debug_bounds(format!("mute-stream-user-{a}").leak())
+            .is_none()
+    );
+    assert!(h.cx.debug_bounds("watched-video").is_none());
     h.click("stage-voice-leave");
+    assert_eq!(h.cx.windows().len(), 1);
     assert!(h.cx.update(|_, cx| voice.read(cx).watches.is_empty()));
     assert!(h.cx.debug_bounds("watched-video").is_none());
 }

@@ -111,6 +111,14 @@ pub(crate) struct Volume {
 }
 
 impl Volume {
+    pub fn stream(output: &Entity<Output>, user: i64, name: &str) -> Self {
+        Self {
+            output: output.clone(),
+            channel: Channel::Stream(identity(user)),
+            label: format!("{name}’s stream"),
+        }
+    }
+
     pub fn master(output: &Entity<Output>) -> Self {
         Self {
             output: output.clone(),
@@ -291,11 +299,7 @@ pub(crate) fn popover(
                 if *sharing {
                     rows = rows.child(row(
                         format!("Stream · {name}"),
-                        Volume {
-                            output: output.clone(),
-                            channel: Channel::Stream(identity(*user)),
-                            label: format!("{name}’s stream"),
-                        },
+                        Volume::stream(&output, *user, name),
                     ));
                 }
             }
