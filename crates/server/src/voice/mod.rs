@@ -734,6 +734,9 @@ pub async fn webhook(
     let Some(participant) = event.participant else {
         return StatusCode::OK;
     };
+    if participant.metadata == "cutoff" {
+        return StatusCode::OK;
+    }
     let (Some(channel_id), Some(user_id)) = (
         parse_id(&room_name, "voice-"),
         parse_id(&participant.identity, "user-"),
@@ -744,6 +747,14 @@ pub async fn webhook(
     let lk = &state.voice.livekit;
     let seat = {
         let seats = state.voice.seats();
+        let granted = participant
+            .permission
+            .as_ref()
+            .map(|p| p.can_publish_sources.as_slice())
+            .unwrap_or_default();
+        if event.event == "participant_joined" {
+            lk.joined(channel_id, user_id, granted);
+        }
         let Some(seat) = seats.get(&user_id).filter(|s| s.channel_id == channel_id) else {
             if event.event == "participant_joined" {
                 tracing::info!(channel_id, "removing a LiveKit participant with no seat");
@@ -752,10 +763,6 @@ pub async fn webhook(
             return StatusCode::OK;
         };
         if event.event == "participant_joined" {
-            let granted: Vec<i32> = participant
-                .permission
-                .map(|p| p.can_publish_sources)
-                .unwrap_or_default();
             let wanted: Vec<i32> = seat
                 .sources
                 .iter()

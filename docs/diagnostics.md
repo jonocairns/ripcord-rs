@@ -41,9 +41,13 @@ The API accepts up to 8 KiB per batch and 20 batches per five seconds per accoun
 
 ## When calls fail
 
-`retrying LiveKit voice enforcement` means the server changed a seat but LiveKit has not confirmed the grant change or removal (`removing: true`). Media may still flow. The server retries automatically and warns again if a grant change turns into a removal that also fails. Look for `LiveKit voice enforcement recovered` and the retry count in that channel.
+`retrying LiveKit voice enforcement` means LiveKit has not confirmed a change to publishing rights or a removal (`removing: true`). Media may still flow. Look for `LiveKit voice enforcement recovered` and the retry count in that channel.
 
-A replacement connection for the same user and room waits up to five seconds for an outstanding removal before signalling returns `503`. A client with a five-second connection deadline may report a timeout before it receives the `503`.
+If a revocation or removal is still outstanding after eight seconds, Ripcord finishes the current admin request (up to five seconds) and tries to disconnect just that participant through local signalling (two-second timeout). `LiveKit voice session displaced` means LiveKit accepted a temporary connection with the same identity and no media rights. The affected user must rejoin with current permissions. This does not restart LiveKit. Granting more rights alone never triggers a disconnect.
+
+**`LiveKit voice cutoff unconfirmed; media may still flow`** means both the admin request and the signalling fallback failed. Ripcord keeps retrying. Check loopback connectivity to the supervised child and whether an HTTP proxy is intercepting local requests. If immediate isolation is essential, stop the affected server instance. This interrupts everyone on it.
+
+Signalling rejects obsolete seats and tokens with revoked publishing rights with `401`. A replacement waits up to five seconds for an outstanding cutoff in the same room before getting `503` or a client timeout. If both control paths failed, other rooms can also return `503` for that account until the previous session clears.
 
 1. Look for `livekit-server ready`. If the child repeatedly exits before readiness, check that `RIPCORD_LIVEKIT_BIN` is executable and that no other service occupies `RIPCORD_RTC_PORT` on TCP or UDP.
 2. If joining fails, check that the HTTPS proxy passes WebSocket upgrades for `/rtc`. If people join but hear nothing, check `RIPCORD_RTC_IP` from the affected network. Forward the **same** media port on TCP and UDP through the firewall, router and container, outside the HTTP proxy. Restart after changing the announced address or its DNS record.

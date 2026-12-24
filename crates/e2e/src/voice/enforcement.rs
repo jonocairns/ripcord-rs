@@ -9,7 +9,10 @@ use axum::{
     routing::post,
 };
 use ripcord_client::protocol::methods::{SendMessage, SendMessageParams};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
@@ -18,6 +21,7 @@ type Intercept = (String, oneshot::Sender<bool>);
 #[derive(Default)]
 struct Proxy {
     next: Arc<Mutex<Option<oneshot::Sender<Intercept>>>>,
+    offline: Arc<AtomicBool>,
     server: tokio::task::JoinSet<()>,
 }
 
@@ -39,15 +43,20 @@ impl Proxy {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let next = self.next.clone();
+        let offline = self.offline.clone();
         let http = reqwest::Client::builder().no_proxy().build()?;
         let router = Router::new().route(
             "/twirp/livekit.RoomService/{method}",
             post(move |uri: Uri, headers: HeaderMap, body: Bytes| {
                 let next = next.clone();
                 let http = http.clone();
+                let offline = offline.clone();
                 async move {
                     if uri.host() != Some("127.0.0.1") {
                         return Err(StatusCode::FORBIDDEN);
+                    }
+                    if offline.load(Ordering::Relaxed) {
+                        return Err(StatusCode::SERVICE_UNAVAILABLE);
                     }
                     let method = uri.path().rsplit('/').next().unwrap();
                     if matches!(method, "UpdateParticipant" | "RemoveParticipant") {
@@ -209,8 +218,8 @@ pub async fn run(env: &Env) -> Result<()> {
     }
     speaker.close().await;
 
-    // A seat that never connected returns not_found. It must not hold the
-    // next connection behind an endless series of removals.
+    // A seat that never connected must not hold the next connection behind
+    // an endless series of removals.
     set_override(&owner, channel, id, &all).await?;
     join(&alice, channel).await?;
     alice.request::<VoiceLeave>(Empty {}).await?;
@@ -282,5 +291,117 @@ pub async fn run(env: &Env) -> Result<()> {
         .wait_more_frames(id, TrackSource::ScreenshareAudio, 60, MEDIA_WAIT)
         .await?;
     println!("      regranted share audio decoded after the delayed revoke");
+
+    // Deny the whole admin API, including reads. Both directions of media
+    // still work, so an uncooperative peer can keep publishing or listening.
+    let pid = livekit_pid(&log);
+    let (observer, _) = Peer::join(&owner, &url, channel, TONE).await?;
+    let (control, c, _) = user(&auth, "venforce-control").await?;
+    set_override(&owner, channel, c.me.id, &all).await?;
+    let (unaffected, _) = Peer::join(&control, &url, channel, TONE).await?;
+    observer
+        .wait_more_frames(c.me.id, mic, 30, MEDIA_WAIT)
+        .await?;
+    let share = TrackSource::ScreenshareAudio;
+    observer.wait_more_frames(id, share, 30, MEDIA_WAIT).await?;
+    observer
+        .wait_more_frames(b.me.id, mic, 30, MEDIA_WAIT)
+        .await?;
+    listener
+        .wait_more_frames(ready.me.id, mic, 30, MEDIA_WAIT)
+        .await?;
+    replacement.keep_revoked_tracks();
+    proxy.offline.store(true, Ordering::Relaxed);
+    // A regrant while the writes are failing must cancel the cutoff. The
+    // control participant should keep the very same subscription throughout.
+    let subscription = observer.received(c.me.id, mic).subscription;
+    set_override(&owner, channel, c.me.id, &[ViewChannel, Join]).await?;
+    set_override(&owner, channel, c.me.id, &all).await?;
+    let start = Instant::now();
+    set_override(&owner, channel, id, &[ViewChannel, Join]).await?;
+    set_override(&owner, channel, b.me.id, &[ViewChannel]).await?;
+    timeout(
+        Duration::from_secs(1),
+        bob.request::<SendMessage>(SendMessageParams {
+            channel_id: text,
+            content: "admin unavailable".into(),
+            files: vec![],
+        }),
+    )
+    .await
+    .context("chat blocked during prolonged failure")??;
+    listener
+        .wait_more_frames(ready.me.id, mic, 30, within)
+        .await?;
+    let cutoff = Duration::from_secs(14);
+    timeout(cutoff, async {
+        observer
+            .wait_received(id, share, cutoff, "share stopped", |r| !r.live)
+            .await?;
+        listener.wait_disconnected(cutoff).await?;
+        replacement.wait_disconnected(cutoff).await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("media outlived the revocation deadline")??;
+    println!(
+        "      whole admin API offline: revoked share stopped and removed listener disconnected after {:?}",
+        start.elapsed()
+    );
+
+    // Alice still holds the same seat. Reject her original publisher token
+    // before forwarding, even though its incarnation still matches.
+    let response = reqwest::Client::new()
+        .get(format!("{url}/rtc/validate"))
+        .bearer_auth(&joined.token)
+        .send()
+        .await?;
+    ensure(response.status() == 401, "overprivileged token accepted")?;
+    ensure(
+        Peer::connect(&url, &joined, Media::default())
+            .await
+            .is_err(),
+        "old publisher reconnected",
+    )?;
+    let (limited, _) = Peer::join(&alice, &url, channel, Media::default()).await?;
+    limited
+        .wait_more_frames(ready.me.id, mic, 30, MEDIA_WAIT)
+        .await?;
+    limited
+        .wait_publish_permission(share, false, within)
+        .await?;
+    set_override(&owner, channel, b.me.id, &all).await?;
+    let (new_speaker, _) = Peer::join(&bob, &url, channel, TONE).await?;
+    limited
+        .wait_more_frames(b.me.id, mic, 40, MEDIA_WAIT)
+        .await?;
+    let same = observer.wait_more_frames(c.me.id, mic, 30, within).await?;
+    ensure(
+        same.subscription == subscription && unaffected.disconnected().is_none(),
+        "regrant interrupted existing media",
+    )?;
+    ensure(
+        std::fs::read_to_string(&log)?
+            .matches("LiveKit voice session displaced")
+            .count()
+            == 2,
+        "expected only the revoked publisher and removed listener to be displaced",
+    )?;
+    proxy.offline.store(false, Ordering::Relaxed);
+    set_override(&owner, channel, id, &all).await?;
+    limited
+        .wait_publish_permission(share, true, MEDIA_WAIT)
+        .await?;
+    limited.publish_screen_audio(660.0).await?;
+    new_speaker
+        .wait_more_frames(id, share, 60, MEDIA_WAIT)
+        .await?;
+    ensure(
+        livekit_pid(&log) == pid && observer.disconnected().is_none(),
+        "unrelated media interrupted",
+    )?;
+    println!(
+        "      old publisher token refused; fresh listener, replacement speaker and regranted share decoded audio without a restart"
+    );
     stop_server(server).await
 }
