@@ -2137,11 +2137,15 @@ impl ChatView {
             self.voice
                 .update(cx, |voice, cx| voice.join(id, window, cx));
             if self.voice.read(cx).channel_id == Some(id) {
-                self.stage_open = true;
-                window.blur(cx);
-                cx.notify();
+                self.show_call(window, cx);
             }
         }
+    }
+
+    fn show_call(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stage_open = true;
+        window.blur(cx);
+        cx.notify();
     }
 
     fn member_name(&self, user_id: i64) -> String {

@@ -342,7 +342,14 @@ impl ChatView {
             h_flex()
                 .flex_none()
                 .gap(space::XS)
-                .when(tile, |el| el.absolute().top(space::SM).right(space::SM))
+                .when(tile, |el| {
+                    el.absolute()
+                        .top(space::SM)
+                        .left(space::SM)
+                        .right(space::SM)
+                        .flex_wrap()
+                        .justify_end()
+                })
                 .when(state.webcam_enabled, |el| {
                     el.child(self.watch_button(seat.user_id, TrackSource::Camera, tile, cx))
                 })
@@ -377,7 +384,14 @@ impl ChatView {
         } else {
             "Live"
         };
-        let label = format!("{action}: {}’s {what}", self.member_name(user));
+        let name = self.member_name(user);
+        let (caption, label) = if tile && (watching || sid.is_some()) {
+            let caption = format!("{action} {what}");
+            let label = format!("{caption}: {name}");
+            (caption, label)
+        } else {
+            (badge.to_owned(), format!("{action}: {name}’s {what}"))
+        };
         Button::new((id, user as u64))
             .debug_selector(move || {
                 if tile {
@@ -388,11 +402,7 @@ impl ChatView {
             })
             .compact()
             .xsmall()
-            .label(if tile && sid.is_some() {
-                format!("Watch {what}")
-            } else {
-                badge.to_owned()
-            })
+            .label(caption)
             .accessibility_label(label.clone())
             .toggled(watching)
             .when(watching, |b| b.primary())

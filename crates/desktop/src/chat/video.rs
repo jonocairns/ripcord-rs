@@ -95,7 +95,16 @@ impl ChatView {
         window.set_window_title(&title);
         if fullscreen {
             // X11 can discard fullscreen requests before the window is mapped.
-            window.on_next_frame(|window, _| window.toggle_fullscreen());
+            window.on_next_frame(|window, _| {
+                if cfg!(target_os = "macos") {
+                    // AppKit changes the style mask before its Space transition
+                    // finishes. Use borderless fullscreen for this temporary
+                    // window so a resize never closes it mid-transition.
+                    window.toggle_simple_fullscreen();
+                } else {
+                    window.toggle_fullscreen();
+                }
+            });
         }
         self.video_windows.insert(id);
         cx.notify();
@@ -116,6 +125,7 @@ impl ChatView {
             let signed_out =
                 cx.observe_release_in(&owner, window, |_, _, window, _| window.remove_window());
             let owner = owner.downgrade();
+            let chat = owner.clone();
             cx.on_release(move |_, cx| {
                 owner
                     .update(cx, |chat, cx| {
@@ -126,7 +136,11 @@ impl ChatView {
             })
             .detach();
             cx.observe_window_bounds(window, |this, window, cx| {
-                if this.from_grid_fullscreen && this.was_fullscreen && !window.is_fullscreen() {
+                if !cfg!(target_os = "macos")
+                    && this.from_grid_fullscreen
+                    && this.was_fullscreen
+                    && !window.is_fullscreen()
+                {
                     window.remove_window();
                 }
                 this.was_fullscreen = window.is_fullscreen();
@@ -134,6 +148,7 @@ impl ChatView {
             })
             .detach();
             VideoWindow {
+                chat,
                 voice: self.voice.clone(),
                 // Reading Voice during render would route its update_in frame loop
                 // to this window. Closing it would then freeze every stream.
@@ -194,6 +209,7 @@ pub(super) fn fps_button(stage: &Entity<Stage>, title: &str, cx: &App) -> Button
 }
 
 struct VideoWindow {
+    chat: gpui::WeakEntity<ChatView>,
     voice: Entity<Voice>,
     output: Entity<Output>,
     user: i64,
@@ -205,6 +221,43 @@ struct VideoWindow {
     from_grid_fullscreen: bool,
     was_fullscreen: bool,
     _subscriptions: [Subscription; 2],
+}
+
+impl VideoWindow {
+    fn return_to_call(&self, window: &Window, cx: &mut Context<Self>) {
+        let chat = self.chat.clone();
+        let video = window.window_handle();
+        // Let the click finish before closing its window. If Settings needs
+        // confirmation, keep the video detached until the user agrees.
+        cx.defer(move |cx| {
+            let Some(owner) = chat.upgrade() else { return };
+            cx.with_window(owner.entity_id(), |main, cx| {
+                main.activate_window();
+                if main.has_active_dialog(cx) {
+                    return;
+                }
+                let leave = move |main: &mut Window, cx: &mut App| {
+                    if video.update(cx, |_, w, _| w.remove_window()).is_err() {
+                        return; // The stream ended while the dialog was open.
+                    }
+                    chat.update(cx, |chat, cx| {
+                        chat.show_call(main, cx);
+                        if chat.settings.is_some() {
+                            chat.close_settings(main, cx);
+                        }
+                    })
+                    .ok();
+                };
+                if let Some(settings) = owner.read(cx).settings.clone() {
+                    settings.update(cx, |settings, cx| {
+                        settings.confirm_close("the call", main, cx, leave)
+                    });
+                } else {
+                    leave(main, cx);
+                }
+            });
+        });
+    }
 }
 
 impl Render for VideoWindow {
@@ -240,7 +293,7 @@ impl Render for VideoWindow {
                     .when(!compact, |b| b.label("Return to call"))
                     .accessibility_label("Return video to call")
                     .tooltip("Return video to call")
-                    .on_click(|_, window, _| window.remove_window()),
+                    .on_click(cx.listener(|this, _, window, cx| this.return_to_call(window, cx))),
             )
             .child(
                 stop_button(&self.voice, self.user, self.source, &self.title)

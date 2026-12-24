@@ -3501,7 +3501,10 @@ fn voice_grid_keeps_two_shares_and_a_camera_independent() {
     audible(&mut h);
 
     let mut full = video_window(&mut h, format!("fullscreen-screen-{b}").leak());
-    assert!(full.update(|w, _| w.is_fullscreen()));
+    // GPUI's test window models native fullscreen but not macOS borderless mode.
+    if !cfg!(target_os = "macos") {
+        assert!(full.update(|w, _| w.is_fullscreen()));
+    }
     assert!(h.cx.debug_bounds(other).is_none());
     frames(&mut h, &[first, second]);
     full.simulate_keystrokes("escape");
@@ -3509,7 +3512,11 @@ fn voice_grid_keeps_two_shares_and_a_camera_independent() {
     assert_eq!(h.cx.windows().len(), 1);
     assert_eq!(h.cx.debug_bounds(tile), Some(large));
     let mut full = video_window(&mut h, format!("fullscreen-screen-{a}").leak());
-    full.update(|w, _| w.toggle_fullscreen()); // native exit
+    if cfg!(target_os = "macos") {
+        click(&mut full, "window-fullscreen");
+    } else {
+        full.update(|w, _| w.toggle_fullscreen()); // native exit
+    }
     h.cx.run_until_parked();
     assert_eq!(h.cx.windows().len(), 1);
     assert_eq!(h.cx.debug_bounds(tile), Some(large));
@@ -3928,10 +3935,72 @@ fn voice_stage_keeps_chat_and_watched_media() {
     h.click(format!("pin-screen-{user}").leak());
     assert_eq!(h.cx.debug_bounds(screen), Some(large));
     assert_eq!(h.cx.debug_bounds(camera), Some(small));
+    let pop: &'static str = format!("pop-out-camera-{user}").leak();
+    let mut video = video_window(&mut h, pop);
+    video.update(|w, _| w.remove_window());
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("chat-pane").is_some());
+    let mut full = video_window(&mut h, format!("fullscreen-camera-{user}").leak());
+    full.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("chat-pane").is_some());
+
+    // Only the explicit return action navigates away from chat.
+    let return_to_call = |video: &mut VisualTestContext| {
+        video.update(|w, _| w.activate_window());
+        let at = video.debug_bounds("return-video").unwrap().center();
+        video.simulate_click(at, Default::default());
+        video.run_until_parked();
+    };
+    let mut video = video_window(&mut h, pop);
+    return_to_call(&mut video);
+    assert!(h.cx.update(|w, cx| cx.active_window() == Some(w.window_handle())));
+    assert!(h.cx.debug_bounds("voice-stage").is_some());
+    assert_eq!(h.cx.update(|_, cx| input.read(cx).value()), "Unsent");
+
+    // With both streams detached, participant tiles offer to stop each watch.
+    let mut video = video_window(&mut h, pop);
+    video_window(&mut h, format!("pop-out-screen-{user}").leak());
+    h.accessible("Button", "Stop watching camera:");
+    h.accessible("Button", "Stop watching screen:");
+    h.click(format!("tile-watch-screen-{user}").leak());
+    assert_eq!(h.cx.windows().len(), 2);
+    h.accessible("Button", "Watch screen:");
+    h.click(format!("tile-watch-screen-{user}").leak());
+    h.click("back-to-chat");
     h.click(format!("stop-watching-screen-{user}").leak());
     assert!(h.cx.debug_bounds(screen).is_none());
+
+    h.click("open-settings");
+    let name = h.cx.update(|w, cx| {
+        let settings = chat.read(cx).settings.as_ref().unwrap().read(cx);
+        let name = settings.inputs.name.clone();
+        name.update(cx, |i, cx| i.set_value("Unsaved", w, cx));
+        name
+    });
+    return_to_call(&mut video);
+    assert!(
+        h.cx.update(
+            |w, cx| w.has_active_dialog(cx) && cx.active_window() == Some(w.window_handle())
+        )
+    );
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    assert_eq!(h.cx.windows().len(), 2);
+    assert_eq!(h.cx.update(|_, cx| name.read(cx).value()), "Unsaved");
+    return_to_call(&mut video);
+    h.cx.simulate_keystrokes("tab enter");
+    h.cx.run_until_parked();
+    assert_eq!(h.cx.windows().len(), 1);
+    assert!(h.cx.debug_bounds("voice-stage").is_some());
+    assert!(h.cx.debug_bounds(screen).is_none());
     assert!(h.cx.debug_bounds(camera).is_some());
-    h.click(room_row);
+    let mut video = video_window(&mut h, pop);
+    h.click("open-settings");
+    return_to_call(&mut video);
+    assert_eq!(h.cx.windows().len(), 1);
+    assert!(h.cx.debug_bounds("voice-stage").is_some());
+    assert_eq!(h.cx.update(|_, cx| input.read(cx).value()), "Unsent");
     h.click(format!("watch-camera-{user}").leak());
     assert!(h.cx.debug_bounds(tile).is_some());
     h.click("stage-voice-leave");

@@ -1074,6 +1074,20 @@ impl SettingsView {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = self.chat.clone();
+        self.confirm_close("chat", window, cx, move |window, cx| {
+            chat.update(cx, |chat, cx| chat.close_settings(window, cx))
+                .ok();
+        });
+    }
+
+    pub(crate) fn confirm_close(
+        &mut self,
+        destination: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        leave: impl Fn(&mut Window, &mut gpui::App) + Clone + 'static,
+    ) {
         self.stop_recording(cx);
         let pages: Vec<_> = self
             .pages()
@@ -1084,17 +1098,12 @@ impl SettingsView {
         // Offer a way to the first edited page the user isn't already on.
         let review = pages.into_iter().find(|page| *page != self.page);
         let view = cx.entity().downgrade();
-        let chat = self.chat.clone();
-        let leave = move |window: &mut Window, cx: &mut gpui::App| {
-            chat.update(cx, |chat, cx| chat.close_settings(window, cx))
-                .ok();
-        };
         let pages = match drafts.as_slice() {
             [] => return leave(window, cx),
             [page] => page.to_string(),
             [first @ .., last] => format!("{} and {last}", first.join(", ")),
         };
-        let message = format!("Returning to chat will discard your edits in {pages}.");
+        let message = format!("Returning to {destination} will discard your edits in {pages}.");
         let discard = cx.focus_handle();
         window.open_alert_dialog(cx, move |dialog, _, cx| {
             let discard = discard.clone();
