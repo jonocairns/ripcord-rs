@@ -63,6 +63,7 @@ final class VoiceModel {
     @ObservationIgnored private var callID = UUID()
     @ObservationIgnored private var signingOut = false
     @ObservationIgnored private var applyingMic = false
+    @ObservationIgnored private var micNeedsUpdate = false
     // LiveKit starts process-wide recording before it has a sender to
     // unpublish. A replacement Room may belong to another SessionModel.
     private static weak var recordingOwner: Room?
@@ -472,11 +473,15 @@ final class VoiceModel {
         guard let room else { return }
         gateAudio()
         reportState(in: room)
-        guard !applyingMic else { return }
+        if applyingMic {
+            micNeedsUpdate = true
+            return
+        }
         applyingMic = true
         defer { if self.room === room { applyingMic = false } }
         let local = room.localParticipant
         while self.room === room {
+            micNeedsUpdate = false
             let enabled = !micMuted
             let allowed = canSpeak
             let trace = client.beginVoice(operation: .microphone, channelId: channelId)
@@ -502,6 +507,7 @@ final class VoiceModel {
                     guard self.room === room else { return }
                     if enabled {
                         if publication != nil {
+                            errorMessage = nil
                             trace?.record(step: .captured)
                             trace?.record(step: .published)
                         } else {
@@ -520,7 +526,7 @@ final class VoiceModel {
                 log.error("updating the microphone failed: \((error as NSError).code)")
                 errorMessage = "Couldn't use the microphone."
             }
-            if enabled == !micMuted, allowed == canSpeak { return }
+            if !micNeedsUpdate, enabled == !micMuted, allowed == canSpeak { return }
         }
     }
 
@@ -749,17 +755,19 @@ final class VoiceModel {
         if video != watchedVideo { watchedVideo = video }
     }
 
-    fileprivate func permissionsChanged(_ permissions: ParticipantPermissions, in room: Room) {
+    func permissionsChanged(_ permissions: ParticipantPermissions, in room: Room) async {
         guard room === self.room else { return }
         let granted = VoiceRules.sources(
             canPublish: permissions.canPublish, publishable: permissions.canPublishSources)
-        guard granted != sources else { return }
+        // A restored seat can announce the grant before LiveKit accepts it.
+        // Retry a missing publication even when the two grants agree.
+        guard granted != sources || (!micMuted && !room.localParticipant.isMicrophoneEnabled()) else { return }
         sources = granted
         updateActivity()
         // The initial grant arrives before the publisher exists. connect()
         // applies it once the new room can actually publish.
         guard channelId != nil, room.connectionState != .connecting else { return }
-        Task { if self.room === room { await applyMicrophone() } }
+        await applyMicrophone()
     }
 
     /// LiveKit's session ended without the app leaving. A removal or a
@@ -849,7 +857,7 @@ private final class RoomEvents: NSObject, RoomDelegate, Sendable {
         _ room: Room, participant: Participant, didUpdatePermissions permissions: ParticipantPermissions
     ) {
         guard participant is LocalParticipant else { return }
-        Task { @MainActor [model] in model?.permissionsChanged(permissions, in: room) }
+        Task { @MainActor [model] in await model?.permissionsChanged(permissions, in: room) }
     }
 
     func room(_ room: Room, didDisconnectWithError error: LiveKitError?) {

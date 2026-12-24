@@ -109,6 +109,49 @@ final class VoiceLifetimeTests: XCTestCase {
         }
     #endif
 
+    func testGrantDuringFailedPublishRechecksTheMic() async throws {
+        let (session, voice, channel) = try await signedIn()
+        defer { voice.beforeMicEnable = nil; voice.close() }
+        var pending: Room?
+        voice.beforeMicEnable = { room in
+            pending = room
+            voice.beforeMicEnable = nil
+            await voice.permissionsChanged(room.localParticipant.permissions, in: room)
+            throw LiveKitError(.insufficientPermissions)
+        }
+        await voice.join(channel)
+        let room = try XCTUnwrap(pending)
+        XCTAssertTrue(room.localParticipant.isMicrophoneEnabled())
+        XCTAssertNil(voice.errorMessage)
+        await session.signOut()
+    }
+
+    func testMatchingLiveGrantRepairsMissingPublicationOnlyWithOpenMic() async throws {
+        for mute in [false, true] {
+            let (session, voice, channel) = try await signedIn()
+            defer { voice.beforeMicEnable = nil; voice.close() }
+            var pending: Room?
+            voice.beforeMicEnable = { room in
+                // The seat already allows capture but the SDK hasn't applied it.
+                pending = room
+                throw LiveKitError(.insufficientPermissions)
+            }
+            await voice.join(channel)
+            let room = try XCTUnwrap(pending)
+            let local = room.localParticipant
+            let grant = local.permissions
+            XCTAssertEqual(voice.sources, VoiceRules.sources(
+                canPublish: grant.canPublish, publishable: grant.canPublishSources))
+            XCTAssertFalse(local.isMicrophoneEnabled())
+            voice.beforeMicEnable = nil
+            if mute { voice.toggleMute() }
+            await voice.permissionsChanged(grant, in: room)
+            XCTAssertEqual(local.isMicrophoneEnabled(), !mute)
+            if !mute { XCTAssertNil(voice.errorMessage) }
+            await session.signOut()
+        }
+    }
+
     func testLateFailureCannotLeaveAReplacementInTheSameChannel() async throws {
         for boundary in [VoiceModel.JoinStep.admitted, .connected] {
             let (session, voice, channel) = try await signedIn()
