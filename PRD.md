@@ -34,11 +34,36 @@ Check the signed-in reader’s current channel or DM access on the server for me
 
 - [ ] Remove a reader’s access mid-session. Their saved link and subsequent range requests fail, including after reconnect. Another authorised reader can still play and seek through the file.
 
-### 5. Logs help diagnose failures without recording conversations
+### 5. OpenTelemetry must explain normal interactions and failures without recording conversations
 
-Ripcord never persists IP addresses or substitute fingerprints, including in login and activity records. Use addresses in memory for connections and rate limits only. Exclude private content, filenames, URLs with secrets, credentials, invites and recovery material from logs. Keep diagnostics for at most 7 days and security events for at most 30 days. Explain that operators control external proxy logs and backups.
+Desktop, iOS and the server must use OpenTelemetry traces and structured logs. **Clients send approved events to the Ripcord API.** By default, the API writes client and server events to the console as JSON lines. An operator should be able to distinguish a rejected voice join from a successful join where the client never received audio using only the API container’s logs.
 
-- [ ] Trigger a failure with distinctive dummy data. Diagnose it by operation and error code. Check records, client, server, LiveKit and container output for private values and IPs. Verify both retention limits.
+**Failure diagnosis comes first.** At normal log levels, preserve the last successful stage, failed stage, specific reason code, elapsed time, retry count and final outcome for each failed action. Sample routine successes first if necessary. Preserve evidence of a failure even if a retry succeeds. If a client disappears, distinguish missing evidence from a confirmed cause.
+
+| Interaction | What to distinguish |
+| --- | --- |
+| Sign in, refresh, reconnect and sign out | Authentication, connection and initial state loading, including retries and timeouts. |
+| Open a channel or DM, load history, send, edit, delete or react | Client request, server handling and acknowledgement or refusal. |
+| Upload and download | Transfer time, quota rejection, loss of access and interrupted transfers. |
+| Join, leave or reconnect to voice, publish or watch a camera or screen | Permission check, capture start, media connection, publication or subscription, first audio or video received and playback start. |
+| Mute, deafen, change a device or adjust the mix | Whether the client applied the change or fell back. Record one result per committed change, never slider movement, keystrokes or media frames. |
+| Server operations | HTTP and WebSocket request results, permission and rate-limit decisions, database delays, LiveKit restarts and recovery, file cleanup and dropped diagnostic batches. |
+
+Allow timestamps, severity, fixed operation and stage names, source, component, platform, release, outcome, safe error code, duration and bounded counts for these interactions. Correlate logs and spans with fresh random trace and span IDs scoped to one action. Never reuse them to follow a person across actions.
+
+**The only identity context allowed is the authenticated username and the relevant channel ID.** The server may add `username` from the signed-in account and `channel_id` from the operation when useful. Never record what someone typed into a failed sign-in. Usernames can identify people, so treat these logs as personal data.
+
+Apply the allowlist before writing locally or exporting, including SDK resource attributes and exception events. Validate values as well as field names. Reject unknown fields and arbitrary text, including raw errors. Exclude display names, channel names, internal user IDs, session IDs, device labels, DM and message IDs, hashes of identifiers, hostnames, addresses, URLs, paths, headers, payloads and media. Keep the same rules at debug level. Do not forward security audit rows as telemetry.
+
+Operators can forward [Docker logs](docs/diagnostics.md#client-and-server-events-in-docker-logs) to any logging system without changing Ripcord. No additional service or configuration is required for diagnosis.
+
+Ripcord never persists IP addresses or substitute fingerprints, including in login and activity records. Use addresses in memory for connections and rate limits only. Exclude private content, filenames, credentials, invites and recovery material from logs and traces. Keep diagnostics for at most 7 days and security events for at most 30 days. Explain that operators control retention of container output, forwarded logs, proxy logs and backups.
+
+- [ ] Use `docker logs ripcord` to trace a successful send, a refused send and a slow voice join from each client. Starting with time, username and channel ID, find both sides by trace ID and identify the slow or failing stage. Verify unrelated actions have different trace IDs.
+- [ ] At default log levels, distinguish an access refusal, an audio output failure after a successful join and a timeout followed by recovery. Have someone diagnose each from the API console logs alone without telling them which fault was injected.
+- [ ] Verify an authenticated channel action can include the correct username and channel ID. Check that a client cannot impersonate another username in logs and a failed sign-in never records the submitted name.
+- [ ] Use distinctive dummy identities, messages, filenames and secrets. Check stored records and output from clients, server, LiveKit and Docker for private values, IPs and unexpected fields. Verify both retention limits.
+- [ ] Reject malformed, oversized and unauthenticated batches without logging their contents. Verify queued records never follow an account or server switch. Rate-limit diagnostic batches during a call and confirm chat and audio continue, memory stays bounded and the API logs summarise dropped events.
 
 ## Small groups can contact the Owner directly
 
