@@ -10,14 +10,14 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-pub(super) use picker::lookup;
+pub(super) use picker::{lookup, lookup_app};
 use windows::{
     Foundation::TypedEventHandler,
     Graphics::{Capture::Direct3D11CaptureFramePool, DirectX::DirectXPixelFormat},
     Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
 };
 
-use super::{Preset, ShareSource, Source, Worker};
+use super::{Preset, ShareSource, Source, Sources, Worker};
 
 struct Apartment;
 
@@ -35,7 +35,7 @@ impl Drop for Apartment {
     }
 }
 
-pub fn list_sources() -> Option<Vec<Source>> {
+pub fn list_sources() -> Option<Sources> {
     let _apartment = Apartment::enter().ok()?;
     picker::enumerate().ok()
 }

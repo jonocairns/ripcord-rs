@@ -35,7 +35,11 @@ use ripcord_desktop::{
     app::{RipcordApp, Screen},
     chat::{Action, ChatView},
     connect::ConnectView,
-    media::{ShareSource, capture::Source, ptt::Held},
+    media::{
+        ShareSound, ShareSource,
+        capture::{Source, Sources},
+        ptt::Held,
+    },
     messages::MessageError,
     settings::Page,
     store::{Store, Vault},
@@ -3327,7 +3331,15 @@ fn voice_stage_keeps_chat_and_watched_media() {
             name: "Notes".into(),
         },
     ];
+    let sources = Sources {
+        pictures: sources,
+        apps: vec![(17, "Music".into())],
+    };
     h.cx.update(|window, cx| open_picker(voice.downgrade(), sources, window, cx));
+    h.accessible("Button", "Share audio: No audio");
+    h.click("share-audio");
+    h.cx.simulate_keystrokes("down down enter");
+    h.accessible("Button", "Share audio: System audio");
     h.click("share-source-0");
     h.accessible("Button", "Share entire screen");
     h.cx.simulate_keystrokes("tab");
@@ -3336,7 +3348,8 @@ fn voice_stage_keeps_chat_and_watched_media() {
     h.cx.simulate_keystrokes("tab tab");
     h.press_enter();
     h.accessible("Button", "Share window");
-    h.cx.simulate_keystrokes("tab");
+    h.accessible("Button", "Share audio: System audio");
+    h.cx.simulate_keystrokes("tab tab");
     h.press_enter();
     h.cx.update(|window, cx| {
         assert!(!window.has_active_dialog(cx));
@@ -3654,22 +3667,49 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
                 },
             ];
             let weak = voice.downgrade();
-            h.cx.update(|window, cx| open_picker(weak, sources, window, cx));
-            let labelled = |cx: &mut VisualTestContext, label: &str| {
-                cx.update(|window, _| window.debug_a11y_tree_json().unwrap())
-                    .contains(&format!("\"{label}\""))
+            let sources = Sources {
+                pictures: sources,
+                apps: vec![(17, "Music".into())],
             };
+            h.cx.update(|window, cx| open_picker(weak, sources, window, cx));
+            h.accessible("Button", "Share audio: No audio");
+            click(h.cx, "share-audio");
+            h.cx.simulate_keystrokes("down down down enter");
             click(h.cx, "share-source-1");
-            assert!(labelled(h.cx, "Share window"));
+            h.accessible("Button", "Share window");
             click(h.cx, "share-source-0");
-            assert!(labelled(h.cx, "Share test pattern"));
+            h.accessible("Button", "Share test pattern");
+            h.accessible("Button", "Share audio: App: Music");
             assert!(!sharing(h.cx), "selecting a source does not share it");
-            // The other source, two quality choices, Cancel, then Share.
-            h.cx.simulate_keystrokes("tab tab tab tab tab");
+            // The other source, two quality choices, audio, Cancel, then Share.
+            h.cx.simulate_keystrokes("tab tab tab tab tab tab");
             h.press_enter();
             assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
+            rt.block_on(walt.wait_received(
+                me,
+                TrackSource::ScreenshareAudio,
+                WAIT,
+                "the synthetic app tone",
+                |r| r.peak > 1000,
+            ))
+            .unwrap();
         } else {
-            h.cx.update(|_, cx| voice.update(cx, |v, cx| v.share(ShareSource::Synthetic, cx)));
+            h.cx.update(|window, cx| {
+                open_picker(
+                    voice.downgrade(),
+                    Sources {
+                        pictures: vec![Source {
+                            source: ShareSource::Synthetic,
+                            name: "Test pattern".into(),
+                        }],
+                        apps: vec![],
+                    },
+                    window,
+                    cx,
+                )
+            });
+            h.accessible("Button", "Share audio: No audio");
+            click(h.cx, "share-start");
         }
         rt.block_on(walt.wait_more_frames(me, TrackSource::Screenshare, 30, WAIT))
             .unwrap_or_else(|e| panic!("share round {round}: {e:#}"));
@@ -4378,7 +4418,7 @@ fn recovery_call(outage_secs: u64) {
                 height: 180,
                 fps: 30,
             };
-            v.share(ShareSource::Synthetic, cx);
+            v.share(ShareSource::Synthetic, ShareSound::System, cx);
             v.prefs.camera = Some("ripcord:synthetic".into());
             v.set_camera(true, cx);
             v.watch(v.video_of(walt.user_id, TrackSource::Screenshare), cx);
@@ -4496,7 +4536,7 @@ fn recovery_call(outage_secs: u64) {
             voice.update(cx, |v, cx| {
                 v.prefs.camera = Some("ripcord:synthetic".into());
                 v.set_camera(true, cx);
-                v.share(ShareSource::Synthetic, cx);
+                v.share(ShareSource::Synthetic, ShareSound::System, cx);
             })
         });
     }

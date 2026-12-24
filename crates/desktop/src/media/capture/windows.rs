@@ -8,14 +8,14 @@ mod display;
 use std::{
     sync::{Arc, atomic::Ordering},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
 use livekit::webrtc::video_frame::I420Buffer;
 use tokio::sync::oneshot;
 
-use super::{CHUNK, Camera, Capture, Preset, ShareSource, Sink, Source};
+use super::{CHUNK, Camera, Capture, Preset, ShareSound, ShareSource, Sink, Source, Sources};
 pub use camera::list_cameras;
 pub use display::list_sources;
 
@@ -108,38 +108,42 @@ impl Capture {
     pub async fn screen(
         source: ShareSource,
         preset: Preset,
-        with_audio: bool,
-        mut sink: Sink,
+        sound: ShareSound,
+        sink: Sink,
     ) -> Result<Self> {
         if source == ShareSource::Synthetic {
             let mut capture = Self::new(sink);
             capture
-                .start(move |worker| synthetic(worker, preset, with_audio))
+                .start(move |worker| {
+                    worker.ready()?;
+                    super::synthetic(&worker.sink, preset);
+                    Ok(())
+                })
                 .await?;
             return Ok(capture);
         }
         let target =
             display::lookup(source).context("That source has expired. Choose it again.")?;
-        let pid = target.audio_pid();
-        // A missing PID means system audio only for an explicit display share.
-        if matches!(source, ShareSource::Window(_)) && pid.is_none() {
-            sink.audio = None;
-        }
         let mut capture = Self::new(sink);
-        let video = target.clone();
         capture
-            .start(move |worker| display::run(worker, &video, preset))
+            .start(move |worker| display::run(worker, &target, preset))
             .await?;
-        if with_audio && capture.sink.audio.is_some() {
-            // Keep the picker target's process handle pinned until WASAPI is ready.
-            capture.start(move |worker| audio::run(worker, pid)).await?;
+        match sound {
+            ShareSound::Off => (),
+            ShareSound::System => capture.start(|worker| audio::run(worker, None)).await?,
+            ShareSound::App(token) => {
+                let app = display::lookup_app(token)?;
+                capture
+                    .start(move |worker| audio::run(worker, Some(app.pid)))
+                    .await?;
+            }
         }
         Ok(capture)
     }
 
     pub async fn camera(id: String, preset: Preset, sink: Sink) -> Result<Self> {
         if id == "ripcord:synthetic" {
-            return Self::screen(ShareSource::Synthetic, preset, false, sink).await;
+            return Self::screen(ShareSource::Synthetic, preset, ShareSound::Off, sink).await;
         }
         ensure!(!id.contains('\0'), "Invalid camera id");
         let mut capture = Self::new(sink);
@@ -173,44 +177,6 @@ impl Drop for Capture {
         // valid window whose process loopback could not be opened).
         self.sink.ended.store(true, Ordering::Release);
     }
-}
-
-// Exercise the same worker, LiveKit and stop paths in headless Windows CI.
-fn synthetic(worker: &mut Worker, preset: Preset, audio: bool) -> Result<()> {
-    let tone: Vec<i16> = (0..CHUNK)
-        .map(|i| ((i as f32 * std::f32::consts::PI / 40.).sin() * 10_000.) as i16)
-        .collect();
-    let period = Duration::from_secs_f64(1. / f64::from(preset.fps));
-    let mut video_due = Instant::now();
-    let mut audio_due = video_due;
-    let mut row = 0;
-    worker.ready()?;
-    while !worker.stopped() {
-        let now = Instant::now();
-        if audio && now >= audio_due {
-            worker.audio(&tone);
-            audio_due = audio_due.max(now - Duration::from_millis(10)) + Duration::from_millis(10);
-        }
-        if now >= video_due {
-            let mut buffer = I420Buffer::new(preset.width, preset.height);
-            let stride = buffer.strides().0 as usize;
-            let (y, u, v) = buffer.data_mut();
-            y.fill(64);
-            y[row * stride..(row + 1) * stride].fill(220);
-            row = (row + 3) % preset.height as usize;
-            u.fill(128);
-            v.fill(128);
-            worker.video(buffer);
-            video_due = video_due.max(now - period) + period;
-        }
-        let next = if audio {
-            audio_due.min(video_due)
-        } else {
-            video_due
-        };
-        thread::sleep(next.saturating_duration_since(Instant::now()));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

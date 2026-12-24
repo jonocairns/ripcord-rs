@@ -31,7 +31,8 @@ use livekit_api::{
 };
 use livekit_protocol::ParticipantPermission;
 use ripcord_desktop::media::{
-    Allowed, Cmd, Frame, Join, P1080_60, P1440_30, Preset, Session, ShareSource, audio::Devices,
+    Allowed, Cmd, Frame, Join, P1080_60, P1440_30, Preset, Session, ShareSound, ShareSource,
+    audio::Devices,
 };
 
 const ROOM: &str = "media-test";
@@ -715,7 +716,11 @@ async fn mic_mute_deafen_share_watch_and_revoke() {
 
     // A share reaches the viewer; stopping mutes it and starting again
     // reuses the same published track.
-    session.send(Cmd::Share(Some((ShareSource::Synthetic, P1080_60))));
+    session.send(Cmd::Share(Some((
+        ShareSource::Synthetic,
+        ShareSound::System,
+        P1080_60,
+    ))));
     wait_frames(&viewer, TrackSource::Screenshare, 60, "the share's frames").await;
     sample_share(&viewer, 1920, 1080, None).await;
     let (sid, muted) = viewer.publication(TrackSource::Screenshare).unwrap();
@@ -729,7 +734,11 @@ async fn mic_mute_deafen_share_watch_and_revoke() {
     })
     .await;
     assert!(session.read(|s| s.sharing.is_none()));
-    session.send(Cmd::Share(Some((ShareSource::Synthetic, P1080_60))));
+    session.send(Cmd::Share(Some((
+        ShareSource::Synthetic,
+        ShareSound::System,
+        P1080_60,
+    ))));
     wait_until("the share to show started", || {
         viewer
             .publication(TrackSource::Screenshare)
@@ -750,7 +759,11 @@ async fn mic_mute_deafen_share_watch_and_revoke() {
     );
 
     let (old_audio, _) = viewer.publication(TrackSource::ScreenshareAudio).unwrap();
-    session.send(Cmd::Share(Some((ShareSource::Synthetic, P1440_30))));
+    session.send(Cmd::Share(Some((
+        ShareSource::Synthetic,
+        ShareSound::System,
+        P1440_30,
+    ))));
     sample_share(&viewer, 2560, 1440, Some(&old_audio)).await;
 
     // Revoking video unpublishes both sources and clears the preview.
@@ -843,8 +856,82 @@ const SMALL: Preset = Preset {
     name: "180p30",
 };
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs livekit-server; run by scripts/e2e.sh"]
+async fn share_audio_is_opt_in_on_each_start_and_requires_its_own_grant() {
+    let (livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
+    let share = |sound| session.send(Cmd::Share(Some((ShareSource::Synthetic, sound, SMALL))));
+    let audio = TrackSource::ScreenshareAudio;
+    let picture = TrackSource::Screenshare;
+    share(ShareSound::Off);
+    wait_frames(&viewer, picture, 12, "silent picture").await;
+    let (sid, _) = viewer.publication(picture).unwrap();
+    assert!(viewer.publication(audio).is_none());
+
+    share(ShareSound::App(17));
+    wait_until("app tone", || viewer.received(audio).loud > 30).await;
+    share(ShareSound::Off);
+    wait_until("previous audio muted", || {
+        viewer.publication(audio).is_some_and(|(_, muted)| muted)
+    })
+    .await;
+    wait_frames(&viewer, picture, 15, "silent restart").await;
+    let before = viewer.received(audio).loud;
+    assert!(
+        loud_in_a_second(&viewer).await > 50,
+        "the mic is independent"
+    );
+    assert_eq!(viewer.received(audio).loud, before);
+    assert_eq!(viewer.publication(picture), Some((sid, false)));
+    share(ShareSound::System);
+    wait_until("system tone", || viewer.received(audio).loud > before + 30).await;
+
+    RoomClient::with_api_key(
+        &format!("http://127.0.0.1:{}", livekit.port),
+        "devkey",
+        SECRET,
+    )
+    .update_participant(
+        ROOM,
+        "desktop",
+        UpdateParticipantOptions {
+            permission: Some(ParticipantPermission {
+                can_subscribe: true,
+                can_publish: true,
+                can_publish_sources: vec![2, 3], // mic and screen, no share audio
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    wait_until("audio revoked and capture stopped", || {
+        session.read(|s| s.allowed.screen && !s.allowed.screen_audio && s.sharing.is_none())
+            && viewer.publication(audio).is_none()
+            && viewer.publication(picture).is_none()
+    })
+    .await;
+    share(ShareSound::App(17));
+    wait_until("audio request refused", || {
+        session
+            .take_problem()
+            .is_some_and(|p| p.contains("may not share audio"))
+    })
+    .await;
+    share(ShareSound::Off);
+    wait_frames(&viewer, picture, 15, "video-only permission").await;
+    assert!(viewer.publication(audio).is_none());
+    session.leave().await;
+    viewer.room.close().await.unwrap();
+}
+
 fn video(session: &Session, on: bool) {
-    session.send(Cmd::Share(on.then_some((ShareSource::Synthetic, SMALL))));
+    session.send(Cmd::Share(on.then_some((
+        ShareSource::Synthetic,
+        ShareSound::System,
+        SMALL,
+    ))));
     session.send(Cmd::Camera(on.then(|| "ripcord:synthetic".into())));
 }
 
@@ -944,7 +1031,11 @@ async fn switching_active_sources_and_stopping_on_failure() {
     assert!(session.read(|s| s.camera.is_none() && s.preview().is_none() && s.sharing.is_some()));
     // A preference change after failure is not permission to start again.
     session.send(Cmd::SwitchCamera("ripcord:synthetic".into()));
-    session.send(Cmd::Share(Some((ShareSource::Window(0), SMALL))));
+    session.send(Cmd::Share(Some((
+        ShareSource::Window(0),
+        ShareSound::Off,
+        SMALL,
+    ))));
     wait_until("failed screen switch", || session.take_problem().is_some()).await;
     assert!(session.read(|s| s.camera.is_none() && s.sharing.is_none()));
     stopped(&viewer).await;

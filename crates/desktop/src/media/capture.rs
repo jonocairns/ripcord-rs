@@ -30,7 +30,7 @@ use livekit::webrtc::{
 use tokio::sync::watch;
 
 use super::audio::{CHUNK, RATE};
-use super::{Frame, Preset, ShareSource};
+use super::{Frame, Preset, ShareSound, ShareSource};
 
 /// Whether this platform can share a screen or window or send a camera.
 pub const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
@@ -52,7 +52,8 @@ unsafe extern "C" {
         width: i32,
         height: i32,
         fps: i32,
-        audio: bool,
+        audio_kind: i32,
+        app: u32,
         ctx: *mut c_void,
         on_video: extern "C" fn(*mut c_void, *mut c_void),
         on_audio: extern "C" fn(*mut c_void, *const f32, usize),
@@ -82,6 +83,13 @@ pub struct Source {
     pub name: String,
 }
 
+#[derive(Default)]
+pub struct Sources {
+    pub pictures: Vec<Source>,
+    /// Picker token and local label, never sent to LiveKit or diagnostics.
+    pub apps: Vec<(u32, String)>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Camera {
     pub id: String,
@@ -92,27 +100,28 @@ pub struct Camera {
 /// ScreenCaptureKit refused, usually for want of Screen Recording permission.
 /// Blocks, so call it off the main thread.
 #[cfg(target_os = "macos")]
-pub fn list_sources() -> Option<Vec<Source>> {
+pub fn list_sources() -> Option<Sources> {
     extern "C" fn on_source(ctx: *mut c_void, kind: i32, id: u32, name: *const c_char) {
-        // SAFETY: ctx is the Vec below, alive for the call; name is a C string.
-        let sources = unsafe { &mut *(ctx as *mut Vec<Source>) };
+        // SAFETY: ctx is the listing below, alive for the call; name is a C string.
+        let sources = unsafe { &mut *(ctx as *mut Sources) };
         let name = unsafe { CStr::from_ptr(name) }
             .to_string_lossy()
             .into_owned();
         let source = match kind {
             0 => ShareSource::Display(id),
-            _ => ShareSource::Window(id),
+            1 => ShareSource::Window(id),
+            _ => return sources.apps.push((id, name)),
         };
-        sources.push(Source { source, name });
+        sources.pictures.push(Source { source, name });
     }
-    let mut sources = Vec::new();
+    let mut sources = Sources::default();
     // SAFETY: the callback only runs during the call.
     let ok = unsafe { rc_list_sources(&mut sources as *mut _ as *mut c_void, on_source) };
     ok.then_some(sources)
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-pub fn list_sources() -> Option<Vec<Source>> {
+pub fn list_sources() -> Option<Sources> {
     None
 }
 
@@ -337,7 +346,7 @@ impl Capture {
     pub async fn screen(
         source: ShareSource,
         preset: Preset,
-        with_audio: bool,
+        sound: ShareSound,
         sink: Sink,
     ) -> Result<Capture> {
         let (kind, id) = match source {
@@ -345,6 +354,11 @@ impl Capture {
             ShareSource::Display(id) => (0, id),
             ShareSource::Window(id) => (1, id),
             ShareSource::Synthetic => (2, 0),
+        };
+        let (audio_kind, app) = match sound {
+            ShareSound::Off => (0, 0),
+            ShareSound::System => (1, 0),
+            ShareSound::App(token) => (2, token),
         };
         Self::start(sink, move |ctx, error| unsafe {
             // SAFETY: ctx outlives the capture (see Capture::drop).
@@ -354,7 +368,8 @@ impl Capture {
                 preset.width as i32,
                 preset.height as i32,
                 preset.fps as i32,
-                with_audio,
+                audio_kind,
+                app,
                 ctx,
                 on_video,
                 on_audio,
@@ -369,7 +384,7 @@ impl Capture {
     /// Starts the camera `id` (empty for the system default).
     pub async fn camera(id: String, preset: Preset, sink: Sink) -> Result<Capture> {
         if id == "ripcord:synthetic" {
-            return Self::screen(ShareSource::Synthetic, preset, false, sink).await;
+            return Self::screen(ShareSource::Synthetic, preset, ShareSound::Off, sink).await;
         }
         let id = CString::new(id)?;
         Self::start(sink, move |ctx, error| unsafe {
@@ -411,12 +426,69 @@ impl Capture {
 
 #[cfg(not(any(target_os = "macos", windows)))]
 impl Capture {
-    pub async fn screen(_: ShareSource, _: Preset, _: bool, _: Sink) -> Result<Capture> {
-        Err(anyhow!("Screen sharing is unavailable on this platform."))
+    pub async fn screen(
+        source: ShareSource,
+        preset: Preset,
+        _: ShareSound,
+        sink: Sink,
+    ) -> Result<Capture> {
+        if source != ShareSource::Synthetic {
+            return Err(anyhow!("Screen sharing is unavailable on this platform."));
+        }
+        let sink = Arc::new(sink);
+        let worker = sink.clone();
+        tokio::task::spawn_blocking(move || synthetic(&worker, preset));
+        Ok(Capture { sink })
     }
 
     pub async fn camera(_: String, _: Preset, _: Sink) -> Result<Capture> {
         Err(anyhow!("Camera capture is unavailable on this platform."))
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.sink.ended.store(true, Ordering::Release);
+    }
+}
+
+// Exercise the same LiveKit and stop paths without opening any real device.
+#[cfg(not(target_os = "macos"))]
+fn synthetic(sink: &Sink, preset: Preset) {
+    use livekit::webrtc::video_frame::I420Buffer;
+    use std::time::Instant;
+    let tone: Vec<i16> = (0..CHUNK)
+        .map(|i| ((i as f32 * std::f32::consts::PI / 40.).sin() * 10_000.) as i16)
+        .collect();
+    let period = Duration::from_secs_f64(1. / f64::from(preset.fps));
+    let mut video_due = Instant::now();
+    let mut audio_due = video_due;
+    let mut row = 0;
+    while sink.active() {
+        let now = Instant::now();
+        if sink.audio.is_some() && now >= audio_due {
+            sink.audio(&tone);
+            audio_due = audio_due.max(now - Duration::from_millis(10)) + Duration::from_millis(10);
+        }
+        if now >= video_due {
+            let mut buffer = I420Buffer::new(preset.width, preset.height);
+            let stride = buffer.strides().0 as usize;
+            let (y, u, v) = buffer.data_mut();
+            y.fill(64);
+            y[row * stride..(row + 1) * stride].fill(220);
+            row = (row + 3) % preset.height as usize;
+            u.fill(128);
+            v.fill(128);
+            sink.video(buffer);
+            video_due = video_due.max(now - period) + period;
+        }
+        let next = if sink.audio.is_some() {
+            audio_due.min(video_due)
+        } else {
+            video_due
+        };
+        std::thread::sleep(next.saturating_duration_since(Instant::now()));
     }
 }
 

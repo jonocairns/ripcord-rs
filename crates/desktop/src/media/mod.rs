@@ -223,15 +223,22 @@ pub fn bitrate_kbps(profile: Profile, preset: Preset) -> (u32, u32) {
     (*start.min(&start_cap), *max)
 }
 
-/// What a screen share captures.
+/// The picture in a screen share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShareSource {
-    /// A display from the picker, with the system's audio except Ripcord's.
     Display(u32),
-    /// A window from the picker, with its app's audio.
     Window(u32),
     /// A generated test pattern, for tests and machines without capture.
     Synthetic,
+}
+
+/// App tokens belong to one picker listing. Neither names nor process IDs
+/// are sufficient to identify a previously selected running application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareSound {
+    Off,
+    System,
+    App(u32),
 }
 
 /// The sources the server lets this session publish.
@@ -431,7 +438,7 @@ pub enum Cmd {
     PushToTalk(u64),
     Deafen(bool),
     /// Starts or switches a screen share, or stops it with `None`.
-    Share(Option<(ShareSource, Preset)>),
+    Share(Option<(ShareSource, ShareSound, Preset)>),
     /// Turns the camera on with a device id (empty for the default), or off.
     Camera(Option<String>),
     /// A settings change can switch a running camera but never turn it on.
@@ -1314,9 +1321,9 @@ impl Worker {
                         .stage(Stage::Apply, reason);
                 }
             }
-            Cmd::Share(Some((source, preset))) => {
+            Cmd::Share(Some((source, sound, preset))) => {
                 let stop = stop.unwrap();
-                if let Err(error) = self.start_share(source, preset, stop.clone()).await
+                if let Err(error) = self.start_share(source, sound, preset, stop.clone()).await
                     && !stop.has_changed().unwrap_or(true)
                 {
                     self.problem(format!("Could not share: {error:#}"));
@@ -1411,45 +1418,46 @@ impl Worker {
                 },
             )
             .await?;
-        let audio = if kind == Kind::Screen && self.allowed.screen_audio {
-            let source = NativeAudioSource::new(AudioSourceOptions::default(), audio::RATE, 1, 0);
-            let audio_track = LocalAudioTrack::create_audio_track(
-                "screen-audio",
-                RtcAudioSource::Native(source.clone()),
-            );
-            audio_track.mute();
-            let audio_publication = participant
-                .publish_track(
-                    LocalTrack::Audio(audio_track.clone()),
-                    TrackPublishOptions {
-                        source: TrackSource::ScreenshareAudio,
-                        ..Default::default()
-                    },
-                )
-                .await;
-            let audio_publication = match audio_publication {
-                Ok(p) => p,
-                Err(error) => {
-                    let _ = participant.unpublish_track(&publication.sid()).await;
-                    return Err(error.into());
-                }
-            };
-            Some(ShareAudio {
-                track: audio_track,
-                publication: audio_publication,
-                source,
-            })
-        } else {
-            None
-        };
         *self.slot(kind) = Some(Video {
             preset,
             source,
             track,
             publication,
-            audio,
+            audio: None,
             capture: None,
         });
+        Ok(())
+    }
+
+    // Publish audio only on first use, independently of the video preset.
+    // A subsequent silent share leaves that publication muted and unfed.
+    async fn ensure_share(&mut self, preset: Preset, sound: ShareSound) -> Result<()> {
+        self.ensure_video(Kind::Screen, preset).await?;
+        let video = self.screen.as_mut().expect("published above");
+        if sound != ShareSound::Off && video.audio.is_none() {
+            let source = NativeAudioSource::new(AudioSourceOptions::default(), audio::RATE, 1, 0);
+            let track = LocalAudioTrack::create_audio_track(
+                "screen-audio",
+                RtcAudioSource::Native(source.clone()),
+            );
+            track.mute();
+            let publication = self
+                .room
+                .local_participant()
+                .publish_track(
+                    LocalTrack::Audio(track.clone()),
+                    TrackPublishOptions {
+                        source: TrackSource::ScreenshareAudio,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            video.audio = Some(ShareAudio {
+                track,
+                publication,
+                source,
+            });
+        }
         Ok(())
     }
 
@@ -1468,19 +1476,25 @@ impl Worker {
     async fn start_share(
         &mut self,
         source: ShareSource,
+        sound: ShareSound,
         preset: Preset,
         stop: watch::Receiver<()>,
     ) -> Result<()> {
         let action = self.hearing.action.fresh("voice.screen");
+        let audio_allowed = sound == ShareSound::Off || self.allowed.screen_audio;
         action.stage(
             Stage::Permission,
-            if self.allowed.screen {
+            if self.allowed.screen && audio_allowed {
                 Reason::Ok
             } else {
                 Reason::Forbidden
             },
         );
         anyhow::ensure!(self.allowed.screen, "you may not share your screen here");
+        anyhow::ensure!(
+            audio_allowed,
+            "you may not share audio here. Choose No audio."
+        );
         self.stop_video(Kind::Screen).await;
         if self.paused {
             action.stage(Stage::Publish, Reason::Interrupted);
@@ -1490,10 +1504,13 @@ impl Worker {
             &action,
             Stage::Publish,
             Reason::PublishFailed,
-            self.ensure_video(Kind::Screen, preset).await,
+            self.ensure_share(preset, sound).await,
         )?;
         let video = self.screen.as_ref().expect("published above");
-        let sink = self.sink(Kind::Screen, video, stop);
+        let mut sink = self.sink(Kind::Screen, video, stop);
+        if sound == ShareSound::Off {
+            sink.audio = None;
+        }
         if !sink.active() {
             action.stage(Stage::Capture, Reason::Cancelled);
             return Ok(());
@@ -1502,7 +1519,7 @@ impl Worker {
             &action,
             Stage::Capture,
             Reason::CaptureFailed,
-            Capture::screen(source, preset, video.audio.is_some(), sink).await,
+            Capture::screen(source, preset, sound, sink).await,
         )?;
         let video = self.screen.as_mut().expect("published above");
         video.capture = Some(capture);
