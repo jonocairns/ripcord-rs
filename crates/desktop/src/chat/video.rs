@@ -337,10 +337,10 @@ impl Render for VideoWindow {
             .capture_key_down(move |event, window, cx| {
                 if event.keystroke.key == "escape" {
                     cx.stop_propagation();
-                    if !direct && window.is_fullscreen() {
-                        window.toggle_fullscreen();
-                    } else {
+                    if direct {
                         window.remove_window();
+                    } else if !event.is_held && window.is_fullscreen() {
+                        window.toggle_fullscreen();
                     }
                 }
             })

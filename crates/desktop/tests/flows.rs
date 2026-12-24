@@ -3485,6 +3485,10 @@ fn voice_grid_keeps_two_shares_and_a_camera_independent() {
     video.simulate_keystrokes("escape");
     video.run_until_parked();
     assert!(!video.update(|w, _| w.is_fullscreen()));
+    // A repeated Escape during fullscreen exit must leave the pop-out open.
+    video.simulate_keystrokes("escape");
+    video.run_until_parked();
+    assert_eq!(h.cx.windows().len(), 2);
     assert!(h.cx.debug_bounds(tile).is_none());
     click(&mut video, "return-video");
     assert_eq!(h.cx.windows().len(), 1);
