@@ -36,6 +36,13 @@ private let pickerLock = NSLock()
 private var lastToken: UInt32 = 0
 private var audioApps: [UInt32: NSRunningApplication] = [:]
 
+// A minimized, hidden or off-Space app can still play sound. Keep these
+// results separate from the on-screen windows eligible for the picture.
+private func audioApplications() async throws -> [SCRunningApplication] {
+    let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+    return content.applications
+}
+
 private func fail(_ message: String) -> NSError {
     NSError(domain: "ripcordmedia", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
 }
@@ -149,8 +156,9 @@ private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
             case 1:
                 audioFilter = SCContentFilter(display: display, excludingWindows: [])
             case 2:
+                let applications = try await audioApplications()
                 guard let selected = pickerLock.withLock({ audioApps[appToken] }),
-                      let app = content.applications.first(where: { $0.processID == selected.processIdentifier }),
+                      let app = applications.first(where: { $0.processID == selected.processIdentifier }),
                       app.processID != ProcessInfo.processInfo.processIdentifier,
                       !selected.isTerminated else { throw fail("That audio app is no longer available.") }
                 let exit = DispatchSource.makeProcessSource(identifier: app.processID, eventMask: .exit, queue: audioQueue)
@@ -426,9 +434,11 @@ public func rcListSources(_ ctx: UnsafeMutableRawPointer?, _ onSource: RcSourceC
             ?? app.applicationName
         title.withCString { onSource(ctx, kindWindow, window.windowID, $0) }
     }
+    let applications = blocking { try await audioApplications() }
     pickerLock.withLock {
         audioApps.removeAll()
-        for app in content.applications {
+        guard case .success(let apps) = applications else { return }
+        for app in apps {
             guard app.processID > 0, app.processID != ownPID, !app.applicationName.isEmpty,
                   let running = NSRunningApplication(processIdentifier: app.processID),
                   running.activationPolicy == .regular, !running.isTerminated,

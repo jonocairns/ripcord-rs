@@ -3939,6 +3939,15 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
         }
         rt.block_on(walt.wait_more_frames(me, TrackSource::Screenshare, 30, WAIT))
             .unwrap_or_else(|e| panic!("share round {round}: {e:#}"));
+        if round == 1 {
+            // Allow the first share's jitter buffer to drain, then sample
+            // across fresh video frames from the silent restart.
+            let audio = TrackSource::ScreenshareAudio;
+            let before = walt.received(me, audio);
+            rt.block_on(walt.wait_more_frames(me, TrackSource::Screenshare, 30, WAIT))
+                .unwrap();
+            assert_eq!(walt.received(me, audio).loud_since(&before), 0);
+        }
         h.wait_until("sharing on the server", |cx| {
             cx.update(|_, cx| {
                 c.read(cx)

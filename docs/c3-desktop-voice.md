@@ -49,7 +49,9 @@ On an M4 Pro, Core ML with CPU and GPU enabled preferred the CPU for all 927 ope
 
 The screen picker separates what people see from what they hear. **No audio** leaves the mic alone. **System audio** includes other calls and notifications but excludes Ripcord. An app choice includes its other windows and tabs. Windows uses WASAPI to include that process and its descendants. macOS uses a separate ScreenCaptureKit audio stream when the picture and audio need different filters. A missing or closed app never falls back to system audio.
 
-Before shipping, share a window with another app's sound, then a display with the same sound. Play an unrelated tone throughout. Check that it reaches the viewer only with **System audio**, and that restarting without audio keeps the picture and mic working. Close the chosen app before confirmation and during capture. Neither case should switch to another source.
+Before shipping, share a window with another app's sound, then a display with the same sound. Play an unrelated tone throughout. Check that it reaches the viewer only with **System audio**, and that restarting without audio keeps the picture and mic working. Quit the audio app before confirmation and during capture. The first should refuse to start and the second should stop the share.
+
+On macOS, minimize the audio app, hide it or move it to another Space. Check each state both before opening the picker and after selecting the app. Its audio should remain available without adding off-screen windows to the picture list. On Windows, try a UWP app: the frame stays in the picture list, but only its CoreWindow process should appear for audio. A missing or ambiguous owner should leave the frame available for video without offering the shared frame host for sound.
 
 ## Bitrates follow v2.8, except the screen-share start cap
 

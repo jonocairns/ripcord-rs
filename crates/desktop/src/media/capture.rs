@@ -441,7 +441,10 @@ impl Capture {
         Ok(Capture { sink })
     }
 
-    pub async fn camera(_: String, _: Preset, _: Sink) -> Result<Capture> {
+    pub async fn camera(id: String, preset: Preset, sink: Sink) -> Result<Capture> {
+        if id == "ripcord:synthetic" {
+            return Self::screen(ShareSource::Synthetic, preset, ShareSound::Off, sink).await;
+        }
         Err(anyhow!("Camera capture is unavailable on this platform."))
     }
 }

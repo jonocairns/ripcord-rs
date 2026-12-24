@@ -1153,9 +1153,11 @@ pub fn open_picker(
                 "All sounds except Ripcord, including notifications and other calls."
             }
             ShareSound::App(_) if cfg!(windows) => {
-                "Audio from this app and its child processes, including other windows."
+                "Includes other windows and child processes. Quitting the audio app ends the share."
             }
-            ShareSound::App(_) => "Audio from this app, including its other windows and tabs.",
+            ShareSound::App(_) => {
+                "Includes other windows and tabs. Quitting the audio app ends the share."
+            }
         };
         let presets = h_flex()
             .gap(space::SM)

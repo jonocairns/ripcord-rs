@@ -27,8 +27,9 @@ use windows::{
             WinRT::Graphics::Capture::IGraphicsCaptureItemInterop,
         },
         UI::WindowsAndMessaging::{
-            EnumWindows, GWL_EXSTYLE, GetShellWindow, GetWindowLongW, GetWindowThreadProcessId,
-            IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+            EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetShellWindow,
+            GetWindowLongW, GetWindowThreadProcessId, IsChild, IsIconic, IsWindowVisible,
+            WS_EX_TOOLWINDOW,
         },
     },
     core::{BOOL, HRESULT, Owned, factory},
@@ -131,11 +132,56 @@ fn window_owner(hwnd: HWND) -> Option<(u32, OwnedHandle)> {
         if cloaked != 0 {
             return None;
         }
+        pin_owner(hwnd, pid)
+    }
+}
+
+fn pin_owner(hwnd: HWND, pid: u32) -> Option<(u32, OwnedHandle)> {
+    unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let owner = OwnedHandle::from_raw_handle(handle.0);
         let mut current = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut current));
         (pid == current).then_some((pid, owner))
+    }
+}
+
+fn window_class(hwnd: HWND) -> Option<String> {
+    let mut name = [0u16; 256];
+    let len = unsafe { GetClassNameW(hwnd, &mut name) };
+    (len > 0).then(|| String::from_utf16_lossy(&name[..len as usize]))
+}
+
+// A UWP frame can have several CoreWindows, but they must identify one
+// app. Never use the shared frame host itself as the loopback target.
+fn core_window(host: u32, cores: &[(HWND, u32)]) -> Option<(HWND, u32)> {
+    let &(hwnd, pid) = cores.first()?;
+    (pid != 0 && pid != host && cores.iter().all(|(_, id)| *id == pid)).then_some((hwnd, pid))
+}
+
+fn audio_owner(frame: HWND, owner: (u32, OwnedHandle)) -> Option<(u32, OwnedHandle)> {
+    if window_class(frame)? != "ApplicationFrameWindow" {
+        return Some(owner);
+    }
+    let mut children = Vec::<HWND>::new();
+    let mut cores = Vec::new();
+    unsafe {
+        // As with EnumWindows, the callback runs synchronously.
+        let _ = EnumChildWindows(
+            Some(frame),
+            Some(window),
+            LPARAM((&raw mut children) as isize),
+        );
+        for child in children {
+            if window_class(child)? == "Windows.UI.Core.CoreWindow" {
+                let mut pid = 0;
+                GetWindowThreadProcessId(child, Some(&mut pid));
+                cores.push((child, pid));
+            }
+        }
+        let (child, pid) = core_window(owner.0, &cores)?;
+        let app = pin_owner(child, pid)?;
+        IsChild(frame, child).as_bool().then_some(app)
     }
 }
 
@@ -170,7 +216,9 @@ fn audio_candidates() -> Result<HashMap<u32, String>> {
             // Explorer can host folder windows in a separate process.
             let exe = entry.szExeFile.split(|c| *c == 0).next().unwrap();
             let name = String::from_utf16_lossy(exe);
-            if name.eq_ignore_ascii_case("explorer.exe") {
+            if name.eq_ignore_ascii_case("explorer.exe")
+                || name.eq_ignore_ascii_case("ApplicationFrameHost.exe")
+            {
                 shells.push(entry.th32ProcessID);
             }
             names.insert(entry.th32ProcessID, name);
@@ -224,15 +272,22 @@ pub(super) fn enumerate() -> Result<Sources> {
     let mut owners = HashMap::new();
     let windows = windows.into_iter().filter_map(|hwnd| unsafe {
         let (pid, handle) = window_owner(hwnd)?;
-        owners.entry(pid).or_insert(handle);
-        // A minimized app is still an audio choice, even without a picture.
-        if IsIconic(hwnd).as_bool() {
-            return None;
-        }
-        let item = interop.CreateForWindow(hwnd).ok()?;
+        // Keep the frame pinned for the picture. A minimized app is still
+        // an audio choice, even without a capturable frame.
+        let item = if IsIconic(hwnd).as_bool() {
+            None
+        } else {
+            interop.CreateForWindow::<GraphicsCaptureItem>(hwnd).ok()
+        };
         let mut current = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut current));
-        (pid == current).then_some((item, true))
+        if pid != current {
+            return None;
+        }
+        if let Some((app, process)) = audio_owner(hwnd, (pid, handle)) {
+            owners.entry(app).or_insert(process);
+        }
+        item.map(|item| (item, true))
     });
 
     let mut picker = PICKER.lock().unwrap();
@@ -315,6 +370,19 @@ pub(super) fn enumerate() -> Result<Sources> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_needs_one_distinct_core_app_for_audio() {
+        let child = HWND::default();
+        assert_eq!(
+            core_window(8, &[(child, 42), (child, 42)]),
+            Some((child, 42))
+        );
+        assert_eq!(core_window(8, &[]), None);
+        assert_eq!(core_window(8, &[(child, 8)]), None);
+        assert_eq!(core_window(8, &[(child, 0)]), None);
+        assert_eq!(core_window(8, &[(child, 42), (child, 51)]), None);
+    }
 
     #[test]
     fn app_audio_excludes_the_shell_and_all_launchers_but_not_siblings() {

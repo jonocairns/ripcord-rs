@@ -839,7 +839,7 @@ struct Worker {
     /// The play or render task of each subscribed track, stopped when the
     /// track is unsubscribed.
     tasks: HashMap<TrackSid, tokio::task::AbortHandle>,
-    ended_tx: mpsc::UnboundedSender<Kind>,
+    ended_tx: mpsc::UnboundedSender<(Kind, ShareSound)>,
     shared: Arc<Shared>,
 }
 
@@ -865,7 +865,7 @@ impl Worker {
         mut self,
         mut events: mpsc::UnboundedReceiver<RoomEvent>,
         mut cmds: mpsc::UnboundedReceiver<Request>,
-        mut ended: mpsc::UnboundedReceiver<Kind>,
+        mut ended: mpsc::UnboundedReceiver<(Kind, ShareSound)>,
     ) {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         let mut progress = tokio::time::interval(Duration::from_millis(400));
@@ -928,7 +928,7 @@ impl Worker {
                     let _ = done.send(result);
                 }
                 Some(event) = events.recv(), if replacement.is_empty() => self.event(event).await,
-                Some(kind) = ended.recv() => {
+                Some((kind, sound)) = ended.recv() => {
                     // A previous capture can finish during a switch. Its
                     // queued notification must not stop the replacement.
                     if !self.slot(kind).as_ref().and_then(|v| v.capture.as_ref())
@@ -936,9 +936,10 @@ impl Worker {
                         continue;
                     }
                     self.stop_video(kind).await;
-                    let what = match kind {
-                        Kind::Screen => "The screen share stopped: the window closed or capture ended.",
-                        Kind::Camera => "The camera stopped.",
+                    let what = match (kind, sound) {
+                        (Kind::Screen, ShareSound::App(_)) => "Screen sharing stopped. Closing the shared window or quitting the audio app ends the share.",
+                        (Kind::Screen, _) => "The screen share stopped: the window closed or capture ended.",
+                        (Kind::Camera, _) => "The camera stopped.",
                     };
                     self.problem(what.into());
                 }
@@ -1453,14 +1454,24 @@ impl Worker {
         Ok(())
     }
 
-    fn sink(&self, kind: Kind, video: &Video, stop: watch::Receiver<()>) -> Sink {
+    fn sink(
+        &self,
+        kind: Kind,
+        sound: ShareSound,
+        video: &Video,
+        stop: watch::Receiver<()>,
+    ) -> Sink {
         let ended_tx = self.ended_tx.clone();
         Sink::new(
             video.source.clone(),
-            video.audio.as_ref().map(|audio| audio.source.clone()),
+            video
+                .audio
+                .as_ref()
+                .filter(|_| sound != ShareSound::Off)
+                .map(|audio| audio.source.clone()),
             stop,
             move || {
-                let _ = ended_tx.send(kind);
+                let _ = ended_tx.send((kind, sound));
             },
         )
     }
@@ -1499,10 +1510,7 @@ impl Worker {
             self.ensure_share(preset, sound).await,
         )?;
         let video = self.screen.as_ref().expect("published above");
-        let mut sink = self.sink(Kind::Screen, video, stop);
-        if sound == ShareSound::Off {
-            sink.audio = None;
-        }
+        let sink = self.sink(Kind::Screen, sound, video, stop);
         if !sink.active() {
             action.stage(Stage::Capture, Reason::Cancelled);
             return Ok(());
@@ -1543,7 +1551,7 @@ impl Worker {
             self.ensure_video(Kind::Camera, CAMERA).await,
         )?;
         let video = self.camera.as_ref().expect("published above");
-        let mut sink = self.sink(Kind::Camera, video, stop);
+        let mut sink = self.sink(Kind::Camera, ShareSound::Off, video, stop);
         sink.preview_frames = Some(self.shared.preview_frames.clone());
         if !sink.active() {
             action.stage(Stage::Capture, Reason::Cancelled);
