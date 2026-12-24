@@ -1098,6 +1098,20 @@ fn livekit_pid(log: &std::path::Path) -> Option<u32> {
         .map(|pid| pid as u32)
 }
 
+async fn wait_livekit_ready(log: &std::path::Path) -> Result<u32> {
+    let started = Instant::now();
+    loop {
+        if let Some(pid) = livekit_pid(log) {
+            return Ok(pid);
+        }
+        ensure(
+            started.elapsed() < Duration::from_secs(30),
+            "livekit-server never became ready",
+        )?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Check the sender's counters when media doesn't return after a restart.
 async fn restart_sender(peer: &Peer, source: TrackSource) -> String {
     let track = match peer.published_track(source) {
@@ -1267,17 +1281,7 @@ pub async fn livekit_restart(env: &Env) -> Result<()> {
     let url = format!("http://127.0.0.1:{port}");
     let auth = Auth::new(&url);
     ripcord_e2e::setup::local(&auth, &data_dir, "owner", "owner-password").await?;
-    let started = Instant::now();
-    let old_pid = loop {
-        if let Some(pid) = livekit_pid(&log) {
-            break pid;
-        }
-        ensure(
-            started.elapsed() < Duration::from_secs(30),
-            "livekit-server never became ready",
-        )?;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+    let old_pid = wait_livekit_ready(&log).await?;
 
     let (ann, ann_ready, _) = user(&auth, "vrestart-ann").await?;
     let (ben, _, mut ben_events) = user(&auth, "vrestart-ben").await?;

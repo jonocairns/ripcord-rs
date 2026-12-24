@@ -85,23 +85,25 @@ impl Proxy {
 
 pub async fn run(env: &Env) -> Result<()> {
     let data = env.work_dir.join("voice-admin");
+    let log = env.work_dir.join("voice-admin.log");
     std::fs::create_dir_all(&data)?;
+    let mut proxy = Proxy::default();
+    let addr = proxy.listen().await?;
     let port = std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
         .port();
-    let mut proxy = Proxy::default();
-    let addr = proxy.listen().await?;
     let server = start_server(
         &env.server_bin,
         &data,
         port,
-        &env.work_dir.join("voice-admin.log"),
+        &log,
         &[("HTTP_PROXY", &addr), ("NO_PROXY", ""), ("no_proxy", "")],
     )
     .await?;
     let url = format!("http://127.0.0.1:{port}");
     let auth = Auth::new(&url);
     let tokens = ripcord_e2e::setup::local(&auth, &data, "owner", "owner-password").await?;
+    wait_livekit_ready(&log).await?;
     let (owner, ready, _) = auth.connect(&tokens.token).await?;
     let (alice, a, mut events) = user(&auth, "venforce-alice").await?;
     let (bob, b, _) = user(&auth, "venforce-bob").await?;
@@ -215,13 +217,28 @@ pub async fn run(env: &Env) -> Result<()> {
     let (old, _) = Peer::join(&alice, &url, channel, TONE).await?;
     listener.wait_more_frames(id, mic, 30, MEDIA_WAIT).await?;
 
-    // Leave the first removal unanswered past the SDK timeout, then hold
-    // its retry across a new seat for the very same LiveKit identity.
+    // Escalate a failed grant change to a removal, then hold the removal
+    // past the SDK timeout and its retry across a new seat for this identity.
+    let offset = std::fs::metadata(&log)?.len() as usize;
+    let update = proxy.stall("UpdateParticipant");
+    set_override(&owner, channel, id, &[ViewChannel, Join]).await?;
+    let fail = update.await?;
     let first = proxy.stall("RemoveParticipant");
     set_override(&owner, channel, id, &[ViewChannel]).await?;
+    ensure(fail.send(false).is_ok(), "update timed out")?;
     let unanswered = first.await?;
     let release = proxy.stall("RemoveParticipant").await?;
     drop(unanswered);
+    let warnings: Vec<_> = std::fs::read_to_string(&log)?[offset..]
+        .lines()
+        .filter(|line| line.contains("retrying LiveKit voice enforcement"))
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|event| event["fields"]["removing"].as_bool())
+        .collect();
+    ensure(
+        warnings == [false, true],
+        "expected grant then removal warnings",
+    )?;
     set_override(&owner, channel, id, &all).await?;
     let joined = alice
         .request::<VoiceJoin>(VoiceJoinParams {

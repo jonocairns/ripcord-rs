@@ -23,7 +23,7 @@
 
 use std::{
     collections::HashMap,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     process::Stdio,
     sync::atomic::{AtomicU32, Ordering},
@@ -51,6 +51,7 @@ use livekit_api::{
 use livekit_protocol::{ParticipantInfo, ParticipantPermission, TrackSource};
 use ripcord_protocol::VoiceSource;
 use sha2::{Digest, Sha256};
+use socket2::{Domain, Socket, Type};
 use tokio::sync::{Notify, watch};
 
 use crate::{config::Setting, state::SharedState};
@@ -123,6 +124,7 @@ pub struct LiveKit {
     rtc_port: u16,
     node_ip: IpAddr,
     debug_port: Option<u16>,
+    reservations: Mutex<Option<PortReservations>>,
     binary: PathBuf,
     pid_file: PathBuf,
     rooms: RoomClient,
@@ -180,22 +182,50 @@ fn announced_ip(value: &str) -> Result<IpAddr> {
         .context("no address found")
 }
 
-/// A port free for both TCP and UDP on every interface.
-fn free_rtc_port() -> Result<u16> {
-    for _ in 0..50 {
-        let tcp = std::net::TcpListener::bind("0.0.0.0:0")?;
-        let port = tcp.local_addr()?.port();
-        if std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok() {
+/// Keep ephemeral ports bound (without listening) while selecting the other
+/// ports and verifying the binary. Fixed ports may still belong to an orphan.
+#[derive(Default)]
+struct PortReservations(Vec<Socket>);
+
+impl PortReservations {
+    fn reserve(&mut self, media: bool, fixed: [u16; 2]) -> Result<u16> {
+        for _ in 0..50 {
+            // LiveKit binds RTC on both families. An IPv4-only probe misses
+            // occupied IPv6 ports, including connections still in TIME_WAIT.
+            let tcp = if media {
+                bind_media(Type::STREAM, 0)?
+            } else {
+                let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+                socket.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())?;
+                socket
+            };
+            let port = tcp.local_addr()?.as_socket().unwrap().port();
+            if fixed.contains(&port) {
+                continue;
+            }
+            if media {
+                match bind_media(Type::DGRAM, port) {
+                    Ok(udp) => self.0.push(udp),
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            self.0.push(tcp);
             return Ok(port);
         }
+        bail!("no free LiveKit port")
     }
-    bail!("no port free for both TCP and UDP")
 }
 
-fn loopback_port() -> Result<u16> {
-    Ok(std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port())
+fn bind_media(kind: Type, port: u16) -> std::io::Result<Socket> {
+    if let Ok(socket) = Socket::new(Domain::IPV6, kind, None) {
+        socket.set_only_v6(false)?;
+        socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
+        return Ok(socket);
+    }
+    let socket = Socket::new(Domain::IPV4, kind, None)?;
+    socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
+    Ok(socket)
 }
 
 impl LiveKit {
@@ -203,11 +233,6 @@ impl LiveKit {
         let rtc_port = match env_var(&["RIPCORD_RTC_PORT", "SHARKORD_WEBRTC_PORT"]) {
             Some((setting, port)) => port.parse().context(setting)?,
             None => 40000,
-        };
-        let rtc_port = if rtc_port == 0 {
-            free_rtc_port().context(Setting("RIPCORD_RTC_PORT"))?
-        } else {
-            rtc_port
         };
         let node_ip = match env_var(&[
             "RIPCORD_RTC_IP",
@@ -231,16 +256,25 @@ impl LiveKit {
             }
         };
         let debug_port = match env_var(&["RIPCORD_LIVEKIT_DEBUG_PORT"]) {
-            Some((setting, port)) => match port.parse().context(setting)? {
-                0 => Some(loopback_port()?),
-                port => Some(port),
-            },
+            Some((setting, port)) => Some(port.parse().context(setting)?),
             None => None,
         };
+        let fixed = [rtc_port, debug_port.unwrap_or_default()];
+        let mut reservations = PortReservations::default();
+        let rtc_port = match rtc_port {
+            0 => reservations
+                .reserve(true, fixed)
+                .context(Setting("RIPCORD_RTC_PORT"))?,
+            port => port,
+        };
+        let debug_port = match debug_port {
+            Some(0) => Some(reservations.reserve(false, fixed)?),
+            port => port,
+        };
+        let http_port = reservations.reserve(false, fixed)?;
         let binary = env_var(&["RIPCORD_LIVEKIT_BIN"])
             .map(|(_, path)| PathBuf::from(path))
             .unwrap_or_else(|| data_dir.join(format!("livekit-server-{VERSION}")));
-        let http_port = loopback_port()?;
         let api_key = format!("API{}", random(12));
         let api_secret = random(40);
         let rooms = RoomClient::with_api_key(
@@ -253,6 +287,7 @@ impl LiveKit {
             webhooks: WebhookReceiver::new(TokenVerifier::with_api_key(&api_key, &api_secret)),
             rooms,
             pending: Mutex::default(),
+            reservations: Mutex::new(Some(reservations)),
             api_key,
             api_secret,
             http_port,
@@ -353,8 +388,10 @@ logging:
         let room = super::room(channel_id);
         let identity = super::identity(user_id);
         let mut retries = 0u32;
+        let mut last_failure = None;
         loop {
             let grant = rx.borrow_and_update().clone();
+            let removing = grant.is_none();
             let result = match &grant {
                 Some(sources) => self.set_sources(&room, &identity, sources).await,
                 None => self.remove(&room, &identity).await,
@@ -370,14 +407,20 @@ logging:
                 }
                 pending.remove(&key);
                 if retries > 0 {
-                    tracing::info!(channel_id, retries, "LiveKit voice enforcement recovered");
+                    tracing::info!(
+                        channel_id,
+                        removing,
+                        retries,
+                        "LiveKit voice enforcement recovered"
+                    );
                 }
                 return;
             }
-            if retries == 0 {
+            if last_failure != Some(removing) {
+                last_failure = Some(removing);
                 tracing::warn!(
                     channel_id,
-                    removing = grant.is_none(),
+                    removing,
                     code = "livekit_error",
                     "retrying LiveKit voice enforcement"
                 );
@@ -616,6 +659,8 @@ pub async fn supervise(state: SharedState, listen: SocketAddr, mut stop: watch::
         debug_port = lk.debug_port,
         "starting livekit-server {VERSION}"
     );
+    // LiveKit binds its own sockets, so release ours just before spawn.
+    lk.reservations.lock().unwrap().take();
     while !*stop.borrow() {
         let started = Instant::now();
         let spawned = tokio::process::Command::new(&lk.binary)
@@ -849,6 +894,35 @@ pub async fn proxy(State(state): State<SharedState>, mut req: Request) -> Respon
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admin_port_is_reserved_until_spawn() {
+        let lk = LiveKit::new(Path::new(".")).unwrap();
+        let addr = ("127.0.0.1", lk.http_port);
+        assert_eq!(
+            std::net::TcpListener::bind(addr).unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+    }
+
+    #[test]
+    fn media_port_is_reserved_on_both_ip_families() {
+        let mut reservations = PortReservations::default();
+        let port = reservations.reserve(true, [0, 0]).unwrap();
+        for ip in ["127.0.0.1", "::1"] {
+            if std::net::TcpListener::bind((ip, 0)).is_err() {
+                continue;
+            }
+            assert_eq!(
+                std::net::TcpListener::bind((ip, port)).unwrap_err().kind(),
+                std::io::ErrorKind::AddrInUse
+            );
+            assert_eq!(
+                std::net::UdpSocket::bind((ip, port)).unwrap_err().kind(),
+                std::io::ErrorKind::AddrInUse
+            );
+        }
+    }
 
     #[test]
     fn every_supported_platform_has_complete_pins() {
