@@ -605,7 +605,7 @@ impl Session {
 
     /// Keeps the worker (including capture and watch selection) for the
     /// same call. Only the room may need replacing after a seat restore.
-    pub(crate) fn restore(
+    pub fn restore(
         &self,
         url: String,
         token: String,
@@ -1766,8 +1766,10 @@ impl Worker {
             }
         }
         self.stop_revoked_video(allowed).await;
+        // The seat restore can announce SPEAK before LiveKit accepts the
+        // publish. Retry a missing track when the grant actually arrives.
         if allowed.mic
-            && !before.mic
+            && self.mic.is_none()
             && let Err(error) = self.open_audio().await
         {
             self.problem(format!("Could not open the microphone: {error:#}"));

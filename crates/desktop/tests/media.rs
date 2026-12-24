@@ -470,6 +470,67 @@ async fn mic_stops_while_the_media_worker_is_stalled() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs livekit-server; run by scripts/e2e.sh"]
+async fn a_late_mic_grant_cannot_revive_a_previous_talk_press() {
+    let (livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
+    session.send(Cmd::Transmit(false));
+    session.send(Cmd::PushToTalk(0));
+    wait_until("talk press", || {
+        viewer.received(TrackSource::Microphone).loud > 50
+    })
+    .await;
+    let rooms = RoomClient::with_api_key(
+        &format!("http://127.0.0.1:{}", livekit.port),
+        "devkey",
+        SECRET,
+    );
+    let grant = |can_publish| {
+        rooms.update_participant(
+            ROOM,
+            "desktop",
+            UpdateParticipantOptions {
+                permission: Some(ParticipantPermission {
+                    can_subscribe: true,
+                    can_publish,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+    };
+    grant(false).await.unwrap();
+    wait_until("mic revoke", || {
+        !session.read(|s| s.allowed.mic) && viewer.publication(TrackSource::Microphone).is_none()
+    })
+    .await;
+    // The seat restore can confirm SPEAK before LiveKit grants it.
+    session
+        .restore(
+            format!("ws://127.0.0.1:{}", livekit.port),
+            token("desktop"),
+            Allowed::ALL,
+            true,
+            ripcord_client::diagnostics::Action::local("voice.restoreOrJoin"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(session.read(|s| s.allowed.mic));
+    assert!(viewer.publication(TrackSource::Microphone).is_none());
+    grant(true).await.unwrap();
+    wait_until("muted replacement mic", || {
+        matches!(viewer.publication(TrackSource::Microphone), Some((_, true)))
+    })
+    .await;
+    session.send(Cmd::PushToTalk(0));
+    assert_eq!(loud_in_a_second(&viewer).await, 0);
+    session.send(Cmd::Transmit(true));
+    assert!(loud_in_a_second(&viewer).await > 50);
+    session.leave().await;
+    viewer.room.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs livekit-server; run by scripts/e2e.sh"]
 async fn advanced_noise_suppression_switches_on_the_live_mic() {
     let (_livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
     wait_until("the desktop's mic to sound at the viewer", || {
