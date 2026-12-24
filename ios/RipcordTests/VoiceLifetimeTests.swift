@@ -1,3 +1,4 @@
+import LiveKit
 import XCTest
 
 @testable import Ripcord
@@ -17,18 +18,30 @@ final class VoiceLifetimeTests: XCTestCase {
 
     // Delay delivery of each real success, not the start of its request.
     func testSignOutDuringAdmissionAndRoomConnect() async throws {
+        let (observer, _, _) = try await signedIn()
         for boundary in [VoiceModel.JoinStep.admitted, .connected] {
             let (session, voice, channel) = try await signedIn()
             defer { voice.beforeResumingJoin = nil; voice.close() }
+            func checkSeat(present: Bool) async throws {
+                let client = try XCTUnwrap(observer.client)
+                let deadline = ContinuousClock.now + .seconds(3)
+                while ContinuousClock.now < deadline {
+                    if client.state().voice.contains(where: { $0.userId == voice.myId }) == present { return }
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+                XCTFail("Other client did not see seat present=\(present)")
+            }
             var reached: [VoiceModel.JoinStep] = []
             voice.beforeResumingJoin = { step in
                 reached.append(step)
                 guard step == boundary else { return }
                 XCTAssertNil(voice.channelId)
                 XCTAssertEqual(voice.joiningChannel, channel)
+                try await checkSeat(present: true)
                 await session.signOut()
             }
             await voice.join(channel)
+            try await checkSeat(present: false)
             XCTAssertEqual(reached, boundary == .admitted ? [.admitted] : [.admitted, .connected])
             XCTAssertEqual(session.phase, .signedOut)
             XCTAssertNil(voice.joiningChannel)
@@ -37,7 +50,64 @@ final class VoiceLifetimeTests: XCTestCase {
             XCTAssertFalse(voice.publishing)
             XCTAssertNil(voice.errorMessage)
         }
+        await observer.signOut()
     }
+
+    #if targetEnvironment(simulator)
+        func testSignOutAfterCaptureBeforePublication() async throws {
+            let (session, voice, channel) = try await signedIn()
+            defer { voice.beforeMicEnable = nil; voice.close() }
+            voice.beforeMicEnable = { room in
+                // Match LiveKit's early capture and rollback before a sender exists.
+                let track = await LocalAudioTrack.createTrack(options: .noProcessing)
+                try await track.start()
+                XCTAssertTrue(SyntheticAudio.recording.withLock { $0 })
+                await session.signOut()
+                await room.disconnect()
+                try await track.stop()
+                throw CancellationError()
+            }
+            await voice.join(channel)
+            XCTAssertEqual(session.phase, .signedOut)
+            XCTAssertFalse(SyntheticAudio.recording.withLock { $0 }, "Recording survived failed publish and disconnect")
+            XCTAssertNil(voice.errorMessage)
+        }
+
+        func testLateCaptureFailureDoesNotStopAPendingReplacement() async throws {
+            let (session, voice, channel) = try await signedIn()
+            let (nextSession, next, _) = try await signedIn()
+            defer { voice.beforeMicEnable = nil; next.beforeMicEnable = nil; voice.close(); next.close() }
+            var ready = false
+            var resume = false
+            voice.beforeMicEnable = { room in
+                await session.signOut()
+                await room.disconnect()
+                ready = true
+                let deadline = ContinuousClock.now + .seconds(10)
+                while !resume, .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertTrue(resume)
+                throw CancellationError()
+            }
+            let first = Task { await voice.join(channel) }
+            let deadline = ContinuousClock.now + .seconds(10)
+            while !ready, .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(ready)
+            next.beforeMicEnable = { room in
+                let track = await LocalAudioTrack.createTrack(options: .noProcessing)
+                try await track.start()
+                XCTAssertFalse(room.localParticipant.isMicrophoneEnabled())
+                resume = true
+                await first.value
+                XCTAssertTrue(SyntheticAudio.recording.withLock { $0 }, "Old failure stopped new capture")
+                try await track.stop()
+            }
+            await next.join(channel)
+            XCTAssertTrue(resume)
+            XCTAssertNil(next.errorMessage)
+            XCTAssertTrue(SyntheticAudio.recording.withLock { $0 })
+            await nextSession.signOut()
+        }
+    #endif
 
     func testLateFailureCannotLeaveAReplacementInTheSameChannel() async throws {
         for boundary in [VoiceModel.JoinStep.admitted, .connected] {

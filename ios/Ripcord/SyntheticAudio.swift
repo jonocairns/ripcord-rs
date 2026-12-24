@@ -11,6 +11,8 @@
     /// audio still decodes to the tracks' renderers. Never in device or
     /// Release builds.
     enum SyntheticAudio {
+        static let recording = OSAllocatedUnfairLock(initialState: false)
+
         /// Turns it on if the environment asks; true if it did.
         static func enableIfRequested() -> Bool {
             guard ProcessInfo.processInfo.environment["RIPCORD_SYNTHETIC_AUDIO"] == "1" else {
@@ -54,6 +56,16 @@
         func engineDidCreate(_ engine: AVAudioEngine) -> Int {
             engine.attach(node)
             return next?.engineDidCreate(engine) ?? 0
+        }
+
+        func engineWillStart(_ engine: AVAudioEngine, isPlayoutEnabled: Bool, isRecordingEnabled: Bool) -> Int {
+            SyntheticAudio.recording.withLock { $0 = isRecordingEnabled }
+            return next?.engineWillStart(engine, isPlayoutEnabled: isPlayoutEnabled, isRecordingEnabled: isRecordingEnabled) ?? 0
+        }
+
+        func engineDidStop(_ engine: AVAudioEngine, isPlayoutEnabled: Bool, isRecordingEnabled: Bool) -> Int {
+            SyntheticAudio.recording.withLock { $0 = false }
+            return next?.engineDidStop(engine, isPlayoutEnabled: isPlayoutEnabled, isRecordingEnabled: isRecordingEnabled) ?? 0
         }
 
         func engineWillRelease(_ engine: AVAudioEngine) -> Int {

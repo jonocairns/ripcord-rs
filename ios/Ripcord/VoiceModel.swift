@@ -63,11 +63,16 @@ final class VoiceModel {
     @ObservationIgnored private var callID = UUID()
     @ObservationIgnored private var signingOut = false
     @ObservationIgnored private var applyingMic = false
+    // LiveKit starts process-wide recording before it has a sender to
+    // unpublish. A replacement Room may belong to another SessionModel.
+    private static weak var recordingOwner: Room?
+    private static let recordingQueue = DispatchQueue(label: "nz.ripcord.recording", qos: .userInitiated)
     @ObservationIgnored private var reportingState = false
     @ObservationIgnored private var latestChange: VoiceTrace?
     #if DEBUG
         enum JoinStep { case admitted, connected }
         @ObservationIgnored var beforeResumingJoin: ((JoinStep) async throws -> Void)?
+        @ObservationIgnored var beforeMicEnable: ((Room) async throws -> Void)?
     #endif
     /// The client generation the seat was last taken at.
     @ObservationIgnored private var generation: UInt64 = 0
@@ -409,9 +414,13 @@ final class VoiceModel {
     /// Detaches the room and its decoded media without ending the call.
     private func dropMedia() -> Room? {
         let room = room
-        if room != nil {
+        if let room {
             AudioManager.shared.mixer.micVolume = 0
             AudioManager.shared.mixer.outputVolume = 0
+            if Self.recordingOwner === room {
+                Self.recordingOwner = nil
+                if applyingMic { Self.stopUnownedRecording() }
+            }
         }
         applyingMic = false
         reportingState = false
@@ -438,6 +447,25 @@ final class VoiceModel {
         return room
     }
 
+    // Track.stop only detaches LiveKit's frame watcher. Stop the audio
+    // device too if publication failed before WebRTC took ownership.
+    private static func stopUnownedRecording() {
+        guard recordingOwner == nil else { return }
+        recordingQueue.async {
+            do { try AudioManager.shared.stopLocalRecording() }
+            catch {
+                Logger(subsystem: "nz.ripcord", category: "voice")
+                    .error("stopping capture failed: \((error as NSError).code)")
+            }
+        }
+    }
+
+    private static func waitForRecordingStop() async {
+        await withCheckedContinuation { done in
+            recordingQueue.async { done.resume() }
+        }
+    }
+
     /// Coalesce taps during a device restart. Only the current room may
     /// reopen input, and only if the latest intent still needs it.
     private func applyMicrophone() async {
@@ -459,7 +487,18 @@ final class VoiceModel {
                     }) as? LocalTrackPublication else { return }
                     try await local.unpublish(publication: mic)
                 } else if local.isMicrophoneEnabled() != enabled {
+                    if enabled {
+                        Self.recordingOwner = room
+                        await Self.waitForRecordingStop()
+                        guard self.room === room, !micMuted else { continue }
+                    }
+                    #if DEBUG
+                        if enabled { try await beforeMicEnable?(room) }
+                    #endif
                     let publication = try await local.setMicrophone(enabled: enabled)
+                    if enabled && (self.room !== room || publication == nil) {
+                        await releaseRecording(in: room)
+                    }
                     guard self.room === room else { return }
                     if enabled {
                         if publication != nil {
@@ -471,6 +510,7 @@ final class VoiceModel {
                     }
                 }
             } catch {
+                if enabled { await releaseRecording(in: room) }
                 guard self.room === room else { return }
                 switch (error as? LiveKitError)?.type {
                 case .deviceAccessDenied?, .deviceNotFound?, .audioEngine?, .audioSession?:
@@ -482,6 +522,12 @@ final class VoiceModel {
             }
             if enabled == !micMuted, allowed == canSpeak { return }
         }
+    }
+
+    private func releaseRecording(in room: Room) async {
+        if Self.recordingOwner === room { Self.recordingOwner = nil }
+        Self.stopUnownedRecording()
+        await Self.waitForRecordingStop()
     }
 
     /// Keep writes ordered without making a device restart wait on a reply.
