@@ -102,6 +102,11 @@ pub(super) struct CallButtons {
     pub leave: Button,
 }
 
+// Keep the six controls on one line when wrapping would cost a row of video.
+fn narrow_stage(width: Pixels) -> bool {
+    width < logical(ui(328.))
+}
+
 pub(crate) fn voice_tile(
     name: &str,
     user_id: i64,
@@ -177,7 +182,7 @@ impl ChatView {
     ) -> impl IntoElement {
         let colors = palette(cx);
         let voice = self.voice.read(cx);
-        let buttons = self.call_buttons(false, window, cx);
+        let buttons = self.call_buttons(Some(width), window, cx);
         let compact = width < logical(ui(320.))
             || (width < super::CHAT_WIDTH && crate::app::windows_frame(window, cx));
         let channel = self.state.channels.get(&id).map_or("Voice", |c| &c.name);
@@ -297,16 +302,23 @@ impl ChatView {
                     .gap(space::SM)
                     .pb(space::LG)
                     .pt(space::SM)
+                    .when(narrow_stage(width), |el| el.gap(space::XS).pb(space::SM))
                     .child(buttons.camera)
                     .child(buttons.mic)
                     .child(buttons.sound)
-                    .child(self.audio_mixer(id, false, cx))
+                    .child(self.audio_mixer(id, Some(width), cx))
                     .child(buttons.share)
                     .child(buttons.leave),
             )
     }
 
-    pub(super) fn audio_mixer(&self, room: i64, compact: bool, cx: &App) -> impl IntoElement {
+    pub(super) fn audio_mixer(
+        &self,
+        room: i64,
+        stage_width: Option<Pixels>,
+        cx: &App,
+    ) -> impl IntoElement {
+        let compact = stage_width.is_none();
         let mut members: Vec<_> = self
             .state
             .voice_members(room)
@@ -324,6 +336,7 @@ impl ChatView {
         let output = self.voice.read(cx).output.clone();
         let id = if compact { "mixer" } else { "stage-mixer" };
         let trigger = mixer_control(id, output.read(cx).master_muted(), compact, cx)
+            .when(stage_width.is_some_and(narrow_stage), |b| b.size(ui(30.)))
             .debug_selector(move || id.into());
         crate::mixer::popover(trigger, output, members)
     }
@@ -424,8 +437,14 @@ impl ChatView {
         self.status == Status::Reconnecting || (voice.joining && voice.session.is_some())
     }
 
-    pub(super) fn call_buttons(&self, compact: bool, window: &Window, cx: &App) -> CallButtons {
+    pub(super) fn call_buttons(
+        &self,
+        stage_width: Option<Pixels>,
+        window: &Window,
+        cx: &App,
+    ) -> CallButtons {
         use CallTone::*;
+        let compact = stage_width.is_none();
         let colors = palette(cx);
         let voice = self.voice.read(cx);
         let (allowed, sharing, camera) = voice
@@ -440,6 +459,7 @@ impl ChatView {
         let held_mute = !muted && allowed.mic && !voice.transmitting();
         let control = |id: &'static str, label, icon, tone| {
             call_control(id, label, icon, tone, cx)
+                .when(stage_width.is_some_and(narrow_stage), |b| b.size(ui(30.)))
                 .debug_selector(move || {
                     if compact {
                         id.into()

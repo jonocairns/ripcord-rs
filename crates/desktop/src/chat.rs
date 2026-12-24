@@ -151,6 +151,8 @@ pub struct ChatView {
     /// Placement belongs to the view. The call still owns every watch and decoder.
     video_windows: std::collections::HashSet<gpui::EntityId>,
     pinned_video: Option<gpui::EntityId>,
+    /// The button moves between different element paths in the grid and stage.
+    pin_focus: HashMap<gpui::EntityId, gpui::FocusHandle>,
     /// The conversation stays loaded behind the stage, including its draft.
     stage_open: bool,
     current_password: Entity<InputState>,
@@ -785,9 +787,16 @@ impl ChatView {
             cx.observe_in(&voice, window, |this, voice, window, cx| {
                 let voice = voice.read(cx);
                 // Keep the pin while detached, but never carry it into a new watch.
+                this.pin_focus
+                    .retain(|&id, _| voice.watches.iter().any(|w| w.stage.entity_id() == id));
                 this.pinned_video = this
                     .pinned_video
-                    .filter(|&id| voice.watches.iter().any(|w| w.stage.entity_id() == id));
+                    .filter(|id| this.pin_focus.contains_key(id));
+                for watch in &voice.watches {
+                    this.pin_focus
+                        .entry(watch.stage.entity_id())
+                        .or_insert_with(|| cx.focus_handle());
+                }
                 if this.stage_open && voice.channel_id.is_none() {
                     this.stage_open = false;
                     this.mark_read(window, cx);
@@ -863,6 +872,7 @@ impl ChatView {
             voice,
             video_windows: Default::default(),
             pinned_video: None,
+            pin_focus: HashMap::new(),
             stage_open: false,
             current_password: password("Current password", window, cx),
             new_password: password("New password", window, cx),
@@ -2269,7 +2279,7 @@ impl ChatView {
         cx: &gpui::App,
     ) -> impl IntoElement {
         let colors = palette(cx);
-        let buttons = self.call_buttons(true, window, cx);
+        let buttons = self.call_buttons(None, window, cx);
         let voice = self.voice.read(cx);
         let me = self.state.my_member();
         let name = me.map_or(&self.state.me.identity, |m| &m.name);
@@ -2373,7 +2383,7 @@ impl ChatView {
                                                 .child(channel.to_owned()),
                                         ),
                                 )
-                                .child(self.audio_mixer(id, true, cx))
+                                .child(self.audio_mixer(id, None, cx))
                                 .child(HoverButton("leave", buttons.leave)),
                         )
                         .when(!self.stage_open || settings.is_none(), |panel| {
@@ -2522,7 +2532,7 @@ impl ChatView {
             .when(pinned.is_none(), |el| el.flex_1())
             .when(rail, |el| el.flex_none().w(tile_width))
             .when(stacked, |el| {
-                el.flex_none()
+                el.flex_shrink(1.)
                     .h(ui(144. * rows as f32))
                     .max_h(gpui::relative(if rows == 1 { 0.38 } else { 0.58 }))
             })
@@ -2547,14 +2557,17 @@ impl ChatView {
                 .flex_1()
                 // In chat, make room for a second thumbnail row above the messages.
                 .flex_grow(if stacked && rows > 1 { 3.5 } else { 1.6 })
-                .min_h(ui(120.))
+                .min_h(if stacked { ui(176.) } else { ui(120.) })
                 .bg(colors.stage)
                 .gap(space::XS)
                 .border_b_1()
                 .border_color(colors.rule)
                 .when(rail, |el| el.flex_row())
                 .when_some(pinned, |el, watch| {
-                    el.child(self.video_tile(watch, width < logical(ui(440.)), &call, cx))
+                    el.child(
+                        self.video_tile(watch, width < logical(ui(440.)), &call, cx)
+                            .when(stacked, |tile| tile.min_h(ui(120.))),
+                    )
                 })
                 .child(grid)
                 .into_any_element(),
@@ -2568,7 +2581,7 @@ impl ChatView {
         compact: bool,
         call: &str,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + gpui::Styled {
         let colors = palette(cx);
         let user = watch.user;
         let source = watch.source;
@@ -2661,6 +2674,9 @@ impl ChatView {
                     .child(
                         Button::new("pin-video")
                             .debug_selector(move || format!("pin-{what}-{user}"))
+                            .when_some(self.pin_focus.get(&stage_id), |b, focus| {
+                                b.track_focus(focus)
+                            })
                             .small()
                             .when(pinned, |b| b.primary().icon(IconName::PinOff))
                             .when(!pinned, |b| b.ghost().icon(IconName::Pin))

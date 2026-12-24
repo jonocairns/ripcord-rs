@@ -3924,7 +3924,80 @@ fn voice_stage_keeps_chat_and_watched_media() {
         assert!(watches[0].stage.read(cx).show_fps);
         assert!(!watches[1].stage.read(cx).show_fps);
     });
-    h.click(format!("pin-camera-{user}").leak());
+    // Moving between the grid and the large tile must keep the button focused.
+    let original = h.cx.debug_bounds(camera).unwrap();
+    h.cx.update(|window, cx| window.blur(cx));
+    let focused = (0..40).any(|_| {
+        h.cx.simulate_keystrokes("tab");
+        h.cx.run_until_parked();
+        h.cx.update(|window, _| {
+            let tree: serde_json::Value =
+                serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
+            tree["gpui_focus"].as_str().is_some_and(|id| {
+                tree["nodes"][id]["aria"]["label"]
+                    .as_str()
+                    .is_some_and(|label| label.starts_with("Pin ") && label.ends_with("camera"))
+            })
+        })
+    });
+    assert!(focused, "Tab did not reach Pin camera");
+    h.press_enter();
+    assert!(h.cx.debug_bounds(camera).unwrap().size.width > original.size.width);
+    h.press_enter();
+    assert_eq!(h.cx.debug_bounds(camera), Some(original));
+    h.press_enter();
+    // A short stage should scroll the thumbnails, not shrink the pin to its toolbar.
+    let extra = register(&auth, &rt, &unique("extra"));
+    let (other, _, _events) = rt.block_on(auth.connect(&extra.token)).unwrap();
+    let (share, _) = rt
+        .block_on(Peer::join(
+            &other,
+            &url(),
+            room,
+            Media {
+                screen: Some((480, 270)),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let watch: &'static str = format!("watch-screen-{}", share.user_id).leak();
+    let last: &'static str = format!("video-screen-{}", share.user_id).leak();
+    h.wait_until("third stream available", |cx| {
+        cx.debug_bounds(watch).is_some()
+    });
+    h.click(watch);
+    h.wait_until("third stream in the grid", |cx| {
+        cx.debug_bounds(last).is_some()
+    });
+    h.click("open-settings");
+    h.click("page-Appearance");
+    h.click("zoom-150");
+    h.click("apply-preview");
+    h.click("back-to-chat");
+    h.cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(480.)));
+    h.cx.run_until_parked();
+    let pin = h.cx.debug_bounds(camera).unwrap();
+    let first = h.cx.debug_bounds(screen).unwrap();
+    let stage = h.cx.debug_bounds("watched-video").unwrap();
+    assert!(pin.size.height > first.size.height, "{pin:?} vs {first:?}");
+    assert!(first.bottom() <= stage.bottom());
+    h.cx.simulate_event(gpui::ScrollEvent {
+        position: first.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-500.))),
+        ..Default::default()
+    });
+    h.cx.run_until_parked();
+    assert_eq!(h.cx.debug_bounds(camera), Some(pin));
+    let revealed = h.cx.debug_bounds(last).unwrap();
+    assert!(revealed.top() >= pin.bottom() && revealed.bottom() <= stage.bottom());
+    h.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(820.)));
+    h.cx.run_until_parked();
+    h.click(watch);
+    h.click("open-settings");
+    h.click("page-Appearance");
+    h.click("restore-defaults");
+    h.click("apply-preview");
+    h.click("back-to-chat");
     assert!(unread(h.cx) > 0);
     h.click("back-to-chat");
     h.wait_until("visible chat marked read", |cx| unread(cx) == 0);
