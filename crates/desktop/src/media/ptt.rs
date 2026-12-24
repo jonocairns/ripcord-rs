@@ -6,6 +6,20 @@ use std::time::{Duration, Instant};
 pub const SUPPORTED: bool = cfg!(any(windows, target_os = "macos"));
 pub const MAX_DELAY_MS: u64 = 2000;
 
+/// A test app can supply physical key codes without touching the OS keyboard.
+#[derive(Clone)]
+pub struct FakeKeys(pub tokio::sync::watch::Receiver<Vec<u16>>);
+
+impl gpui::Global for FakeKeys {}
+
+fn keyboard(fake: Option<&FakeKeys>) -> impl Fn(u16) -> bool {
+    let pressed = fake.map(|keys| keys.0.borrow());
+    move |code| match &pressed {
+        Some(keys) => keys.contains(&code),
+        None => down(code),
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -286,8 +300,8 @@ impl Keys {
     /// Reconcile mute synchronously, before applying audio. A previously
     /// latched mute can have lost its modifier while the primary stayed down.
     /// Talk always starts disarmed and needs a fresh primary press.
-    pub fn initial(&mut self, muted: bool) -> Held {
-        self.start(muted, down)
+    pub(crate) fn initial(&mut self, muted: bool, fake: Option<&FakeKeys>) -> Held {
+        self.start(muted, keyboard(fake))
     }
 
     fn start(&mut self, muted: bool, down: impl Fn(u16) -> bool) -> Held {
@@ -345,6 +359,7 @@ impl Keys {
     /// briefly open the mic. Dropping the UI receiver retires this watcher.
     pub(crate) async fn watch(
         mut self,
+        fake: Option<FakeKeys>,
         controls: tokio::sync::watch::Receiver<Controls>,
         tx: tokio::sync::watch::Sender<(u64, Held)>,
     ) {
@@ -353,7 +368,7 @@ impl Keys {
         while !tx.is_closed() {
             tick.tick().await;
             let current = *controls.borrow();
-            let held = self.poll(down, Instant::now(), current);
+            let held = self.poll(keyboard(fake.as_ref()), Instant::now(), current);
             let sample = (self.talk_epoch, held);
             tx.send_if_modified(|last| std::mem::replace(last, sample).1 != held);
         }

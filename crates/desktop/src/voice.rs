@@ -583,7 +583,8 @@ impl Voice {
     fn reset_push_keys(&mut self, cx: &mut Context<Self>) {
         self.push_keys = None;
         self.held.talk = false;
-        if !ptt::SUPPORTED {
+        let fake = cx.try_global::<ptt::FakeKeys>().cloned();
+        if !ptt::SUPPORTED && fake.is_none() {
             self.held.mute = false;
             return;
         }
@@ -598,13 +599,13 @@ impl Voice {
             self.held.mute = false;
             return;
         };
-        self.held = keys.initial(self.held.mute);
+        self.held = keys.initial(self.held.mute, fake.as_ref());
         let (controls, changes) = tokio::sync::watch::channel(ptt::Controls {
             delay: Duration::from_millis(self.prefs.push_release_delay_ms),
             talk_epoch: 0,
         });
         let (tx, mut rx) = tokio::sync::watch::channel((0, self.held));
-        drop(net::spawn(cx, keys.watch(changes, tx)));
+        drop(net::spawn(cx, keys.watch(fake, changes, tx)));
         let task = cx.spawn(async move |this, cx| {
             while rx.changed().await.is_ok() {
                 let (epoch, mut held) = *rx.borrow_and_update();

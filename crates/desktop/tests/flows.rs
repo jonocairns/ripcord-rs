@@ -3835,6 +3835,22 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
     let (owner, ready, _events) = rt.block_on(auth.connect(&tokens.token)).unwrap();
     let (proxy, online) = rt.block_on(proxy_with_media(host.port, true));
     let mut h = open_app();
+    let (keys, input) = tokio::sync::watch::channel(Vec::new());
+    h.cx.update(|_, cx| cx.set_global(ripcord_desktop::media::ptt::FakeKeys(input)));
+    let (ctrl, f17, f18) = if cfg!(windows) {
+        (0xA2, 0x80, 0x81)
+    } else {
+        (0x3B, 0x40, 0x4F)
+    };
+    // Pump GPUI across several polls and the release delay, including
+    // transitions that should leave the mic closed and produce no event.
+    let press = |h: &mut Harness, down: &[u16]| {
+        keys.send_replace(down.to_vec());
+        let start = Instant::now();
+        h.wait_until("keyboard poll", |_| {
+            start.elapsed() >= Duration::from_millis(100)
+        });
+    };
     h.sign_in_at(&proxy, &unique("speaker"));
     let chat = h.chat_view();
     let (voice, client) = h.cx.update(|_, cx| {
@@ -3962,7 +3978,8 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
     permissions(vec![ViewChannel, Join, Speak]);
     allowed(&mut h, true);
     live(&mut h, false);
-    talk(&mut h);
+    press(&mut h, &[]);
+    press(&mut h, &[ctrl, f17]);
     live(&mut h, true);
     let (peer, _) = rt
         .block_on(Peer::join(
@@ -3988,16 +4005,13 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
     });
     // Only Ripcord is offline. An old or new talk press must not open a
     // muted microphone, but push-to-mute must still close an open one.
-    talk(&mut h);
+    press(&mut h, &[]);
+    press(&mut h, &[ctrl, f17]);
     assert!(!h.cx.update(|_, cx| voice.read(cx).transmitting()));
+    press(&mut h, &[]);
     h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_muted(false, cx)));
     audible(&mut h);
-    let push_mute = |h: &mut Harness, mute| {
-        h.cx.update(|_, cx| {
-            voice.update(cx, |v, cx| v.set_push_held(Held { talk: false, mute }, cx))
-        });
-    };
-    push_mute(&mut h, true);
+    press(&mut h, &[f18]);
     std::thread::sleep(Duration::from_millis(500));
     let before = mic();
     std::thread::sleep(Duration::from_secs(1));
@@ -4005,36 +4019,34 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
     eprintln!("Offline push-to-mute: {loud} loud mic chunks per second");
     assert_eq!(loud, 0);
     assert!(!h.cx.update(|_, cx| voice.read(cx).transmitting()));
-    push_mute(&mut h, false);
+    press(&mut h, &[]);
     audible(&mut h);
     // A second press stays down through the restore, even when talk is
     // pressed alongside it. Losing the mute latch would open the mic.
-    h.cx.update(|_, cx| {
-        voice.update(cx, |v, cx| {
-            v.set_push_held(
-                Held {
-                    talk: true,
-                    mute: true,
-                },
-                cx,
-            );
-        })
-    });
+    press(&mut h, &[f18, ctrl, f17]);
+    assert!(!h.cx.update(|_, cx| voice.read(cx).transmitting()));
     std::thread::sleep(Duration::from_millis(500));
     let restoring = mic();
     online.send_replace(true);
     h.wait_until("restored seat", |cx| {
-        client.generation() != generation && cx.update(|_, cx| !voice.read(cx).joining)
+        client.generation() != generation
+            && client.state().my_voice().is_some()
+            && cx.update(|_, cx| !voice.read(cx).joining)
     });
     assert!(!h.cx.update(|_, cx| voice.read(cx).transmitting()));
     assert_eq!(mic().loud_since(&restoring), 0, "mute held through restore");
     h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_muted(true, cx)));
-    push_mute(&mut h, false);
-    live(&mut h, false);
+    // F18 changes force the watcher to resend both keys. The talk press
+    // started offline and must stay disarmed until F17 actually goes up.
     let restored = mic();
+    press(&mut h, &[ctrl, f17]);
+    press(&mut h, &[ctrl, f17, f18]);
+    press(&mut h, &[ctrl, f17]);
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(mic().loud_since(&restored), 0, "no stale talk on restore");
-    talk(&mut h);
+    live(&mut h, false);
+    press(&mut h, &[ctrl]);
+    press(&mut h, &[ctrl, f17]);
     live(&mut h, true);
     audible(&mut h);
     rt.block_on(peer.close());
