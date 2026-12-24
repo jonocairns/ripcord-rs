@@ -412,7 +412,7 @@ pub struct Snapshot {
     /// The last thing that went wrong, for a notification.
     pub problem: Option<String>,
     /// Set once LiveKit ends the session for good.
-    pub ended: Option<String>,
+    pub ended: Option<livekit::DisconnectReason>,
 }
 
 impl Snapshot {
@@ -1757,7 +1757,6 @@ impl Worker {
                         _ => Reason::Closed,
                     },
                 );
-                let reason = format!("{reason:?}");
                 self.shared.update(|s| s.ended = Some(reason));
             }
             _ => {}

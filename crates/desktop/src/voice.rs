@@ -397,8 +397,8 @@ impl Voice {
                     result = previews.changed() => result.map(|_| Event::Preview),
                 };
                 let Ok(event) = event else { break };
-                let alive = this.update(cx, |this, cx| match event {
-                    Event::Session => this.session_changed(cx),
+                let alive = this.update_in(cx, |this, window, cx| match event {
+                    Event::Session => this.session_changed(window, cx),
                     Event::Watched => {
                         let frame = this.read(|s| s.frame.clone()).flatten();
                         this.stage
@@ -422,26 +422,36 @@ impl Voice {
         cx.notify();
     }
 
-    fn session_changed(&mut self, cx: &mut Context<Self>) {
+    fn session_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.session else {
             return;
         };
         if let Some(problem) = session.take_problem() {
             self.problem(problem, cx);
         }
-        if session.read(|s| s.ended.is_some()) {
-            // A server restart ends LiveKit too, often before the client has
-            // reconnected and called `reconnected`. Keep the channel so that
-            // rejoins; only an end while connected leaves.
-            let rejoining = self.joining
-                || self.client.status() != Status::Connected
-                || self.client.generation() != self.generation;
-            if !rejoining {
-                let reason = session.read(|s| s.ended.clone()).unwrap_or_default();
-                self.problem(format!("Voice disconnected ({reason})."), cx);
+        // If Ripcord also disconnected, its reconnect already owns recovery.
+        if let Some(reason) = session.read(|s| s.ended)
+            && !self.joining
+            && self.client.status() == Status::Connected
+            && self.client.generation() == self.generation
+        {
+            // A revocation during a LiveKit outage can invalidate the SDK's
+            // reconnect token. Retry once with current grants for this seat.
+            // A failed replacement goes straight to leave in `reconnected`.
+            if reason == livekit::DisconnectReason::JoinFailure
+                && session.read(|s| s.reconnecting)
+                && self
+                    .client
+                    .state()
+                    .my_voice()
+                    .is_some_and(|seat| Some(seat.channel_id) == self.channel_id)
+            {
+                self.reconnected(window, cx);
+            } else {
+                self.problem(format!("Voice disconnected ({reason:?})."), cx);
                 drop(self.leave(cx));
-                return;
             }
+            return;
         }
         let publishing = session.read(|s| [s.sharing.is_some(), s.camera.is_some()]);
         for (old, on) in self.publishing.into_iter().zip(publishing) {
@@ -716,9 +726,8 @@ impl Voice {
         }
     }
 
-    /// After the client reconnects: takes the seat back, keeping the media
-    /// session when the server restored it, or reconnecting media when it
-    /// gave a new seat.
+    /// Restore the seat after a Ripcord reconnect or renew a rejected
+    /// LiveKit token. Keep the media room only if it is still usable.
     pub fn reconnected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(channel_id), false) = (self.channel_id, self.joining) else {
             return;
@@ -813,7 +822,7 @@ impl Voice {
                 if let Some(session) = &this.session {
                     session.resume();
                 }
-                this.session_changed(cx);
+                this.session_changed(window, cx);
                 cx.notify();
             })
             .ok();

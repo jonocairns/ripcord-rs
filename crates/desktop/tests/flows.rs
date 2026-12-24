@@ -3816,7 +3816,7 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn voice_keys_need_a_fresh_press_after_interruption() {
     use ripcord_client::protocol::{
-        ChannelPermission::{Join, Speak, ViewChannel},
+        ChannelPermission::{Join, Speak, ViewChannel, Webcam},
         methods::{
             ChannelOverrideSubject, CreateChannel, CreateChannelParams, SetChannelOverride,
             SetChannelOverrideParams, UpdateChannel, UpdateChannelParams,
@@ -3835,7 +3835,8 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
         ))
         .unwrap();
     let (owner, ready, _events) = rt.block_on(auth.connect(&tokens.token)).unwrap();
-    let (proxy, online) = rt.block_on(proxy_with_media(host.port, true));
+    let (rtc, media) = tokio::sync::watch::channel(true);
+    let (proxy, online) = rt.block_on(proxy_with_media(host.port, Some(media)));
     let mut h = open_app();
     let (keys, input) = tokio::sync::watch::channel(Vec::new());
     h.cx.update(|_, cx| cx.set_global(ripcord_desktop::media::ptt::FakeKeys(input)));
@@ -3880,7 +3881,7 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
         )
         .unwrap();
     };
-    permissions(vec![ViewChannel, Join, Speak]);
+    permissions(vec![ViewChannel, Join, Speak, Webcam]);
     rt.block_on(owner.request::<UpdateChannel>(UpdateChannelParams {
         channel_id,
         private: Some(true),
@@ -3974,10 +3975,10 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
     live(&mut h, false);
     talk(&mut h);
     live(&mut h, true);
-    permissions(vec![ViewChannel, Join]);
+    permissions(vec![ViewChannel, Join, Webcam]);
     allowed(&mut h, false);
     talk(&mut h);
-    permissions(vec![ViewChannel, Join, Speak]);
+    permissions(vec![ViewChannel, Join, Speak, Webcam]);
     allowed(&mut h, true);
     live(&mut h, false);
     press(&mut h, &[]);
@@ -4051,9 +4052,63 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
     press(&mut h, &[ctrl, f17]);
     live(&mut h, true);
     audible(&mut h);
+
+    // Lose only LiveKit signalling, so the SDK misses the token refresh
+    // when the owner revokes camera access. Ripcord still holds our seat.
+    h.cx.update(|_, cx| {
+        voice.update(cx, |v, cx| {
+            v.prefs.camera = Some("ripcord:synthetic".into());
+            v.set_camera(true, cx);
+        })
+    });
+    let camera = || peer.received(speaker, TrackSource::Camera);
+    h.wait_until("published camera", |_| camera().frames > 10);
+    let generation = client.generation();
+    rtc.send_replace(false);
+    live(&mut h, false);
+    permissions(vec![ViewChannel, Join, Speak]);
+    rtc.send_replace(true);
+    h.wait_until("media recovered without camera access", |cx| {
+        assert_eq!(client.generation(), generation);
+        cx.update(|_, cx| {
+            let v = voice.read(cx);
+            assert_eq!(
+                v.channel_id,
+                Some(channel_id),
+                "lost an active Ripcord seat"
+            );
+            !v.joining
+                && v.read(|s| !s.allowed.camera && s.camera.is_none() && s.preview().is_none())
+                    == Some(true)
+        })
+    });
+    live(&mut h, false);
+    let silent = mic();
+    let stopped = camera();
+    press(&mut h, &[ctrl, f17, f18]);
+    press(&mut h, &[ctrl, f17]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        mic().loud_since(&silent),
+        0,
+        "old talk after media recovery"
+    );
+    assert_eq!(camera().frames_since(&stopped), 0);
+    press(&mut h, &[ctrl]);
+    press(&mut h, &[ctrl, f17]);
+    live(&mut h, true);
+    audible(&mut h);
+
+    // Losing the seat itself during a second outage must end the call.
+    rtc.send_replace(false);
+    live(&mut h, false);
+    permissions(vec![ViewChannel]);
+    rtc.send_replace(true);
+    h.wait_until("removed from voice", |cx| {
+        client.state().my_voice().is_none()
+            && cx.update(|_, cx| voice.read(cx).channel_id.is_none())
+    });
     rt.block_on(peer.close());
-    h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
-    h.wait_until("seat released", |_| client.state().my_voice().is_none());
     rt.block_on(owner.request::<DeleteChannel>(ChannelIdParams { channel_id }))
         .unwrap();
 }
@@ -4061,34 +4116,37 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
 /// Cut only the desktop's WebSocket and LiveKit signalling. The other peer
 /// stays on the server directly; no host network settings change.
 async fn signalling_proxy(port: u16) -> (String, tokio::sync::watch::Sender<bool>) {
-    proxy_with_media(port, false).await
+    proxy_with_media(port, None).await
 }
 
-async fn proxy_with_media(port: u16, keep_rtc: bool) -> (String, tokio::sync::watch::Sender<bool>) {
+async fn proxy_with_media(
+    port: u16,
+    media: Option<tokio::sync::watch::Receiver<bool>>,
+) -> (String, tokio::sync::watch::Sender<bool>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", proxy.local_addr().unwrap());
     let (online, status) = tokio::sync::watch::channel(true);
+    let media = media.unwrap_or_else(|| status.clone());
     tokio::spawn(async move {
         while let Ok((mut client, _)) = proxy.accept().await {
             let mut connection = status.clone();
-            if !*connection.borrow_and_update() {
-                continue;
-            }
+            let media = media.clone();
             tokio::spawn(async move {
+                let mut prefix = [0; 8];
+                if client.read_exact(&mut prefix).await.is_err() {
+                    return;
+                }
+                if &prefix == b"GET /rtc" {
+                    connection = media;
+                }
+                if !*connection.borrow_and_update() {
+                    return;
+                }
                 if let Ok(mut server) = TcpStream::connect(("127.0.0.1", port)).await {
-                    if keep_rtc {
-                        let mut prefix = [0; 8];
-                        if client.read_exact(&mut prefix).await.is_err()
-                            || server.write_all(&prefix).await.is_err()
-                        {
-                            return;
-                        }
-                        if &prefix == b"GET /rtc" {
-                            let _ = tokio::io::copy_bidirectional(&mut server, &mut client).await;
-                            return;
-                        }
+                    if server.write_all(&prefix).await.is_err() {
+                        return;
                     }
                     tokio::select! {
                         _ = connection.changed() => (),
