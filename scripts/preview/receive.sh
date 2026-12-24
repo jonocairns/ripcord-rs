@@ -23,11 +23,8 @@ flock -n 8
 api() {
   curl -fsS --max-time 30 "https://api.github.com/repos/$repo/$1"
 }
-head_sha() {
-  api git/ref/heads/main | jq -er '.object.sha | select(test("^[a-f0-9]{40}$"))'
-}
 
-sha=$(head_sha)
+sha=$(bash "$config/release-sha.sh")
 run=$(api "actions/workflows/preview.yml/runs?event=push&branch=main&head_sha=$sha&per_page=1" |
   jq -er --arg sha "$sha" --arg repo "$repo" '.workflow_runs[0] | select(
     .status == "in_progress" and .head_sha == $sha and .head_repository.full_name == $repo and
@@ -69,7 +66,7 @@ tar -xzOf "$server" "$config_blob" >image.json
 echo "$image  image.json" | sha256sum -c -
 jq -e --arg sha "$sha" '.architecture == "amd64" and .os == "linux" and
   .config.Labels["org.opencontainers.image.revision"] == $sha' image.json >/dev/null
-test "$(head_sha)" = "$sha"
+test "$(bash "$config/release-sha.sh")" = "$sha"
 docker load -i "$server"
 RIPCORD_PREVIEW_URL=$url RIPCORD_PREVIEW_PROXY=$proxy bash "$config/tycho.sh" "$ip" "$sha" "sha256:$image"
 echo "$sha" >packages/revision

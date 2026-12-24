@@ -1,0 +1,33 @@
+name: Release Please
+on:
+  push:
+    branches: [main]
+  # Catch up on feature merges that arrived while the release was pending a tag.
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  update-pr:
+    if: >-
+      github.repository == 'jonocairns/ripcord-rs' && github.ref == 'refs/heads/main' &&
+      github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
+    concurrency: ripcord-release-pr
+    runs-on: ubuntu-24.04
+    environment: release
+    steps:
+      # The App's pushes trigger normal pull_request CI. Scope the token to this repo.
+      - id: bot
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ steps.bot.outputs.token }}
+          target-branch: main
+          skip-github-release: true

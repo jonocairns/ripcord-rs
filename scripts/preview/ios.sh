@@ -62,8 +62,7 @@ if [[ -z ${key:-} ]]; then
   exit 0
 fi
 codesign --verify --strict --deep "$app"
-head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
-test "$head" = "$GITHUB_SHA" || exit 0
+test "$(bash scripts/preview/release-sha.sh)" = "$GITHUB_SHA"
 options="$RUNNER_TEMP/export.plist"
 plutil -create xml1 "$options"
 plutil -insert method -string app-store-connect "$options"
