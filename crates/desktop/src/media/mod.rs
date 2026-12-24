@@ -834,7 +834,7 @@ struct Worker {
     watch: Vec<(String, TrackSource)>,
     /// TrackUnsubscribed fires before publication.track() is cleared. Only
     /// subscription events can tell us which receiver to start for a reused SID.
-    subscribed: HashMap<TrackSid, RemoteTrack>,
+    subscribed: HashMap<TrackSid, Receiver>,
     /// Counter readings per track sid at the last stats tick.
     last_frames: HashMap<TrackSid, (u64, u64, u64)>,
     /// Signalled by the audio streams when a device fails or goes away.
@@ -846,6 +846,29 @@ struct Worker {
     tasks: HashMap<TrackSid, tokio::task::AbortHandle>,
     ended_tx: mpsc::UnboundedSender<(Kind, ShareSound)>,
     shared: Arc<Shared>,
+}
+
+struct Receiver {
+    track: RemoteTrack,
+    enabled: bool,
+}
+
+impl Receiver {
+    fn set_enabled(&mut self, publication: &RemoteTrackPublication, wanted: bool) {
+        if self.enabled == wanted {
+            return;
+        }
+        self.enabled = wanted;
+        // LiveKit 0.13's publication.set_enabled unwraps a second track lookup
+        // that can race unpublish. Toggle our owned receiver instead, then send
+        // the same SFU track settings (including enabled) at unchanged dimensions.
+        if wanted {
+            self.track.enable();
+        } else {
+            self.track.disable();
+        }
+        publication.update_video_dimensions(publication.dimension());
+    }
 }
 
 /// Process memory in MB: (RSS, footprint). Footprint is what macOS charges
@@ -1170,8 +1193,10 @@ impl Worker {
         // Tracks subscribed before a reopen play through the new mixer.
         for participant in self.room.remote_participants().values() {
             for publication in participant.track_publications().values() {
-                if publication.is_enabled()
-                    && let Some(RemoteTrack::Audio(track)) = self.subscribed.get(&publication.sid())
+                if let Some(Receiver {
+                    track: RemoteTrack::Audio(track),
+                    enabled: true,
+                }) = self.subscribed.get(&publication.sid())
                 {
                     self.play(participant, publication, track.clone());
                 }
@@ -1700,7 +1725,13 @@ impl Worker {
                 }
             }
             RoomEvent::TrackSubscribed { track, .. } => {
-                self.subscribed.insert(track.sid(), track);
+                self.subscribed.insert(
+                    track.sid(),
+                    Receiver {
+                        track,
+                        enabled: true,
+                    },
+                );
             }
             RoomEvent::TrackUnsubscribed { track, .. } => {
                 let sid = track.sid();
@@ -1916,15 +1947,15 @@ impl Worker {
                 if wanted && (!publication.is_desired() || reconnected) {
                     publication.set_subscribed(true);
                 }
-                publication.set_enabled(wanted);
                 let sid = publication.sid();
+                let Some(receiver) = self.subscribed.get_mut(&sid) else {
+                    continue;
+                };
+                receiver.set_enabled(&publication, wanted);
                 if !wanted && self.tasks.contains_key(&sid) {
                     self.stop_remote(&sid);
-                } else if wanted
-                    && !self.tasks.contains_key(&sid)
-                    && let Some(track) = self.subscribed.get(&sid)
-                {
-                    start.push((participant, publication, track.clone()));
+                } else if wanted && !self.tasks.contains_key(&sid) {
+                    start.push((participant, publication, receiver.track.clone()));
                 }
             }
         }
@@ -1981,7 +2012,11 @@ impl Worker {
     /// source against encoded frames for our own, and memory.
     async fn stats(&mut self) {
         for sid in self.viewing.keys() {
-            let Some(RemoteTrack::Video(track)) = self.subscribed.get(sid) else {
+            let Some(Receiver {
+                track: RemoteTrack::Video(track),
+                ..
+            }) = self.subscribed.get(sid)
+            else {
                 continue;
             };
             for stat in track.get_stats().await.unwrap_or_default() {
