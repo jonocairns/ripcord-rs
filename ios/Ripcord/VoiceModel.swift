@@ -275,7 +275,7 @@ final class VoiceModel {
             stopWatching()
         }
         guard !restoring else { return }
-        guard current != generation || room == nil else { return }
+        guard current != generation || room == nil || reconnectingWithRevokedSource(channelId, state) else { return }
         generation = current
         scheduleRecovery()
     }
@@ -285,15 +285,30 @@ final class VoiceModel {
         Task { if id == callID { await recover() } }
     }
 
+    // A full SDK reconnect reuses its token on every attempt. The proxy
+    // rejects even an unused video grant once Ripcord has withdrawn it.
+    private func reconnectingWithRevokedSource(_ channel: Int64, _ state: ClientState) -> Bool {
+        guard room?.connectionState == .reconnecting, seatedGeneration == generation,
+            client.hasChannelPermission(channelId: channel, permission: .joinVoiceChannels)
+        else { return false }
+        if sources.contains(.camera), !client.hasChannelPermission(channelId: channel, permission: .enableWebcam) {
+            return true
+        }
+        if sources.contains(.screenShare), !client.hasChannelPermission(channelId: channel, permission: .shareScreen) {
+            return true
+        }
+        return canSpeak && state.channels.contains { $0.id == channel && $0.private }
+            && !state.channelPermissions.contains { $0.channelId == channel && $0.permissions.contains(.speak) }
+    }
+
     private var republishExpired: Bool {
         guard let republishDeadline, !micMuted, let room, room.connectionState == .connected else { return false }
         return .now >= republishDeadline && room.localParticipant.trackPublications.isEmpty
     }
 
     /// Takes back the seat with `voice.restoreOrJoin`. A restored seat keeps
-    /// its room unless its microphone failed to republish. A new seat
-    /// comes with a new token the old room cannot use, so the media
-    /// reconnects with it. Mute, deafen and watching carry over.
+    /// its room unless its microphone failed to republish or its old token
+    /// grants a revoked source. Mute, deafen and watching carry over.
     func recover() async {
         guard let channelId, !restoring else { return }
         let id = callID
@@ -315,7 +330,8 @@ final class VoiceModel {
             let joined = try await client.voiceRestoreOrJoin(
                 channelId: channelId, micMuted: micMuted, soundMuted: deafened, trace: trace)
             guard id == callID else { return }
-            if joined.restored, let room, room.connectionState != .disconnected, !republishExpired {
+            let revoked = !Set(sources).isSubset(of: joined.sources)
+            if joined.restored, !revoked, let room, room.connectionState != .disconnected, !republishExpired {
                 sources = joined.sources
                 if room.connectionState == .connected {
                     mediaRestored(trace)
@@ -325,9 +341,7 @@ final class VoiceModel {
                 sync()
                 await applyMicrophone()
             } else {
-                await dropMedia()?.disconnect()
-                guard id == callID else { return }
-                try await connect(joined, trace: trace)
+                try await replaceRoom(joined, retry: revoked, trace: trace)
             }
             if id == callID { restoreTrace = nil }
         } catch RipcordError.Network, RipcordError.Closed {
@@ -340,6 +354,31 @@ final class VoiceModel {
             errorMessage = Self.message(for: error)
             InteractionSounds.play(.leave)
             if await disconnect() { try? await client.voiceLeave() }
+        }
+    }
+
+    // Replacing a room with a rejected token cancels LiveKit's retry loop.
+    // Give signalling the same grace if it is still unreachable.
+    private func replaceRoom(_ joined: VoiceJoinOutput, retry: Bool, trace: VoiceTrace?) async throws {
+        let id = callID
+        let deadline = ContinuousClock.now + .seconds(45)
+        var delay = 1
+        var grant = joined
+        await dropMedia()?.disconnect()
+        while id == callID {
+            do {
+                try await connect(grant, trace: trace)
+                return
+            } catch {
+                guard retry, ContinuousClock.now < deadline, id == callID else { throw error }
+                await dropMedia()?.disconnect()
+                try await Task.sleep(for: .seconds(delay))
+                guard id == callID else { return }
+                delay = min(delay * 2, 7)
+                trace?.retry()
+                grant = try await client.voiceRestoreOrJoin(
+                    channelId: joined.channelId, micMuted: micMuted, soundMuted: deafened, trace: trace)
+            }
         }
     }
 
@@ -674,6 +713,10 @@ final class VoiceModel {
             reconnectTrace = client.beginVoice(operation: .reconnect, channelId: channelId)
             reconnectTrace?.record(step: .disconnected)
             reconnectTrace?.retry()
+            // The permission update may have arrived during the SDK's
+            // quick attempt, which still reports itself as connected.
+            connectionChanged(client.status(), state: client.state())
+            guard self.room === room else { return }
         } else if room.connectionState == .connected, let trace = reconnectTrace {
             mediaRestored(trace)
         }

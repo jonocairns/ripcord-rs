@@ -75,7 +75,15 @@ final class VoiceLifetimeTests: XCTestCase {
             XCTAssertTrue(condition(), file: file, line: line)
         }
 
+        func testRevokedVideoDuringSignallingLossRenewsRoom() async throws {
+            try await revokeDuringSignallingLoss(loseSeat: false)
+        }
+
         func testLostSeatStopsMediaWithoutLiveKitRemoval() async throws {
+            try await revokeDuringSignallingLoss(loseSeat: true)
+        }
+
+        private func revokeDuringSignallingLoss(loseSeat: Bool) async throws {
             let (session, voice, _) = try await signedIn(proxy: true)
             let client = try XCTUnwrap(session.client)
             let channel = try XCTUnwrap(client.state().channels.first { $0.name == "stage" }).id
@@ -106,12 +114,32 @@ final class VoiceLifetimeTests: XCTestCase {
             XCTAssertTrue(original.localParticipant.isMicrophoneEnabled())
             try Data().write(to: down)
             try await waitFor { original.connectionState == .reconnecting }
-            try Data("\(voice.myId) no-join".utf8).write(to: flag, options: .atomic)
-            try await waitFor { !hasVideo() && !hasSeat() }
-            try await waitFor { voice.channelId == nil && !SyntheticAudio.recording.withLock { $0 } }
-            XCTAssertEqual(AudioManager.shared.mixer.micVolume, 0)
-            XCTAssertEqual(AudioManager.shared.mixer.outputVolume, 0)
-            XCTAssertFalse(voice.publishing)
+            let command = loseSeat ? "\(voice.myId) no-join" : String(voice.myId)
+            try Data(command.utf8).write(to: flag, options: .atomic)
+            try await waitFor { !hasVideo() && hasSeat() == !loseSeat }
+            if loseSeat {
+                try await waitFor { voice.channelId == nil && !SyntheticAudio.recording.withLock { $0 } }
+                XCTAssertEqual(AudioManager.shared.mixer.micVolume, 0)
+                XCTAssertEqual(AudioManager.shared.mixer.outputVolume, 0)
+                XCTAssertFalse(voice.publishing)
+            } else {
+                // Keep signalling down through the first renewal. Losing
+                // that attempt must not surrender the seat or reopen input.
+                try await waitFor { original.connectionState == .disconnected && voice.sources == [.microphone] }
+                try await Task.sleep(for: .milliseconds(250))
+                XCTAssertEqual(voice.channelId, channel)
+                XCTAssertFalse(SyntheticAudio.recording.withLock { $0 })
+                try FileManager.default.removeItem(at: down)
+                try await waitFor {
+                    connected !== original && connected?.connectionState == .connected
+                        && connected?.localParticipant.isMicrophoneEnabled() == true
+                }
+                XCTAssertEqual(voice.channelId, channel)
+                XCTAssertEqual(voice.sources, [.microphone])
+                XCTAssertEqual(connected?.localParticipant.trackPublications.count, 1)
+                XCTAssertTrue(SyntheticAudio.recording.withLock { $0 })
+                XCTAssertTrue(hasSeat())
+            }
             XCTAssertEqual(client.generation(), generation)
             XCTAssertEqual(client.status(), .connected)
             await session.signOut()
