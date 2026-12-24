@@ -272,8 +272,8 @@ pub(super) fn enumerate() -> Result<Sources> {
     let mut owners = HashMap::new();
     let windows = windows.into_iter().filter_map(|hwnd| unsafe {
         let (pid, handle) = window_owner(hwnd)?;
-        // Keep the frame pinned for the picture. A minimized app is still
-        // an audio choice, even without a capturable frame.
+        // Minimized windows can still identify an audio source, unless
+        // Windows detached the app's CoreWindow from its host frame.
         let item = if IsIconic(hwnd).as_bool() {
             None
         } else {

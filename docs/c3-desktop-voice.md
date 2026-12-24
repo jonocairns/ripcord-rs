@@ -53,6 +53,14 @@ Before shipping, share a window with another app's sound, then a display with th
 
 On macOS, minimize the audio app, hide it or move it to another Space. Check each state both before opening the picker and after selecting the app. Its audio should remain available without adding off-screen windows to the picture list. On Windows, try a UWP app: the frame stays in the picture list, but only its CoreWindow process should appear for audio. A missing or ambiguous owner should leave the frame available for video without offering the shared frame host for sound.
 
+If a minimized Windows app disappears from the audio list, restore it and reopen the picker. Windows can detach the app from its host window when minimized, leaving Ripcord unable to identify whose sound to capture.
+
+## Watch several streams in one call
+
+Select **LIVE** or **CAM** beside a participant to add their screen or camera to the grid. **Stop watching** removes just that video. Stopping a screen also silences its audio without muting the person’s voice or their camera.
+
+Update the server before the desktop clients if you rely on viewer sounds. Older servers can carry the videos but don’t understand the new per-stream `voice.watchTrack` notifications. The updated server still accepts `voice.watch` from clients that watch one stream at a time.
+
 ## Bitrates follow v2.8, except the screen-share start cap
 
 The tables are v2.8's `screen` and `camera` tables from `apps/client/src/components/voice-provider/video/video-bitrate-policy.ts`, unchanged. A preset picks the first row whose pixel count is at least its own, then the first column whose frame rate is at least its own. Video is H.264, one layer without simulcast, with `MaintainFramerateAndResolution`.
