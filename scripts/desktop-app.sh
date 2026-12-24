@@ -150,7 +150,21 @@ if [ "$dmg" = 1 ]; then
   rm -rf "$stage" "$image" && mkdir -p "$stage"
   /usr/bin/ditto "$app" "$stage/$name.app"
   ln -s /Applications "$stage/Applications"
-  /usr/bin/hdiutil create -quiet -volname "$name" -srcfolder "$stage" -format UDZO -ov "$image"
+  # Hosted Macs have failed to create a DMG from an otherwise valid bundle.
+  # Keep the native error and retry only image creation, never signing or upload.
+  for attempt in 1 2 3; do
+    if /usr/bin/hdiutil create -volname "$name" -srcfolder "$stage" -format UDZO -ov "$image" >&2; then
+      break
+    else
+      status=$?
+    fi
+    echo "DMG creation failed (attempt $attempt/3, exit $status)" >&2
+    du -sh "$stage" >&2 || true
+    df -h "$out" >&2 || true
+    rm -f "$image"
+    if [ "$attempt" = 3 ]; then exit "$status"; fi
+    sleep 5
+  done
   rm -rf "$stage"
   echo "$image"
 fi
