@@ -2509,10 +2509,10 @@ impl ChatView {
             .position(|w| Some(w.stage.entity_id()) == self.pinned_video)
             .filter(|_| watches.len() > 1)
             .map(|i| watches.remove(i));
-        // Only the other videos scroll. Put them below the pin when a side
-        // column would leave too little room for the large picture.
+        // Stack the other videos when a side column would crowd the pin.
         let rail = pinned.is_some() && width >= logical(ui(768.));
         let stacked = pinned.is_some() && !rail;
+        let stacked_chat = stacked && !self.stage_open;
         let tile_width = if stacked { ui(216.) } else { ui(264.) };
         let grid_width = if rail { logical(tile_width) } else { width };
         let columns = ((watches.len() as f32).sqrt().ceil() as usize)
@@ -2536,6 +2536,7 @@ impl ChatView {
                     .h(ui(144. * rows as f32))
                     .max_h(gpui::relative(if rows == 1 { 0.38 } else { 0.58 }))
             })
+            .when(stacked_chat, |el| el.min_h(ui(96.)))
             .children(watches.chunks(columns).map(|row| {
                 h_flex()
                     .w_full()
@@ -2557,7 +2558,13 @@ impl ChatView {
                 .flex_1()
                 // In chat, make room for a second thumbnail row above the messages.
                 .flex_grow(if stacked && rows > 1 { 3.5 } else { 1.6 })
-                .min_h(if stacked { ui(176.) } else { ui(120.) })
+                .min_h(if stacked && self.stage_open {
+                    ui(176.)
+                } else {
+                    ui(120.)
+                })
+                // Scroll the stage rather than push a wrapped draft out of chat.
+                .when(stacked_chat, |el| el.overflow_y_scroll())
                 .bg(colors.stage)
                 .gap(space::XS)
                 .border_b_1()
