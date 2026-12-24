@@ -3990,9 +3990,11 @@ fn voice_stage_keeps_chat_and_watched_media() {
     assert_eq!(h.cx.debug_bounds(camera), Some(pin));
     let revealed = h.cx.debug_bounds(last).unwrap();
     assert!(revealed.top() >= pin.bottom() && revealed.bottom() <= stage.bottom());
+    // The sidebar badge can be below the fold at 150% in a populated server.
+    h.click(format!("stop-watching-screen-{}", share.user_id).leak());
+    assert!(h.cx.debug_bounds(last).is_none());
     h.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(820.)));
     h.cx.run_until_parked();
-    h.click(watch);
     h.click("open-settings");
     h.click("page-Appearance");
     h.click("restore-defaults");
