@@ -53,7 +53,7 @@ struct VoiceChannelView: View {
                             .accessibilityIdentifier("voiceMemberCount")
                     } else {
                         if let watching = voice.watching {
-                            watched(voice, userId: watching)
+                            watched(voice, userId: watching, bounds: bounds.size)
                         }
                         ForEach(voice.sharers, id: \.self) { id in
                             if id != voice.watching && id != voice.myId {
@@ -103,17 +103,36 @@ struct VoiceChannelView: View {
         .padding(.vertical, RipcordTheme.Space.sm)
     }
 
-    @ViewBuilder private func watched(_ voice: VoiceModel, userId: Int64) -> some View {
+    @ViewBuilder private func watched(_ voice: VoiceModel, userId: Int64, bounds: CGSize) -> some View {
         let colors = RipcordTheme.palette
         let name = shareName(of: userId, voice: voice)
+        let width = bounds.width - 2 * RipcordTheme.Space.lg
+        let height = bounds.height - 2 * RipcordTheme.Space.lg - RipcordTheme.Size.touch - RipcordTheme.Space.md
+        let video = voice.watchedVideo
+        let ratio = video.width > 0 ? CGFloat(video.height) / CGFloat(video.width) : 9 / 16
         VStack(alignment: .leading, spacing: RipcordTheme.Space.md) {
             HStack(spacing: RipcordTheme.Space.sm) {
                 Text(name).font(RipcordTheme.Typography.title)
-                    .foregroundStyle(colors.heading).fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(colors.heading).lineLimit(1).truncationMode(.middle)
                 Text("Live").font(RipcordTheme.Typography.section).foregroundStyle(colors.liveScreen)
                     .padding(.horizontal, RipcordTheme.Space.sm).padding(.vertical, RipcordTheme.Space.xs)
                     .background(colors.liveBadge, in: Capsule()).fixedSize()
+                Spacer(minLength: 0)
+                Button { voice.stopWatching() } label: {
+                    Image(systemName: "xmark")
+                        .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Stop watching").accessibilityIdentifier("stopWatching")
+                Button { expanded = true } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Expand screen share").accessibilityIdentifier("expandScreen")
             }
+            .buttonStyle(.plain).font(RipcordTheme.Typography.title).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .foregroundStyle(colors.body)
             ZStack {
                 if let track = voice.watchedTrack {
                     colors.mediaBackdrop
@@ -123,11 +142,9 @@ struct VoiceChannelView: View {
                     ProgressView("Connecting to screen share…")
                         .font(RipcordTheme.Typography.label).multilineTextAlignment(.center)
                         .tint(colors.mediaInk).foregroundStyle(colors.mediaInk)
-                        .padding(.top, RipcordTheme.Size.touch)
                 }
             }
-            .aspectRatio(16 / 9, contentMode: .fit)
-            .clipShape(RoundedRectangle(cornerRadius: RipcordTheme.Radius.panel))
+            .frame(height: max(RipcordTheme.Size.touch, min(width * ratio, height)))
             .contentShape(Rectangle())
             .onTapGesture { expanded = true }
             .accessibilityElement()
@@ -136,29 +153,6 @@ struct VoiceChannelView: View {
             .accessibilityIdentifier("screenVideo")
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { expanded = true }
-            .overlay(alignment: .topTrailing) {
-                HStack(spacing: 0) {
-                    Button {
-                        voice.stopWatching()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Stop watching").accessibilityIdentifier("stopWatching")
-                    Button {
-                        expanded = true
-                    } label: {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Expand screen share").accessibilityIdentifier("expandScreen")
-                }
-                .buttonStyle(.plain).font(RipcordTheme.Typography.title).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                .foregroundStyle(colors.mediaInk)
-                .background(colors.mediaScrim, in: Capsule()).padding(RipcordTheme.Space.sm)
-            }
         }
     }
 

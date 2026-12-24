@@ -2301,6 +2301,34 @@ impl ChatView {
                         .gap(space::XS)
                         .border_b_1()
                         .border_color(colors.rule)
+                        .when(voice.preview.read(cx).frame.is_some(), |panel| {
+                            panel.child(
+                                div()
+                                    .id("camera-preview")
+                                    .debug_selector(|| "camera-preview".into())
+                                    .role(gpui::Role::Image)
+                                    .aria_label("Your camera preview")
+                                    .relative()
+                                    .w_full()
+                                    .h(ui(108.))
+                                    .flex_none()
+                                    .rounded(radius::CONTROL)
+                                    .overflow_hidden()
+                                    .child(voice.preview.clone())
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .bottom(space::XS)
+                                            .left(space::XS)
+                                            .px(space::XS)
+                                            .rounded(radius::SM)
+                                            .bg(colors.media_backdrop.opacity(0.75))
+                                            .text_color(colors.media_ink)
+                                            .type_role(Role::Timestamp)
+                                            .child("You"),
+                                    ),
+                            )
+                        })
                         .child(
                             h_flex()
                                 .gap(space::SM)

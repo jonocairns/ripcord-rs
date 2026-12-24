@@ -158,8 +158,9 @@ pub struct Voice {
     /// The picker's name for what is shared, while the share lasts.
     pub share_name: Option<String>,
     pub stage: Entity<Stage>,
+    pub preview: Entity<Stage>,
     recording_key: bool,
-    push_keys: Option<(Task<()>, tokio::sync::watch::Sender<Duration>)>,
+    push_keys: Option<(Task<()>, tokio::sync::watch::Sender<ptt::Controls>)>,
     _session_events: Option<Task<()>>,
     _quit: gpui::Subscription,
 }
@@ -191,6 +192,7 @@ impl Voice {
             share_preset: media::P1080_60,
             share_name: None,
             stage: cx.new(|_| Stage::default()),
+            preview: cx.new(|_| Stage::default()),
             recording_key: false,
             push_keys: None,
             _session_events: None,
@@ -205,7 +207,7 @@ impl Voice {
         &mut self,
         cx: &mut Context<Self>,
     ) -> impl std::future::Future<Output = ()> + use<> {
-        let session = self.session.take();
+        let leaving = self.session.take().map(Session::leave);
         let client = self.client.clone();
         let seated = self.channel_id.take().is_some();
         net::spawn(cx, async move {
@@ -215,8 +217,8 @@ impl Voice {
                 }
             };
             let media = async {
-                if let Some(session) = session {
-                    session.leave().await;
+                if let Some(leaving) = leaving {
+                    leaving.await;
                 }
             };
             tokio::join!(server, media);
@@ -376,30 +378,40 @@ impl Voice {
     fn attach(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
         let mut changes = session.subscribe();
         let mut frames = session.subscribe_frames();
+        let mut previews = session.subscribe_preview();
         self.mic_epoch = session.read(|s| s.mic_epoch);
         self.generation = self.client.generation();
         self.session = Some(session);
         self.reset_push_keys(cx);
         self.apply_audio(cx);
-        let stage = self.stage.clone();
+        enum Event {
+            Session,
+            Watched,
+            Preview,
+        }
         self._session_events = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
-                let frame = tokio::select! {
-                    changed = changes.changed() => {
-                        if changed.is_err() { break; }
-                        false
-                    }
-                    changed = frames.changed() => {
-                        if changed.is_err() { break; }
-                        true
-                    }
+                let event = tokio::select! {
+                    result = changes.changed() => result.map(|_| Event::Session),
+                    result = frames.changed() => result.map(|_| Event::Watched),
+                    result = previews.changed() => result.map(|_| Event::Preview),
                 };
-                let alive = this.update(cx, |this, cx| {
-                    if frame {
-                        this.show_frame(&stage, cx);
+                let Ok(event) = event else { break };
+                let alive = this.update_in(cx, |this, window, cx| match event {
+                    Event::Session => this.session_changed(window, cx),
+                    Event::Watched => {
+                        let frame = this.read(|s| s.frame.clone()).flatten();
+                        this.stage
+                            .update(cx, |stage, cx| stage.set_frame(frame, cx));
                         this.confirm_watch(cx);
-                    } else {
-                        this.session_changed(cx);
+                    }
+                    Event::Preview => {
+                        let frame = this.read(media::Snapshot::preview).flatten();
+                        if frame.is_some() != this.preview.read(cx).frame.is_some() {
+                            cx.notify();
+                        }
+                        this.preview
+                            .update(cx, |stage, cx| stage.set_frame(frame, cx));
                     }
                 });
                 if alive.is_err() {
@@ -410,34 +422,36 @@ impl Voice {
         cx.notify();
     }
 
-    fn show_frame(&self, stage: &Entity<Stage>, cx: &mut Context<Self>) {
-        let frame = self.read(|s| s.frame.clone()).flatten();
-        stage.update(cx, |stage, cx| {
-            stage.frame = frame;
-            cx.notify();
-        });
-    }
-
-    fn session_changed(&mut self, cx: &mut Context<Self>) {
+    fn session_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.session else {
             return;
         };
         if let Some(problem) = session.take_problem() {
             self.problem(problem, cx);
         }
-        if session.read(|s| s.ended.is_some()) {
-            // A server restart ends LiveKit too, often before the client has
-            // reconnected and called `reconnected`. Keep the channel so that
-            // rejoins; only an end while connected leaves.
-            let rejoining = self.joining
-                || self.client.status() != Status::Connected
-                || self.client.generation() != self.generation;
-            if !rejoining {
-                let reason = session.read(|s| s.ended.clone()).unwrap_or_default();
-                self.problem(format!("Voice disconnected ({reason})."), cx);
+        // If Ripcord also disconnected, its reconnect already owns recovery.
+        if let Some(reason) = session.read(|s| s.ended)
+            && !self.joining
+            && self.client.status() == Status::Connected
+            && self.client.generation() == self.generation
+        {
+            // A revocation during a LiveKit outage can invalidate the SDK's
+            // reconnect token. Retry once with current grants for this seat.
+            // A failed replacement goes straight to leave in `reconnected`.
+            if reason == livekit::DisconnectReason::JoinFailure
+                && session.read(|s| s.reconnecting)
+                && self
+                    .client
+                    .state()
+                    .my_voice()
+                    .is_some_and(|seat| Some(seat.channel_id) == self.channel_id)
+            {
+                self.reconnected(window, cx);
+            } else {
+                self.problem(format!("Voice disconnected ({reason:?})."), cx);
                 drop(self.leave(cx));
-                return;
             }
+            return;
         }
         let publishing = session.read(|s| [s.sharing.is_some(), s.camera.is_some()]);
         for (old, on) in self.publishing.into_iter().zip(publishing) {
@@ -458,14 +472,15 @@ impl Voice {
         self.stage.update(cx, |stage, cx| {
             stage.fps = fps;
             if watching.is_none() || frame_cleared {
-                stage.frame = None;
+                stage.set_frame(None, cx);
+            } else {
+                cx.notify();
             }
-            cx.notify();
         });
         let epoch = session.read(|s| s.mic_epoch);
         if self.mic_epoch != epoch {
             self.mic_epoch = epoch;
-            self.reset_push_keys(cx);
+            self.disarm_talk();
             self.apply_audio(cx);
         }
         cx.notify();
@@ -508,7 +523,7 @@ impl Voice {
         // Unmuting while deafened undeafens too, as in v2.8.
         if !muted && self.deafened {
             self.deafened = false;
-            self.reset_push_keys(cx);
+            self.disarm_talk();
         }
         self.apply_audio(cx);
         if changed && let Some(session) = &self.session {
@@ -528,7 +543,7 @@ impl Voice {
                 cx,
             );
             self.deafened = deafened;
-            self.reset_push_keys(cx);
+            self.disarm_talk();
         }
         self.apply_audio(cx);
         cx.notify();
@@ -541,7 +556,7 @@ impl Voice {
         cx.notify();
     }
 
-    fn can_use_keys(&self) -> bool {
+    fn can_push_to_talk(&self) -> bool {
         !self.recording_key
             && !self.deafened
             && !self.joining
@@ -556,25 +571,34 @@ impl Voice {
     }
 
     pub fn set_push_held(&mut self, held: ptt::Held, cx: &mut Context<Self>) {
-        if self.can_use_keys() {
-            self.held = held;
-        } else {
-            self.held.talk = false;
+        // LiveKit can still carry speech while Ripcord is offline. Only
+        // opening a muted mic needs a current seat and a fresh talk press.
+        self.held.talk = held.talk && self.can_push_to_talk();
+        if !self.recording_key {
+            self.held.mute = held.mute;
         }
         self.apply_audio(cx);
         cx.notify();
     }
 
-    /// Forget talk immediately. Keep an active mute through recording or
-    /// interruption until we can check its primary before reopening the mic.
+    fn disarm_talk(&mut self) {
+        self.held.talk = false;
+        if let Some((_, controls)) = &self.push_keys {
+            controls.send_modify(|state| state.talk_epoch += 1);
+        }
+    }
+
+    /// Only replace the watcher when the bindings or recorder change.
+    /// Keep an active mute while the recorder owns the keyboard.
     fn reset_push_keys(&mut self, cx: &mut Context<Self>) {
         self.push_keys = None;
         self.held.talk = false;
-        if !ptt::SUPPORTED {
+        let fake = cx.try_global::<ptt::FakeKeys>().cloned();
+        if !ptt::SUPPORTED && fake.is_none() {
             self.held.mute = false;
             return;
         }
-        if !self.can_use_keys() {
+        if self.recording_key || self.session.is_none() {
             return;
         }
         let Some(mut keys) = ptt::Keys::new(
@@ -585,23 +609,40 @@ impl Voice {
             self.held.mute = false;
             return;
         };
-        self.held = keys.initial(self.held.mute);
-        let (delay, changes) =
-            tokio::sync::watch::channel(Duration::from_millis(self.prefs.push_release_delay_ms));
-        let (tx, mut rx) = tokio::sync::watch::channel(self.held);
-        drop(net::spawn(cx, keys.watch(changes, tx)));
+        self.held = keys.initial(self.held.mute, fake.as_ref());
+        let (controls, changes) = tokio::sync::watch::channel(ptt::Controls {
+            delay: Duration::from_millis(self.prefs.push_release_delay_ms),
+            talk_epoch: 0,
+        });
+        let (tx, mut rx) = tokio::sync::watch::channel((0, self.held));
+        drop(net::spawn(cx, keys.watch(fake, changes, tx)));
         let task = cx.spawn(async move |this, cx| {
             while rx.changed().await.is_ok() {
-                let held = *rx.borrow_and_update();
+                let (epoch, mut held) = *rx.borrow_and_update();
                 if this
-                    .update(cx, |this, cx| this.set_push_held(held, cx))
+                    .update(cx, |this, cx| {
+                        let Some((_, controls)) = &this.push_keys else {
+                            return;
+                        };
+                        held.talk &= controls.borrow().talk_epoch == epoch;
+                        this.set_push_held(held, cx);
+                    })
                     .is_err()
                 {
-                    break;
+                    return;
                 }
             }
+            // If the poller exits unexpectedly there is no reliable key-up.
+            this.update(cx, |this, cx| {
+                this.held.talk = false;
+                this.held.mute |= this.prefs.push_to_mute.is_some();
+                this.apply_audio(cx);
+                this.problem("Voice shortcuts stopped. Rejoin voice to restart them.", cx);
+                cx.notify();
+            })
+            .ok();
         });
-        self.push_keys = Some((task, delay));
+        self.push_keys = Some((task, controls));
     }
 
     /// Leaves voice on the server and locally.
@@ -638,11 +679,12 @@ impl Voice {
         self._session_events = None;
         self.seated = false;
         self.sent = None;
+        self.preview
+            .update(cx, |stage, cx| stage.set_frame(None, cx));
         self.stage.update(cx, |stage, cx| {
-            stage.frame = None;
+            stage.set_frame(None, cx);
             stage.fps = 0.0;
             stage.watching = false;
-            cx.notify();
         });
         // Leaving while still connecting ends the call the Join cue started.
         let in_call = self.session.is_some() || self.joining;
@@ -664,8 +706,8 @@ impl Voice {
             && let Some(session) = &self.session
         {
             session.signalling_lost();
-            if self.push_keys.is_some() || self.held.talk {
-                self.reset_push_keys(cx);
+            if self.held.talk {
+                self.disarm_talk();
                 self.apply_audio(cx);
                 cx.notify();
             }
@@ -684,9 +726,8 @@ impl Voice {
         }
     }
 
-    /// After the client reconnects: takes the seat back, keeping the media
-    /// session when the server restored it, or reconnecting media when it
-    /// gave a new seat.
+    /// Restore the seat after a Ripcord reconnect or renew a rejected
+    /// LiveKit token. Keep the media room only if it is still usable.
     pub fn reconnected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(channel_id), false) = (self.channel_id, self.joining) else {
             return;
@@ -695,7 +736,7 @@ impl Voice {
         let generation = self.client.generation();
         self.joining = true;
         self.seated = false;
-        self.reset_push_keys(cx);
+        self.disarm_talk();
         self.apply_audio(cx);
         let params = VoiceJoinParams {
             channel_id,
@@ -776,12 +817,12 @@ impl Voice {
                 this.seated = true;
                 this.state_changed(&this.client.state(), cx);
                 this.sent = None;
-                this.reset_push_keys(cx);
+                this.disarm_talk();
                 this.apply_audio(cx);
                 if let Some(session) = &this.session {
                     session.resume();
                 }
-                this.session_changed(cx);
+                this.session_changed(window, cx);
                 cx.notify();
             })
             .ok();
@@ -864,10 +905,9 @@ impl Voice {
             session.send(Cmd::Watch(sid.clone()));
         }
         self.stage.update(cx, |stage, cx| {
-            stage.frame = None;
+            stage.set_frame(None, cx);
             stage.fps = 0.0;
             stage.watching = sid.is_some();
-            cx.notify();
         });
         cx.notify();
     }
@@ -895,8 +935,10 @@ impl Voice {
             if keys_changed {
                 self.reset_push_keys(cx);
                 self.apply_audio(cx);
-            } else if let Some((_, delay)) = &self.push_keys {
-                delay.send_replace(Duration::from_millis(self.prefs.push_release_delay_ms));
+            } else if let Some((_, controls)) = &self.push_keys {
+                controls.send_modify(|state| {
+                    state.delay = Duration::from_millis(self.prefs.push_release_delay_ms)
+                });
             }
         }
         cx.notify();
@@ -1133,7 +1175,7 @@ pub fn open_picker(
     });
 }
 
-/// The watched video, drawn at its own aspect ratio.
+/// The watched video or local camera, drawn at its own aspect ratio.
 #[derive(Default)]
 pub struct Stage {
     pub frame: Option<Frame>,
@@ -1145,6 +1187,20 @@ pub struct Stage {
     /// replaces it on screen. Frames are images outside macOS.
     #[cfg(not(target_os = "macos"))]
     drawn: Option<Frame>,
+}
+
+impl Stage {
+    fn set_frame(&mut self, frame: Option<Frame>, cx: &mut Context<Self>) {
+        // The last image won't get another render when the panel disappears.
+        #[cfg(not(target_os = "macos"))]
+        if frame.is_none()
+            && let Some(drawn) = self.drawn.take()
+        {
+            cx.drop_image(drawn.0, None);
+        }
+        self.frame = frame;
+        cx.notify();
+    }
 }
 
 impl Render for Stage {

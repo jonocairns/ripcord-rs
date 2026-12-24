@@ -3551,7 +3551,7 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     );
     assert!(seat(&mut h, &chat, walt_id).is_some_and(|s| s.channel_id == channel_id));
 
-    // Mute and deafen reach the server; undeafening restores the mic.
+    // Mute and deafen reach the server; undeafening respects push-to-mute.
     let my_state = |h: &mut Harness| seat(h, &chat, me).map(|s| s.state).unwrap_or_default();
     h.click("voice-mute");
     let c = chat.clone();
@@ -3610,14 +3610,16 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
         })
     });
     h.click("voice-deafen");
-    h.wait_until("undeafened on the server", |cx| {
+    h.wait_until("undeafened with push-to-mute still held", |cx| {
         cx.update(|_, cx| {
             c.read(cx)
                 .state
                 .my_voice()
-                .is_some_and(|v| !v.state.sound_muted && !v.state.mic_muted)
+                .is_some_and(|v| !v.state.sound_muted && v.state.mic_muted)
         })
     });
+    assert!(!h.cx.update(|_, cx| voice.read(cx).transmitting()));
+    hold(&mut h, false, false, true, "Mute");
     assert!(!my_state(&mut h).sharing_screen);
     // Push-to-talk and server echoes are silent.
     assert_eq!(
@@ -3814,7 +3816,7 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn voice_keys_need_a_fresh_press_after_interruption() {
     use ripcord_client::protocol::{
-        ChannelPermission::{Join, Speak, ViewChannel},
+        ChannelPermission::{Join, Speak, ViewChannel, Webcam},
         methods::{
             ChannelOverrideSubject, CreateChannel, CreateChannelParams, SetChannelOverride,
             SetChannelOverrideParams, UpdateChannel, UpdateChannelParams,
@@ -3833,8 +3835,25 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
         ))
         .unwrap();
     let (owner, ready, _events) = rt.block_on(auth.connect(&tokens.token)).unwrap();
-    let (proxy, online) = rt.block_on(signalling_proxy(host.port));
+    let (rtc, media) = tokio::sync::watch::channel(true);
+    let (proxy, online) = rt.block_on(proxy_with_media(host.port, Some(media)));
     let mut h = open_app();
+    let (keys, input) = tokio::sync::watch::channel(Vec::new());
+    h.cx.update(|_, cx| cx.set_global(ripcord_desktop::media::ptt::FakeKeys(input)));
+    let (ctrl, f17, f18) = if cfg!(windows) {
+        (0xA2, 0x80, 0x81)
+    } else {
+        (0x3B, 0x40, 0x4F)
+    };
+    // Pump GPUI across several polls and the release delay, including
+    // transitions that should leave the mic closed and produce no event.
+    let press = |h: &mut Harness, down: &[u16]| {
+        keys.send_replace(down.to_vec());
+        let start = Instant::now();
+        h.wait_until("keyboard poll", |_| {
+            start.elapsed() >= Duration::from_millis(100)
+        });
+    };
     h.sign_in_at(&proxy, &unique("speaker"));
     let chat = h.chat_view();
     let (voice, client) = h.cx.update(|_, cx| {
@@ -3862,7 +3881,7 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
         )
         .unwrap();
     };
-    permissions(vec![ViewChannel, Join, Speak]);
+    permissions(vec![ViewChannel, Join, Speak, Webcam]);
     rt.block_on(owner.request::<UpdateChannel>(UpdateChannelParams {
         channel_id,
         private: Some(true),
@@ -3909,6 +3928,7 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
         voice.update(cx, |v, cx| {
             let mut prefs = v.prefs.clone();
             prefs.push_to_talk = Some("Ctrl+F17".into());
+            prefs.push_to_mute = Some("F18".into());
             v.set_prefs(prefs, cx);
         })
     });
@@ -3955,26 +3975,140 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
     live(&mut h, false);
     talk(&mut h);
     live(&mut h, true);
-    permissions(vec![ViewChannel, Join]);
+    permissions(vec![ViewChannel, Join, Webcam]);
     allowed(&mut h, false);
     talk(&mut h);
-    permissions(vec![ViewChannel, Join, Speak]);
+    permissions(vec![ViewChannel, Join, Speak, Webcam]);
     allowed(&mut h, true);
     live(&mut h, false);
-    talk(&mut h);
+    press(&mut h, &[]);
+    press(&mut h, &[ctrl, f17]);
     live(&mut h, true);
+    let (peer, _) = rt
+        .block_on(Peer::join(
+            &owner,
+            &host.url(),
+            channel_id,
+            Media::default(),
+        ))
+        .unwrap();
+    let speaker = client.state().me.id;
+    let mic = || peer.received(speaker, TrackSource::Microphone);
+    let audible = |h: &mut Harness| {
+        let start = mic();
+        h.wait_until("fresh microphone at the peer", |_| {
+            mic().loud_since(&start) > 30
+        });
+    };
+    audible(&mut h);
     let generation = client.generation();
     online.send_replace(false);
-    h.wait_until("voice keys stopped offline", |cx| {
+    h.wait_until("talk override stopped offline", |cx| {
         client.status() != Status::Connected && cx.update(|_, cx| !voice.read(cx).transmitting())
     });
+    // Only Ripcord is offline. An old or new talk press must not open a
+    // muted microphone, but push-to-mute must still close an open one.
+    press(&mut h, &[]);
+    press(&mut h, &[ctrl, f17]);
+    assert!(!h.cx.update(|_, cx| voice.read(cx).transmitting()));
+    press(&mut h, &[]);
+    h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_muted(false, cx)));
+    audible(&mut h);
+    press(&mut h, &[f18]);
+    std::thread::sleep(Duration::from_millis(500));
+    let before = mic();
+    std::thread::sleep(Duration::from_secs(1));
+    let loud = mic().loud_since(&before);
+    eprintln!("Offline push-to-mute: {loud} loud mic chunks per second");
+    assert_eq!(loud, 0);
+    assert!(!h.cx.update(|_, cx| voice.read(cx).transmitting()));
+    press(&mut h, &[]);
+    audible(&mut h);
+    // A second press stays down through the restore, even when talk is
+    // pressed alongside it. Losing the mute latch would open the mic.
+    press(&mut h, &[f18, ctrl, f17]);
+    assert!(!h.cx.update(|_, cx| voice.read(cx).transmitting()));
+    std::thread::sleep(Duration::from_millis(500));
+    let restoring = mic();
     online.send_replace(true);
     h.wait_until("restored seat", |cx| {
-        client.generation() != generation && cx.update(|_, cx| !voice.read(cx).joining)
+        client.generation() != generation
+            && client.state().my_voice().is_some()
+            && cx.update(|_, cx| !voice.read(cx).joining)
+    });
+    assert!(!h.cx.update(|_, cx| voice.read(cx).transmitting()));
+    assert_eq!(mic().loud_since(&restoring), 0, "mute held through restore");
+    h.cx.update(|_, cx| voice.update(cx, |v, cx| v.set_muted(true, cx)));
+    // F18 changes force the watcher to resend both keys. The talk press
+    // started offline and must stay disarmed until F17 actually goes up.
+    let restored = mic();
+    press(&mut h, &[ctrl, f17]);
+    press(&mut h, &[ctrl, f17, f18]);
+    press(&mut h, &[ctrl, f17]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(mic().loud_since(&restored), 0, "no stale talk on restore");
+    live(&mut h, false);
+    press(&mut h, &[ctrl]);
+    press(&mut h, &[ctrl, f17]);
+    live(&mut h, true);
+    audible(&mut h);
+
+    // Lose only LiveKit signalling, so the SDK misses the token refresh
+    // when the owner revokes camera access. Ripcord still holds our seat.
+    h.cx.update(|_, cx| {
+        voice.update(cx, |v, cx| {
+            v.prefs.camera = Some("ripcord:synthetic".into());
+            v.set_camera(true, cx);
+        })
+    });
+    let camera = || peer.received(speaker, TrackSource::Camera);
+    h.wait_until("published camera", |_| camera().frames > 10);
+    let generation = client.generation();
+    rtc.send_replace(false);
+    live(&mut h, false);
+    permissions(vec![ViewChannel, Join, Speak]);
+    rtc.send_replace(true);
+    h.wait_until("media recovered without camera access", |cx| {
+        assert_eq!(client.generation(), generation);
+        cx.update(|_, cx| {
+            let v = voice.read(cx);
+            assert_eq!(
+                v.channel_id,
+                Some(channel_id),
+                "lost an active Ripcord seat"
+            );
+            !v.joining
+                && v.read(|s| !s.allowed.camera && s.camera.is_none() && s.preview().is_none())
+                    == Some(true)
+        })
     });
     live(&mut h, false);
-    h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
-    h.wait_until("seat released", |_| client.state().my_voice().is_none());
+    let silent = mic();
+    let stopped = camera();
+    press(&mut h, &[ctrl, f17, f18]);
+    press(&mut h, &[ctrl, f17]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        mic().loud_since(&silent),
+        0,
+        "old talk after media recovery"
+    );
+    assert_eq!(camera().frames_since(&stopped), 0);
+    press(&mut h, &[ctrl]);
+    press(&mut h, &[ctrl, f17]);
+    live(&mut h, true);
+    audible(&mut h);
+
+    // Losing the seat itself during a second outage must end the call.
+    rtc.send_replace(false);
+    live(&mut h, false);
+    permissions(vec![ViewChannel]);
+    rtc.send_replace(true);
+    h.wait_until("removed from voice", |cx| {
+        client.state().my_voice().is_none()
+            && cx.update(|_, cx| voice.read(cx).channel_id.is_none())
+    });
+    rt.block_on(peer.close());
     rt.block_on(owner.request::<DeleteChannel>(ChannelIdParams { channel_id }))
         .unwrap();
 }
@@ -3982,18 +4116,38 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
 /// Cut only the desktop's WebSocket and LiveKit signalling. The other peer
 /// stays on the server directly; no host network settings change.
 async fn signalling_proxy(port: u16) -> (String, tokio::sync::watch::Sender<bool>) {
+    proxy_with_media(port, None).await
+}
+
+async fn proxy_with_media(
+    port: u16,
+    media: Option<tokio::sync::watch::Receiver<bool>>,
+) -> (String, tokio::sync::watch::Sender<bool>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", proxy.local_addr().unwrap());
     let (online, status) = tokio::sync::watch::channel(true);
+    let media = media.unwrap_or_else(|| status.clone());
     tokio::spawn(async move {
         while let Ok((mut client, _)) = proxy.accept().await {
             let mut connection = status.clone();
-            if !*connection.borrow_and_update() {
-                continue;
-            }
+            let media = media.clone();
             tokio::spawn(async move {
+                let mut prefix = [0; 8];
+                if client.read_exact(&mut prefix).await.is_err() {
+                    return;
+                }
+                if &prefix == b"GET /rtc" {
+                    connection = media;
+                }
+                if !*connection.borrow_and_update() {
+                    return;
+                }
                 if let Ok(mut server) = TcpStream::connect(("127.0.0.1", port)).await {
+                    if server.write_all(&prefix).await.is_err() {
+                        return;
+                    }
                     tokio::select! {
                         _ = connection.changed() => (),
                         _ = tokio::io::copy_bidirectional(&mut server, &mut client) => (),
@@ -4284,6 +4438,10 @@ fn recovery_call(outage_secs: u64) {
                 fresh >= 10
             })
         });
+        h.wait_until("local camera alongside the watched share", |cx| {
+            cx.debug_bounds("camera-preview").is_some()
+                && cx.debug_bounds("watched-video").is_some()
+        });
     };
     check(&mut h, &walt);
     // A changed preference must never redirect the active camera during
@@ -4346,6 +4504,8 @@ fn recovery_call(outage_secs: u64) {
     if outage_secs >= 60 {
         h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
         h.wait_until("seat released", |_| client.state().my_voice().is_none());
+        assert!(h.cx.debug_bounds("camera-preview").is_none());
+        assert!(h.cx.update(|_, cx| voice.read(cx).preview.read(cx).frame.is_none()));
         rt.block_on(walt.close());
         return;
     }
@@ -4418,12 +4578,14 @@ fn recovery_call(outage_secs: u64) {
             .read(cx)
             .read(|s| {
                 s.camera.is_none()
+                    && s.preview().is_none()
                     && s.sharing.is_none()
                     && s.watching.is_none()
                     && s.frame.is_none()
             })
             .unwrap()
     }));
+    assert!(h.cx.debug_bounds("camera-preview").is_none());
     assert_eq!(walt.received(me, TrackSource::Camera).frames, 0);
     assert_eq!(walt.received(me, TrackSource::Screenshare).frames, 0);
     assert_eq!(walt.received(me, TrackSource::ScreenshareAudio).frames, 0);

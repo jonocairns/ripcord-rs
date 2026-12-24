@@ -2,6 +2,8 @@
 //! (`ripcord_e2e::peer`) against the real `livekit-server` that each server
 //! supervises, and check media by decoding it.
 
+pub mod enforcement;
+
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -490,6 +492,9 @@ pub async fn revoke_share(env: &Env) -> Result<()> {
 
     set_override(&owner, channel.id, sue, &all).await?;
     sharer_peer
+        .wait_publish_permission(TrackSource::Screenshare, true, Duration::from_secs(3))
+        .await?;
+    sharer_peer
         .publish_screen()
         .await
         .context("republishing the regranted share")?;
@@ -583,11 +588,16 @@ async fn livekit_heap_mb(debug_url: &str) -> Result<f64> {
 const VIDEO: [TrackSource; 2] = [TrackSource::Screenshare, TrackSource::Camera];
 
 /// Waits for `count` more frames from each current publication.
-async fn both_flowing(watcher: &Peer, publisher: &Peer, count: u64) -> Result<()> {
+async fn both_flowing(
+    watcher: &Peer,
+    publisher: &Peer,
+    count: u64,
+    within: Duration,
+) -> Result<()> {
     for source in VIDEO {
         let (sid, cid) = publisher.video_ids(source)?;
         let received = watcher
-            .wait_more_frames(publisher.user_id, source, count, Duration::from_secs(5))
+            .wait_more_frames(publisher.user_id, source, count, within)
             .await
             .with_context(|| format!("expected {source:?} {sid} (WebRTC {cid})"))?;
         ensure(
@@ -628,7 +638,9 @@ pub async fn video_churn_stays_flat(env: &Env) -> Result<()> {
     };
     let (vic_peer, _) = Peer::join(&vic, &env.url, channel.id, media).await?;
     let (wil_peer, _) = Peer::join(&wil, &env.url, channel.id, TONE).await?;
-    both_flowing(&wil_peer, &vic_peer, 15).await?;
+    // Both encoders can take longer to ramp up on a new connection than
+    // to resume on an established one. Use the normal media startup budget.
+    both_flowing(&wil_peer, &vic_peer, 15, MEDIA_WAIT).await?;
     vic_peer
         .wait_received(wil_id, TrackSource::Microphone, MEDIA_WAIT, "audio", |r| {
             r.frames >= 50
@@ -663,7 +675,7 @@ pub async fn video_churn_stays_flat(env: &Env) -> Result<()> {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
-        both_flowing(&wil_peer, &vic_peer, 5).await
+        both_flowing(&wil_peer, &vic_peer, 5, Duration::from_secs(5)).await
     };
     // Muted video reads as off; unmuted as on again.
     vic_peer.set_muted(TrackSource::Screenshare, true);
@@ -717,6 +729,9 @@ pub async fn video_churn_stays_flat(env: &Env) -> Result<()> {
         }
         set_override(&owner, channel.id, vic_id, &all).await?;
         vic_peer
+            .wait_publish_permission(TrackSource::Screenshare, true, Duration::from_secs(3))
+            .await?;
+        vic_peer
             .publish_screen()
             .await
             .with_context(|| format!("regrant {round}: publishing screen"))?;
@@ -743,7 +758,7 @@ pub async fn video_churn_stays_flat(env: &Env) -> Result<()> {
                 )
                 .await?;
         }
-        both_flowing(&wil_peer, &vic_peer, 10)
+        both_flowing(&wil_peer, &vic_peer, 10, Duration::from_secs(5))
             .await
             .with_context(|| format!("regrant {round}"))?;
     }
@@ -1090,6 +1105,20 @@ fn livekit_pid(log: &std::path::Path) -> Option<u32> {
         .map(|pid| pid as u32)
 }
 
+async fn wait_livekit_ready(log: &std::path::Path) -> Result<u32> {
+    let started = Instant::now();
+    loop {
+        if let Some(pid) = livekit_pid(log) {
+            return Ok(pid);
+        }
+        ensure(
+            started.elapsed() < Duration::from_secs(30),
+            "livekit-server never became ready",
+        )?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Check the sender's counters when media doesn't return after a restart.
 async fn restart_sender(peer: &Peer, source: TrackSource) -> String {
     let track = match peer.published_track(source) {
@@ -1259,17 +1288,7 @@ pub async fn livekit_restart(env: &Env) -> Result<()> {
     let url = format!("http://127.0.0.1:{port}");
     let auth = Auth::new(&url);
     ripcord_e2e::setup::local(&auth, &data_dir, "owner", "owner-password").await?;
-    let started = Instant::now();
-    let old_pid = loop {
-        if let Some(pid) = livekit_pid(&log) {
-            break pid;
-        }
-        ensure(
-            started.elapsed() < Duration::from_secs(30),
-            "livekit-server never became ready",
-        )?;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+    let old_pid = wait_livekit_ready(&log).await?;
 
     let (ann, ann_ready, _) = user(&auth, "vrestart-ann").await?;
     let (ben, _, mut ben_events) = user(&auth, "vrestart-ben").await?;

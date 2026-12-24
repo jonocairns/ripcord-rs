@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 
 /// Voice against the live server's LiveKit, with ripcord-voice-peer ("Tone")
@@ -105,6 +106,67 @@ final class VoiceFlowTests: RipcordUITestCase {
         try await Task.sleep(for: .seconds(2))
         let later = try XCTUnwrap(decoded(video), "\(phase) missing second sample: \(watchState())")
         XCTAssertGreaterThan(later.frames, first.frames, "\(phase) frames stopped: \(watchState())")
+    }
+
+    /// Check the rendered picture, not the decoder: Tone paints the corners
+    /// red, green, blue and yellow, right up to the source edges.
+    @MainActor
+    private func checkCorners(_ video: XCUIElement, source: CGSize, name: String) throws {
+        capture(name)
+        let frame = video.frame
+        XCTAssertTrue(app.frame.contains(frame), name)
+        let picture = AVMakeRect(aspectRatio: source, insideRect: frame).insetBy(dx: 3, dy: 3)
+        let image = XCUIScreen.main.screenshot().image
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        func rgb(_ x: CGFloat, _ y: CGFloat) -> [Bool] {
+            UIGraphicsPushContext(context)
+            image.draw(in: CGRect(origin: CGPoint(x: -x, y: -y), size: app.frame.size))
+            UIGraphicsPopContext()
+            let bytes = context.data!.assumingMemoryBound(to: UInt8.self)
+            return (0..<3).map { bytes[$0] > 128 }
+        }
+        XCTAssertEqual(rgb(picture.minX, picture.minY), [true, false, false], "\(name) top left")
+        XCTAssertEqual(rgb(picture.maxX, picture.minY), [false, true, false], "\(name) top right")
+        XCTAssertEqual(rgb(picture.minX, picture.maxY), [false, false, true], "\(name) bottom left")
+        XCTAssertEqual(rgb(picture.maxX, picture.maxY), [true, true, false], "\(name) bottom right")
+    }
+
+    @MainActor
+    func testAllFourScreenCornersAtFit() async throws {
+        defer { XCUIDevice.shared.orientation = .portrait }
+        try launchFresh()
+        signIn()
+        app.buttons["channel-General Voice"].tap()
+        tapJoin()
+        let watch = app.buttons["watch-Tone"]
+        XCTAssertTrue(watch.waitForExistence(timeout: 20))
+        watch.tap()
+        try await assertVideoFlowing("Marked screen")
+        let inline = element("screenVideo")
+        let size = try XCTUnwrap(decoded(inline))
+        let source = CGSize(width: size.width, height: size.height)
+        for orientation in [UIDeviceOrientation.portrait, .landscapeLeft] {
+            XCUIDevice.shared.orientation = orientation
+            let label = orientation.isPortrait ? "portrait" : "landscape"
+            XCTAssertEqual(app.frame.height > app.frame.width, orientation.isPortrait)
+            try checkCorners(inline, source: source, name: "inline-\(label)")
+            app.buttons["expandScreen"].tap()
+            let expanded = element("expandedScreenVideo")
+            XCTAssertTrue(expanded.waitForExistence(timeout: 10))
+            XCTAssertEqual(expanded.value as? String, "100 percent zoom")
+            let close = app.buttons["closeScreenPlayer"]
+            XCTAssertTrue(close.exists)
+            try checkCorners(expanded, source: source, name: "full-\(label)")
+            XCTAssertTrue(close.waitForNonExistence(timeout: 6))
+            try checkCorners(expanded, source: source, name: "hidden-\(label)")
+            expanded.tap()
+            XCTAssertTrue(close.waitForExistence(timeout: 3))
+            close.tap()
+            XCTAssertTrue(inline.waitForExistence(timeout: 5))
+        }
+        app.buttons["leaveVoice"].tap()
     }
 
     @MainActor

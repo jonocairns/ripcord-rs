@@ -70,6 +70,8 @@ struct VoiceFaces: View {
                 .padding(.horizontal, RipcordTheme.Space.xs)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
+                // Keep the focus frame stable when the speaking ring disappears.
+                .contentShape(.accessibility, Rectangle())
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(face.label)
                 .accessibilityValue(face.audio == .speaking ? "Speaking" : "Not speaking")

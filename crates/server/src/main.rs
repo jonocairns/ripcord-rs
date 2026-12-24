@@ -100,6 +100,10 @@ async fn run() -> Result<(), &'static str> {
         .await
         .map_err(|e| error::report("startup: rotating seed password", e))?;
 
+    // Claim our port before LiveKit picks its ephemeral ports.
+    let listener = tokio::net::TcpListener::bind(config.listen)
+        .await
+        .map_err(|e| error::report("startup: binding RIPCORD_HOST and RIPCORD_PORT", e))?;
     let state = state::AppState::new(&config, db.clone())
         .await
         .map_err(|e| error::report("startup: initialising storage and voice", e))?;
@@ -129,9 +133,6 @@ async fn run() -> Result<(), &'static str> {
     .await
     .map_err(|e| error::report("startup: writing activity", e))?;
 
-    let listener = tokio::net::TcpListener::bind(config.listen)
-        .await
-        .map_err(|e| error::report("startup: binding RIPCORD_HOST and RIPCORD_PORT", e))?;
     let addr = listener
         .local_addr()
         .map_err(|e| error::report("startup: reading listener port", e))?;

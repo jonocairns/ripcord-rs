@@ -46,16 +46,15 @@ enum VoiceRules {
         intent || deafened || !canSpeak
     }
 
-    /// Whether to subscribe to a remote publication: everyone's microphone
-    /// unless deafened, and only the watched user's live screen with its
-    /// audio. A share that is published but muted is not sharing.
+    /// Keep audio subscribed while deafened so undeafening doesn't have to
+    /// negotiate new receivers. A muted screen is not a live share.
     static func subscribe(
-        _ feed: Feed, of userId: Int64, watching: Int64?, deafened: Bool, muted: Bool
+        _ feed: Feed, of userId: Int64, watching: Int64?, muted: Bool
     ) -> Bool {
         switch feed {
-        case .microphone: !deafened
+        case .microphone: true
         case .screen: watching == userId && !muted
-        case .screenAudio: watching == userId && !deafened
+        case .screenAudio: watching == userId
         case .other: false
         }
     }

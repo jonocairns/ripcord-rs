@@ -425,6 +425,185 @@ fn frame_width(frame: &Frame) -> usize {
     frame.0.size(0).width.into()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs livekit-server; run by scripts/e2e.sh"]
+async fn mic_stops_while_the_media_worker_is_stalled() {
+    let (_livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
+    wait_until("live mic", || {
+        viewer.received(TrackSource::Microphone).loud > 50
+    })
+    .await;
+    let changes = session.subscribe();
+    let mut results = Vec::new();
+    for (name, stop, resume) in [
+        ("mute", Cmd::Transmit(false), Cmd::PushToTalk(0)),
+        ("PTT release", Cmd::Transmit(false), Cmd::Transmit(true)),
+        ("deafen", Cmd::Deafen(true), Cmd::Deafen(false)),
+    ] {
+        // Stop-share always notifies the UI. Hold that notification so the
+        // worker cannot take the next command, but both audio paths run.
+        let stall = changes.borrow();
+        session.send(Cmd::Share(None));
+        assert!(loud_in_a_second(&viewer).await > 50, "silent before {name}");
+        session.send(stop);
+        results.push((name, loud_in_a_second(&viewer).await));
+        assert!(matches!(
+            viewer.publication(TrackSource::Microphone),
+            Some((_, false))
+        ));
+        drop(stall);
+        session.send(resume);
+        assert!(loud_in_a_second(&viewer).await > 50, "silent after {name}");
+    }
+    let stall = changes.borrow();
+    session.send(Cmd::Share(None));
+    assert!(loud_in_a_second(&viewer).await > 50);
+    let left = tokio::spawn(session.leave());
+    results.push(("leave", loud_in_a_second(&viewer).await));
+    assert!(!left.is_finished());
+    drop(stall);
+    left.await.unwrap();
+    eprintln!("Loud mic chunks per second during stall: {results:?}");
+    assert!(results.iter().all(|(_, loud)| *loud == 0));
+    viewer.room.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs livekit-server; run by scripts/e2e.sh"]
+async fn deafen_and_leave_stop_playback_while_the_media_worker_is_stalled() {
+    let mut results = Vec::new();
+    for source in [TrackSource::Microphone, TrackSource::ScreenshareAudio] {
+        let (_livekit, viewer, session) = call(VideoCodec::H264, source).await;
+        if source == TrackSource::ScreenshareAudio {
+            watch(&session, &viewer).await;
+        }
+        wait_until("audible remote tone", || session.fake_playback().loud > 50).await;
+        let changes = session.subscribe();
+        let stall = changes.borrow();
+        session.send(Cmd::Share(None));
+        // A stale undeafen, then a device reopen, must not restore playback
+        // while the worker catches up to the latest command.
+        session.send(Cmd::Deafen(false));
+        session.send(Cmd::Devices(Devices::default()));
+        assert!(loud_in_a_second(&viewer).await > 50);
+        session.send(Cmd::Deafen(true));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let before = session.fake_playback();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let during = session.fake_playback();
+        assert!(during.chunks - before.chunks > 50);
+        assert!(matches!(
+            viewer.publication(TrackSource::Microphone),
+            Some((_, false))
+        ));
+        drop(stall);
+        wait_until("queued deafen applied", || {
+            matches!(viewer.publication(TrackSource::Microphone), Some((_, true)))
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let after = session.fake_playback();
+        session.send(Cmd::Deafen(false));
+        wait_until("remote tone after undeafen", || {
+            session.fake_playback().loud > after.loud + 30
+        })
+        .await;
+        assert!(loud_in_a_second(&viewer).await > 50);
+
+        let playback = session.fake_playback_meter();
+        let stall = changes.borrow();
+        session.send(Cmd::Share(None));
+        let playing = playback();
+        wait_until("remote tone during stall", || {
+            playback().loud > playing.loud + 30
+        })
+        .await;
+        let left = tokio::spawn(session.leave());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let leaving = playback();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let stopped = playback();
+        assert!(stopped.chunks - leaving.chunks > 50);
+        assert!(!left.is_finished());
+        drop(stall);
+        left.await.unwrap();
+        results.push((
+            source,
+            during.nonzero - before.nonzero,
+            after.nonzero - during.nonzero,
+            stopped.nonzero - leaving.nonzero,
+        ));
+        viewer.room.close().await.unwrap();
+    }
+    eprintln!("Nonzero speaker chunks on deafen, recovery and leave: {results:?}");
+    assert!(
+        results
+            .iter()
+            .all(|(_, during, after, left)| (*during, *after, *left) == (0, 0, 0))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs livekit-server; run by scripts/e2e.sh"]
+async fn a_late_mic_grant_cannot_revive_a_previous_talk_press() {
+    let (livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
+    session.send(Cmd::Transmit(false));
+    session.send(Cmd::PushToTalk(0));
+    wait_until("talk press", || {
+        viewer.received(TrackSource::Microphone).loud > 50
+    })
+    .await;
+    let rooms = RoomClient::with_api_key(
+        &format!("http://127.0.0.1:{}", livekit.port),
+        "devkey",
+        SECRET,
+    );
+    let grant = |can_publish| {
+        rooms.update_participant(
+            ROOM,
+            "desktop",
+            UpdateParticipantOptions {
+                permission: Some(ParticipantPermission {
+                    can_subscribe: true,
+                    can_publish,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+    };
+    grant(false).await.unwrap();
+    wait_until("mic revoke", || {
+        !session.read(|s| s.allowed.mic) && viewer.publication(TrackSource::Microphone).is_none()
+    })
+    .await;
+    // The seat restore can confirm SPEAK before LiveKit grants it.
+    session
+        .restore(
+            format!("ws://127.0.0.1:{}", livekit.port),
+            token("desktop"),
+            Allowed::ALL,
+            true,
+            ripcord_client::diagnostics::Action::local("voice.restoreOrJoin"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(session.read(|s| s.allowed.mic));
+    assert!(viewer.publication(TrackSource::Microphone).is_none());
+    grant(true).await.unwrap();
+    wait_until("muted replacement mic", || {
+        matches!(viewer.publication(TrackSource::Microphone), Some((_, true)))
+    })
+    .await;
+    session.send(Cmd::PushToTalk(0));
+    assert_eq!(loud_in_a_second(&viewer).await, 0);
+    session.send(Cmd::Transmit(true));
+    assert!(loud_in_a_second(&viewer).await > 50);
+    session.leave().await;
+    viewer.room.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs livekit-server; run by scripts/e2e.sh"]
 async fn advanced_noise_suppression_switches_on_the_live_mic() {
@@ -574,7 +753,9 @@ async fn mic_mute_deafen_share_watch_and_revoke() {
     session.send(Cmd::Share(Some((ShareSource::Synthetic, P1440_30))));
     sample_share(&viewer, 2560, 1440, Some(&old_audio)).await;
 
-    // Revoking screen sharing unpublishes the share and its audio.
+    // Revoking video unpublishes both sources and clears the preview.
+    session.send(Cmd::Camera(Some("ripcord:synthetic".into())));
+    wait_until("camera preview", || session.read(|s| s.preview().is_some())).await;
     let rooms = RoomClient::with_api_key(
         &format!("http://127.0.0.1:{}", livekit.port),
         "devkey",
@@ -599,7 +780,13 @@ async fn mic_mute_deafen_share_watch_and_revoke() {
     wait_until("the revoked share to be unpublished", || {
         viewer.publication(TrackSource::Screenshare).is_none()
             && viewer.publication(TrackSource::ScreenshareAudio).is_none()
-            && session.read(|s| !s.allowed.screen && s.sharing.is_none())
+            && viewer.publication(TrackSource::Camera).is_none()
+            && session.read(|s| {
+                !s.allowed.screen
+                    && s.sharing.is_none()
+                    && s.camera.is_none()
+                    && s.preview().is_none()
+            })
     })
     .await;
     assert!(viewer.publication(TrackSource::Microphone).is_some());
@@ -688,6 +875,55 @@ async fn stopped(viewer: &Viewer) {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs livekit-server; run by scripts/e2e.sh"]
+async fn camera_preview_and_remote_decode_are_independent_of_watching() {
+    let (_livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
+    session.send(Cmd::Camera(Some("ripcord:synthetic".into())));
+    wait_until("preview without watching", || {
+        session.read(|s| s.preview().is_some())
+    })
+    .await;
+    assert!(session.read(|s| s.frame.is_none() && s.watching.is_none()));
+    watch(&session, &viewer).await;
+    wait_until("first camera decode on the peer", || {
+        viewer.received(TrackSource::Camera).frames > 0
+    })
+    .await;
+    let mut previews = session.subscribe_preview();
+    let before = viewer.received(TrackSource::Camera).frames;
+    let start = Instant::now();
+    tokio::time::timeout(WAIT, async {
+        for _ in 0..15 {
+            previews.changed().await.unwrap();
+            let preview = session.read(|s| s.preview()).unwrap();
+            assert_eq!(
+                frame_width(&preview),
+                if cfg!(target_os = "macos") { 1280 } else { 320 }
+            );
+        }
+    })
+    .await
+    .expect("fresh preview while watching");
+    let remote = viewer.received(TrackSource::Camera);
+    eprintln!(
+        "Camera: 15 preview frames in {:?}, {} remote frames at {}x{}",
+        start.elapsed(),
+        remote.frames - before,
+        remote.width,
+        remote.height
+    );
+    assert_eq!((remote.width, remote.height), (1280, 720));
+    assert!(remote.frames > before + 1);
+    session.send(Cmd::Camera(None));
+    assert!(session.read(|s| s.preview().is_none()));
+    wait_until("camera stopped", || session.read(|s| s.camera.is_none())).await;
+    watched_frames(&session, &viewer).await;
+    assert!(session.read(|s| s.preview().is_none()));
+    session.leave().await;
+    viewer.room.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs livekit-server; run by scripts/e2e.sh"]
 async fn switching_active_sources_and_stopping_on_failure() {
     let (_livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
     video(&session, true);
@@ -701,10 +937,11 @@ async fn switching_active_sources_and_stopping_on_failure() {
     )
     .await;
     assert!(session.read(|s| s.camera.as_deref() == Some("ripcord:synthetic")));
+    assert!(session.read(|s| s.preview().is_some()));
     assert_eq!(session.take_problem(), None);
     session.send(Cmd::SwitchCamera("\0".into()));
     wait_until("failed camera switch", || session.take_problem().is_some()).await;
-    assert!(session.read(|s| s.camera.is_none() && s.sharing.is_some()));
+    assert!(session.read(|s| s.camera.is_none() && s.preview().is_none() && s.sharing.is_some()));
     // A preference change after failure is not permission to start again.
     session.send(Cmd::SwitchCamera("ripcord:synthetic".into()));
     session.send(Cmd::Share(Some((ShareSource::Window(0), SMALL))));

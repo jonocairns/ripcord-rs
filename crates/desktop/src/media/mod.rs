@@ -35,7 +35,10 @@ use ripcord_client::diagnostics::{Action, Reason, Stage};
 use std::ptr::NonNull;
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -249,7 +252,7 @@ impl Allowed {
     };
 }
 
-/// A decoded remote frame for GPUI's `surface` element.
+/// A video frame for GPUI's `surface` element.
 #[cfg(target_os = "macos")]
 #[derive(Clone)]
 pub struct Frame(pub CFRetained<CVPixelBuffer>);
@@ -258,13 +261,24 @@ pub struct Frame(pub CFRetained<CVPixelBuffer>);
 #[cfg(target_os = "macos")]
 unsafe impl Send for Frame {}
 
-/// A decoded remote frame as a BGRA image. Each one takes a slot in the
+/// A video frame as a BGRA image. Each one takes a slot in the
 /// window's sprite atlas until [`crate::voice::Stage`] drops it.
 #[cfg(not(target_os = "macos"))]
 #[derive(Clone)]
 pub struct Frame(pub Arc<gpui::RenderImage>);
 
 impl Frame {
+    /// Keep native camera surfaces on macOS. Elsewhere scale before BGRA
+    /// conversion so a small preview never uploads a full-size texture.
+    fn thumbnail(buffer: &dyn VideoBuffer) -> Option<Frame> {
+        #[cfg(not(target_os = "macos"))]
+        if buffer.width() > 320 {
+            let height = (buffer.height() * 320 / buffer.width()).max(1);
+            return Self::new(&buffer.to_i420().scale(320, height as i32));
+        }
+        Self::new(buffer)
+    }
+
     /// VideoToolbox decodes straight into a CVPixelBuffer. After a reconnect
     /// the negotiated codec can change to VP8 and deliver software frames.
     #[cfg(target_os = "macos")]
@@ -354,7 +368,8 @@ impl Frame {
         let (width, height) = (buffer.width(), buffer.height());
         let mut bgra = vec![0; width as usize * height as usize * 4];
         buffer.to_argb(
-            VideoFormatType::BGRA,
+            // libyuv names the 32-bit word. ARGB is BGRA in memory on LE.
+            VideoFormatType::ARGB,
             &mut bgra,
             width * 4,
             width as i32,
@@ -389,6 +404,7 @@ pub struct Snapshot {
     pub sharing: Option<(ShareSource, Preset)>,
     /// The camera's device id while on (empty for the default camera).
     pub camera: Option<String>,
+    camera_sink: std::sync::Weak<Sink>,
     pub allowed: Allowed,
     /// A voice key held before an interruption cannot open a new mic.
     pub(crate) mic_epoch: u64,
@@ -396,7 +412,14 @@ pub struct Snapshot {
     /// The last thing that went wrong, for a notification.
     pub problem: Option<String>,
     /// Set once LiveKit ends the session for good.
-    pub ended: Option<String>,
+    pub ended: Option<livekit::DisconnectReason>,
+}
+
+impl Snapshot {
+    /// Latest local camera frame, independent of any remote subscription.
+    pub fn preview(&self) -> Option<Frame> {
+        self.camera_sink.upgrade()?.preview()
+    }
 }
 
 pub enum Cmd {
@@ -434,11 +457,15 @@ enum Request {
 struct Shared {
     snapshot: Mutex<Snapshot>,
     playback: Arc<Mutex<audio::Playback>>,
+    /// Only the session handle writes this, so queued commands and
+    /// replacement devices cannot undo a newer deafen or leave.
+    deafened: Arc<AtomicBool>,
     effects: audio::Effects,
     changed: watch::Sender<()>,
     /// Wakes on each new frame of the watched video, apart from `changed`,
     /// so the UI redraws only the video.
     frames: watch::Sender<()>,
+    preview_frames: watch::Sender<()>,
 }
 
 impl Shared {
@@ -461,6 +488,7 @@ pub struct Join {
 /// A connected voice session. Dropping it leaves the room.
 pub struct Session {
     cmds: mpsc::UnboundedSender<Request>,
+    stop_mic: watch::Sender<()>,
     stop_camera: watch::Sender<()>,
     stop_share: watch::Sender<()>,
     shared: Arc<Shared>,
@@ -516,6 +544,7 @@ impl Session {
         let identity = room.local_participant().identity().to_string();
         let shared = Arc::new(Shared {
             playback: Arc::default(),
+            deafened: Arc::new(AtomicBool::new(join.deafened)),
             effects: audio::Effects::default(),
             snapshot: Mutex::new(Snapshot {
                 allowed: join.allowed,
@@ -523,8 +552,10 @@ impl Session {
             }),
             changed: watch::Sender::new(()),
             frames: watch::Sender::new(()),
+            preview_frames: watch::Sender::new(()),
         });
         let (ended_tx, ended_rx) = mpsc::unbounded_channel();
+        let (stop_mic, mic_permit) = watch::channel(());
         let mut worker = Worker {
             hearing: Probe::new(action, None),
             stream_audio: None,
@@ -540,6 +571,7 @@ impl Session {
             paused: false,
             signalling_lost: false,
             transmit: join.transmitting,
+            mic_permit,
             talk_epoch: None,
             deafened: join.deafened,
             devices: join.devices,
@@ -561,6 +593,7 @@ impl Session {
         let task = tokio::spawn(worker.run(events, cmd_rx, ended_rx));
         Ok(Session {
             cmds,
+            stop_mic,
             stop_camera: watch::Sender::new(()),
             stop_share: watch::Sender::new(()),
             shared,
@@ -572,12 +605,22 @@ impl Session {
     pub fn send(&self, cmd: Cmd) {
         // Stop delivery immediately even when the worker is awaiting a
         // driver or a publish. Only starts requested after Stop get a new
-        // subscription. Dropping the session invalidates both subscriptions.
+        // subscription. Dropping the session invalidates all subscriptions.
         let stop = match cmd {
+            Cmd::Transmit(_) | Cmd::Deafen(_) | Cmd::PushToTalk(_) => {
+                if matches!(cmd, Cmd::Transmit(false) | Cmd::Deafen(true)) {
+                    self.stop_mic.send_replace(());
+                }
+                if let Cmd::Deafen(on) = cmd {
+                    self.shared.deafened.store(on, Ordering::Relaxed);
+                }
+                Some(self.stop_mic.subscribe())
+            }
             Cmd::Camera(Some(_)) | Cmd::SwitchCamera(_) => Some(self.stop_camera.subscribe()),
             Cmd::Share(Some(_)) => Some(self.stop_share.subscribe()),
             Cmd::Camera(None) => {
                 self.stop_camera.send_replace(());
+                self.shared.preview_frames.send_replace(());
                 None
             }
             Cmd::Share(None) => {
@@ -595,7 +638,7 @@ impl Session {
 
     /// Keeps the worker (including capture and watch selection) for the
     /// same call. Only the room may need replacing after a seat restore.
-    pub(crate) fn restore(
+    pub fn restore(
         &self,
         url: String,
         token: String,
@@ -636,6 +679,12 @@ impl Session {
         *self.shared.playback.lock().unwrap()
     }
 
+    /// Observe the fake speakers after leave consumes the session.
+    pub fn fake_playback_meter(&self) -> impl Fn() -> audio::Playback + use<> {
+        let meter = self.shared.playback.clone();
+        move || *meter.lock().unwrap()
+    }
+
     /// Clears the problem the UI has shown.
     pub fn take_problem(&self) -> Option<String> {
         self.shared.snapshot.lock().unwrap().problem.take()
@@ -651,12 +700,19 @@ impl Session {
         self.shared.frames.subscribe()
     }
 
-    /// Stops capture and leaves the room, waiting until both are done.
-    pub async fn leave(self) {
-        drop(self.stop_camera);
-        drop(self.stop_share);
-        drop(self.cmds);
-        let _ = self.task.await;
+    /// Wakes when a camera preview frame arrives or is cleared.
+    pub fn subscribe_preview(&self) -> watch::Receiver<()> {
+        self.shared.preview_frames.subscribe()
+    }
+
+    /// Stop delivery on the caller's thread, before scheduling teardown.
+    pub fn leave(self) -> impl Future<Output = ()> {
+        self.shared.deafened.store(true, Ordering::Relaxed);
+        self.stop_mic.send_replace(());
+        let task = self.task;
+        async move {
+            let _ = task.await;
+        }
     }
 }
 
@@ -750,6 +806,8 @@ struct Worker {
     signalling_lost: bool,
     /// What the UI wants: sending the mic, and deafened.
     transmit: bool,
+    /// Invalidated at the next stop, including during a device reopen.
+    mic_permit: watch::Receiver<()>,
     talk_epoch: Option<u64>,
     deafened: bool,
     devices: Devices,
@@ -1094,9 +1152,10 @@ impl Worker {
         let (devices, lost) = (self.devices.clone(), self.lost.clone());
         let playback = self.shared.playback.clone();
         let effects = self.shared.effects.clone();
+        let deafened = self.shared.deafened.clone();
         let mix = self.mix.clone();
         let opened = tokio::task::spawn_blocking(move || {
-            Audio::start(mic, &devices, lost, playback, effects, mix)
+            Audio::start(mic, &devices, lost, playback, effects, mix, deafened)
         })
         .await?
         .inspect_err(|error| {
@@ -1179,6 +1238,7 @@ impl Worker {
             && !self.deafened
             && self.allowed.mic
             && self.transmit
+            && !self.mic_permit.has_changed().unwrap_or(true)
             && self
                 .talk_epoch
                 .is_none_or(|epoch| self.shared.snapshot.lock().unwrap().mic_epoch == epoch)
@@ -1188,8 +1248,9 @@ impl Worker {
     fn apply_audio(&self) {
         let transmitting = self.transmitting();
         if let Some(audio) = &self.audio {
-            audio.set_transmitting(transmitting && self.mic.is_some());
-            audio.set_deafened(self.deafened);
+            audio.set_transmitting(
+                (transmitting && self.mic.is_some()).then(|| self.mic_permit.clone()),
+            );
         }
         if let Some((mic, _)) = &self.mic {
             match (transmitting, mic.is_muted()) {
@@ -1201,7 +1262,11 @@ impl Worker {
     }
 
     async fn command(&mut self, cmd: Cmd, stop: Option<watch::Receiver<()>>) {
-        if stop
+        // Always apply both parts of audio intent in order. Only the most
+        // recent stop generation can open the gate, even on a later retry.
+        if matches!(cmd, Cmd::Transmit(_) | Cmd::PushToTalk(_) | Cmd::Deafen(_)) {
+            self.mic_permit = stop.as_ref().unwrap().clone();
+        } else if stop
             .as_ref()
             .is_some_and(|s| s.has_changed().unwrap_or(true))
         {
@@ -1469,7 +1534,8 @@ impl Worker {
             self.ensure_video(Kind::Camera, CAMERA).await,
         )?;
         let video = self.camera.as_ref().expect("published above");
-        let sink = self.sink(Kind::Camera, video, stop);
+        let mut sink = self.sink(Kind::Camera, video, stop);
+        sink.preview_frames = Some(self.shared.preview_frames.clone());
         if !sink.active() {
             action.stage(Stage::Capture, Reason::Cancelled);
             return Ok(());
@@ -1480,14 +1546,27 @@ impl Worker {
             Reason::CaptureFailed,
             Capture::camera(id.clone(), CAMERA, sink).await,
         )?;
+        if !capture.sink.active() {
+            capture.stop().await;
+            anyhow::bail!("The camera stopped during startup.");
+        }
+        let camera_sink = Arc::downgrade(&capture.sink);
         let video = self.camera.as_mut().expect("published above");
         video.capture = Some(capture);
         video.resume();
-        self.shared.update(|s| s.camera = Some(id));
+        self.shared.update(|s| {
+            s.camera = Some(id);
+            s.camera_sink = camera_sink;
+        });
+        self.shared.preview_frames.send_replace(());
         Ok(())
     }
 
     async fn stop_video(&mut self, kind: Kind) {
+        if kind == Kind::Camera {
+            self.shared.snapshot.lock().unwrap().camera_sink = Default::default();
+            self.shared.preview_frames.send_replace(());
+        }
         if let Some(video) = self.slot(kind) {
             video.mute();
             if let Some(capture) = video.capture.take() {
@@ -1678,7 +1757,6 @@ impl Worker {
                         _ => Reason::Closed,
                     },
                 );
-                let reason = format!("{reason:?}");
                 self.shared.update(|s| s.ended = Some(reason));
             }
             _ => {}
@@ -1746,8 +1824,10 @@ impl Worker {
             }
         }
         self.stop_revoked_video(allowed).await;
+        // The seat restore can announce SPEAK before LiveKit accepts the
+        // publish. Retry a missing track when the grant actually arrives.
         if allowed.mic
-            && !before.mic
+            && self.mic.is_none()
             && let Err(error) = self.open_audio().await
         {
             self.problem(format!("Could not open the microphone: {error:#}"));
@@ -1971,6 +2051,23 @@ fn render(track: RemoteVideoTrack, shared: Arc<Shared>) -> tokio::task::AbortHan
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn video_frames_are_opaque_bgra_for_gpui() {
+        let mut buffer = livekit::webrtc::video_frame::I420Buffer::new(16, 16);
+        let (y, u, v) = buffer.data_mut();
+        // BT.601 limited-range red.
+        y.fill(81);
+        u.fill(90);
+        v.fill(240);
+        let frame = Frame::new(&buffer).unwrap();
+        let pixel = &frame.0.as_bytes(0).unwrap()[..4];
+        assert!(
+            pixel[0] < 3 && pixel[1] < 3 && pixel[2] > 252 && pixel[3] == 255,
+            "{pixel:?}"
+        );
+    }
 
     #[test]
     fn bitrates_follow_v2_8s_tables() {

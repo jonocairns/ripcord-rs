@@ -305,6 +305,12 @@ async fn main() -> Result<()> {
     )
     .await;
     run(
+        "voice: admin failures during live media",
+        f,
+        voice::enforcement::run(&env),
+    )
+    .await;
+    run(
         "voice: video churn keeps livekit-server's heap flat",
         f,
         voice::video_churn_stays_flat(&env),
