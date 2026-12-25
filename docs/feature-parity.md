@@ -22,6 +22,7 @@ This compares [Ripcord v2.9.0](https://github.com/jonocairns/ripcord/releases/ta
 | 8 | Fullscreen video | Fill the screen with one stream and return to the previous layout without stopping it. |
 | 9 | Pin a video | Keep one stream large while the other cameras and shares stay visible. |
 | 17 | [iOS voice alerts](self-hosting.md#optional-ios-voice-alerts) | Choose channels per device in **You → Voice alerts**. The first manual join to an empty channel can send a push. Tapping opens the channel without joining. Requires APNs and a provisioned local build. |
+| 18 | iOS speaker toggle | Switch between speaker and earpiece from the iPhone call bar, including in listen-only calls. The choice lasts through reconnects. The switch hides on external outputs and devices without an earpiece. |
 
 Update the server before desktop clients for [per-stream viewer sounds](c3-desktop-voice.md#watch-several-streams-in-one-call).
 
@@ -40,7 +41,6 @@ This order assumes a small group playing games and watching shares on Windows an
 | 14 | Stream zoom and pan | Read small text on a shared screen without asking the sender to change resolution. |
 | 15 | iOS camera sharing | Turn on the front or rear camera in a call, see a local preview, flip cameras and stop video without leaving voice. Watch another member’s camera on iOS too. |
 | 16 | iOS screen sharing | Start an iPhone screen broadcast with explicit system confirmation, show other apps while staying in the call and stop from Ripcord or iOS. |
-| 18 | iOS speaker toggle | Switch between speaker and earpiece during a call from the voice controls. |
 | 19 | Camera resolution and frame rate | Choose a supported combination instead of the fixed 720p30 preset. |
 | 20 | Mirror own camera | Flip the local preview without flipping the outgoing picture. |
 | 21 | Channel voice bitrate | Set 64, 96 or 128 kbps and have the mic publisher apply the channel setting. The server already stores it. |
@@ -116,6 +116,7 @@ These capabilities are implemented. Hardware and release checks remain separate 
 
 Run these checks alongside the feature work. A passing synthetic call does not establish how a real game, capture driver or headset behaves.
 
+- [ ] On an iPhone, hear both built-in outputs in a normal and a listen-only call. Check mute, deafen and reconnect, then connect and disconnect wired and Bluetooth headsets. Verify the switch follows the actual output and listen-only never opens the mic.
 - [ ] Pass the [OpenTelemetry privacy checks](../PRD.md) on desktop, iOS and server. Diagnose a slow voice join and a refused message from `docker logs ripcord` alone, using at most the authenticated username and channel ID for identity context.
 - [ ] Compare v2.9 and the candidate on the same Windows PC, game replay and receiver. Follow the [Windows capture procedure](windows-capture.md) for ten minutes per preset. Check for at least 54 received fps at 1080p60 and 27 at 1440p30, and compare game frame times, CPU, freezes and memory over 20 share cycles.
 - [ ] On Windows and macOS, check app-audio isolation with an unrelated sound playing, echo through speakers, short push-to-talk presses with a game focused, device changes and reconnect. Repeat with two simultaneous videos. Pin one, move it to another monitor, enter fullscreen and return. Check that neither sound doubles and deafen silences both voices and shares.

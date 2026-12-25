@@ -36,6 +36,12 @@ struct RipcordApp: App {
                     .receive(on: DispatchQueue.main)) { _ in
                     session.voice?.camera.stop(interrupted: true)
                 }
+                .onReceive(
+                    NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+                        .receive(on: DispatchQueue.main)
+                ) { _ in
+                    session.voice?.refreshAudioRoute()
+                }
                 .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)
                     .receive(on: DispatchQueue.main)) { note in
                     if note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue {
@@ -51,6 +57,7 @@ struct RipcordApp: App {
                         session.backgrounded = true
                     } else if phase == .active {
                         session.backgrounded = false
+                        session.voice?.refreshAudioRoute()
                         session.voice?.activity.startIfNeeded()
                         Task { await session.retry() }
                     }

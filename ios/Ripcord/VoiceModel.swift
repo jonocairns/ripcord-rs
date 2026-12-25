@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import LiveKit
 import Observation
+import UIKit
 import os
 
 /// The voice call: the seat on the Ripcord server and the LiveKit room that
@@ -33,6 +34,8 @@ final class VoiceModel {
     /// Whether the user muted, apart from deafening.
     private(set) var muteIntent = false
     private(set) var deafened = false
+    private(set) var speakerOn: Bool?
+    @ObservationIgnored private var receiverSession: SessionRequirementHandle?
     /// Users heard in the last half second. While deafened nothing is
     /// heard, so it shows who LiveKit says is speaking instead.
     private(set) var speaking: Set<Int64> = []
@@ -203,6 +206,43 @@ final class VoiceModel {
         deafened.toggle()
         changedAudio(.deafen, silenced: deafened)
         InteractionSounds.play(deafened ? .deafen : .undeafen)
+    }
+
+    func refreshAudioRoute() {
+        guard channelId != nil else { return }
+        let outputs: [AVAudioSession.Port]
+        if AudioManager.shared.isManualRenderingMode {
+            // Synthetic calls have no device route. Exercise LiveKit's preference only.
+            outputs = [AudioManager.shared.isSpeakerOutputPreferred ? .builtInSpeaker : .builtInReceiver]
+        } else {
+            outputs = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType)
+        }
+        speakerOn = VoiceRules.speakerOn(hasReceiver: UIDevice.current.userInterfaceIdiom == .phone, outputs: outputs)
+    }
+
+    func toggleSpeaker() {
+        // A headset may have connected since the button was drawn.
+        guard let speakerOn else { return }
+        refreshAudioRoute()
+        guard self.speakerOn == speakerOn else { return }
+        let audio = AudioManager.shared
+        let failure = "Couldn’t switch to the earpiece."
+        if errorMessage == failure { errorMessage = nil }
+        audio.isSpeakerOutputPreferred = !speakerOn
+        if speakerOn && !audio.isManualRenderingMode {
+            // LiveKit 2.21 ignores the preference in .playback. Keep .playAndRecord
+            // through listen-only, mute and room replacement. This only configures
+            // the session; it neither starts input nor publishes a microphone.
+            do {
+                receiverSession = try audio.acquireSessionRequirement(.playbackAndRecording)
+            } catch {
+                audio.isSpeakerOutputPreferred = true
+                errorMessage = failure
+            }
+        } else {
+            receiverSession = nil
+        }
+        refreshAudioRoute()
     }
 
     // Gate the existing signal paths before awaiting LiveKit, the server or
@@ -429,10 +469,6 @@ final class VoiceModel {
             // Noise suppression otherwise learns to remove the steady tone.
             if SyntheticAudio.enableIfRequested() { options = .noProcessing }
         #endif
-        AudioManager.shared.sessionConfiguration = AudioSessionConfiguration(
-            category: .playAndRecord,
-            categoryOptions: [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker],
-            mode: .voiceChat)
         // The default (voice processing) keeps the input open while muted,
         // so iOS would show the microphone in use. Restarting the engine
         // without input closes it.
@@ -464,6 +500,8 @@ final class VoiceModel {
         self.room = room
         self.events = events
         sources = joined.sources
+        // The preference is process-wide. Reset for a new call, never a replacement room.
+        if channelId == nil { AudioManager.shared.isSpeakerOutputPreferred = true }
         gateAudio()
         generation = client.generation()
         if client.state().voice.contains(where: { $0.userId == myId && $0.channelId == joined.channelId }) {
@@ -488,6 +526,7 @@ final class VoiceModel {
         }
         mediaRestored(trace)
         channelId = joined.channelId
+        refreshAudioRoute()
         connectionChanged(client.status(), state: client.state())
         guard self.room === room else { return }
         startTicker()
@@ -514,6 +553,8 @@ final class VoiceModel {
         restoring = false
         restoreTrace = nil
         channelId = nil
+        speakerOn = nil
+        receiverSession = nil
         reconnectDelay.reset()
         showsReconnecting = false
         activity.end()

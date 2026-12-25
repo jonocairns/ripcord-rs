@@ -1,3 +1,4 @@
+import AVFAudio
 import LiveKit
 import XCTest
 
@@ -65,6 +66,17 @@ final class VoiceRulesTests: XCTestCase {
         XCTAssertFalse(VoiceRules.micMuted(intent: false, deafened: false, canSpeak: true))
         XCTAssertTrue(VoiceRules.micMuted(intent: false, deafened: true, canSpeak: true))
         XCTAssertTrue(VoiceRules.micMuted(intent: false, deafened: false, canSpeak: false))
+    }
+
+    func testOnlyBuiltInPhoneRoutesOfferTheSpeakerSwitch() {
+        XCTAssertEqual(VoiceRules.speakerOn(hasReceiver: true, outputs: [.builtInSpeaker]), true)
+        XCTAssertEqual(VoiceRules.speakerOn(hasReceiver: true, outputs: [.builtInReceiver]), false)
+        XCTAssertNil(VoiceRules.speakerOn(hasReceiver: false, outputs: [.builtInSpeaker]))
+        XCTAssertNil(VoiceRules.speakerOn(hasReceiver: true, outputs: []))
+        for port in [AVAudioSession.Port.headphones, .bluetoothHFP, .bluetoothA2DP, .airPlay, .usbAudio] {
+            XCTAssertNil(VoiceRules.speakerOn(hasReceiver: true, outputs: [port]))
+            XCTAssertNil(VoiceRules.speakerOn(hasReceiver: true, outputs: [.builtInSpeaker, port]))
+        }
     }
 
     func testOnlyTheWatchedUnmutedShareIsSubscribed() {

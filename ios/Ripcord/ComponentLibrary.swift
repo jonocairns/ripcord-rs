@@ -56,6 +56,7 @@
         @State private var unread: Int64 = 2
         @State private var muted = true
         @State private var deafened = false
+        @State private var speakerOn = true
         @State private var inCall = true
         @State private var reconnecting = false
         @State private var group = true
@@ -387,6 +388,7 @@
 
         func leaveCall() {
             inCall = false
+            speakerOn = true
             cameraLive = false
             screenLive = false
             reconnecting = false
@@ -394,12 +396,22 @@
         }
 
         var previewCall: VoiceBar {
-            VoiceBar(channelName: "General Voice", reconnecting: reconnecting, micMuted: muted || deafened, deafened: deafened,
-                     stopCamera: cameraLive ? { cameraLive = false } : nil,
-                     broadcast: screenLive ? ScreenBroadcastBar(live: true) { screenLive = false } : nil,
-                     onOpen: { section = .voice; selection = .faces },
-                     toggleMute: listenOnly ? nil : { muted = !(muted || deafened); deafened = false },
-                     toggleDeafen: { deafened.toggle() }, leave: leaveCall)
+            VoiceBar(
+                channelName: "General Voice", reconnecting: reconnecting, micMuted: muted || deafened, deafened: deafened,
+                speakerOn: speakerOn, stopCamera: cameraLive ? { cameraLive = false } : nil,
+                broadcast: screenLive ? ScreenBroadcastBar(live: true) { screenLive = false } : nil,
+                onOpen: {
+                    section = .voice
+                    selection = .faces
+                },
+                toggleSpeaker: { speakerOn.toggle() },
+                toggleMute: listenOnly
+                    ? nil
+                    : {
+                        muted = !(muted || deafened)
+                        deafened = false
+                    },
+                toggleDeafen: { deafened.toggle() }, leave: leaveCall)
         }
 
         func voice(width: CGFloat) -> some View {

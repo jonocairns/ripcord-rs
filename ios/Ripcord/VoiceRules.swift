@@ -1,3 +1,4 @@
+import AVFAudio
 import Foundation
 
 /// The voice decisions that are the app's own, kept apart from LiveKit so
@@ -50,6 +51,17 @@ enum VoiceRules {
     /// Whether the microphone sends: deafening and listen-only both stop it.
     static func micMuted(intent: Bool, deafened: Bool, canSpeak: Bool) -> Bool {
         intent || deafened || !canSpeak
+    }
+
+    /// Only offer a switch between the two built-in outputs. Leave other
+    /// routes (including a transition with no output) to iOS.
+    static func speakerOn(hasReceiver: Bool, outputs: [AVAudioSession.Port]) -> Bool? {
+        guard hasReceiver, outputs.count == 1 else { return nil }
+        switch outputs[0] {
+        case .builtInSpeaker: return true
+        case .builtInReceiver: return false
+        default: return nil
+        }
     }
 
     /// Keep audio subscribed while deafened so undeafening doesn't have to

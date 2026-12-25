@@ -115,13 +115,14 @@ struct ChannelListView: View {
         return VoiceBar(
             channelName: session.state?.channels.first { $0.id == id }?.name ?? "Voice",
             reconnecting: voice.showsReconnecting, micMuted: voice.micMuted, deafened: voice.deafened,
-            publishing: voice.publishing,
+            speakerOn: voice.speakerOn, publishing: voice.publishing,
             stopCamera: voice.camera.position == nil ? nil : { voice.camera.stop() },
             broadcast: voice.screen.sharing ? ScreenBroadcastBar(live: voice.screen.phase == .live) { voice.screen.stop() } : nil,
             onOpen: {
                 let route = HomeRoute.room(.channel(id))
                 if path.last != route { path.append(route) }
             },
+            toggleSpeaker: { voice.toggleSpeaker() },
             toggleMute: mute, toggleDeafen: { voice.toggleDeafen() },
             leave: { Task { await voice.leave() } })
     }

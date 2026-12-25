@@ -541,10 +541,22 @@ final class VoiceFlowTests: RipcordUITestCase {
         await waitForValue(microphone, "Muted")
         await waitUntil(local, NSPredicate(format: "label CONTAINS 'Muted'"))
         XCTAssertEqual(local.frame.origin, position)
+        // Manual rendering exercises the output preference without opening a device.
+        let speaker = app.buttons["toggleSpeaker"]
+        XCTAssertEqual(speaker.label, "Switch to earpiece")
+        XCTAssertEqual(speaker.value as? String, "Speaker")
+        XCTAssertGreaterThanOrEqual(min(speaker.frame.width, speaker.frame.height), 44)
+        speaker.tap()
+        await waitForValue(speaker, "Earpiece")
+        XCTAssertEqual(speaker.label, "Switch to speaker")
+        XCTAssertEqual(microphone.value as? String, "Muted")
         app.buttons["toggleDeafen"].tap()
         await waitUntil(local, NSPredicate(format: "label CONTAINS 'Deafened'"))
         XCTAssertEqual(local.frame.origin, position)
         capture("voice-deafened")
+        speaker.tap()
+        await waitForValue(speaker, "Speaker")
+        XCTAssertEqual(app.buttons["toggleDeafen"].value as? String, "Deafened")
         app.buttons["toggleDeafen"].tap()
         await waitUntil(local, NSPredicate(format: "label CONTAINS 'Muted'"))
 
@@ -631,6 +643,9 @@ final class VoiceFlowTests: RipcordUITestCase {
         tapJoin()
         let listenOnly = element("listenOnly")
         XCTAssertTrue(listenOnly.waitForExistence(timeout: 20), "No listen-only control: \(joinState())")
+        let speaker = app.buttons["toggleSpeaker"]
+        speaker.tap()
+        await waitForValue(speaker, "Earpiece")
         XCTAssertFalse(app.buttons["toggleMicrophone"].exists)
         XCTAssertTrue(app.buttons["toggleDeafen"].exists)
         let face = element("voiceMember-RipcordUser")
@@ -664,6 +679,9 @@ final class VoiceFlowTests: RipcordUITestCase {
         XCTAssertTrue(watch.waitForExistence(timeout: 10), "Before outage: \(watchState())")
         shareCamera(front: true)
         XCTAssertTrue(element("cameraPreview").waitForExistence(timeout: 15))
+        let speaker = app.buttons["toggleSpeaker"]
+        speaker.tap()
+        await waitForValue(speaker, "Earpiece")
         app.buttons["stopCamera"].tap()
         watch.tap()
         try await assertVideoFlowing("Before outage")
@@ -704,6 +722,7 @@ final class VoiceFlowTests: RipcordUITestCase {
             bar.tap()
             await waitForValue(tone, "Speaking", timeout: 30)
             XCTAssertTrue(bar.wait(for: \.label, toEqual: connected, timeout: 30), phase)
+            XCTAssertEqual(speaker.value as? String, "Earpiece", phase)
         }
 
         try Data().write(to: down)
