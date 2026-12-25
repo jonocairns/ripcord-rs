@@ -57,7 +57,7 @@
         }
 
         @MainActor
-        func testBenchWithoutASession() throws {
+        func testBenchWithoutASession() async throws {
             try launchFresh()
             app.buttons["Developer"].tap()
             app.buttons["Component library"].tap()
@@ -117,8 +117,8 @@
             app.buttons["Ready"].tap()
             app.buttons["Discard name changes"].tap()
             app.buttons["Discard changes"].tap()
-            XCTAssertEqual(app.textFields["Display name"].value as? String, "Maya")
-            XCTAssertFalse(app.buttons["Save name"].isEnabled)
+            await waitUntil(app.textFields["Display name"], NSPredicate(format: "value == 'Maya'"), timeout: 5)
+            await waitUntil(app.buttons["Save name"], NSPredicate(format: "exists == true AND isEnabled == false"), timeout: 5)
             app.buttons["benchExample"].tap()
             app.buttons["Empty state"].tap()
             app.buttons["No results"].tap()

@@ -9,6 +9,14 @@ final class VoiceFlowTests: RipcordUITestCase {
         app.descendants(matching: .any).matching(identifier: identifier).firstMatch
     }
 
+    // A failed test's account can still have a seat during reconnect grace.
+    // Only the face whose user ID matches the session gets the (you) marker.
+    @MainActor
+    private var myFaces: XCUIElementQuery {
+        app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier == 'voiceMember-RipcordUser' AND label BEGINSWITH 'RipcordUser (you)'"))
+    }
+
     // CI keeps only the first 300 characters. Never include the view tree or
     // raw errors: the server can supply the text of a voice error.
     @MainActor
@@ -26,7 +34,7 @@ final class VoiceFlowTests: RipcordUITestCase {
         } else {
             failure = "other"
         }
-        return "join=\(button) error=\(failure) seat=\(element("voiceMember-RipcordUser").exists) "
+        return "join=\(button) error=\(failure) seat=\(myFaces.firstMatch.exists) "
             + "peer=\(element("voiceMember-Tone").exists) bar=\(app.buttons["openVoice"].exists) "
             + "listenOnly=\(element("listenOnly").exists)"
     }
@@ -44,6 +52,11 @@ final class VoiceFlowTests: RipcordUITestCase {
         }
         if capturePreview { capture("voice-preview") }
         join.tap()
+        addTeardownBlock { @MainActor [weak self] () async -> Void in
+            guard let self, let run = testRun, run.totalFailureCount > 0, app.state == .runningForeground else { return }
+            let leave = app.buttons["leaveVoice"]
+            if leave.exists && leave.isHittable { leave.tap() }
+        }
     }
 
     @MainActor
@@ -144,6 +157,17 @@ final class VoiceFlowTests: RipcordUITestCase {
             .filter { $0.lastPathComponent.hasPrefix("live-") }
     }
 
+    // Expansion and screenshots can consume the entire three-second window.
+    // Start each interaction from hidden controls, then reveal them ourselves.
+    @MainActor
+    private func revealControls(_ expanded: XCUIElement) -> XCUIElement {
+        let close = app.buttons["closeScreenPlayer"]
+        XCTAssertTrue(close.waitForNonExistence(timeout: 6), "Controls never auto-hid")
+        expanded.tap()
+        XCTAssertTrue(close.wait(for: \.isHittable, toEqual: true, timeout: 3))
+        return close
+    }
+
     @MainActor
     func testScreenBroadcastConsentAndStop() async throws {
         let control = URL(fileURLWithPath: try fixture("RIPCORD_CONTROL_DIR"))
@@ -176,14 +200,15 @@ final class VoiceFlowTests: RipcordUITestCase {
         app.buttons["watch-Tone"].tap()
         try await assertVideoFlowing("Watching while sharing")
         app.buttons["expandScreen"].tap()
-        let minimise = app.buttons["closeScreenPlayer"]
-        XCTAssertTrue(minimise.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        let expanded = element("expandedScreenVideo")
+        XCTAssertTrue(expanded.waitForExistence(timeout: 5))
+        let minimise = revealControls(expanded)
         // The covered voice bar remains in the accessibility tree behind the player.
         let stops = app.buttons.matching(identifier: "stopScreen").allElementsBoundByIndex
         let playerStop = try XCTUnwrap(stops.first(where: \.isHittable))
         XCTAssertLessThanOrEqual(playerStop.frame.maxY, minimise.frame.minY)
         capture("screen-live-expanded")
-        minimise.tap()
+        revealControls(expanded).tap()
         app.buttons["stopWatching"].tap()
         app.navigationBars.buttons.firstMatch.tap()
         let channel = app.buttons["channel-General Voice"]
@@ -278,20 +303,29 @@ final class VoiceFlowTests: RipcordUITestCase {
         let file = try FileHandle(forReadingFrom: log)
         defer { try? file.close() }
         try file.seekToEnd()
-        let deadline = ContinuousClock.now + .seconds(16)
+        let start = ContinuousClock.now
+        let deadline = start + .seconds(16)
+        var samples: [String] = []
         while .now < deadline {
             for line in try file.readToEnd()?.split(separator: 10) ?? [] {
-                guard let stats = try? JSONDecoder().decode(Stats.self, from: line),
-                    let track = stats.received.first(where: { $0.from == me && $0.source == source }),
-                    let mic = stats.received.first(where: { $0.from == me && $0.source == "Microphone" }),
-                    track.frames > 5 else { continue }
+                guard let stats = try? JSONDecoder().decode(Stats.self, from: line) else { continue }
+                let mine = stats.received.filter { $0.from == me }
+                let track = mine.first { $0.source == source }
+                let mic = mine.first { $0.source == "Microphone" }
+                // The peer reports every five seconds. Keep only counts and dimensions, never IDs or log lines.
+                let seconds = start.duration(to: .now).components.seconds
+                let video = track.map { "\($0.width)x\($0.height) \($0.frames)f" } ?? "absent"
+                samples.append("\(seconds)s mine=\(mine.count)/\(stats.received.count) video=\(video) mic=\(mic != nil)")
+                guard let track, let mic, track.frames > 5 else { continue }
                 if let front, track.width * (front ? 3 : 9) != track.height * (front ? 4 : 16) { continue }
                 XCTAssertFalse(stats.received.contains { $0.from == me && $0.source == "ScreenshareAudio" })
                 return (track.frames, mic.frames)
             }
             try await Task.sleep(for: .milliseconds(200))
         }
-        XCTFail("Missing decoded \(source) sample at peer")
+        let aspect = front.map { $0 ? "4:3" : "16:9" } ?? "any"
+        let history = samples.isEmpty ? "no stats" : samples.joined(separator: "; ")
+        XCTFail("\(source) timeout 16s (\(aspect), >5f, mic): \(history.prefix(240))")
         return (0, 0)
     }
 
@@ -431,18 +465,21 @@ final class VoiceFlowTests: RipcordUITestCase {
     /// Check the rendered picture, not the decoder: Tone paints the corners
     /// red, green, blue and yellow, right up to the source edges.
     @MainActor
-    private func checkCorners(_ video: XCUIElement, source: CGSize, name: String) throws {
-        capture(name)
+    private func checkCorners(_ video: XCUIElement, source: CGSize, name: String, close: XCUIElement? = nil) throws {
         let frame = video.frame
-        XCTAssertTrue(app.frame.contains(frame), name)
+        let screenshot = XCUIScreen.main.screenshot()
+        if let close { XCTAssertTrue(close.exists, "\(name) controls hid before sampling") }
+        capture(name, screenshot: screenshot)
+        let bounds = app.frame
+        XCTAssertTrue(bounds.contains(frame), name)
         let picture = AVMakeRect(aspectRatio: source, insideRect: frame).insetBy(dx: 3, dy: 3)
-        let image = XCUIScreen.main.screenshot().image
+        let image = screenshot.image
         let context = try XCTUnwrap(CGContext(
             data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
         func rgb(_ x: CGFloat, _ y: CGFloat) -> [Bool] {
             UIGraphicsPushContext(context)
-            image.draw(in: CGRect(origin: CGPoint(x: -x, y: -y), size: app.frame.size))
+            image.draw(in: CGRect(origin: CGPoint(x: -x, y: -y), size: bounds.size))
             UIGraphicsPopContext()
             let bytes = context.data!.assumingMemoryBound(to: UInt8.self)
             return (0..<3).map { bytes[$0] > 128 }
@@ -476,14 +513,11 @@ final class VoiceFlowTests: RipcordUITestCase {
             let expanded = element("expandedScreenVideo")
             XCTAssertTrue(expanded.waitForExistence(timeout: 10))
             XCTAssertEqual(expanded.value as? String, "100 percent zoom")
-            let close = app.buttons["closeScreenPlayer"]
-            XCTAssertTrue(close.exists)
-            try checkCorners(expanded, source: source, name: "full-\(label)")
+            let close = revealControls(expanded)
+            try checkCorners(expanded, source: source, name: "full-\(label)", close: close)
             XCTAssertTrue(close.waitForNonExistence(timeout: 6))
             try checkCorners(expanded, source: source, name: "hidden-\(label)")
-            expanded.tap()
-            XCTAssertTrue(close.waitForExistence(timeout: 3))
-            close.tap()
+            revealControls(expanded).tap()
             XCTAssertTrue(inline.waitForExistence(timeout: 5))
         }
         app.buttons["leaveVoice"].tap()
@@ -506,7 +540,7 @@ final class VoiceFlowTests: RipcordUITestCase {
         // comes from the tone's decoded audio level.
         let tone = element("voiceMember-Tone")
         XCTAssertTrue(tone.waitForExistence(timeout: 20), "No peer after 20s: \(joinState())")
-        let local = element("voiceMember-RipcordUser")
+        let local = myFaces.firstMatch
         XCTAssertTrue(local.waitForExistence(timeout: 10), "No seat after 10s: \(joinState())")
         let microphone = app.buttons["toggleMicrophone"]
         XCTAssertTrue(microphone.waitForExistence(timeout: 20), "No mic after 20s: \(joinState())")
@@ -543,11 +577,7 @@ final class VoiceFlowTests: RipcordUITestCase {
         let expanded = element("expandedScreenVideo")
         XCTAssertTrue(expanded.waitForExistence(timeout: 10))
         capture("screen-share-expanded")
-        let close = app.buttons["closeScreenPlayer"]
-        XCTAssertTrue(close.waitForNonExistence(timeout: 6), "Controls never auto-hid")
-        expanded.tap()
-        XCTAssertTrue(close.waitForExistence(timeout: 3))
-        close.tap()
+        revealControls(expanded).tap()
         XCTAssertTrue(element("screenVideo").waitForExistence(timeout: 10))
         app.buttons["stopWatching"].tap()
         XCTAssertTrue(element("screenVideo").waitForNonExistence(timeout: 10), "Stop watch: \(watchState())")
@@ -665,7 +695,7 @@ final class VoiceFlowTests: RipcordUITestCase {
         await waitForValue(speaker, "Earpiece")
         XCTAssertFalse(app.buttons["toggleMicrophone"].exists)
         XCTAssertTrue(app.buttons["toggleDeafen"].exists)
-        let face = element("voiceMember-RipcordUser")
+        let face = myFaces.firstMatch
         await waitUntil(face, NSPredicate(format: "label CONTAINS 'Listen only' AND NOT (label CONTAINS 'Muted')"))
         capture("voice-listen-only")
         // Nothing of ours reaches the room, and the server shows the seat
@@ -750,9 +780,8 @@ final class VoiceFlowTests: RipcordUITestCase {
         app.activate()
         XCTAssertEqual(bar.label, "Reconnecting to General Voice", "Returning restarted the call’s grace period")
         try await resumeCall("Short outage")
-        let mine = app.descendants(matching: .any).matching(identifier: "voiceMember-RipcordUser")
-        XCTAssertTrue(mine.firstMatch.waitForExistence(timeout: 10), app.debugDescription)
-        XCTAssertEqual(mine.count, 1, app.debugDescription)
+        XCTAssertTrue(myFaces.firstMatch.waitForExistence(timeout: 10), "No current seat after reconnect")
+        XCTAssertEqual(myFaces.count, 1, "Expected exactly one current seat after reconnect")
         try await assertVideoFlowing("Short reconnect")
         XCTAssertFalse(app.buttons["stopCamera"].exists)
         capture("voice-recovered")

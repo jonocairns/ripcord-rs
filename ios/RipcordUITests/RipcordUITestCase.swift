@@ -99,8 +99,7 @@ class RipcordUITestCase: XCTestCase {
     /// Saves a simulator screenshot as `<name>.png` in
     /// `RIPCORD_SCREENSHOT_DIR` when set, and attaches it to the result.
     @MainActor
-    func capture(_ name: String) {
-        let screenshot = XCUIScreen.main.screenshot()
+    func capture(_ name: String, screenshot: XCUIScreenshot = XCUIScreen.main.screenshot()) {
         let attachment = XCTAttachment(screenshot: screenshot)
         attachment.name = name
         attachment.lifetime = .keepAlways
