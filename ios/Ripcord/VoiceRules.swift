@@ -20,7 +20,13 @@ enum VoiceRules {
         case microphone
         case screen
         case screenAudio
+        case camera
         case other
+    }
+
+    struct Video: Hashable {
+        let userId: Int64
+        let feed: Feed
     }
 
     /// Whether the token lets the user publish their microphone. There is no
@@ -49,12 +55,12 @@ enum VoiceRules {
     /// Keep audio subscribed while deafened so undeafening doesn't have to
     /// negotiate new receivers. A muted screen is not a live share.
     static func subscribe(
-        _ feed: Feed, of userId: Int64, watching: Int64?, muted: Bool
+        _ feed: Feed, of userId: Int64, watching: Video?, muted: Bool
     ) -> Bool {
         switch feed {
         case .microphone: true
-        case .screen: watching == userId && !muted
-        case .screenAudio: watching == userId
+        case .screen, .camera: watching == Video(userId: userId, feed: feed) && !muted
+        case .screenAudio: watching == Video(userId: userId, feed: .screen)
         case .other: false
         }
     }

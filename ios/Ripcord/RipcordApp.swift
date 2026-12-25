@@ -1,3 +1,4 @@
+import AVFoundation
 import LiveKit
 import SwiftUI
 
@@ -23,10 +24,16 @@ struct RipcordApp: App {
                     else { return }
                     await session.resume()
                 }
+                .onReceive(NotificationCenter.default.publisher(for: AVCaptureSession.wasInterruptedNotification)
+                    .merge(with: NotificationCenter.default.publisher(for: AVCaptureSession.runtimeErrorNotification))
+                    .receive(on: DispatchQueue.main)) { _ in
+                    session.voice?.camera.stop(interrupted: true)
+                }
                 // A session that could not connect tries again when the user
                 // comes back to the app.
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .background {
+                        session.voice?.camera.stop(interrupted: true)
                         session.backgrounded = true
                     } else if phase == .active {
                         session.backgrounded = false

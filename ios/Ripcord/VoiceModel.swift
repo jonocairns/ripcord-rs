@@ -7,9 +7,9 @@ import os
 /// The voice call: the seat on the Ripcord server and the LiveKit room that
 /// carries its media.
 ///
-/// iOS publishes only the microphone, and only when the token allows it. It
-/// subscribes to every microphone and to one watched screen
-/// share with its audio. After the Ripcord connection comes back (its
+/// Publishes the microphone and optional camera when permitted. Subscribes
+/// to every microphone and one camera or screen share with its audio.
+/// After the Ripcord connection comes back (its
 /// generation changes), it takes back its seat with `voice.restoreOrJoin`
 /// and keeps the room, whose media never stopped.
 @MainActor
@@ -36,10 +36,11 @@ final class VoiceModel {
     /// Users heard in the last half second. While deafened nothing is
     /// heard, so it shows who LiveKit says is speaking instead.
     private(set) var speaking: Set<Int64> = []
-    /// Users whose screen share is published and unmuted.
-    private(set) var sharers: [Int64] = []
+    let camera = CallCamera()
+    /// One person can publish both a camera and a screen.
+    private(set) var videos: [VoiceRules.Video] = []
     /// The user's choice for this call, even while LiveKit replaces tracks.
-    private(set) var watching: Int64?
+    private(set) var watching: VoiceRules.Video?
     @ObservationIgnored private var pendingWatch = VoiceRules.PendingWatch()
     @ObservationIgnored private var missingShareSince: ContinuousClock.Instant?
     private(set) var watchedTrack: RemoteVideoTrack?
@@ -221,12 +222,19 @@ final class VoiceModel {
         Task { if self.room === room { await applyMicrophone() } }
     }
 
-    func watch(_ userId: Int64) {
-        guard sharers.contains(userId) else { return }
-        videoProbe = PlaybackProbe(client.beginVoice(operation: .watchScreen, channelId: channelId))
+    func shareCamera(_ position: AVCaptureDevice.Position) {
+        guard let room, let channelId, !reconnecting, sources.contains(.camera),
+            client.hasChannelPermission(channelId: channelId, permission: .enableWebcam) else { return }
+        camera.share(position, in: room, trace: client.beginVoice(operation: .camera, channelId: channelId))
+    }
+
+    func watch(_ video: VoiceRules.Video) {
+        guard videos.contains(video) else { return }
+        let operation: VoiceOperation = video.feed == .camera ? .watchCamera : .watchScreen
+        videoProbe = PlaybackProbe(client.beginVoice(operation: operation, channelId: channelId))
         videoProbe?.expectMedia()
-        watching = userId
-        pendingWatch.publisher = userId
+        watching = video
+        pendingWatch.publisher = video.userId
         missingShareSince = nil
         sync()
     }
@@ -240,13 +248,20 @@ final class VoiceModel {
     }
 
     private func confirmWatch() {
-        guard let id = pendingWatch.publisher, id == watching else { return }
+        guard let watching, pendingWatch.publisher == watching.userId else { return }
         let sharing = client.state().voice.contains {
-            $0.channelId == channelId && $0.userId == id && $0.state.sharingScreen
+            $0.channelId == channelId && $0.userId == watching.userId
+                && (watching.feed == .camera ? $0.state.webcamEnabled : $0.state.sharingScreen)
         }
         if let publisher = pendingWatch.confirm(subscribed: watchedTrack != nil, sharing: sharing) {
             let trace = videoProbe?.trace
-            Task { try? await client.voiceWatch(publisherId: publisher, trace: trace) }
+            Task {
+                if watching.feed == .camera {
+                    try? await client.voiceWatchCamera(publisherId: publisher, trace: trace)
+                } else {
+                    try? await client.voiceWatch(publisherId: publisher, trace: trace)
+                }
+            }
         }
     }
 
@@ -256,6 +271,9 @@ final class VoiceModel {
         guard let channelId else { return }
         channelName = state.channels.first { $0.id == channelId }?.name ?? "Voice"
         updateActivity()
+        if camera.position != nil, status != .connected || !client.hasChannelPermission(channelId: channelId, permission: .enableWebcam) {
+            camera.stop(interrupted: true)
+        }
         guard status == .connected else { return }
         let current = client.generation()
         // A fresh snapshot may be empty until restoreOrJoin takes the seat
@@ -303,7 +321,7 @@ final class VoiceModel {
 
     private var republishExpired: Bool {
         guard let republishDeadline, !micMuted, let room, room.connectionState == .connected else { return false }
-        return .now >= republishDeadline && room.localParticipant.trackPublications.isEmpty
+        return .now >= republishDeadline && room.localParticipant.localAudioTracks.isEmpty
     }
 
     /// Takes back the seat with `voice.restoreOrJoin`. A restored seat keeps
@@ -421,7 +439,8 @@ final class VoiceModel {
             connectOptions: ConnectOptions(autoSubscribe: false),
             roomOptions: RoomOptions(
                 defaultAudioCaptureOptions: Self.captureOptions,
-                dataStreamOptions: DataStreamOptions(), reportRemoteTrackStatistics: true,
+                dataStreamOptions: DataStreamOptions(), suspendLocalVideoTracksInBackground: false,
+                reportRemoteTrackStatistics: true,
                 singlePeerConnection: false))
         self.room = room
         self.events = events
@@ -485,6 +504,7 @@ final class VoiceModel {
     /// Detaches the room and its decoded media without ending the call.
     private func dropMedia() -> Room? {
         let room = room
+        camera.stop()
         if let room {
             AudioManager.shared.mixer.micVolume = 0
             AudioManager.shared.mixer.outputVolume = 0
@@ -512,7 +532,7 @@ final class VoiceModel {
         frameCounter.reset()
         subscriptions = [:]
         speaking = []
-        sharers = []
+        videos = []
         publishing = false
         missingShareSince = nil
         watchedTrack = nil
@@ -709,6 +729,7 @@ final class VoiceModel {
     fileprivate func sync() {
         updateActivity()
         guard let room, channelId != nil else { return }
+        if room.connectionState != .connected { camera.stop(interrupted: true) }
         if room.connectionState == .reconnecting, reconnectTrace == nil {
             reconnectTrace = client.beginVoice(operation: .reconnect, channelId: channelId)
             reconnectTrace?.record(step: .disconnected)
@@ -720,53 +741,65 @@ final class VoiceModel {
         } else if room.connectionState == .connected, let trace = reconnectTrace {
             mediaRestored(trace)
         }
-        var remotes: [(userId: Int64, publication: RemoteTrackPublication)] = []
+        var remotes: [(userId: Int64, feed: VoiceRules.Feed, publication: RemoteTrackPublication)] = []
+        var live = Set<VoiceRules.Video>()
         for participant in room.remoteParticipants.values {
             guard let userId = VoiceRules.userId(identity: participant.identity?.stringValue)
             else { continue }
             for case let publication as RemoteTrackPublication in participant.trackPublications.values {
-                remotes.append((userId: userId, publication: publication))
+                let feed: VoiceRules.Feed = switch publication.source {
+                case .microphone: .microphone
+                case .screenShareVideo: .screen
+                case .screenShareAudio: .screenAudio
+                case .camera: .camera
+                default: .other
+                }
+                if !publication.isMuted, feed == .screen || feed == .camera {
+                    live.insert(.init(userId: userId, feed: feed))
+                }
+                remotes.append((userId, feed, publication))
             }
         }
 
-        let live = Set(
-            remotes.filter { $0.publication.source == .screenShareVideo && !$0.publication.isMuted }
-                .map(\.userId)
-        ).sorted()
-        if live != sharers { sharers = live }
+        let ordered = live.sorted { $0.userId == $1.userId ? $0.feed == .screen : $0.userId < $1.userId }
+        if ordered != videos { videos = ordered }
         // Don't subscribe to share audio until the matching video is live.
         let liveWatch = watching.flatMap { live.contains($0) ? $0 : nil }
 
         var wanted: [ObjectIdentifier: (publication: RemoteTrackPublication, wanted: Bool)] = [:]
         var microphones: [String: (userId: Int64, track: RemoteAudioTrack)] = [:]
-        var screen: RemoteVideoTrack?
-        for (userId, publication) in remotes {
-            let feed: VoiceRules.Feed =
-                switch publication.source {
-                case .microphone: .microphone
-                case .screenShareVideo: .screen
-                case .screenShareAudio: .screenAudio
-                default: .other
-                }
+        var video: RemoteVideoTrack?
+        for (userId, feed, publication) in remotes {
+            let isVideo = feed == .screen || feed == .camera
             let want = VoiceRules.subscribe(
                 feed, of: userId, watching: liveWatch, muted: publication.isMuted)
             let sid = publication.sid.stringValue
             let key = ObjectIdentifier(publication)
             // A mute on the publication we were watching ends that share.
             // A replacement can start muted until its publisher has a seat.
-            if feed == .screen, userId == watching, liveWatch == nil,
+            if watching == VoiceRules.Video(userId: userId, feed: feed), liveWatch == nil,
                 subscriptions[key]?.wanted == true
             {
                 watching = nil
                 pendingWatch.publisher = nil
             }
             wanted[key] = (publication, want)
-            let probe = feed == .microphone ? audioProbe : (feed == .screen ? videoProbe : nil)
+            let probe = feed == .microphone ? audioProbe : (isVideo ? videoProbe : nil)
             if want { probe?.expectMedia() }
-            if subscriptions[key]?.wanted != want {
+            // As on desktop, keep a negotiated video receiver. Re-subscribing
+            // to the same SID can report success without delivering frames.
+            // Pause delivery at the SFU, including after a quick reconnect
+            // resets the SDK's track settings.
+            let hasReceiver = isVideo && publication.isSubscribed
+            if subscriptions[key]?.wanted != want || (hasReceiver && publication.isEnabled != want) {
                 Task { [weak self] in
+                    guard self?.subscriptions[key]?.wanted == want else { return }
                     do {
-                        try await publication.set(subscribed: want)
+                        if hasReceiver {
+                            try await publication.set(enabled: want)
+                        } else {
+                            try await publication.set(subscribed: want)
+                        }
                     } catch {
                         if want { probe?.failedSubscription() }
                         // Asked again at the next sync.
@@ -779,8 +812,8 @@ final class VoiceModel {
             if feed == .microphone, let track = publication.track as? RemoteAudioTrack {
                 microphones[sid] = (userId, track)
             }
-            if feed == .screen, let track = publication.track as? RemoteVideoTrack {
-                screen = track
+            if isVideo, let track = publication.track as? RemoteVideoTrack {
+                video = track
             }
         }
         subscriptions = wanted
@@ -795,14 +828,14 @@ final class VoiceModel {
             meters[sid] = (mic.userId, mic.track, meter)
         }
 
-        if countedTrack !== screen {
+        if countedTrack !== video {
             countedTrack?.remove(videoRenderer: frameCounter)
             frameCounter.reset()
-            screen?.add(videoRenderer: frameCounter)
-            countedTrack = screen
+            video?.add(videoRenderer: frameCounter)
+            countedTrack = video
             watchedVideo = WatchedVideo()
         }
-        if watchedTrack !== screen { watchedTrack = screen }
+        if watchedTrack !== video { watchedTrack = video }
         confirmWatch()
     }
 
@@ -824,7 +857,7 @@ final class VoiceModel {
         // LiveKit can reconnect without a seat restore or a mic update.
         // Allow its 10s add-track and 5s audio waits before intervening.
         if republishDeadline == nil, room.connectionState == .connected, !micMuted, !applyingMic,
-            room.localParticipant.trackPublications.isEmpty, microphone?.isMuted == false
+            room.localParticipant.localAudioTracks.isEmpty, microphone?.isMuted == false
         {
             republishDeadline = .now + .seconds(15)
         }
@@ -835,7 +868,7 @@ final class VoiceModel {
         }
         // Desktop can back off for 36 seconds before rejoining. Allow time
         // to republish after that, counting only while we're connected.
-        if let watching, !sharers.contains(watching), !restoring,
+        if let watching, !videos.contains(watching), !restoring,
             room.connectionState == .connected, client.status() == .connected
         {
             let since = missingShareSince ?? .now
@@ -886,6 +919,12 @@ final class VoiceModel {
         guard room === self.room else { return }
         let granted = VoiceRules.sources(
             canPublish: permissions.canPublish, publishable: permissions.canPublishSources)
+        if !granted.contains(.camera) {
+            camera.stop(interrupted: true)
+            for publication in room.localParticipant.localVideoTracks where publication.source == .camera {
+                Task { try? await room.localParticipant.unpublish(publication: publication) }
+            }
+        }
         // A restored seat can announce the grant before LiveKit accepts it.
         // Retry a missing publication even when the two grants agree.
         guard granted != sources || (!micMuted && !room.localParticipant.isMicrophoneEnabled()) else { return }

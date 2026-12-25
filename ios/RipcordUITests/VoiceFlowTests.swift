@@ -2,7 +2,7 @@ import AVFoundation
 import XCTest
 
 /// Voice against the live server's LiveKit, with ripcord-voice-peer ("Tone")
-/// in General Voice publishing a 440 Hz tone and a generated screen share.
+/// in General Voice publishing a 440 Hz tone, generated screen and camera.
 final class VoiceFlowTests: RipcordUITestCase {
     @MainActor
     private func element(_ identifier: String) -> XCUIElement {
@@ -94,10 +94,10 @@ final class VoiceFlowTests: RipcordUITestCase {
     /// Sample twice after the event under test: the previous track's final
     /// frame or a stalled subscription must not count as recovered video.
     @MainActor
-    private func assertVideoFlowing(_ phase: String) async throws {
-        let video = element("screenVideo")
+    private func assertVideoFlowing(_ phase: String, camera: Bool = false) async throws {
+        let video = element(camera ? "cameraVideo" : "screenVideo")
         XCTAssertTrue(video.waitForExistence(timeout: 20), "\(phase) missing panel: \(watchState())")
-        XCTAssertTrue(video.label == "Screen shared by Tone", "\(phase) wrong screen label: \(watchState())")
+        XCTAssertEqual(video.label, camera ? "Camera shared by Tone" : "Screen shared by Tone")
         waitForWatchState(
             video, NSPredicate(format: "value CONTAINS ' frames'"), timeout: 20, phase: "\(phase) frames")
         let first = try XCTUnwrap(decoded(video), "\(phase) missing first sample: \(watchState())")
@@ -106,6 +106,169 @@ final class VoiceFlowTests: RipcordUITestCase {
         try await Task.sleep(for: .seconds(2))
         let later = try XCTUnwrap(decoded(video), "\(phase) missing second sample: \(watchState())")
         XCTAssertGreaterThan(later.frames, first.frames, "\(phase) frames stopped: \(watchState())")
+        if camera { XCTAssertEqual(later.width * 3, later.height * 4, "Received the 16:9 screen instead of the camera") }
+    }
+
+    @MainActor
+    private func shareCamera(front: Bool, menuScreenshot: Bool = false) {
+        let share = app.buttons["shareCamera"]
+        XCTAssertTrue(share.wait(for: \.isHittable, toEqual: true, timeout: 15))
+        share.tap()
+        let lens = app.buttons[front ? "Share front camera" : "Share rear camera"]
+        XCTAssertTrue(lens.waitForExistence(timeout: 5))
+        if menuScreenshot { capture("camera-menu") }
+        lens.tap()
+    }
+
+    @MainActor
+    func testBothCamerasAndWatchingAnotherCamera() async throws {
+        try launchFresh(environment: ["RIPCORD_SYNTHETIC_CAMERA": "1"])
+        let identity = "ios-cam-\(UUID().uuidString.prefix(8).lowercased())"
+        signIn(identity)
+        let observer = try await Peer.connect(identity: identity).client
+        defer { observer.close() }
+        let me = observer.state().me.id
+        app.buttons["channel-General Voice"].tap()
+        tapJoin()
+        let watch = app.buttons["watchCamera-Tone"]
+        XCTAssertTrue(watch.waitForExistence(timeout: 20))
+        XCTAssertTrue(app.buttons["watch-Tone"].exists)
+        capture("camera-off")
+
+        // Read real decoded frames at the Rust peer. The front pattern is
+        // 4:3 and the rear 16:9, independent of the preview and button state.
+        struct Stats: Decodable {
+            struct Track: Decodable {
+                let from, frames, width, height: Int64
+                let source: String
+            }
+            let received: [Track]
+        }
+        let log = URL(fileURLWithPath: try fixture("RIPCORD_E2E_PEER_LOG"))
+        func nextSample(front: Bool? = nil) async throws -> (camera: Int64, mic: Int64) {
+            let file = try FileHandle(forReadingFrom: log)
+            defer { try? file.close() }
+            try file.seekToEnd()
+            let deadline = ContinuousClock.now + .seconds(16)
+            while .now < deadline {
+                for line in try file.readToEnd()?.split(separator: 10) ?? [] {
+                    guard let stats = try? JSONDecoder().decode(Stats.self, from: line),
+                        let track = stats.received.first(where: { $0.from == me && $0.source == "Camera" }),
+                        let mic = stats.received.first(where: { $0.from == me && $0.source == "Microphone" }),
+                        track.frames > 5 else { continue }
+                    if let front, track.width * (front ? 3 : 9) != track.height * (front ? 4 : 16) { continue }
+                    return (track.frames, mic.frames)
+                }
+                try await Task.sleep(for: .milliseconds(200))
+            }
+            XCTFail("Missing decoded camera sample at peer")
+            return (0, 0)
+        }
+        shareCamera(front: true, menuScreenshot: true)
+        let preview = element("cameraPreview")
+        XCTAssertTrue(preview.waitForExistence(timeout: 15))
+        let front = try await nextSample(front: true)
+        XCTAssertTrue(observer.state().voice.contains { $0.userId == me && $0.state.webcamEnabled && !$0.state.sharingScreen })
+        capture("camera-front")
+        app.buttons["flipCamera"].tap()
+        let rear = try await nextSample(front: false)
+        XCTAssertGreaterThan(rear.camera, front.camera)
+        capture("camera-rear")
+        watch.tap()
+        try await assertVideoFlowing("Watching camera", camera: true)
+        capture("camera-watching")
+        app.buttons["expandScreen"].tap()
+        XCTAssertTrue(element("expandedScreenVideo").waitForExistence(timeout: 5))
+        capture("camera-expanded")
+        app.buttons["closeScreenPlayer"].tap()
+        app.buttons["stopCamera"].tap()
+        XCTAssertTrue(preview.waitForNonExistence(timeout: 5))
+        try await assertVideoFlowing("Stopped only local video", camera: true)
+        let stopped = try await nextSample()
+        let later = try await nextSample()
+        XCTAssertEqual(stopped.camera, later.camera)
+        XCTAssertGreaterThan(later.mic, stopped.mic)
+        XCTAssertTrue(observer.state().voice.contains { $0.userId == me && !$0.state.webcamEnabled && !$0.state.micMuted })
+        capture("camera-stopped")
+
+        let control = URL(fileURLWithPath: try fixture("RIPCORD_CONTROL_DIR"))
+        let peer = try FileHandle(forUpdating: control.appendingPathComponent("voice-peer"))
+        defer { try? peer.write(contentsOf: Data("unmute camera\n".utf8)); try? peer.close() }
+        try peer.write(contentsOf: Data("mute camera\n".utf8))
+        XCTAssertTrue(element("cameraVideo").waitForNonExistence(timeout: 10))
+        XCTAssertFalse(watch.exists)
+        app.buttons["watch-Tone"].tap()
+        try await assertVideoFlowing("Screen remains available")
+        try peer.write(contentsOf: Data("unmute camera\n".utf8))
+        XCTAssertTrue(watch.waitForExistence(timeout: 10))
+        watch.tap()
+        try await assertVideoFlowing("Switch to camera", camera: true)
+        XCTAssertFalse(element("screenVideo").exists)
+        app.buttons["stopWatching"].tap()
+        shareCamera(front: false)
+        XCTAssertTrue(preview.waitForExistence(timeout: 10))
+        let resumed = try await nextSample(front: false)
+        XCTAssertGreaterThan(resumed.camera, later.camera)
+        app.buttons["leaveVoice"].tap()
+        XCTAssertTrue(preview.waitForNonExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testCameraAccessDeniedKeepsVoiceAndReportsSafeReason() async throws {
+        try launchFresh(environment: ["RIPCORD_SYNTHETIC_CAMERA": "denied"])
+        let identity = "ios-deny-\(UUID().uuidString.prefix(8).lowercased())"
+        signIn(identity)
+        app.buttons["channel-General Voice"].tap()
+        tapJoin()
+        shareCamera(front: true)
+        XCTAssertTrue(element("cameraError").waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["stopCamera"].exists)
+        await waitForValue(element("voiceMember-Tone"), "Speaking")
+        capture("camera-denied")
+        let log = URL(fileURLWithPath: try fixture("RIPCORD_E2E_SERVER_LOG"))
+        let deadline = ContinuousClock.now + .seconds(15)
+        while try !String(contentsOf: log, encoding: .utf8).split(separator: "\n").contains(where: {
+            $0.contains("\"username\":\"\(identity)\"") && $0.contains("\"operation\":\"voice.camera\"")
+                && $0.contains("\"stage\":\"permission\"") && $0.contains("\"reason\":\"forbidden\"")
+        }) {
+            guard .now < deadline else { XCTFail("Missing camera refusal at the API"); return }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        app.buttons["leaveVoice"].tap()
+    }
+
+    @MainActor
+    func testCameraGrantAndBackgroundStop() async throws {
+        try launchFresh(environment: ["RIPCORD_SYNTHETIC_CAMERA": "1"])
+        let identity = "ios-stage-\(UUID().uuidString.prefix(8).lowercased())"
+        signIn(identity)
+        let device = try await Peer.connect(identity: identity).client
+        let id = device.state().me.id
+        let flag = URL(fileURLWithPath: try fixture("RIPCORD_CONTROL_DIR")).appendingPathComponent("stage-speaker")
+        defer { try? FileManager.default.removeItem(at: flag); device.close() }
+        app.buttons["channel-stage"].tap()
+        tapJoin()
+        XCTAssertTrue(element("listenOnly").waitForExistence(timeout: 15))
+        XCTAssertFalse(app.buttons["shareCamera"].exists)
+        let grant = Data("\(id) video".utf8) // Webcam and Speak without Share Screen.
+        try grant.write(to: flag, options: .atomic)
+        shareCamera(front: false)
+        let preview = element("cameraPreview")
+        XCTAssertTrue(preview.waitForExistence(timeout: 15))
+        try Data(String(id).utf8).write(to: flag, options: .atomic)
+        XCTAssertTrue(preview.waitForNonExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["toggleMicrophone"].exists)
+        XCTAssertTrue(app.buttons["shareCamera"].waitForNonExistence(timeout: 5))
+        capture("camera-revoked")
+        try grant.write(to: flag, options: .atomic)
+        shareCamera(front: true)
+        XCTAssertTrue(preview.waitForExistence(timeout: 15))
+        XCUIDevice.shared.press(.home)
+        try await Task.sleep(for: .seconds(1))
+        app.activate()
+        XCTAssertTrue(app.buttons["shareCamera"].waitForExistence(timeout: 10))
+        XCTAssertFalse(preview.exists)
+        app.buttons["leaveVoice"].tap()
     }
 
     /// Check the rendered picture, not the decoder: Tone paints the corners
@@ -349,7 +512,7 @@ final class VoiceFlowTests: RipcordUITestCase {
     /// a restored seat and a new one after the server's grace expires.
     @MainActor
     func testCallSurvivesAReconnect() async throws {
-        try launchFresh(serverURL: fixture("RIPCORD_PROXY_URL"))
+        try launchFresh(serverURL: fixture("RIPCORD_PROXY_URL"), environment: ["RIPCORD_SYNTHETIC_CAMERA": "1"])
         signIn()
         app.buttons["channel-General Voice"].tap()
         tapJoin()
@@ -359,6 +522,9 @@ final class VoiceFlowTests: RipcordUITestCase {
         await waitForValue(tone, "Speaking", timeout: 20)
         let watch = app.buttons["watch-Tone"]
         XCTAssertTrue(watch.waitForExistence(timeout: 10), "Before outage: \(watchState())")
+        shareCamera(front: true)
+        XCTAssertTrue(element("cameraPreview").waitForExistence(timeout: 15))
+        app.buttons["stopCamera"].tap()
         watch.tap()
         try await assertVideoFlowing("Before outage")
 
@@ -412,6 +578,7 @@ final class VoiceFlowTests: RipcordUITestCase {
         XCTAssertTrue(mine.firstMatch.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertEqual(mine.count, 1, app.debugDescription)
         try await assertVideoFlowing("Short reconnect")
+        XCTAssertFalse(app.buttons["stopCamera"].exists)
         capture("voice-recovered")
         XCTAssertTrue(app.buttons["toggleMicrophone"].exists, "the call ended after the reconnect")
 

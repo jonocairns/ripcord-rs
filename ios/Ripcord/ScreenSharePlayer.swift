@@ -1,8 +1,8 @@
 import LiveKit
 import SwiftUI
 
-/// The watched screen share, full screen, with pinch to zoom. Controls hide
-/// after a few seconds unless VoiceOver is on.
+/// The watched video, full screen, with pinch to zoom. Keep the camera
+/// indicator and stop control visible while sending local video.
 struct ScreenSharePlayer: View {
     let voice: VoiceModel
     let name: String
@@ -16,13 +16,14 @@ struct ScreenSharePlayer: View {
 
     var body: some View {
         let colors = RipcordTheme.palette
+        let camera = voice.watching?.feed == .camera
         ZStack {
             if let track = voice.watchedTrack {
                 colors.mediaBackdrop
                 SwiftUIVideoView(track, layoutMode: .fit)
                     .scaleEffect(min(4, max(1, zoom * magnification)))
                     .accessibilityElement()
-                    .accessibilityLabel("Screen shared by \(name)")
+                    .accessibilityLabel(camera ? "Camera shared by \(name)" : "Screen shared by \(name)")
                     .accessibilityValue("\(Int(zoom * 100)) percent zoom")
                     .accessibilityAdjustableAction { direction in
                         switch direction {
@@ -34,7 +35,7 @@ struct ScreenSharePlayer: View {
                     .accessibilityIdentifier("expandedScreenVideo")
             } else {
                 colors.stage
-                ProgressView("Connecting to screen share…")
+                ProgressView(camera ? "Connecting to camera…" : "Connecting to screen share…")
                     .font(RipcordTheme.Typography.label).multilineTextAlignment(.center)
                     .tint(colors.mediaInk).foregroundStyle(colors.mediaInk)
             }
@@ -53,11 +54,16 @@ struct ScreenSharePlayer: View {
         }
         .onTapGesture { showControls.toggle() }
         .safeAreaInset(edge: .top, spacing: 0) {
-            if showControls || voiceOverEnabled {
+            if showControls || voiceOverEnabled || voice.camera.position != nil {
                 HStack(spacing: RipcordTheme.Space.sm) {
-                    Label(name, systemImage: "rectangle.on.rectangle")
+                    Label(name, systemImage: camera ? "video" : "rectangle.on.rectangle")
                         .lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 0)
+                    if voice.camera.position != nil {
+                        Button("Stop camera") { voice.camera.stop() }
+                            .frame(minHeight: RipcordTheme.Size.touch)
+                            .accessibilityIdentifier("stopCamera")
+                    }
                     Button {
                         dismiss()
                     } label: {
@@ -66,7 +72,7 @@ struct ScreenSharePlayer: View {
                             .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
                             .contentShape(Rectangle())
                     }
-                    .accessibilityLabel("Minimise screen share")
+                    .accessibilityLabel(camera ? "Minimise camera" : "Minimise screen share")
                     .accessibilityIdentifier("closeScreenPlayer")
                 }
                 .padding(.horizontal, RipcordTheme.Space.lg).padding(.vertical, RipcordTheme.Space.sm)

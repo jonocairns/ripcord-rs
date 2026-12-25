@@ -812,6 +812,22 @@ impl Client {
         Ok(())
     }
 
+    pub async fn voice_watch_camera(
+        &self,
+        publisher_id: i64,
+        trace: Option<Arc<VoiceTrace>>,
+    ) -> Result<(), RipcordError> {
+        self.voice_request::<VoiceWatch>(
+            VoiceWatchParams {
+                publisher_id: Some(publisher_id),
+                source: VoiceSource::Camera,
+            },
+            trace,
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Reports mute and deafen. A `None` stays unchanged, and unmuting
     /// without the microphone source is ignored. Returns the resulting state.
     pub async fn voice_update_state(

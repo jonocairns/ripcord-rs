@@ -99,6 +99,7 @@ struct ChannelListView: View {
             channelName: session.state?.channels.first { $0.id == id }?.name ?? "Voice",
             reconnecting: voice.showsReconnecting, micMuted: voice.micMuted, deafened: voice.deafened,
             publishing: voice.publishing,
+            stopCamera: voice.camera.position == nil ? nil : { voice.camera.stop() },
             onOpen: {
                 let route = HomeRoute.room(.channel(id))
                 if path.last != route { path.append(route) }
@@ -387,6 +388,10 @@ struct ChannelListView: View {
                     Image(systemName: deafened ? "headphones.slash" : "mic.slash.fill")
                         .font(RipcordTheme.Typography.caption).foregroundStyle(RipcordTheme.palette.silenced)
                         .accessibilityLabel(deafened ? "Deafened" : "Muted")
+                }
+                if local.map({ $0.camera.preview != nil }) ?? seat.state.webcamEnabled {
+                    Image(systemName: "video.fill").foregroundStyle(RipcordTheme.palette.liveScreen)
+                        .accessibilityLabel("Sharing camera")
                 }
                 if seat.state.sharingScreen {
                     Text("Live").font(RipcordTheme.Typography.section).foregroundStyle(RipcordTheme.palette.liveScreen)

@@ -8,6 +8,7 @@ struct VoiceBar: View {
     let micMuted: Bool
     let deafened: Bool
     var publishing = false
+    var stopCamera: (() -> Void)?
     let onOpen: () -> Void
     let toggleMute: (() -> Void)?
     let toggleDeafen: () -> Void
@@ -44,6 +45,9 @@ struct VoiceBar: View {
             .accessibilityIdentifier("openVoice")
 
             HStack(spacing: RipcordTheme.Space.sm) {
+                if let stopCamera {
+                    VoiceControl(kind: .camera, action: stopCamera)
+                }
                 if let toggleMute {
                     VoiceControl(kind: .microphone(muted: micMuted), action: toggleMute)
                 } else {
@@ -78,6 +82,7 @@ struct VoiceBar: View {
 
 struct VoiceControl: View {
     enum Kind {
+        case camera
         case microphone(muted: Bool)
         case headphones(deafened: Bool)
         case leave
@@ -89,6 +94,10 @@ struct VoiceControl: View {
     var body: some View {
         let colors = RipcordTheme.palette
         switch kind {
+        case .camera:
+            button("video.fill", ink: colors.liveScreen, fill: colors.liveBadge)
+                .accessibilityLabel("Stop sharing camera")
+                .accessibilityIdentifier("stopCamera")
         case .microphone(let muted):
             button(muted ? "mic.slash.fill" : "mic.fill", ink: muted ? colors.silenced : colors.body,
                    fill: muted ? colors.dangerSurface : colors.controlHighlight)

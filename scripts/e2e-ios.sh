@@ -5,8 +5,8 @@
 # By default run the entire scheme in one invocation. The script
 # seeds it with crates/e2e's ripcord-ios-fixture (an Owner, a second member,
 # a private channel in a second category, and a custom emoji and a post with
-# attachments and reactions, behind a proxy the reconnect test can cut), seats ripcord-voice-peer in General Voice with a tone and a
-# generated screen share, and
+# attachments and reactions, behind a proxy the reconnect test can cut), seats
+# ripcord-voice-peer in General Voice with a tone, screen and camera, and
 # runs the app's unit tests (RipcordTests) and UI tests (RipcordUITests) on
 # an iPhone simulator against the server, then cleans up. Xcode's build
 # output stays in ios/build. The default simulator is the iPhone 18 Pro
@@ -181,13 +181,13 @@ fixture_env=()
 while IFS= read -r line; do fixture_env+=("TEST_RUNNER_$line"); done <"$work/fixture.out"
 
 # The voice peer sits in General Voice for the voice tests, publishing a
-# 440 Hz tone and a generated screen share. Open its command pipe read/write
+# 440 Hz tone, generated screen and camera. Open its command pipe read/write
 # so the peer can start before the tests send any mute or unmute commands.
 mkfifo "$work/control/voice-peer"
 peer_identity=$(sed -n 's/^RIPCORD_VOICE_PEER_IDENTITY=//p' "$work/fixture.out")
 peer_password=$(sed -n 's/^RIPCORD_VOICE_PEER_PASSWORD=//p' "$work/fixture.out")
 "$CARGO_TARGET_DIR/debug/ripcord-voice-peer" --url "$url" --identity "$peer_identity" \
-  --password "$peer_password" --channel "General Voice" --size 1280x720 \
+  --password "$peer_password" --channel "General Voice" --size 1280x720 --camera 640x480 \
   <>"$work/control/voice-peer" >"$work/peer.out" 2>"$work/peer.log" &
 peer_pid=$!
 for _ in $(seq 300); do

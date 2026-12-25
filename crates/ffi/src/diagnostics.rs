@@ -18,6 +18,8 @@ pub enum VoiceOperation {
     Deafen,
     Microphone,
     Reconnect,
+    Camera,
+    WatchCamera,
 }
 
 #[derive(uniffi::Enum)]
@@ -45,6 +47,9 @@ pub enum VoiceStep {
     ApplyFailed,
     NoAudio,
     NoVideo,
+    Allowed,
+    Denied,
+    Interrupted,
 }
 
 #[derive(uniffi::Object)]
@@ -78,6 +83,9 @@ impl VoiceTrace {
             ApplyFailed => (Stage::Apply, Reason::InputUnavailable),
             NoAudio => (Stage::FirstAudio, Reason::NoAudio),
             NoVideo => (Stage::FirstVideo, Reason::NoVideo),
+            Allowed => (Stage::Permission, Reason::Ok),
+            Denied => (Stage::Permission, Reason::Forbidden),
+            Interrupted => (Stage::Capture, Reason::Interrupted),
         };
         self.0.stage(stage, reason);
     }
@@ -103,6 +111,8 @@ impl Client {
             Deafen => "voice.deafen",
             Microphone => "voice.microphone",
             Reconnect => "voice.reconnect",
+            Camera => "voice.camera",
+            WatchCamera => "voice.watchCamera",
         };
         Some(Arc::new(VoiceTrace(
             self.open().ok()?.action(name, channel_id),
