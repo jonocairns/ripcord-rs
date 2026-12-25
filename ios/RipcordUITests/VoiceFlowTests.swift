@@ -200,13 +200,14 @@ final class VoiceFlowTests: RipcordUITestCase {
         app.buttons["watch-Tone"].tap()
         try await assertVideoFlowing("Watching while sharing")
         app.buttons["expandScreen"].tap()
+        XCTAssertTrue(app.buttons["closeScreenPlayer"].wait(for: \.isHittable, toEqual: true, timeout: 5))
         let expanded = element("expandedScreenVideo")
         XCTAssertTrue(expanded.waitForExistence(timeout: 5))
-        let minimise = revealControls(expanded)
+        let minimiseTop = revealControls(expanded).frame.minY
         // The covered voice bar remains in the accessibility tree behind the player.
         let stops = app.buttons.matching(identifier: "stopScreen").allElementsBoundByIndex
         let playerStop = try XCTUnwrap(stops.first(where: \.isHittable))
-        XCTAssertLessThanOrEqual(playerStop.frame.maxY, minimise.frame.minY)
+        XCTAssertLessThanOrEqual(playerStop.frame.maxY, minimiseTop)
         capture("screen-live-expanded")
         revealControls(expanded).tap()
         app.buttons["stopWatching"].tap()
@@ -296,6 +297,7 @@ final class VoiceFlowTests: RipcordUITestCase {
             struct Track: Decodable {
                 let from, frames, width, height: Int64
                 let source: String
+                let live: Bool?
             }
             let received: [Track]
         }
@@ -312,10 +314,10 @@ final class VoiceFlowTests: RipcordUITestCase {
                 let mine = stats.received.filter { $0.from == me }
                 let track = mine.first { $0.source == source }
                 let mic = mine.first { $0.source == "Microphone" }
-                // The peer reports every five seconds. Keep only counts and dimensions, never IDs or log lines.
+                // The peer reports every five seconds. Never include IDs or raw log lines.
                 let seconds = start.duration(to: .now).components.seconds
-                let video = track.map { "\($0.width)x\($0.height) \($0.frames)f" } ?? "absent"
-                samples.append("\(seconds)s mine=\(mine.count)/\(stats.received.count) video=\(video) mic=\(mic != nil)")
+                let video = track.map { "\($0.width)x\($0.height) \($0.frames)f live=\($0.live?.description ?? "?")" } ?? "absent"
+                samples.append("\(seconds)s mine=\(mine.count)/\(stats.received.count) \(video) mic=\(mic != nil)")
                 guard let track, let mic, track.frames > 5 else { continue }
                 if let front, track.width * (front ? 3 : 9) != track.height * (front ? 4 : 16) { continue }
                 XCTAssertFalse(stats.received.contains { $0.from == me && $0.source == "ScreenshareAudio" })
@@ -465,10 +467,18 @@ final class VoiceFlowTests: RipcordUITestCase {
     /// Check the rendered picture, not the decoder: Tone paints the corners
     /// red, green, blue and yellow, right up to the source edges.
     @MainActor
-    private func checkCorners(_ video: XCUIElement, source: CGSize, name: String, close: XCUIElement? = nil) throws {
-        let frame = video.frame
-        let screenshot = XCUIScreen.main.screenshot()
-        if let close { XCTAssertTrue(close.exists, "\(name) controls hid before sampling") }
+    private func checkCorners(_ video: XCUIElement, source: CGSize, name: String, showingControls: Bool = false) throws {
+        // Only reacquire if the controls expired during capture. Check pixels exactly once.
+        var sample: (CGRect, XCUIScreenshot)?
+        for _ in 0..<3 {
+            let close = showingControls ? revealControls(video) : nil
+            let frame = video.frame
+            let screenshot = XCUIScreen.main.screenshot()
+            if let close, !close.exists { continue }
+            sample = (frame, screenshot)
+            break
+        }
+        let (frame, screenshot) = try XCTUnwrap(sample, "\(name) controls hid during all three captures")
         capture(name, screenshot: screenshot)
         let bounds = app.frame
         XCTAssertTrue(bounds.contains(frame), name)
@@ -513,9 +523,8 @@ final class VoiceFlowTests: RipcordUITestCase {
             let expanded = element("expandedScreenVideo")
             XCTAssertTrue(expanded.waitForExistence(timeout: 10))
             XCTAssertEqual(expanded.value as? String, "100 percent zoom")
-            let close = revealControls(expanded)
-            try checkCorners(expanded, source: source, name: "full-\(label)", close: close)
-            XCTAssertTrue(close.waitForNonExistence(timeout: 6))
+            try checkCorners(expanded, source: source, name: "full-\(label)", showingControls: true)
+            XCTAssertTrue(app.buttons["closeScreenPlayer"].waitForNonExistence(timeout: 6))
             try checkCorners(expanded, source: source, name: "hidden-\(label)")
             revealControls(expanded).tap()
             XCTAssertTrue(inline.waitForExistence(timeout: 5))
