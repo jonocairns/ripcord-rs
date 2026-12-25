@@ -96,6 +96,7 @@ private class Capture: NSObject {
 }
 
 private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
+    private let minimumFrameInterval: CMTime
     let onAudio: RcAudioCallback
     let audioQueue = DispatchQueue(label: "ripcord.capture.audio")
     let targetFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
@@ -110,6 +111,9 @@ private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
     var tick = 0
 
     init(ctx: UnsafeMutableRawPointer?, fps: Int, onVideo: RcVideoCallback, onAudio: RcAudioCallback, onEnded: RcEndedCallback) {
+        // Leave room for refreshes just short of a full interval. `deliver`
+        // still paces the newest frame at the selected output rate.
+        self.minimumFrameInterval = CMTime(value: 1, timescale: fps == 120 ? 132 : 120)
         self.onAudio = onAudio
         super.init(ctx: ctx, fps: fps, onVideo: onVideo, onEnded: onEnded)
     }
@@ -132,10 +136,7 @@ private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
         configuration.width = width
         configuration.height = height
         configuration.scalesToFit = true
-        // ScreenCaptureKit hands frames over on display refreshes, so a minimum
-        // interval of exactly 1/fps loses refreshes that land just short of it.
-        // Take changed frames up to 120 Hz and pace them in `deliver`.
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 120)
+        configuration.minimumFrameInterval = minimumFrameInterval
         configuration.pixelFormat = pixelFormat
         configuration.queueDepth = 6
         configuration.showsCursor = true

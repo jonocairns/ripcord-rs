@@ -94,7 +94,11 @@ Camera, start / max kbps:
 
 The share picker starts at **1080p and 60 FPS**. Ripcord remembers the last **Resolution** and **FPS** you select on this computer, even if you cancel. Audio always starts at **No audio**. Choose 30, 60 or 120 FPS at 720p or 1080p. Switching to 1440p keeps 30 or 60 FPS and reduces 120 to 60. For the lowest bandwidth, use 720p at 30 FPS (4,000 kbps ceiling). The camera stays at 720p30, with a 2,500 kbps ceiling.
 
-FPS is a capture target and a LiveKit encoding ceiling. ScreenCaptureKit requests changed frames up to 120 Hz. Both macOS and Windows pace the latest available frame at the selected rate. A still screen, display refresh rate, encoder load or network conditions can all reduce the rate viewers receive.
+FPS is a capture target and a LiveKit encoding ceiling. Both macOS and Windows pace the latest available frame at the selected rate. A still screen, display refresh rate, encoder load or network conditions can all reduce the rate viewers receive.
+
+At 120 FPS, Ripcord asks Windows Graphics Capture for a 1 ms minimum update interval before starting capture. Older Windows versions that lack the setting keep their default. ScreenCaptureKit uses a 1/132 s minimum interval at 120 FPS to allow for early refreshes. At 30 and 60 FPS, Windows keeps its default and macOS keeps 1/120 s.
+
+These intervals draw on [Roomler’s Windows tests](https://github.com/gjovanov/roomler-ai/issues/2670), [OBS’s Mac tests](https://github.com/obsproject/obs-studio/pull/11896) and [Ripcord’s lower-rate capture measurements](spike-desktop-media.md). The synthetic 120 FPS tests exercise the encoder and receiver without measuring physical screen capture.
 
 **The 4 Mbps start cap is not applied.** livekit 0.13 does not let the app set a start bitrate. It writes `x-google-start-bitrate` itself, in `compute_start_bitrate_kbps` in `livekit/src/rtc_engine/peer_transport.rs`. Its screen-share hint is 90% of the max, about 3,600 kbps for 720p30 or 12,600 kbps for 1080p60. A camera starts at 90% of the max but no higher than 1,000 kbps, which is below v2.8's 1,400. Send-side bandwidth estimation backs a high start off within a few seconds, so on a weak uplink a share opens with a short burst of loss rather than failing. The app logs the v2.8 start next to the max when it publishes.
 
