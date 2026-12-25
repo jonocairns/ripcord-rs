@@ -52,7 +52,9 @@ final class VoiceFlowTests: RipcordUITestCase {
         }
         if capturePreview { capture("voice-preview") }
         join.tap()
-        addTeardownBlock { @MainActor [weak self] () async -> Void in
+        // XCTest interrupts a failed main-actor test synchronously. Awaiting
+        // another main-actor task in teardown would block that interruption.
+        addTeardownBlock { [weak self] in
             guard let self, let run = testRun, run.totalFailureCount > 0, app.state == .runningForeground else { return }
             let leave = app.buttons["leaveVoice"]
             if leave.exists && leave.isHittable { leave.tap() }
