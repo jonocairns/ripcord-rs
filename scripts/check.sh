@@ -9,15 +9,14 @@ if [ -z "${IN_NIX_SHELL:-}" ] && command -v nix >/dev/null; then
 fi
 
 cd "$rust_dir"
-# One target dir per checkout: worktrees of this workspace share artifact
-# names, so a shared dir makes one worktree build against another's sources.
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$rust_dir")}"
+source scripts/target-dir.sh
 
 # RIPCORD_SKIP_DESKTOP=1 skips the GPUI desktop crate, which takes about
 # 10 GB and many minutes to build. Leave it unset for desktop checks.
 exclude=()
 [ "${RIPCORD_SKIP_DESKTOP:-}" = 1 ] && exclude=(--exclude ripcord-desktop)
 
+python3 scripts/check-text.py
 cargo fmt --all --check
 cargo clippy --workspace "${exclude[@]}" --all-targets --locked -- -D warnings
 cargo test --workspace "${exclude[@]}" --locked

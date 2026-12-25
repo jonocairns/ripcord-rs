@@ -15,16 +15,14 @@ See [Ripcord v2.9 feature parity](docs/feature-parity.md) for the ranked gaps an
 Everything runs through the Nix shell, which provides rustup; `rust-toolchain.toml` pins Rust.
 
 ```sh
-scripts/check.sh        # fmt, clippy -D warnings, unit tests
+scripts/check.sh        # text rules, fmt, clippy -D warnings, unit tests
 scripts/e2e.sh          # real server, real LiveKit, desktop flows
 scripts/e2e.sh --ios    # also the iOS UI tests on a simulator (needs Xcode and xcodegen)
 scripts/e2e.sh --docker # also the suite against the Docker image
 scripts/desktop-app.sh  # build and open the macOS app; --dmg for a disk image
 ```
 
-Pull requests run Linux formatting, clippy, unit tests and native and Docker end-to-end tests without the desktop crate. Windows runs desktop unit and LiveKit media tests for desktop, shared and unrecognised changes. Documentation-only pull requests skip both jobs. Release merges run both suites on the whole batch.
-
-Run Apple tests on a Mac before merging changes that affect those clients, including changes to shared code. For macOS desktop, run `scripts/check.sh` and `scripts/e2e.sh`. For iOS, run `scripts/e2e-ios.sh` for unit and UI tests in one simulator session.
+**Run `scripts/suites.sh` on a branch to see which suites it needs before merge.** Pull requests run the `linux` and `windows` suites automatically, picked by the same script. Run the Apple suites it prints on a Mac. Release merges run Linux and Windows on the whole batch.
 
 For a **full regression** on GitHub, choose **Actions → CI → Run workflow**, select the branch and leave **Run Windows only** unchecked, or run `gh workflow run ci.yml --ref BRANCH`. This adds macOS desktop checks and two iOS simulator jobs (voice and everything else) to Linux and Windows. Manual runs never deploy.
 

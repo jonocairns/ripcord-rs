@@ -31,9 +31,7 @@ cd "$rust_dir"
 # Never inherit an operator's APNs credentials. Only the isolated alert
 # scenario enables delivery, to its own loopback receiver.
 unset RIPCORD_APNS_TEAM_ID RIPCORD_APNS_KEY_ID RIPCORD_APNS_KEY_PATH RIPCORD_E2E_APNS_PORT
-# One target dir per checkout: worktrees of this workspace share artifact
-# names, so a shared dir makes one worktree build against another's sources.
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$rust_dir")}"
+source scripts/target-dir.sh
 cargo build --locked --features ripcord-client/test-loopback --bin ripcord-server --bin ripcord-e2e --bin ripcord-voice-peer
 
 # Every server supervises its own livekit-server. Share one verified copy of

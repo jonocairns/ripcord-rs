@@ -43,6 +43,11 @@ jobs:
       - name: Test release selection and check package versions
         if: github.event_name != 'workflow_dispatch'
         run: bash scripts/preview/release-test.sh
+      - name: Test suite selection and check the text rules
+        if: github.event_name != 'workflow_dispatch'
+        run: |
+          bash scripts/suites-test.sh
+          python3 scripts/check-text.py
       - id: jobs
         env:
           WINDOWS_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_only }}
@@ -51,17 +56,9 @@ jobs:
           if [[ $WINDOWS_ONLY == true ]]; then
             linux=false
           elif [[ $GITHUB_EVENT_NAME == pull_request ]]; then
-            # Treat renames as both paths. Missing or empty diffs run both jobs.
-            if git diff --no-renames --name-only -z HEAD^1 HEAD > "$RUNNER_TEMP/paths" && [[ -s $RUNNER_TEMP/paths ]]; then
-              windows=false linux=false
-              while IFS= read -r -d '' path; do
-                case "$path" in
-                  docs/*.md|README.md|AGENTS.md) ;;
-                  ios/*|scripts/e2e-ios.sh|crates/ffi/*|crates/server/*|Dockerfile|.dockerignore|scripts/docker-e2e.sh) linux=true ;;
-                  *) windows=true linux=true; break ;;
-                esac
-              done < "$RUNNER_TEMP/paths"
-            fi
+            suites=$(scripts/suites.sh --names HEAD^1)
+            grep -qx windows <<<"$suites" || windows=false
+            grep -qx linux <<<"$suites" || linux=false
           fi
           printf 'windows=%s\nlinux=%s\n' "$windows" "$linux" | tee -a "$GITHUB_OUTPUT"
 
