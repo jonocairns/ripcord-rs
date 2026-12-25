@@ -76,11 +76,12 @@ private class Capture: NSObject {
         self.frameInterval = 1.0 / Double(max(fps, 1))
     }
 
-    /// Forwards a frame once it is due, with half an interval of slack: the
-    /// due time keeps the average at or under the target, and the slack keeps
-    /// refresh-aligned frames from slipping to the next refresh. On videoQueue.
+    /// Half an interval of slack keeps refresh-aligned frames from slipping
+    /// to the next refresh. Advance the deadline without the slack on videoQueue.
+    var earliestFrameTime: Double { nextFrameDue - frameInterval / 2 }
+
     func deliver(_ image: CVPixelBuffer, at now: Double) {
-        guard !stopped, now >= nextFrameDue - frameInterval / 2 else { return }
+        guard !stopped, now >= earliestFrameTime else { return }
         nextFrameDue = max(nextFrameDue, now - frameInterval) + frameInterval
         autoreleasepool { onVideo(ctx, Unmanaged.passRetained(image).toOpaque()) }
     }
@@ -102,6 +103,7 @@ private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
     var audioStream: SCStream?
     var appExit: DispatchSourceProcess?
     var audioStopped = false // audioQueue only
+    private var pendingFrame: CVPixelBuffer? // videoQueue only
     var timer: DispatchSourceTimer?
     var audioTimer: DispatchSourceTimer?
     var pool: CVPixelBufferPool?
@@ -245,8 +247,32 @@ private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
         autoreleasepool { onVideo(ctx, Unmanaged.passRetained(buffer).toOpaque()) }
     }
 
+    override func deliver(_ image: CVPixelBuffer, at now: Double) {
+        guard !stopped else { return }
+        guard now < earliestFrameTime else {
+            pendingFrame = nil
+            super.deliver(image, at: now)
+            return
+        }
+
+        // ScreenCaptureKit sends no more images once the screen is still.
+        // Keep only the newest change and schedule one wakeup per deadline.
+        if pendingFrame == nil {
+            let due = nextFrameDue
+            videoQueue.asyncAfter(deadline: .now() + (due - now)) { [weak self] in
+                // A refresh may have advanced the deadline and queued a new frame.
+                guard let self, self.nextFrameDue == due, let image = self.pendingFrame else { return }
+                self.deliver(image, at: due)
+            }
+        }
+        pendingFrame = image
+    }
+
     override func stop() async {
-        videoQueue.sync { stopped = true }
+        videoQueue.sync {
+            stopped = true
+            pendingFrame = nil
+        }
         audioQueue.sync { audioStopped = true }
         appExit?.cancel()
         if let audioStream {
