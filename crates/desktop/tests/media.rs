@@ -627,10 +627,11 @@ async fn advanced_noise_suppression_switches_on_the_live_mic() {
     .await;
     let mic = viewer.publication(TrackSource::Microphone).unwrap();
     let before = viewer.received(TrackSource::Microphone).frames;
-    session.send(Cmd::Devices(Devices {
+    let mut devices = Devices {
         advanced_noise_suppression: true,
         ..Default::default()
-    }));
+    };
+    session.send(Cmd::Devices(devices.clone()));
     assert!(
         loud_in_a_second(&viewer).await < 10,
         "steady tone suppressed"
@@ -644,7 +645,11 @@ async fn advanced_noise_suppression_switches_on_the_live_mic() {
         Some(mic.clone())
     );
     assert!(session.take_problem().is_none());
-    session.send(Cmd::Devices(Devices::default()));
+    session.send(Cmd::Transmit(false));
+    devices.processing.noise_suppression = false;
+    session.send(Cmd::Devices(devices));
+    assert_eq!(loud_in_a_second(&viewer).await, 0, "reopening stays muted");
+    session.send(Cmd::Transmit(true));
     assert!(loud_in_a_second(&viewer).await > 50, "the mic is back");
     assert_eq!(viewer.publication(TrackSource::Microphone), Some(mic));
     session.leave().await;

@@ -1009,6 +1009,7 @@ impl ChatView {
             return;
         }
         self.signing_out = true;
+        self.dismiss_settings(cx);
         self.client.stop_diagnostics();
         self.messages
             .update(cx, |messages, _| messages.close_media());
@@ -1041,7 +1042,7 @@ impl ChatView {
 
     pub fn select(&mut self, channel_id: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
         let destination = channel_id.map(|id| self.destination_for(id));
-        self.settings = None;
+        self.dismiss_settings(cx);
         self.stage_open = false;
         self.switch(destination, channel_id, window, cx);
     }
@@ -1408,6 +1409,7 @@ impl ChatView {
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_settings(cx);
         self.navigation += 1;
         self.created_group = None;
         let client = self.client.clone();
@@ -1420,8 +1422,14 @@ impl ChatView {
         cx.notify();
     }
 
+    fn dismiss_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings.take().is_some() {
+            self.voice.update(cx, |v, cx| v.set_mic_test(false, cx));
+        }
+    }
+
     pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings = None;
+        self.dismiss_settings(cx);
         self.screen_changed = Some(cx.background_executor().now());
         self.mark_read(window, cx);
         cx.notify();

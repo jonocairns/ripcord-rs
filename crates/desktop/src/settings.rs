@@ -637,6 +637,11 @@ impl SettingsView {
         self.stop_recording(cx);
         self.focus.focus(window, cx);
         if self.page != page {
+            if self.page == Page::Voice
+                && let Some(voice) = self.voice(cx)
+            {
+                voice.update(cx, |v, cx| v.set_mic_test(false, cx));
+            }
             self.page_changed = Some(cx.background_executor().now());
         }
         self.page = page;
@@ -789,10 +794,11 @@ impl SettingsView {
 
     fn render_voice(&self, stacked: bool, cx: &Context<Self>) -> gpui::AnyElement {
         let colors = palette(cx);
-        let prefs = self
-            .voice(cx)
-            .map(|v| v.read(cx).prefs.clone())
-            .unwrap_or_default();
+        let Some(voice) = self.voice(cx) else {
+            return div().into_any_element();
+        };
+        let voice = voice.read(cx);
+        let prefs = &voice.prefs;
         let Some((inputs, outputs, cameras)) = &self.devices else {
             return div()
                 .text_color(colors.secondary)
@@ -819,15 +825,65 @@ impl SettingsView {
                 cx,
                 |p, v| p.output = v,
             ))
-            .when_some(self.voice(cx), |el, voice| {
-                el.child(wide_row(
-                    "Master output",
-                    "Adjusts voices, streams and sound effects immediately.",
-                    crate::mixer::Volume::master(&voice.read(cx).output),
-                    stacked,
-                    cx,
-                ))
-            })
+            .child(wide_row(
+                "Master output",
+                "Adjusts voices, streams and sound effects immediately.",
+                crate::mixer::Volume::master(&voice.output),
+                stacked,
+                cx,
+            ));
+        let testing = voice.testing_mic();
+        let in_call = voice.channel_id.is_some();
+        let detail = if in_call {
+            "Leave the call to test your microphone."
+        } else if voice.output.read(cx).master_muted() {
+            "Turn up Master output to hear the test."
+        } else if testing {
+            "Playing locally. No audio is sent to the call."
+        } else {
+            "Listen locally before joining. Use headphones to avoid feedback."
+        };
+        let test = setting_row("Microphone test", detail, cx).child(
+            Button::new("test-mic")
+                .debug_selector(|| "test-mic".into())
+                .when(testing, |button| button.primary())
+                .when(!testing, |button| button.outline())
+                .label(if testing { "Stop test" } else { "Test mic" })
+                .disabled(in_call)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(voice) = this.voice(cx) {
+                        voice.update(cx, |v, cx| v.set_mic_test(!testing, cx));
+                    }
+                })),
+        );
+        let toggle = |id: &'static str,
+                      label: &'static str,
+                      detail: &'static str,
+                      checked,
+                      disabled,
+                      set: fn(&mut Prefs, bool)| {
+            setting_row(label, detail, cx).child(
+                div().debug_selector(move || id.into()).child(
+                    gpui_component::switch::Switch::new(id)
+                        .checked(checked)
+                        .disabled(disabled)
+                        .color(colors.accent)
+                        .accessibility_label(label)
+                        .on_change(cx.listener(move |this, checked: &bool, window, cx| {
+                            this.set_voice_prefs(|p| set(p, *checked), window, cx)
+                        })),
+                ),
+            )
+        };
+        let processing = prefs.processing;
+        let page = v_flex()
+            .child(section_title(
+                "Devices",
+                "Changes apply immediately, even during a call.",
+                cx,
+            ))
+            .child(devices)
+            .child(test.mt(space::SM))
             .when(capture::SUPPORTED, |row| {
                 row.child(device_menu(
                     "voice-camera",
@@ -841,38 +897,45 @@ impl SettingsView {
                     cx,
                     |p, v| p.camera = v,
                 ))
-            });
-        let suppression = setting_row(
-            "Advanced noise suppression",
-            "Runs locally. Uses more CPU and adds a short delay.",
-            cx,
-        )
-        .mt(space::SM)
-        .child(
-            div()
-                .debug_selector(|| "advanced-noise-suppression".into())
-                .child(
-                    gpui_component::switch::Switch::new("advanced-noise-suppression")
-                        .checked(prefs.advanced_noise_suppression)
-                        .color(colors.accent)
-                        .accessibility_label("Advanced noise suppression")
-                        .on_change(cx.listener(|this, checked: &bool, window, cx| {
-                            this.set_voice_prefs(
-                                |p| p.advanced_noise_suppression = *checked,
-                                window,
-                                cx,
-                            )
-                        })),
-                ),
-        );
-        let page = v_flex()
-            .child(section_title(
-                "Devices",
-                "Device changes apply immediately, even during a call.",
-                cx,
+            })
+            .child(section_break(cx))
+            .child(div().mb(space::SM).child(heading("Microphone processing")))
+            .child(toggle(
+                "echo-cancellation",
+                "Echo cancellation",
+                "Keep speaker audio out of your microphone.",
+                processing.echo_cancellation,
+                false,
+                |p, on| p.processing.echo_cancellation = on,
             ))
-            .child(devices)
-            .child(suppression);
+            .child(toggle(
+                "noise-suppression",
+                "Noise suppression",
+                "Reduce background noise.",
+                processing.noise_suppression,
+                false,
+                |p, on| p.processing.noise_suppression = on,
+            ))
+            .child(toggle(
+                "advanced-noise-suppression",
+                "Advanced noise suppression",
+                if processing.noise_suppression {
+                    "Uses more CPU and adds a short delay."
+                } else {
+                    "Turn on noise suppression to use this."
+                },
+                processing.noise_suppression && prefs.advanced_noise_suppression,
+                !processing.noise_suppression,
+                |p, on| p.advanced_noise_suppression = on,
+            ))
+            .child(toggle(
+                "automatic-gain-control",
+                "Automatic gain control",
+                "Keep your voice at a consistent volume.",
+                processing.automatic_gain_control,
+                false,
+                |p, on| p.processing.automatic_gain_control = on,
+            ));
         if !ptt::SUPPORTED {
             return page.into_any_element();
         }
@@ -967,7 +1030,7 @@ impl SettingsView {
         let error = self.shortcut_error();
         let delay = wide_row(
             "Release delay",
-            if prefs.advanced_noise_suppression {
+            if processing.noise_suppression && prefs.advanced_noise_suppression {
                 "Extends the hold after you let go to avoid clipping speech."
             } else {
                 "How long the shortcut stays active after you let go."

@@ -41,7 +41,7 @@ use crate::{
     connect::describe,
     media::{
         self, Allowed, Cmd, Frame, Join, Preset, Session, ShareSound, ShareSource,
-        audio::Devices,
+        audio::{self, Devices, Processing},
         capture::{self, Sources},
         ptt,
     },
@@ -55,6 +55,8 @@ use crate::{
 pub struct Prefs {
     pub input: Option<String>,
     pub output: Option<String>,
+    #[serde(flatten)]
+    pub processing: Processing,
     pub advanced_noise_suppression: bool,
     pub camera: Option<String>,
     /// v2.8's keybind format, such as `Control+Space`.
@@ -68,6 +70,7 @@ impl Default for Prefs {
         Self {
             input: None,
             output: None,
+            processing: Processing::default(),
             advanced_noise_suppression: false,
             camera: None,
             push_to_talk: None,
@@ -101,6 +104,7 @@ impl Prefs {
         Devices {
             input: self.input.clone(),
             output: self.output.clone(),
+            processing: self.processing,
             advanced_noise_suppression: self.advanced_noise_suppression,
         }
     }
@@ -154,12 +158,19 @@ impl Watch {
     }
 }
 
+struct MicTest {
+    devices: tokio::sync::watch::Sender<Devices>,
+    playback: Arc<std::sync::Mutex<audio::Playback>>,
+    _events: Task<()>,
+}
+
 pub struct Voice {
     client: Arc<Client>,
     origin: String,
     dir: PathBuf,
     pub prefs: Prefs,
     pub(crate) output: Entity<crate::mixer::Output>,
+    mic_test: Option<MicTest>,
     /// The channel the user is in or joining.
     pub channel_id: Option<i64>,
     pub session: Option<Session>,
@@ -201,6 +212,7 @@ impl Voice {
         Self {
             prefs: Prefs::load(&dir),
             output: cx.new(|_| crate::mixer::Output::load(&dir, &client)),
+            mic_test: None,
             client,
             origin,
             dir,
@@ -235,6 +247,7 @@ impl Voice {
         &mut self,
         cx: &mut Context<Self>,
     ) -> impl std::future::Future<Output = ()> + use<> {
+        self.mic_test = None;
         let leaving = self.session.take().map(Session::leave);
         let client = self.client.clone();
         let seated = self.channel_id.take().is_some();
@@ -312,6 +325,7 @@ impl Voice {
         if self.joining || (self.channel_id == Some(channel_id) && self.session.is_some()) {
             return;
         }
+        self.mic_test = None;
         // The server moves the seat; only the old media needs to go.
         self.drop_session(true, cx);
         let call_id = self.call_id;
@@ -373,6 +387,7 @@ impl Voice {
             devices: self.prefs.devices(),
             mix: self.output.read(cx).mix.clone(),
         };
+        let initial_devices = join.devices.clone();
         let url = media::livekit_url(&self.origin);
         let connected = net::spawn(cx, async move {
             Session::connect_traced(&url, &output.token, join, action).await
@@ -385,7 +400,14 @@ impl Voice {
                 }
                 this.joining = false;
                 match connected {
-                    Ok(session) => this.attach(session, window, cx),
+                    Ok(session) => {
+                        // Settings remain editable while LiveKit connects.
+                        let current = this.prefs.devices();
+                        if current != initial_devices {
+                            session.send(Cmd::Devices(current));
+                        }
+                        this.attach(session, window, cx);
+                    }
                     Err(message) => {
                         drop(this.leave(cx));
                         this.problem(format!("Could not connect to voice: {message:#}"), cx);
@@ -679,6 +701,7 @@ impl Voice {
         &mut self,
         cx: &mut Context<Self>,
     ) -> impl std::future::Future<Output = ()> + Send + use<> {
+        self.mic_test = None;
         let left = self.channel_id.is_some().then(|| {
             self.drop_session(false, cx);
             self.channel_id = None;
@@ -1067,6 +1090,55 @@ impl Voice {
         cx.notify();
     }
 
+    pub fn testing_mic(&self) -> bool {
+        self.mic_test.is_some()
+    }
+
+    /// Meter from the synthetic speakers, including silence after processing.
+    pub fn fake_test_playback(&self) -> Option<Arc<std::sync::Mutex<audio::Playback>>> {
+        self.mic_test.as_ref().map(|test| test.playback.clone())
+    }
+
+    pub(crate) fn set_mic_test(&mut self, on: bool, cx: &mut Context<Self>) {
+        if !on {
+            if self.mic_test.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        if self.testing_mic() || self.channel_id.is_some() || self.joining || self.session.is_some()
+        {
+            return;
+        }
+        let (devices, settings) = tokio::sync::watch::channel(self.prefs.devices());
+        let (problems, mut events) = tokio::sync::mpsc::channel(1);
+        let levels = self.output.read(cx).mix.clone();
+        let playback = Arc::default();
+        let meter = Arc::clone(&playback);
+        let running = net::spawn(cx, async move {
+            audio::monitor(settings, levels, meter, &problems).await
+        });
+        let task = cx.spawn(async move |this, cx| {
+            while let Some(message) = events.recv().await {
+                this.update(cx, |this, cx| this.problem(message, cx)).ok();
+            }
+            if let Err(error) = running.await {
+                this.update(cx, |this, cx| {
+                    this.mic_test = None;
+                    this.problem(format!("Microphone test stopped: {error:#}"), cx);
+                    cx.notify();
+                })
+                .ok();
+            }
+        });
+        self.mic_test = Some(MicTest {
+            devices,
+            playback,
+            _events: task,
+        });
+        cx.notify();
+    }
+
     pub fn set_prefs(&mut self, prefs: Prefs, cx: &mut Context<Self>) {
         let devices_changed = prefs.devices() != self.prefs.devices();
         let camera_changed = prefs.camera != self.prefs.camera;
@@ -1074,6 +1146,9 @@ impl Voice {
             || prefs.push_to_mute != self.prefs.push_to_mute;
         self.prefs = prefs;
         self.prefs.save(&self.dir);
+        if devices_changed && let Some(test) = &self.mic_test {
+            test.devices.send_replace(self.prefs.devices());
+        }
         if let Some(session) = &self.session {
             if devices_changed {
                 session.send(Cmd::Devices(self.prefs.devices()));

@@ -605,6 +605,7 @@ impl Session {
             talk_epoch: None,
             deafened: join.deafened,
             devices: join.devices,
+            filter_overloaded: false,
             watch: Vec::new(),
             subscribed: HashMap::new(),
             last_frames: HashMap::new(),
@@ -841,6 +842,7 @@ struct Worker {
     talk_epoch: Option<u64>,
     deafened: bool,
     devices: Devices,
+    filter_overloaded: bool,
     /// Watch the same participant and source even if LiveKit replaces its SID.
     watch: Vec<(String, TrackSource)>,
     /// TrackUnsubscribed fires before publication.track() is cleared. Only
@@ -1009,6 +1011,7 @@ impl Worker {
                     self.stats().await;
                     if self.audio.as_ref().is_some_and(Audio::filter_overloaded) {
                         // Fall back for this call without changing the saved preference.
+                        self.filter_overloaded = true;
                         self.devices.advanced_noise_suppression = false;
                         self.problem("Advanced noise suppression couldn't keep up. Switched to standard noise suppression for this call.".into());
                         self.hearing.action.fresh("voice.input").stage(Stage::Apply, Reason::DeviceFallback);
@@ -1182,7 +1185,10 @@ impl Worker {
         }
         // Keep playback running if publishing the microphone fails.
         self.audio = None;
-        let mic = self.mic.as_ref().map(|(_, tx)| tx.clone());
+        let mic = self
+            .mic
+            .as_ref()
+            .map(|(_, tx)| audio::MicTarget::Call(tx.clone()));
         let (devices, lost) = (self.devices.clone(), self.lost.clone());
         let playback = self.shared.playback.clone();
         let effects = self.shared.effects.clone();
@@ -1397,7 +1403,7 @@ impl Worker {
                 };
                 self.device_retry = None;
                 self.audio_failed = false;
-                self.devices = devices;
+                self.devices = devices.with_fallback(&mut self.filter_overloaded);
                 self.reopen_devices(operation).await;
             }
         }

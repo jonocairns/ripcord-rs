@@ -10,11 +10,17 @@ Both shortcuts start off. Hold push-to-talk to speak while muted, or hold push-t
 
 Drag **Release delay** or enter a whole number from 0 to 2000 ms. Both shortcuts stay active for that long after release. The default is 20 ms. If advanced noise suppression cuts off the end of a word, try a longer delay. This also keeps the mic open longer after you release push-to-talk.
 
+## Test the microphone before joining
+
+In **Settings → Voice & video**, select a microphone and speakers, then choose **Test mic**. Use headphones to avoid feedback. Ripcord plays the processed mic through the selected output at Master output volume. The test has its own local playback queue (at most 50 ms) and no LiveKit track. Select **Stop test**, leave the page or join a call to stop it. If the selected device disconnects, check the devices and restart the test.
+
+Echo cancellation, noise suppression and automatic gain control start on, including for existing preferences. Change any of them independently during a test or call. High-pass filtering stays on. Turning off noise suppression bypasses both suppressors and remembers the Advanced choice for next time.
+
 ## Advanced noise suppression trades CPU and delay for quieter background noise
 
-Voice & video defaults to WebRTC. Advanced noise suppression replaces only the APM's noise suppressor with Electron 2.9's Ceva DPDFNet 8 HR model. Both paths keep echo cancellation, high-pass filtering and gain control. If the model cannot load, Ripcord reports the problem and uses WebRTC.
+Voice & video defaults to WebRTC. Advanced noise suppression replaces only the APM's noise suppressor with Electron 2.9's Ceva DPDFNet 8 HR model. If the model cannot load, Ripcord reports the problem and uses WebRTC.
 
-A dedicated worker processes one 10 ms frame at a time and queues at most five. If it drops at least ten frames in each of two consecutive two-second intervals, Ripcord warns the user and switches to WebRTC for the call. The saved setting stays on. Ripcord opens the devices before loading the model so a missing device doesn't trigger repeated model loads.
+A dedicated worker processes one 10 ms frame at a time and queues at most five. If it drops at least ten frames in each of two consecutive two-second intervals, Ripcord warns the user and switches to WebRTC for the test or call. The saved setting stays on. Changing devices, echo cancellation or gain won't restart Advanced. To retry, toggle Advanced or noise suppression off and on. Ripcord opens the devices before loading the model so a missing device doesn't trigger repeated model loads.
 
 Mute invalidates queued frames and inference in flight. WebRTC still processes the local mic and playback to track the echo path, but no muted frames reach the worker. On unmute Ripcord resets the resampler and model and discards the device buffer that may straddle unmute. Before the first non-silent playback it starts a fresh APM, since priming with silence alone can cause excessive gain. From then on it keeps the trained APM even between speakers. It drains delayed mic samples by processing 50 silent mic frames without publishing them, ending with the last 100 ms of playback as the echo reference. This took a median 3.1 ms on WSL.
 

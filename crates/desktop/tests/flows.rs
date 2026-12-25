@@ -579,6 +579,9 @@ fn sign_in_pick_a_channel_and_see_presence() {
     };
     toggle_suppression(h.cx, true);
     if ripcord_desktop::media::ptt::SUPPORTED {
+        // Keep the complete shortcut editor below the processing controls in view.
+        h.cx.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(1100.)));
+        h.cx.run_until_parked();
         let record = |cx: &mut VisualTestContext, selector, chord: &str| {
             click(cx, selector);
             cx.simulate_keystrokes(chord);
@@ -1022,6 +1025,115 @@ fn resizing_navigation_preserves_chat_space_and_survives_relaunch() {
             .width,
         px(340.)
     );
+}
+
+#[test]
+#[ignore = "needs a server and fake audio; run by scripts/e2e.sh"]
+fn microphone_test_plays_only_locally_and_stops_before_join() {
+    assert_eq!(std::env::var("RIPCORD_FAKE_AUDIO").as_deref(), Ok("1"));
+    let mut h = open_app();
+    h.cx.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(800.)));
+    std::fs::create_dir_all(&h._dir.0).unwrap();
+    std::fs::write(
+        h._dir.0.join("voice.json"),
+        br#"{"advancedNoiseSuppression":true,"pushReleaseDelayMs":85}"#,
+    )
+    .unwrap();
+    h.sign_in(&unique("mic"));
+    let chat = h.chat_view();
+    let voice = h.cx.update(|_, cx| chat.read(cx).voice.clone());
+    let open = |h: &mut Harness| {
+        h.click("page-Voice & video");
+        h.wait_until("mic controls", |cx| cx.debug_bounds("test-mic").is_some());
+    };
+    h.click("open-settings");
+    open(&mut h);
+    let prefs = h.cx.update(|_, cx| voice.read(cx).prefs.clone());
+    assert!(prefs.advanced_noise_suppression && prefs.processing.noise_suppression);
+    assert!(prefs.processing.echo_cancellation && prefs.processing.automatic_gain_control);
+    for selector in ["voice-input", "voice-output"] {
+        h.click(selector);
+        h.cx.simulate_keystrokes("down down enter");
+    }
+    h.click("echo-cancellation");
+    h.click("noise-suppression");
+    let saved = ripcord_desktop::voice::Prefs::load(&h._dir.0);
+    assert_eq!(saved.input.as_deref(), Some("Synthetic microphone"));
+    assert_eq!(saved.output.as_deref(), Some("Synthetic headphones"));
+    assert_eq!(saved.push_release_delay_ms, 85);
+    assert!(!saved.processing.echo_cancellation && !saved.processing.noise_suppression);
+    assert!(saved.processing.automatic_gain_control && saved.advanced_noise_suppression);
+    h.click("automatic-gain-control");
+    let start = |h: &mut Harness| {
+        h.click("test-mic");
+        let meter =
+            h.cx.update(|_, cx| voice.read(cx).fake_test_playback().unwrap());
+        h.wait_until("processed tone at the local speakers", |_| {
+            meter.lock().unwrap().loud >= 12
+        });
+        h.cx.update(|_, cx| {
+            assert!(voice.read(cx).session.is_none());
+            assert!(!voice.read(cx).transmitting());
+            assert!(chat.read(cx).state.my_voice().is_none());
+        });
+        meter
+    };
+    let meter = start(&mut h);
+    h.click("mute-master");
+    let before = *meter.lock().unwrap();
+    h.wait_until("muted local output", |_| {
+        meter.lock().unwrap().chunks >= before.chunks + 20
+    });
+    assert!(meter.lock().unwrap().loud <= before.loud + 1);
+    h.click("mute-master");
+    h.click("noise-suppression");
+    // The saved advanced choice resumes and removes a steady tone.
+    let before = *meter.lock().unwrap();
+    h.wait_until("filtered playback", |_| {
+        meter.lock().unwrap().chunks >= before.chunks + 80
+    });
+    assert!(meter.lock().unwrap().loud < before.loud + 15);
+    h.click("noise-suppression");
+    let before = meter.lock().unwrap().loud;
+    h.wait_until("tone returns", |_| meter.lock().unwrap().loud > before + 12);
+    h.click("test-mic");
+    h.wait_until("test speakers released", |_| Arc::strong_count(&meter) == 1);
+    for exit in ["page-Appearance", "back-to-chat"] {
+        let meter = start(&mut h);
+        h.click(exit);
+        h.wait_until("test closed on navigation", |_| {
+            Arc::strong_count(&meter) == 1
+        });
+        if exit == "back-to-chat" {
+            h.click("open-settings");
+        }
+        open(&mut h);
+    }
+    let meter = start(&mut h);
+    h.cx.update(|window, cx| {
+        let channel = chat
+            .read(cx)
+            .ordered_channels()
+            .into_iter()
+            .find(|c| c.kind == ChannelKind::Voice)
+            .unwrap()
+            .id;
+        voice.update(cx, |v, cx| {
+            v.mic_muted = true;
+            v.join(channel, window, cx);
+            assert!(!v.testing_mic());
+        });
+    });
+    h.wait_until("muted call without test devices", |cx| {
+        Arc::strong_count(&meter) == 1 && cx.update(|_, cx| voice.read(cx).session.is_some())
+    });
+    h.click("test-mic");
+    h.cx.update(|_, cx| {
+        voice.update(cx, |v, cx| {
+            assert!(!v.testing_mic() && !v.transmitting());
+            drop(v.leave(cx));
+        })
+    });
 }
 
 #[cfg(debug_assertions)]
