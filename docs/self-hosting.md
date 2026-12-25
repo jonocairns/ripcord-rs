@@ -184,6 +184,20 @@ Signing out leaves the account and history intact. Deleting a user disconnects t
 
 Deletion also removes the member's reactions, custom emoji they uploaded and invitations they created. It does not recall downloads, screenshots or backups. Explain these effects and your backup retention policy before deleting an account.
 
+## Optional iOS voice alerts
+
+**Push is off by default.** Only configure it if you control both the server and the iOS app's Apple Push Notification service (APNs) credentials. Never distribute a team key to other server operators. The [local iOS project](../ios/screen.yml) declares development push on the app alongside the screen-sharing App Group. It does not provision or sign the app. The default project and Preview omit this capability.
+
+1. Use a device build with Push Notifications in the app's provisioning profile. Match the app's bundle ID and `aps-environment` to the server settings below.
+2. Mount the APNs `.p8` signing key read-only outside the data volume. Set `RIPCORD_APNS_KEY_PATH` to the path **inside the container**, and set `RIPCORD_APNS_TEAM_ID` and `RIPCORD_APNS_KEY_ID`. Keep the key out of the image, repository and logs.
+3. Set `RIPCORD_APNS_SANDBOX=1` for the development entitlement. Otherwise the server uses production APNs. `RIPCORD_APNS_TOPIC` defaults to `nz.ripcord.Ripcord`; override it for a different bundle ID. Allow outbound HTTPS with HTTP/2 to `api.sandbox.push.apple.com` or `api.push.apple.com` on port 443. Restart the server after changing the settings or key. Remove the three required settings and restart to disable delivery.
+
+On each iPhone, open **You → Voice alerts**, select a channel and allow notifications. If iOS denies permission, enable notifications in Settings, then choose the channel again. Deselect a channel or use **Turn off all voice alerts** to clear the selection on this phone. Signing out stops delivery for that session but keeps the choices for your next sign-in.
+
+Only a manual join to an empty channel starts an alert, at most once a minute per channel. The server checks each recipient's current access and session. Apple receives the device token, server, recipient and channel IDs, and the alert text. Public alerts name the caller and channel. Private alerts say “Someone started a voice chat.” Tapping opens the channel without joining. Delivery is best effort.
+
+For local checks, `RIPCORD_E2E_ONLY='voice alerts' scripts/e2e.sh` uses an isolated loopback HTTP/2 receiver. `scripts/e2e-ios.sh` exercises synthetic permission, token and tap flows and discards pushes. Neither check requires Apple credentials or registers a device with Apple.
+
 ## Upgrade from v2.8
 
 Ripcord preserves existing accounts, registration settings and invites. Old ownership tokens no longer work. Users need the new Ripcord desktop app: the v2.8 apps and the browser client cannot connect to this server.

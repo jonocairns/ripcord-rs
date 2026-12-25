@@ -82,6 +82,11 @@ async fn take(
         .livekit
         .token(&identity, &room, &taken.sources, taken.incarnation)
         .map_err(|_| ApiError::internal("signing voice token"))?;
+    if taken.started_call
+        && let Some(alerts) = &state.alerts
+    {
+        alerts.enqueue(p.channel_id, session.user_id, taken.incarnation);
+    }
     Ok(VoiceJoinOutput {
         channel_id: p.channel_id,
         token,

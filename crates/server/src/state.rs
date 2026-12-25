@@ -29,6 +29,7 @@ pub struct AppState {
     pub message_updates: tokio::sync::Mutex<()>,
     /// Voice seats and the LiveKit child. See `voice`.
     pub voice: Voice,
+    pub alerts: Option<crate::voice::alerts::Alerts>,
 }
 
 /// The v2.8 limits. `login_ip` also covers `/verify-2fa`.
@@ -48,6 +49,7 @@ pub struct Limits {
     pub reaction: RateLimiter,
     /// Per user: `voice.join` and `voice.restoreOrJoin` together, as v2.8.
     pub voice_join: RateLimiter,
+    pub voice_alerts: RateLimiter,
 }
 
 impl AppState {
@@ -78,8 +80,10 @@ impl AppState {
             send_message: RateLimiter::new(60, minute),
             reaction: RateLimiter::new(120, minute),
             voice_join: RateLimiter::new(60, minute),
+            voice_alerts: RateLimiter::new(15, minute),
         };
         let (previews, jobs) = crate::preview::Previews::new(config.preview_test_port)?;
+        let (alerts, joins) = crate::voice::alerts::Alerts::load(config.listen.ip().is_loopback());
         let state = Arc::new(AppState {
             db,
             auth_secret,
@@ -93,8 +97,12 @@ impl AppState {
             trusted_proxies: config.trusted_proxies.clone(),
             files: FileStore::open(&config.data_dir)?,
             voice: Voice::new(&config.data_dir)?,
+            alerts,
         });
         tokio::spawn(crate::preview::run(Arc::downgrade(&state), jobs));
+        if state.alerts.is_some() {
+            tokio::spawn(crate::voice::alerts::run(Arc::downgrade(&state), joins));
+        }
         Ok(state)
     }
 }

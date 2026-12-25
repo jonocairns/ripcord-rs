@@ -2,7 +2,7 @@ import SwiftUI
 
 enum HomeRoute: Hashable {
     case room(ChatDestination)
-    case password, twoFactor, about
+    case password, twoFactor, alerts, about
 }
 
 struct ChannelListView: View {
@@ -15,6 +15,8 @@ struct ChannelListView: View {
     }
 
     let session: SessionModel
+    @EnvironmentObject private var notifications: VoiceNotifications
+    @Environment(\.scenePhase) private var scenePhase
     @State private var path: [HomeRoute] = []
     @State private var sheet: Sheet?
     @State private var tab = HomeTab.channels
@@ -35,6 +37,7 @@ struct ChannelListView: View {
                     switch route {
                     case .password: ChangePasswordView(session: session)
                     case .twoFactor: TwoFactorView(session: session)
+                    case .alerts: VoiceAlertSettingsView(session: session)
                     case .about: AboutView()
                     case .room(let destination): room(destination)
                     }
@@ -59,6 +62,15 @@ struct ChannelListView: View {
             #endif
             }
         }
+        .onChange(of: session.alertRevision, initial: true) { _, _ in
+            notifications.reload(session)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active, !notifications.working { notifications.reload(session) }
+        }
+        .task(id: AlertRoute(tap: notifications.destination, revision: session.alertRevision)) {
+            if let id = await notifications.consumeTap(session) { open(.channel(id)) }
+        }
         .onChange(of: session.state) { _, state in
             guard let state else { return }
             // Includes leaving a group on another device, even under a voice screen.
@@ -71,6 +83,11 @@ struct ChannelListView: View {
                 if tab == .messages { tab = .channels }
             }
         }
+    }
+
+    private struct AlertRoute: Equatable {
+        let tap: VoiceNotifications.Destination?
+        let revision: Int
     }
 
     @ViewBuilder private func room(_ destination: ChatDestination) -> some View {
@@ -98,11 +115,14 @@ struct ChannelListView: View {
         return VoiceBar(
             channelName: session.state?.channels.first { $0.id == id }?.name ?? "Voice",
             reconnecting: voice.showsReconnecting, micMuted: voice.micMuted, deafened: voice.deafened,
-            publishing: voice.publishing,
+            speakerOn: voice.speakerOn, publishing: voice.publishing,
+            stopCamera: voice.camera.position == nil ? nil : { voice.camera.stop() },
+            broadcast: voice.screen.sharing ? ScreenBroadcastBar(live: voice.screen.phase == .live) { voice.screen.stop() } : nil,
             onOpen: {
                 let route = HomeRoute.room(.channel(id))
                 if path.last != route { path.append(route) }
             },
+            toggleSpeaker: { voice.toggleSpeaker() },
             toggleMute: mute, toggleDeafen: { voice.toggleDeafen() },
             leave: { Task { await voice.leave() } })
     }
@@ -387,6 +407,10 @@ struct ChannelListView: View {
                     Image(systemName: deafened ? "headphones.slash" : "mic.slash.fill")
                         .font(RipcordTheme.Typography.caption).foregroundStyle(RipcordTheme.palette.silenced)
                         .accessibilityLabel(deafened ? "Deafened" : "Muted")
+                }
+                if local.map({ $0.camera.preview != nil }) ?? seat.state.webcamEnabled {
+                    Image(systemName: "video.fill").foregroundStyle(RipcordTheme.palette.liveScreen)
+                        .accessibilityLabel("Sharing camera")
                 }
                 if seat.state.sharingScreen {
                     Text("Live").font(RipcordTheme.Typography.section).foregroundStyle(RipcordTheme.palette.liveScreen)

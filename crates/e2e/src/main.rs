@@ -281,6 +281,12 @@ async fn main() -> Result<()> {
     )
     .await;
     run(
+        "voice alerts: first manual join and device privacy",
+        f,
+        voice::alerts::run(&env),
+    )
+    .await;
+    run(
         "voice: join with audio and a 1080p share decoded by others",
         f,
         voice::media_flows(&env),

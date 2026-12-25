@@ -25,6 +25,52 @@ final class ReconnectTests: XCTestCase {
     }
 
     @MainActor
+    func testVoiceAlertSurvivesLookupFailureBeforeReconnect() async throws {
+        let (session, _, down) = try await signInThroughProxy()
+        let state = try XCTUnwrap(session.state)
+        let channel = try XCTUnwrap(state.channels.first { $0.name == "General Voice 2" })
+        let notifications = VoiceNotifications()
+        let tap = try XCTUnwrap(VoiceNotifications.Destination([
+            "kind": "voice-activity", "serverId": state.server.id,
+            "userId": state.me.id, "channelId": channel.id,
+        ]))
+        let completed = expectation(description: "Notification acknowledged on main before lookup")
+        DispatchQueue.global().async {
+            notifications.receive(tap) {
+                XCTAssertTrue(Thread.isMainThread)
+                completed.fulfill()
+            }
+        }
+        await fulfillment(of: [completed], timeout: 3)
+        XCTAssertEqual(notifications.destination, tap)
+
+        // Force the ordering where the request fails while Swift still sees
+        // a connected session. Use the real fixture for opt-in and the retry.
+        let revision = session.alertRevision
+        let first = await notifications.consumeTap(session) { client, device in
+            try await client.setVoiceAlerts(deviceId: device, channelIds: [channel.id], deviceToken: "aabb")
+            throw RipcordError.Closed(code: nil, reason: "")
+        }
+        XCTAssertNil(first)
+        XCTAssertEqual(session.status, .connected)
+        XCTAssertEqual(notifications.destination, tap)
+        try Data().write(to: down)
+        for _ in 0..<100 where session.status == .connected {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(session.status, .reconnecting)
+        try FileManager.default.removeItem(at: down)
+        for _ in 0..<300 where session.alertRevision == revision {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertGreaterThan(session.alertRevision, revision)
+        let retry = await notifications.consumeTap(session)
+        XCTAssertEqual(retry, channel.id)
+        XCTAssertNil(notifications.destination)
+        XCTAssertNil(session.voice?.channelId)
+    }
+
+    @MainActor
     func testQuickRecoveryCancelsTheWarningAndDisconnectCue() async throws {
         let (session, client, down) = try await signInThroughProxy()
         let generation = client.generation()

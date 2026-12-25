@@ -1,14 +1,17 @@
 import SwiftUI
 
-/// The call's controls, shown under every screen while in voice: which
-/// channel, mute, deafen, and leave.
+/// The call's controls, shown under every screen while in voice.
 struct VoiceBar: View {
     let channelName: String
     let reconnecting: Bool
     let micMuted: Bool
     let deafened: Bool
+    let speakerOn: Bool?
     var publishing = false
+    var stopCamera: (() -> Void)?
+    var broadcast: ScreenBroadcastBar?
     let onOpen: () -> Void
+    let toggleSpeaker: () -> Void
     let toggleMute: (() -> Void)?
     let toggleDeafen: () -> Void
     let leave: () -> Void
@@ -17,33 +20,40 @@ struct VoiceBar: View {
     var body: some View {
         let colors = RipcordTheme.palette
         let ink = reconnecting ? colors.away : colors.online
+        let symbol = Image(systemName: reconnecting ? "arrow.triangle.2.circlepath" : "waveform")
+            .font(RipcordTheme.Typography.heading).foregroundStyle(ink)
+        broadcast
         HStack(spacing: RipcordTheme.Space.sm) {
             Button(action: onOpen) {
-                HStack(spacing: RipcordTheme.Space.sm) {
-                    if dynamicTypeSize.isAccessibilitySize {
-                        Text(reconnecting ? "Retrying" : "In call")
-                            .font(RipcordTheme.Typography.section).foregroundStyle(ink)
-                            .lineLimit(1).minimumScaleFactor(0.75)
-                    } else {
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: RipcordTheme.Space.sm) {
-                                Image(systemName: reconnecting ? "arrow.triangle.2.circlepath" : "waveform")
-                                    .font(RipcordTheme.Typography.heading).foregroundStyle(ink)
-                                status(ink)
-                            }
+                ViewThatFits(in: .horizontal) {
+                    if !dynamicTypeSize.isAccessibilitySize {
+                        HStack(spacing: RipcordTheme.Space.sm) {
+                            symbol
                             status(ink)
                         }
+                        status(ink)
                     }
-                    Spacer(minLength: 0)
+                    Text(reconnecting ? "Retrying" : "In call")
+                        .font(RipcordTheme.Typography.section).foregroundStyle(ink)
+                    symbol.dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                 }
-                .frame(minHeight: RipcordTheme.Size.touch)
+                .frame(
+                    minWidth: RipcordTheme.Size.touch, maxWidth: .infinity, minHeight: RipcordTheme.Size.touch,
+                    alignment: .leading
+                )
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(reconnecting ? "Reconnecting to \(channelName)" : "Voice connected to \(channelName)")
             .accessibilityIdentifier("openVoice")
 
-            HStack(spacing: RipcordTheme.Space.sm) {
+            HStack(spacing: stopCamera != nil && speakerOn != nil ? RipcordTheme.Space.xs : RipcordTheme.Space.sm) {
+                if let stopCamera {
+                    VoiceControl(kind: .camera, action: stopCamera)
+                }
+                if let speakerOn {
+                    VoiceControl(kind: .speaker(on: speakerOn), action: toggleSpeaker)
+                }
                 if let toggleMute {
                     VoiceControl(kind: .microphone(muted: micMuted), action: toggleMute)
                 } else {
@@ -76,8 +86,33 @@ struct VoiceBar: View {
     }
 }
 
+struct ScreenBroadcastBar: View {
+    let live: Bool
+    let stop: () -> Void
+
+    var body: some View {
+        let colors = RipcordTheme.palette
+        Button(action: stop) {
+            HStack(spacing: RipcordTheme.Space.sm) {
+                Label(live ? "Screen live" : "Starting share…", systemImage: "rectangle.on.rectangle")
+                Spacer(minLength: 0)
+                Label("Stop", systemImage: "stop.fill")
+            }
+            .font(RipcordTheme.Typography.title)
+            .padding(.horizontal, RipcordTheme.Space.lg)
+            .frame(minHeight: RipcordTheme.Size.touch)
+            .foregroundStyle(colors.liveScreen).background(colors.liveBadge)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(live ? "Screen live. Stop sharing" : "Starting screen share. Stop sharing")
+        .accessibilityIdentifier("stopScreen")
+    }
+}
+
 struct VoiceControl: View {
     enum Kind {
+        case camera
+        case speaker(on: Bool)
         case microphone(muted: Bool)
         case headphones(deafened: Bool)
         case leave
@@ -89,6 +124,18 @@ struct VoiceControl: View {
     var body: some View {
         let colors = RipcordTheme.palette
         switch kind {
+        case .camera:
+            button("video.fill", ink: colors.liveScreen, fill: colors.liveBadge)
+                .accessibilityLabel("Stop sharing camera")
+                .accessibilityIdentifier("stopCamera")
+        case .speaker(let on):
+            button(
+                on ? "speaker.wave.2.fill" : "phone.fill", ink: on ? colors.onAccent : colors.body,
+                fill: on ? colors.accent : colors.controlHighlight
+            )
+            .accessibilityLabel(on ? "Switch to earpiece" : "Switch to speaker")
+            .accessibilityValue(on ? "Speaker" : "Earpiece")
+            .accessibilityIdentifier("toggleSpeaker")
         case .microphone(let muted):
             button(muted ? "mic.slash.fill" : "mic.fill", ink: muted ? colors.silenced : colors.body,
                    fill: muted ? colors.dangerSurface : colors.controlHighlight)

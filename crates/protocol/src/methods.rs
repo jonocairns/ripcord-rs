@@ -31,6 +31,39 @@ method!(
     ChangePassword, "auth.changePassword", ChangePasswordParams => Tokens
 );
 method!(SignOutEverywhere, "auth.signOutEverywhere", Empty => Empty);
+method!(GetVoiceAlerts, "voiceAlerts.get", VoiceAlertDevice => VoiceAlertSettings);
+method!(SetVoiceAlerts, "voiceAlerts.set", SetVoiceAlertsParams => Empty);
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceAlertDevice {
+    pub device_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceAlertSettings {
+    pub enabled: bool,
+    pub eligible_channel_ids: Vec<i64>,
+    pub channel_ids: Vec<i64>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetVoiceAlertsParams {
+    pub device_id: String,
+    /// Null removes this account's preferences even when delivery is disabled.
+    pub registration: Option<VoiceAlertRegistration>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceAlertRegistration {
+    pub channel_ids: Vec<i64>,
+    pub device_token: String,
+    pub refresh_token: String,
+}
+
 method!(TotpStatus, "auth.totp.status", Empty => TotpStatusOutput);
 method!(
     /// Starts 2FA enrolment. Nothing changes until `auth.totp.confirm`.

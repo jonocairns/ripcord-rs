@@ -1,0 +1,38 @@
+# Local device builds and simulator tests. Preview continues to include project.yml.
+include: project.yml
+targets:
+  Ripcord:
+    dependencies:
+      - target: Broadcast
+        embed: true
+    info:
+      properties:
+        RTCAppGroupIdentifier: group.nz.ripcord.Ripcord
+        RTCScreenSharingExtension: nz.ripcord.Ripcord.broadcast
+        RipcordVoiceAlerts: true
+    settings:
+      base:
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]": Local.entitlements
+  Broadcast:
+    type: app-extension
+    platform: iOS
+    sources: [Broadcast/SampleHandler.swift, Ripcord/BroadcastTicket.swift]
+    dependencies:
+      - package: LiveKit
+    info:
+      path: build/Broadcast-Info.plist
+      properties:
+        CFBundleDisplayName: Ripcord
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        RTCAppGroupIdentifier: group.nz.ripcord.Ripcord
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.broadcast-services-upload
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
+          RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: nz.ripcord.Ripcord.broadcast
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]": Broadcast/Screen.entitlements
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES

@@ -357,7 +357,7 @@ async fn main() -> Result<()> {
 /// `stage-speaker` holds a user ID and optionally a grant change. Removing
 /// it restores the role's normal listen-only permissions.
 async fn stage_speaker(auth: &Auth, tokens: &Tokens, stage: i64, flag: PathBuf) -> Result<()> {
-    use ChannelPermission::{Join, Speak, ViewChannel, Webcam};
+    use ChannelPermission::{Join, ShareScreen, Speak, ViewChannel, Webcam};
     let mut previous = None;
     loop {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -381,6 +381,7 @@ async fn stage_speaker(auth: &Auth, tokens: &Tokens, stage: i64, flag: PathBuf) 
             let permissions = match mode {
                 "" => vec![ViewChannel, Join, Speak],
                 "video" => vec![ViewChannel, Join, Speak, Webcam],
+                "screen" => vec![ViewChannel, Join, ShareScreen],
                 "no-join" => vec![ViewChannel],
                 _ => bail!("unknown stage grant"),
             };

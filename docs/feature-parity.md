@@ -21,8 +21,26 @@ This compares [Ripcord v2.9.0](https://github.com/jonocairns/ripcord/releases/ta
 | 7 | Pop-out video | Move a stream to another monitor, control its audio and return it to the call without duplicate playback. |
 | 8 | Fullscreen video | Fill the screen with one stream and return to the previous layout without stopping it. |
 | 9 | Pin a video | Keep one stream large while the other cameras and shares stay visible. |
+| 15 | iOS camera sharing | Start a front or rear camera, preview it, flip cameras and stop video without leaving voice. Watch another member’s camera too. |
+| 16 | iOS screen sharing | Confirm a ReplayKit broadcast in iOS and Ripcord, share other apps without their audio and stop from either place. Requires the provisioned local broadcast extension. |
+| 17 | [iOS voice alerts](self-hosting.md#optional-ios-voice-alerts) | Choose channels per device in **You → Voice alerts**. The first manual join to an empty channel can send a push. Tapping opens the channel without joining. Requires APNs and a provisioned local build. |
+| 18 | iOS speaker toggle | Switch between speaker and earpiece from the iPhone call bar, including in listen-only calls. The choice lasts through reconnects. The switch hides on external outputs and devices without an earpiece. |
 
 Update the server before desktop clients for [per-stream viewer sounds](c3-desktop-voice.md#watch-several-streams-in-one-call).
+
+### iOS device checks and signing
+
+The local candidate includes ranks 15–18. **The default project and signed Preview omit the broadcast extension and push capability.** For cross-app sharing and voice alerts, run `ios/build-xcframework.sh --device`, then `xcodegen generate --spec ios/screen.yml`. The [local project](../ios/screen.yml) still needs signing and provisioning. The app and extension need the same App Group. Alerts also require [APNs configuration](self-hosting.md#optional-ios-voice-alerts).
+
+In a call, choose **Share screen**, confirm the iOS broadcast, then choose **Share with this call** in Ripcord. The extension ignores audio and sends no frames until that last tap. A Control Center start alone cannot publish. Switch apps, then stop from iOS or the **Screen live** bar. Check `voice.screen` for permission, capture and publish outcomes. The simulator tests use generated frames, not ReplayKit.
+
+Before shipping camera or screen sharing, test on a physical iPhone with desktop and iOS viewers. Check the separate [camera and screen permissions](../crates/protocol/src/voice.rs), denial, interruption and reconnect. Show when capture is live. Stop capture on leave or permission loss and never restart a stopped share on reconnect. Diagnose a failed start from server logs without capturing media or app names.
+
+For ReplayKit, check these cases on the phone:
+
+- [ ] Wait in the iOS picker, then read the warning in Ripcord. Verify neither viewer receives video before the final tap. Leave the screen still after tapping and check that video starts within eight seconds without scrolling.
+- [ ] Switch to a game or video app that plays audio. Check that both viewers see the other app, voice continues without echo, and no app audio reaches the call. If iOS interrupts audio, confirm sharing stops and stays off when audio returns. Record any interruption as a device finding.
+- [ ] While another app is visible, stop the broadcast from iOS. Check that both viewers stop receiving frames, Ripcord clears **Screen live**, and returning to the call or reconnecting does not restart sharing.
 
 ## Remaining features
 
@@ -37,19 +55,11 @@ This order assumes a small group playing games and watching shares on Windows an
 | 12 | Microphone input level | Adjust what others hear without changing the system input level. |
 | 13 | Mic processing controls | Switch echo cancellation, noise suppression and automatic gain control independently. Today only advanced suppression has a switch. |
 | 14 | Stream zoom and pan | Read small text on a shared screen without asking the sender to change resolution. |
-| 15 | iOS camera sharing | Turn on the front or rear camera in a call, see a local preview, flip cameras and stop video without leaving voice. Watch another member’s camera on iOS too. |
-| 16 | iOS screen sharing | Start an iPhone screen broadcast with explicit system confirmation, show other apps while staying in the call and stop from Ripcord or iOS. |
-| 17 | iOS voice alerts | Opt into push notifications when someone joins a chosen channel. A [Live Activity](../ios/Ripcord/VoiceActivity.swift) only tracks a call already joined. |
-| 18 | iOS speaker toggle | Switch between speaker and earpiece during a call from the voice controls. |
 | 19 | Camera resolution and frame rate | Choose a supported combination instead of the fixed 720p30 preset. |
 | 20 | Mirror own camera | Flip the local preview without flipping the outgoing picture. |
 | 21 | Channel voice bitrate | Set 64, 96 or 128 kbps and have the mic publisher apply the channel setting. The server already stores it. |
 | 22 | Channel discontinuous transmission (DTX) | Apply the stored channel option to reduce audio traffic during silence. |
 | 23 | Video codec preference | Choose automatic selection or a supported codec for camera and share. Rust currently requests H.264. |
-
-Ranks 15–16 go beyond the v2.9 iOS proof of concept. Today [iOS can watch a screen share](../ios/Ripcord/VoiceModel.swift). Camera comes first because it stays in the call view. Broadcasting other apps needs a clear warning about notifications and anything else visible on screen.
-
-Before shipping either feature, test on a physical iPhone with desktop and iOS viewers. Check the separate [camera and screen permissions](../crates/protocol/src/voice.rs), denial, interruption and reconnect. Show when capture is live. Stop capture on leave or permission loss and never restart a stopped share on reconnect. Diagnose a failed start from server logs without capturing media or app names.
 
 ### Everyday chat and server management still have smaller gaps
 
@@ -99,7 +109,7 @@ These capabilities are implemented. Hardware and release checks remain separate 
 | Accounts and administration | Registration, invites, sign-in, session restore, 2FA and recovery codes, profiles, roles, categories, channels, private overrides, moderation and Owner resets. |
 | Channel chat | History, Markdown, edits, deletion, uploads, reactions, custom emoji, mentions, typing, unread counts, reconnect and [link preview cards](../crates/desktop/src/messages.rs). |
 | Desktop calls | Join, leave, mute, deafen, listen-only, speaking indicators, reconnect, device selection, call and watcher sounds, and [DPDFNet 8 HR](c3-desktop-voice.md). Windows and macOS also have global voice shortcuts with release delay, cameras and sharing with audio. |
-| iOS | Saved sign-in, channel chat, voice, listen-only and watching a share with audio. The Rust-backed app adds photo uploads, reactions, editing, 2FA setup and Live Activities beyond the old proof of concept. |
+| iOS | Saved sign-in, channel chat, photo uploads, reactions, editing, 2FA setup and Live Activities. Calls support listen-only, the iPhone speaker switch, camera sharing and watching cameras or screens with audio. The [local project](#ios-device-checks-and-signing) adds cross-app screen broadcasts and opt-in voice alerts. |
 | Beyond v2.9 | One-to-one and group DMs, blocking, OS credential storage on desktop, sign out everywhere and current-access checks on attachment downloads. |
 
 **Keep the deliberate differences.** Login IP and geolocation history conflict with the privacy requirements. Authenticated downloads replace reliance on copied links and manual channel token rotation. LiveKit replaces the old media transport. Threads, message search and pinned chat messages were absent in v2.9, and IPTV was already inert. None counts as missing parity.
@@ -108,6 +118,8 @@ These capabilities are implemented. Hardware and release checks remain separate 
 
 Run these checks alongside the feature work. A passing synthetic call does not establish how a real game, capture driver or headset behaves.
 
+- [ ] On an iPhone, hear both built-in outputs in a normal and a listen-only call. Check mute, deafen and reconnect, then connect and disconnect wired and Bluetooth headsets. Verify the switch follows the actual output and listen-only never opens the mic.
+- [ ] On the earpiece, check that the screen blanks at the ear and wakes when moved away. Cover the sensor after switching to speaker or headphones, leaving or signing out. The screen should stay on. Check the leave cue volume and that audio resumes when a peer joins after a phone call interrupts an empty channel.
 - [ ] Pass the [OpenTelemetry privacy checks](../PRD.md) on desktop, iOS and server. Diagnose a slow voice join and a refused message from `docker logs ripcord` alone, using at most the authenticated username and channel ID for identity context.
 - [ ] Compare v2.9 and the candidate on the same Windows PC, game replay and receiver. Follow the [Windows capture procedure](windows-capture.md) for ten minutes per preset. Check for at least 54 received fps at 1080p60 and 27 at 1440p30, and compare game frame times, CPU, freezes and memory over 20 share cycles.
 - [ ] On Windows and macOS, check app-audio isolation with an unrelated sound playing, echo through speakers, short push-to-talk presses with a game focused, device changes and reconnect. Repeat with two simultaneous videos. Pin one, move it to another monitor, enter fullscreen and return. Check that neither sound doubles and deafen silences both voices and shares.

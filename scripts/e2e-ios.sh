@@ -5,8 +5,8 @@
 # By default run the entire scheme in one invocation. The script
 # seeds it with crates/e2e's ripcord-ios-fixture (an Owner, a second member,
 # a private channel in a second category, and a custom emoji and a post with
-# attachments and reactions, behind a proxy the reconnect test can cut), seats ripcord-voice-peer in General Voice with a tone and a
-# generated screen share, and
+# attachments and reactions, behind a proxy the reconnect test can cut), seats
+# ripcord-voice-peer in General Voice with a tone, screen and camera, and
 # runs the app's unit tests (RipcordTests) and UI tests (RipcordUITests) on
 # an iPhone simulator against the server, then cleans up. Xcode's build
 # output stays in ios/build. The default simulator is the iPhone 18 Pro
@@ -141,17 +141,22 @@ fi
 stage 'build XCFramework'
 ios/build-xcframework.sh --e2e
 stage 'generate project and build for testing'
-xcode "$xcodegen" generate --quiet --spec "$ios/project.yml"
+# Synthetic frames bypass ReplayKit. Still compile and embed its upload extension.
+xcode "$xcodegen" generate --quiet --spec "$ios/screen.yml"
 args=(-project "$ios/Ripcord.xcodeproj" -scheme Ripcord -destination "id=$simulator"
   -derivedDataPath "$ios/build/DerivedData"
   -clonedSourcePackagesDirPath "$ios/build/SourcePackages" -quiet)
 xcode xcodebuild build-for-testing "${args[@]}"
+app="$ios/build/DerivedData/Build/Products/Debug-iphonesimulator/Ripcord.app"
+[ -x "$app/PlugIns/Broadcast.appex/Broadcast" ] || { echo 'Ripcord.app is missing the broadcast extension' >&2; exit 1; }
 stage 'wait for simulator readiness'
 xcode xcrun simctl bootstatus "$simulator" -b >/dev/null
 
 stage 'start server, seed fixture and join peer'
 mkdir -p "$work/data"
-RIPCORD_DATA_DIR="$work/data" RIPCORD_HOST=127.0.0.1 RIPCORD_PORT=0 \
+# Accept synthetic subscriptions, discard pushes without contacting Apple.
+unset RIPCORD_APNS_TEAM_ID RIPCORD_APNS_KEY_ID RIPCORD_APNS_KEY_PATH
+RIPCORD_DATA_DIR="$work/data" RIPCORD_HOST=127.0.0.1 RIPCORD_PORT=0 RIPCORD_E2E_APNS_PORT=0 \
   RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE=1000 RUST_LOG=info,ripcord_server::voice::livekit=error,livekit=warn \
   "$CARGO_TARGET_DIR/debug/ripcord-server" >"$work/server.out" 2>"$work/server.log" &
 server_pid=$!
@@ -181,13 +186,13 @@ fixture_env=()
 while IFS= read -r line; do fixture_env+=("TEST_RUNNER_$line"); done <"$work/fixture.out"
 
 # The voice peer sits in General Voice for the voice tests, publishing a
-# 440 Hz tone and a generated screen share. Open its command pipe read/write
+# 440 Hz tone, generated screen and camera. Open its command pipe read/write
 # so the peer can start before the tests send any mute or unmute commands.
 mkfifo "$work/control/voice-peer"
 peer_identity=$(sed -n 's/^RIPCORD_VOICE_PEER_IDENTITY=//p' "$work/fixture.out")
 peer_password=$(sed -n 's/^RIPCORD_VOICE_PEER_PASSWORD=//p' "$work/fixture.out")
 "$CARGO_TARGET_DIR/debug/ripcord-voice-peer" --url "$url" --identity "$peer_identity" \
-  --password "$peer_password" --channel "General Voice" --size 1280x720 \
+  --password "$peer_password" --channel "General Voice" --size 1280x720 --camera 640x480 \
   <>"$work/control/voice-peer" >"$work/peer.out" 2>"$work/peer.log" &
 peer_pid=$!
 for _ in $(seq 300); do
@@ -202,6 +207,7 @@ stage "test ${RIPCORD_IOS_SHARD:-all}"
 # prefix.
 xcode TEST_RUNNER_RIPCORD_SERVER_URL="$url" "${fixture_env[@]}" \
   TEST_RUNNER_RIPCORD_SYNTHETIC_AUDIO=1 \
+  TEST_RUNNER_RIPCORD_SYNTHETIC_CAMERA=1 \
   TEST_RUNNER_RIPCORD_E2E_SERVER_LOG="$work/server.log" \
   TEST_RUNNER_RIPCORD_E2E_PEER_LOG="$work/peer.out" \
   TEST_RUNNER_RIPCORD_CONTROL_DIR="$work/control" \

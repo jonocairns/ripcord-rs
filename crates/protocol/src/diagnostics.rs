@@ -93,6 +93,8 @@ pub fn rpc_name(name: &str) -> &'static str {
         SetServerLogo::NAME,
         GetStorageSettings::NAME,
         UpdateStorageSettings::NAME,
+        GetVoiceAlerts::NAME,
+        SetVoiceAlerts::NAME,
         VoiceJoin::NAME,
         VoiceRestoreOrJoin::NAME,
         VoiceLeave::NAME,

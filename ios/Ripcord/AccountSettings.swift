@@ -28,6 +28,9 @@ struct AccountSettings: View {
                 }
             }
             .accessibilityIdentifier("twoFactor")
+            if VoiceNotifications.available {
+                NavigationLink("Voice alerts", value: HomeRoute.alerts)
+            }
             ForEach(session.state?.me.resetNotices ?? [], id: \.self) { Text($0) }
         }
         SettingsSection(title: "Sessions") {
