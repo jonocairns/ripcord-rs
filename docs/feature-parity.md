@@ -47,9 +47,17 @@ This order assumes a small group playing games and watching shares on Windows an
 | 22 | Channel discontinuous transmission (DTX) | Apply the stored channel option to reduce audio traffic during silence. |
 | 23 | Video codec preference | Choose automatic selection or a supported codec for camera and share. Rust currently requests H.264. |
 
-Ranks 15–16 go beyond the v2.9 iOS proof of concept. Today [iOS can watch a screen share](../ios/Ripcord/VoiceModel.swift). Camera comes first because it stays in the call view. Broadcasting other apps needs a clear warning about notifications and anything else visible on screen.
+Ranks 15–16 go beyond the v2.9 iOS proof of concept. Cross-app sharing requires the [local screen project](../ios/screen.yml). After `ios/build-xcframework.sh --device`, generate it with `xcodegen generate --spec ios/screen.yml`. The app and broadcast extension need the same App Group. The default project and signed Preview omit the extension and hide the action. Device signing and provisioning remain separate work.
+
+In a call, choose **Share screen**, confirm the iOS broadcast, then choose **Share with this call** in Ripcord. The extension ignores audio and sends no frames until that last tap. A Control Center start alone cannot publish. Switch apps, then stop from iOS or the **Screen live** bar. Check `voice.screen` for permission, capture and publish outcomes. The simulator tests use generated frames, not ReplayKit.
 
 Before shipping either feature, test on a physical iPhone with desktop and iOS viewers. Check the separate [camera and screen permissions](../crates/protocol/src/voice.rs), denial, interruption and reconnect. Show when capture is live. Stop capture on leave or permission loss and never restart a stopped share on reconnect. Diagnose a failed start from server logs without capturing media or app names.
+
+For ReplayKit, check these cases on the phone:
+
+- [ ] Wait in the iOS picker, then read the warning in Ripcord. Verify neither viewer receives video before the final tap. Leave the screen still after tapping and check that video starts within eight seconds without scrolling.
+- [ ] Switch to a game or video app that plays audio. Check that both viewers see the other app, voice continues without echo, and no app audio reaches the call. If iOS interrupts audio, confirm sharing stops and stays off when audio returns. Record any interruption as a device finding.
+- [ ] While another app is visible, stop the broadcast from iOS. Check that both viewers stop receiving frames, Ripcord clears **Screen live**, and returning to the call or reconnecting does not restart sharing.
 
 ### Everyday chat and server management still have smaller gaps
 

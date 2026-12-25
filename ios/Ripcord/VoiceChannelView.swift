@@ -58,6 +58,9 @@ struct VoiceChannelView: View {
                         if voice.sources.contains(.camera) {
                             cameraControls(voice)
                         }
+                        if CallScreen.directory != nil {
+                            screenControls(voice)
+                        }
                         if voice.camera.interrupted {
                             Label(voice.sources.contains(.camera)
                                 ? "Your camera stopped. Share it again to continue."
@@ -113,6 +116,46 @@ struct VoiceChannelView: View {
             .accessibilityIdentifier("joinVoice")
         }
         .padding(.vertical, RipcordTheme.Space.sm)
+    }
+
+    @ViewBuilder private func screenControls(_ voice: VoiceModel) -> some View {
+        let screen = voice.screen
+        let colors = RipcordTheme.palette
+        let allowed = voice.sources.contains(.screenShare)
+        if allowed && !screen.sharing {
+            VStack(alignment: .leading, spacing: RipcordTheme.Space.sm) {
+                if screen.phase == .picking || screen.phase == .confirming {
+                    Text(screen.phase == .picking ? "Choose Start Broadcast in iOS, then confirm here." : "Share your entire screen?")
+                        .font(RipcordTheme.Typography.heading).foregroundStyle(colors.heading)
+                    Text("Everyone in this call can see other apps, messages and notifications. App audio stays off. Your call mic stays as it is.")
+                        .font(RipcordTheme.Typography.label).foregroundStyle(colors.body)
+                        .accessibilityIdentifier("screenWarning")
+                    if screen.phase == .confirming {
+                        Button("Share with this call") { voice.shareScreen(confirm: true) }
+                            .buttonStyle(PrimaryButtonStyle()).accessibilityIdentifier("confirmScreen")
+                    }
+                    Button("Cancel") { screen.stop() }
+                        .frame(maxWidth: .infinity, minHeight: RipcordTheme.Size.touch)
+                        .accessibilityIdentifier("cancelScreen")
+                } else {
+                    Button { voice.shareScreen() } label: {
+                        Label("Share screen", systemImage: "rectangle.on.rectangle")
+                            .font(RipcordTheme.Typography.title).frame(maxWidth: .infinity, minHeight: RipcordTheme.Size.touch)
+                            .background(colors.controlHighlight, in: RoundedRectangle(cornerRadius: RipcordTheme.Radius.panel))
+                    }
+                    .disabled(screen.phase != .idle || voice.showsReconnecting || session.status != .connected)
+                    .accessibilityIdentifier("shareScreen")
+                    Text("iOS captures other apps and notifications. Confirm here before anyone can see them.")
+                        .font(RipcordTheme.Typography.caption).foregroundStyle(colors.secondary)
+                }
+            }
+            .onDisappear { screen.cancelPending() }
+        }
+        if let notice = screen.notice {
+            Label(allowed ? notice : "Screen sharing stopped. You can’t share your screen in this channel.", systemImage: "rectangle.slash")
+                .font(RipcordTheme.Typography.label).foregroundStyle(colors.body)
+                .accessibilityIdentifier("screenNotice")
+        }
     }
 
     @ViewBuilder private func cameraControls(_ voice: VoiceModel) -> some View {

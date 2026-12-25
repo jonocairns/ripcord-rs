@@ -10,6 +10,8 @@ struct RipcordApp: App {
     init() {
         // SDK debug spans include room, participant and network details.
         LiveKitSDK.disableLogging()
+        // A Control Center broadcast must never publish into a Room by itself.
+        BroadcastManager.shared.shouldPublishTrack = false
         VoiceActivity.endPreviousCalls()
     }
 
@@ -29,11 +31,18 @@ struct RipcordApp: App {
                     .receive(on: DispatchQueue.main)) { _ in
                     session.voice?.camera.stop(interrupted: true)
                 }
+                .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)
+                    .receive(on: DispatchQueue.main)) { note in
+                    if note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue {
+                        session.voice?.screen.stop(interrupted: true)
+                    }
+                }
                 // A session that could not connect tries again when the user
                 // comes back to the app.
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .background {
                         session.voice?.camera.stop(interrupted: true)
+                        session.voice?.screen.cancelPending()
                         session.backgrounded = true
                     } else if phase == .active {
                         session.backgrounded = false

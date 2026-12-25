@@ -54,30 +54,36 @@ struct ScreenSharePlayer: View {
         }
         .onTapGesture { showControls.toggle() }
         .safeAreaInset(edge: .top, spacing: 0) {
-            if showControls || voiceOverEnabled || voice.camera.position != nil {
-                HStack(spacing: RipcordTheme.Space.sm) {
-                    Label(name, systemImage: camera ? "video" : "rectangle.on.rectangle")
-                        .lineLimit(1).truncationMode(.middle)
-                    Spacer(minLength: 0)
-                    if voice.camera.position != nil {
-                        Button("Stop camera") { voice.camera.stop() }
-                            .frame(minHeight: RipcordTheme.Size.touch)
-                            .accessibilityIdentifier("stopCamera")
-                    }
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "chevron.down")
-                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                            .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel(camera ? "Minimise camera" : "Minimise screen share")
-                    .accessibilityIdentifier("closeScreenPlayer")
+            VStack(spacing: 0) {
+                if voice.screen.sharing {
+                    ScreenBroadcastBar(live: voice.screen.phase == .live) { voice.screen.stop() }
+                        .background(colors.navigation)
                 }
-                .padding(.horizontal, RipcordTheme.Space.lg).padding(.vertical, RipcordTheme.Space.sm)
-                .foregroundStyle(colors.mediaInk)
-                .background { colors.mediaScrim.ignoresSafeArea(edges: .top) }
+                if showControls || voiceOverEnabled || voice.camera.position != nil {
+                    HStack(spacing: RipcordTheme.Space.sm) {
+                        Label(name, systemImage: camera ? "video" : "rectangle.on.rectangle")
+                            .lineLimit(1).truncationMode(.middle)
+                        Spacer(minLength: 0)
+                        if voice.camera.position != nil {
+                            Button("Stop camera") { voice.camera.stop() }
+                                .frame(minHeight: RipcordTheme.Size.touch)
+                                .accessibilityIdentifier("stopCamera")
+                        }
+                        Button {
+                            dismiss()
+                        } label: {
+                            Image(systemName: "chevron.down")
+                                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                                .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel(camera ? "Minimise camera" : "Minimise screen share")
+                        .accessibilityIdentifier("closeScreenPlayer")
+                    }
+                    .padding(.horizontal, RipcordTheme.Space.lg).padding(.vertical, RipcordTheme.Space.sm)
+                    .foregroundStyle(colors.mediaInk)
+                    .background { colors.mediaScrim.ignoresSafeArea(edges: .top) }
+                }
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {

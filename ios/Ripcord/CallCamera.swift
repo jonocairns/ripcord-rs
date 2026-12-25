@@ -15,7 +15,7 @@ final class CallCamera {
     @ObservationIgnored private var change: Task<Void, Never>?
     @ObservationIgnored private var input: LocalVideoTrack?
     @ObservationIgnored private var sending: LocalVideoTrack?
-    @ObservationIgnored private var relay: CameraRelay?
+    @ObservationIgnored private var relay: VideoRelay?
     @ObservationIgnored private var action: VoiceTrace?
     #if DEBUG && targetEnvironment(simulator)
         @ObservationIgnored private var generator: Task<Void, Never>?
@@ -60,7 +60,7 @@ final class CallCamera {
                 guard let buffer = output.capturer as? BufferCapturer else { throw LiveKitError(.invalidState) }
                 let source = try await makeInput(lens)
                 try Task.checkCancellation()
-                let relay = CameraRelay(buffer)
+                let relay = VideoRelay(buffer)
                 self.relay = relay
                 input = source
                 source.add(videoRenderer: relay)
@@ -166,7 +166,7 @@ final class CallCamera {
     }
 }
 
-private final class CameraRelay: NSObject, VideoRenderer, Sendable {
+final class VideoRelay: NSObject, VideoRenderer, Sendable {
     let buffer: BufferCapturer
     init(_ buffer: BufferCapturer) { self.buffer = buffer }
     @MainActor var isAdaptiveStreamEnabled: Bool { false }

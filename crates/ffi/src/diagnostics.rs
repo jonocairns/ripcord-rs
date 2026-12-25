@@ -20,6 +20,7 @@ pub enum VoiceOperation {
     Reconnect,
     Camera,
     WatchCamera,
+    Screen,
 }
 
 #[derive(uniffi::Enum)]
@@ -50,6 +51,8 @@ pub enum VoiceStep {
     Allowed,
     Denied,
     Interrupted,
+    CaptureCancelled,
+    CaptureTimeout,
 }
 
 #[derive(uniffi::Object)]
@@ -86,6 +89,8 @@ impl VoiceTrace {
             Allowed => (Stage::Permission, Reason::Ok),
             Denied => (Stage::Permission, Reason::Forbidden),
             Interrupted => (Stage::Capture, Reason::Interrupted),
+            CaptureCancelled => (Stage::Capture, Reason::Cancelled),
+            CaptureTimeout => (Stage::Capture, Reason::Timeout),
         };
         self.0.stage(stage, reason);
     }
@@ -113,6 +118,7 @@ impl Client {
             Reconnect => "voice.reconnect",
             Camera => "voice.camera",
             WatchCamera => "voice.watchCamera",
+            Screen => "voice.screen",
         };
         Some(Arc::new(VoiceTrace(
             self.open().ok()?.action(name, channel_id),

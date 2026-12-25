@@ -9,6 +9,7 @@ struct VoiceBar: View {
     let deafened: Bool
     var publishing = false
     var stopCamera: (() -> Void)?
+    var broadcast: ScreenBroadcastBar?
     let onOpen: () -> Void
     let toggleMute: (() -> Void)?
     let toggleDeafen: () -> Void
@@ -18,6 +19,7 @@ struct VoiceBar: View {
     var body: some View {
         let colors = RipcordTheme.palette
         let ink = reconnecting ? colors.away : colors.online
+        broadcast
         HStack(spacing: RipcordTheme.Space.sm) {
             Button(action: onOpen) {
                 HStack(spacing: RipcordTheme.Space.sm) {
@@ -77,6 +79,29 @@ struct VoiceBar: View {
             Text(channelName).font(RipcordTheme.Typography.caption)
                 .foregroundStyle(RipcordTheme.palette.body).lineLimit(1).truncationMode(.middle)
         }
+    }
+}
+
+struct ScreenBroadcastBar: View {
+    let live: Bool
+    let stop: () -> Void
+
+    var body: some View {
+        let colors = RipcordTheme.palette
+        Button(action: stop) {
+            HStack(spacing: RipcordTheme.Space.sm) {
+                Label(live ? "Screen live" : "Starting share…", systemImage: "rectangle.on.rectangle")
+                Spacer(minLength: 0)
+                Label("Stop", systemImage: "stop.fill")
+            }
+            .font(RipcordTheme.Typography.title)
+            .padding(.horizontal, RipcordTheme.Space.lg)
+            .frame(minHeight: RipcordTheme.Size.touch)
+            .foregroundStyle(colors.liveScreen).background(colors.liveBadge)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(live ? "Screen live. Stop sharing" : "Starting screen share. Stop sharing")
+        .accessibilityIdentifier("stopScreen")
     }
 }
 

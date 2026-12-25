@@ -1,3 +1,4 @@
+import LiveKit
 import XCTest
 
 @testable import Ripcord
@@ -5,6 +6,36 @@ import XCTest
 /// The voice decisions the app makes itself: listen-only from the token's
 /// sources, what deafening stops, and which shares count as live.
 final class VoiceRulesTests: XCTestCase {
+    func testBroadcastRequiresFreshInCallConsent() throws {
+        XCTAssertFalse(BroadcastManager.shared.shouldPublishTrack)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // Control Center before a picker request, and after cancellation.
+        XCTAssertThrowsError(try BroadcastTicket.claim(in: directory))
+        let first = BroadcastTicket(directory: directory, id: UUID())
+        try first.offer()
+        XCTAssertThrowsError(try first.approve())
+        let broadcast = try BroadcastTicket.claim(in: directory)
+        XCTAssertFalse(broadcast.approved)
+        first.end()
+        XCTAssertThrowsError(try first.approve())
+        XCTAssertThrowsError(try BroadcastTicket.claim(in: directory))
+
+        let second = BroadcastTicket(directory: directory, id: UUID())
+        try second.offer()
+        let next = try BroadcastTicket.claim(in: directory)
+        try second.approve()
+        XCTAssertTrue(next.approved)
+        XCTAssertFalse(broadcast.approved)
+        XCTAssertThrowsError(try BroadcastTicket.claim(in: directory))
+        try second.renew()
+        XCTAssertTrue(next.approved)
+        next.end()
+        XCTAssertThrowsError(try second.renew())
+        XCTAssertFalse(second.approved)
+    }
+
     func testWatchWaitsForSubscriptionAndServerPollInEitherOrder() {
         var watch = VoiceRules.PendingWatch(publisher: 7)
         XCTAssertNil(watch.confirm(subscribed: false, sharing: true))

@@ -7,7 +7,7 @@ import os
 /// The voice call: the seat on the Ripcord server and the LiveKit room that
 /// carries its media.
 ///
-/// Publishes the microphone and optional camera when permitted. Subscribes
+/// Publishes the microphone, camera and screen when permitted. Subscribes
 /// to every microphone and one camera or screen share with its audio.
 /// After the Ripcord connection comes back (its
 /// generation changes), it takes back its seat with `voice.restoreOrJoin`
@@ -37,6 +37,7 @@ final class VoiceModel {
     /// heard, so it shows who LiveKit says is speaking instead.
     private(set) var speaking: Set<Int64> = []
     let camera = CallCamera()
+    let screen = CallScreen()
     /// One person can publish both a camera and a screen.
     private(set) var videos: [VoiceRules.Video] = []
     /// The user's choice for this call, even while LiveKit replaces tracks.
@@ -228,6 +229,19 @@ final class VoiceModel {
         camera.share(position, in: room, trace: client.beginVoice(operation: .camera, channelId: channelId))
     }
 
+    func shareScreen(confirm: Bool = false) {
+        guard let room, let channelId, !reconnecting, sources.contains(.screenShare),
+              client.hasChannelPermission(channelId: channelId, permission: .shareScreen) else {
+            screen.stop(interrupted: true)
+            return
+        }
+        if confirm {
+            screen.confirm(in: room)
+        } else if screen.phase == .idle {
+            screen.request(trace: client.beginVoice(operation: .screen, channelId: channelId))
+        }
+    }
+
     func watch(_ video: VoiceRules.Video) {
         guard videos.contains(video) else { return }
         let operation: VoiceOperation = video.feed == .camera ? .watchCamera : .watchScreen
@@ -273,6 +287,10 @@ final class VoiceModel {
         updateActivity()
         if camera.position != nil, status != .connected || !client.hasChannelPermission(channelId: channelId, permission: .enableWebcam) {
             camera.stop(interrupted: true)
+        }
+        if screen.phase != .idle, status != .connected || client.generation() != generation
+            || !client.hasChannelPermission(channelId: channelId, permission: .shareScreen) {
+            screen.stop(interrupted: true)
         }
         guard status == .connected else { return }
         let current = client.generation()
@@ -329,6 +347,7 @@ final class VoiceModel {
     /// grants a revoked source. Mute, deafen and watching carry over.
     func recover() async {
         guard let channelId, !restoring else { return }
+        screen.stop(interrupted: true)
         let id = callID
         restoring = true
         updateActivity()
@@ -488,6 +507,7 @@ final class VoiceModel {
     /// End the call before suspending so an in-flight restore can't resume it.
     private func clearCall() {
         camera.stop()
+        screen.stop()
         callID = UUID()
         seatedGeneration = nil
         joiningChannel = nil
@@ -506,6 +526,7 @@ final class VoiceModel {
     private func dropMedia() -> Room? {
         let room = room
         camera.stop(interrupted: true)
+        screen.stop(interrupted: true)
         if let room {
             AudioManager.shared.mixer.micVolume = 0
             AudioManager.shared.mixer.outputVolume = 0
@@ -855,6 +876,10 @@ final class VoiceModel {
 
     private func tick() {
         guard let room else { return }
+        if screen.phase != .idle {
+            if reconnecting { screen.stop(interrupted: true) }
+            else { screen.checkBroadcast() }
+        }
         // LiveKit can reconnect without a seat restore or a mic update.
         // Allow its 10s add-track and 5s audio waits before intervening.
         if republishDeadline == nil, room.connectionState == .connected, !micMuted, !applyingMic,
@@ -920,6 +945,12 @@ final class VoiceModel {
         guard room === self.room else { return }
         let granted = VoiceRules.sources(
             canPublish: permissions.canPublish, publishable: permissions.canPublishSources)
+        if !granted.contains(.screenShare) {
+            screen.stop(interrupted: true)
+            for publication in room.localParticipant.localVideoTracks where publication.source == .screenShareVideo {
+                Task { try? await room.localParticipant.unpublish(publication: publication) }
+            }
+        }
         if !granted.contains(.camera) {
             camera.stop(interrupted: true)
             for publication in room.localParticipant.localVideoTracks where publication.source == .camera {
@@ -935,6 +966,13 @@ final class VoiceModel {
         // applies it once the new room can actually publish.
         guard channelId != nil, room.connectionState != .connecting else { return }
         await applyMicrophone()
+    }
+
+    fileprivate func mediaStateChanged(_ state: ConnectionState, in room: Room) {
+        guard self.room === room else { return }
+        // The SDK may already be connected again by the time we run.
+        if state != .connected { screen.stop(interrupted: true) }
+        sync()
     }
 
     /// LiveKit's session ended without the app leaving. A removal or a
@@ -997,7 +1035,9 @@ private final class RoomEvents: NSObject, RoomDelegate, Sendable {
     func room(
         _ room: Room, didUpdateConnectionState connectionState: ConnectionState,
         from oldConnectionState: ConnectionState
-    ) { changed() }
+    ) {
+        Task { @MainActor [model] in model?.mediaStateChanged(connectionState, in: room) }
+    }
     func room(_ room: Room, participantDidConnect participant: RemoteParticipant) { changed() }
     func room(_ room: Room, participantDidDisconnect participant: RemoteParticipant) { changed() }
     func room(

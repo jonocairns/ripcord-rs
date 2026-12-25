@@ -61,6 +61,7 @@
         @State private var group = true
         @State private var listenOnly = false
         @State private var cameraLive = false
+        @State private var screenLive = false
         @State private var name = "River"
         @State private var saved = "Maya"
         @State private var saving = false
@@ -255,9 +256,12 @@
                 choice("Ready", !downloading) { downloading = false }
                 choice("Downloading", downloading) { downloading = true }
             case .dock, .call:
-                choice("In call", inCall && !reconnecting && !cameraLive) { inCall = true; reconnecting = false; cameraLive = false }
+                choice("In call", inCall && !reconnecting && !cameraLive && !screenLive) {
+                    inCall = true; reconnecting = false; cameraLive = false; screenLive = false
+                }
                 choice("Camera on", cameraLive) { inCall = true; reconnecting = false; cameraLive = true }
-                choice("Reconnecting", inCall && reconnecting) { inCall = true; reconnecting = true; cameraLive = false }
+                choice("Screen live", screenLive) { inCall = true; reconnecting = false; screenLive = true }
+                choice("Reconnecting", inCall && reconnecting) { inCall = true; reconnecting = true; cameraLive = false; screenLive = false }
                 choice("Left", !inCall, action: leaveCall)
             case .channels:
                 choice("Read", unread == 0) { unread = 0 }
@@ -384,6 +388,7 @@
         func leaveCall() {
             inCall = false
             cameraLive = false
+            screenLive = false
             reconnecting = false
             selection = section == .voice ? .call : .dock
         }
@@ -391,6 +396,7 @@
         var previewCall: VoiceBar {
             VoiceBar(channelName: "General Voice", reconnecting: reconnecting, micMuted: muted || deafened, deafened: deafened,
                      stopCamera: cameraLive ? { cameraLive = false } : nil,
+                     broadcast: screenLive ? ScreenBroadcastBar(live: true) { screenLive = false } : nil,
                      onOpen: { section = .voice; selection = .faces },
                      toggleMute: listenOnly ? nil : { muted = !(muted || deafened); deafened = false },
                      toggleDeafen: { deafened.toggle() }, leave: leaveCall)

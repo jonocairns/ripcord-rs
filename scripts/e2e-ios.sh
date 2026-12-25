@@ -141,11 +141,14 @@ fi
 stage 'build XCFramework'
 ios/build-xcframework.sh --e2e
 stage 'generate project and build for testing'
-xcode "$xcodegen" generate --quiet --spec "$ios/project.yml"
+# Synthetic frames bypass ReplayKit. Still compile and embed its upload extension.
+xcode "$xcodegen" generate --quiet --spec "$ios/screen.yml"
 args=(-project "$ios/Ripcord.xcodeproj" -scheme Ripcord -destination "id=$simulator"
   -derivedDataPath "$ios/build/DerivedData"
   -clonedSourcePackagesDirPath "$ios/build/SourcePackages" -quiet)
 xcode xcodebuild build-for-testing "${args[@]}"
+app="$ios/build/DerivedData/Build/Products/Debug-iphonesimulator/Ripcord.app"
+[ -x "$app/PlugIns/Broadcast.appex/Broadcast" ] || { echo 'Ripcord.app is missing the broadcast extension' >&2; exit 1; }
 stage 'wait for simulator readiness'
 xcode xcrun simctl bootstatus "$simulator" -b >/dev/null
 
