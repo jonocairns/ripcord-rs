@@ -777,7 +777,14 @@ async fn mic_mute_deafen_share_watch_and_revoke() {
 
     // A rate-only change also needs a fresh encoding. Measure delivery, not
     // a hardware-dependent minimum FPS on shared CI machines.
-    for preset in [P1080_120, P1440_30] {
+    let presets = [P1080_120, P1440_30].into_iter();
+    #[cfg(windows)]
+    let presets = presets.chain(
+        ripcord_desktop::media::SCREEN_PRESETS
+            .into_iter()
+            .filter(|p| ![P1080_60, P1080_120, P1440_30].contains(p)),
+    );
+    for preset in presets {
         let (old_audio, _) = viewer.publication(TrackSource::ScreenshareAudio).unwrap();
         session.send(Cmd::Share(Some((
             ShareSource::Synthetic,
@@ -985,6 +992,48 @@ async fn stopped(viewer: &Viewer) {
         })
         .await;
     }
+}
+
+// Also run against the fault-injected encoder: a change of implementation
+// must not republish a track, strand its subscriber, or stop either tone.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs livekit-server; run by Windows CI"]
+async fn windows_share_keeps_viewer_audio_and_camera() {
+    let (_livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
+    session.send(Cmd::Camera(Some("ripcord:synthetic".into())));
+    session.send(Cmd::Share(Some((
+        ShareSource::Synthetic,
+        ShareSound::System,
+        P1080_60,
+    ))));
+    let sources = [
+        TrackSource::Screenshare,
+        TrackSource::ScreenshareAudio,
+        TrackSource::Camera,
+        TrackSource::Microphone,
+    ];
+    let publications = || sources.map(|source| viewer.publication(source).unwrap());
+    for source in sources {
+        wait_frames(&viewer, source, 5, "initial media").await;
+    }
+    let before = publications();
+    eprintln!("initial publications: {before:?}");
+    sample_share(&viewer, 1920, 1080, None).await;
+    for source in sources {
+        wait_frames(
+            &viewer,
+            source,
+            15,
+            "continued decode on the original publications",
+        )
+        .await;
+    }
+    assert_eq!(viewer.received(TrackSource::Camera).width, 1280);
+    assert_eq!(viewer.received(TrackSource::Screenshare).width, 1920);
+    assert_eq!(publications(), before);
+    session.leave().await;
+    viewer.room.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

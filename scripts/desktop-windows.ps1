@@ -19,8 +19,9 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Invalid Preview HTTPS origin' }
     }
     if (!$Prebuilt) {
-        $flags = if ($Preview) { @("--features", "preview") } else { @() }
-        cargo build --release --locked -p ripcord-desktop --bin ripcord-desktop @flags
+        $flags = @()
+        if ($Preview) { $flags = @("--features", "preview") }
+        & "$PSScriptRoot/cargo-windows.ps1" build --release --locked -p ripcord-desktop --bin ripcord-desktop @flags
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
     }
 
@@ -35,6 +36,7 @@ try {
     New-Item -ItemType Directory $stage | Out-Null
     Copy-Item (Join-Path $out "ripcord-desktop.exe") (Join-Path $stage "$name.exe")
     Copy-Item "assets/fonts/figtree/OFL.txt" (Join-Path $stage "Figtree-LICENSE.txt")
+    Copy-Item "crates/desktop/windows-h264/LICENSE" (Join-Path $stage "LiveKit-H264-LICENSE.txt")
     Copy-Item "assets/voice-filter/*.txt" $stage
     if ($Preview -and $env:RIPCORD_PREVIEW_URL) {
         [IO.File]::WriteAllText((Join-Path $stage "server.txt"), $env:RIPCORD_PREVIEW_URL)

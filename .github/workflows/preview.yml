@@ -94,10 +94,10 @@ jobs:
             rm -rf target/sherpa-onnx-prebuilt
             cargo clean --release --locked -p sherpa-onnx-sys
           fi
-      - run: cargo build --release --locked -p ripcord-desktop --bin ripcord-desktop --features preview
+      - run: ./scripts/cargo-windows.ps1 build --release --locked -p ripcord-desktop --bin ripcord-desktop --features preview
       - name: Compile the release tests for the packaging runner
         run: |
-          $messages = cargo test --locked --release -p ripcord-desktop --features preview --lib --no-run --message-format=json
+          $messages = ./scripts/cargo-windows.ps1 test --locked --release -p ripcord-desktop --features preview --lib --no-run --message-format=json
           if ($LASTEXITCODE -ne 0) { throw 'Release test build failed' }
           $tests = $messages | ConvertFrom-Json | Where-Object { $_.profile.test -and $_.executable }
           if (@($tests).Count -ne 1) { throw 'Expected one desktop library test executable' }

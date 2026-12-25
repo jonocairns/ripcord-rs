@@ -83,7 +83,7 @@ jobs:
             Remove-Item -Recurse -Force $prebuilt
             cargo clean --locked -p sherpa-onnx-sys
           }
-      - run: cargo test --locked -p ripcord-desktop --lib
+      - run: ./scripts/cargo-windows.ps1 test --locked -p ripcord-desktop --lib
       - name: Test desktop media against LiveKit 1.14.0
         env:
           RIPCORD_FAKE_AUDIO: "1"
@@ -95,7 +95,7 @@ jobs:
           $dest = Join-Path $env:RUNNER_TEMP livekit
           Expand-Archive $zip $dest
           $env:RIPCORD_LIVEKIT_BIN = (Resolve-Path "$dest/livekit-server.exe").Path
-          cargo test --locked -p ripcord-desktop --features ripcord-client/test-loopback --test media -- --ignored --test-threads 1 --nocapture
+          ./scripts/cargo-windows.ps1 test --locked -p ripcord-desktop --features ripcord-client/test-loopback --test media '--' --ignored --test-threads 1 --nocapture
 
   linux:
     needs: select
