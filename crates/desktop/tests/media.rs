@@ -31,8 +31,8 @@ use livekit_api::{
 };
 use livekit_protocol::ParticipantPermission;
 use ripcord_desktop::media::{
-    Allowed, Cmd, Frame, Join, P1080_60, P1440_30, Preset, Session, ShareSound, ShareSource,
-    audio::Devices,
+    Allowed, Cmd, Frame, Join, P1080_60, P1080_120, P1440_30, Preset, Session, ShareSound,
+    ShareSource, audio::Devices,
 };
 
 const ROOM: &str = "media-test";
@@ -775,13 +775,19 @@ async fn mic_mute_deafen_share_watch_and_revoke() {
         "the share stays one published track"
     );
 
-    let (old_audio, _) = viewer.publication(TrackSource::ScreenshareAudio).unwrap();
-    session.send(Cmd::Share(Some((
-        ShareSource::Synthetic,
-        ShareSound::System,
-        P1440_30,
-    ))));
-    sample_share(&viewer, 2560, 1440, Some(&old_audio)).await;
+    // A rate-only change also needs a fresh encoding. Measure delivery, not
+    // a hardware-dependent minimum FPS on shared CI machines.
+    for preset in [P1080_120, P1440_30] {
+        let (old_audio, _) = viewer.publication(TrackSource::ScreenshareAudio).unwrap();
+        session.send(Cmd::Share(Some((
+            ShareSource::Synthetic,
+            ShareSound::System,
+            preset,
+        ))));
+        eprintln!("target {}", preset.name);
+        sample_share(&viewer, preset.width, preset.height, Some(&old_audio)).await;
+        assert_eq!(session.read(|s| s.sharing.unwrap().1), preset);
+    }
 
     // Revoking video unpublishes both sources and clears the preview.
     session.send(Cmd::Camera(Some("ripcord:synthetic".into())));

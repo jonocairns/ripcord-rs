@@ -92,9 +92,11 @@ Camera, start / max kbps:
 | 1920×1080 | 1,400 / 2,600 | 2,200 / 4,500 | 3,500 / 7,000 | 5,200 / 10,000 |
 | 2560×1440 | 2,200 / 4,500 | 3,200 / 7,000 | 5,000 / 10,000 | 7,500 / 15,000 |
 
-The share picker defaults to 1080p60. Choose **720p15 · Low bandwidth** for a 2,500 kbps ceiling, 720p30 for 4,000 kbps or 1080p30 for 8,500 kbps. Both 1080p60 and 1440p30 peak at 14,000 kbps. The camera stays at 720p30, with a 2,500 kbps ceiling.
+The share picker starts at **1080p and 60 FPS**. Ripcord remembers the last **Resolution** and **FPS** you select on this computer, even if you cancel. Audio always starts at **No audio**. Choose 30, 60 or 120 FPS at 720p or 1080p. Switching to 1440p keeps 30 or 60 FPS and reduces 120 to 60. For the lowest bandwidth, use 720p at 30 FPS (4,000 kbps ceiling). The camera stays at 720p30, with a 2,500 kbps ceiling.
 
-**The 4 Mbps start cap is not applied.** livekit 0.13 does not let the app set a start bitrate. It writes `x-google-start-bitrate` itself, in `compute_start_bitrate_kbps` in `livekit/src/rtc_engine/peer_transport.rs`. A screen share starts at 90% of the max, about 2,250 kbps for 720p15 or 12,600 kbps for 1080p60. A camera starts at 90% of the max but no higher than 1,000 kbps, which is below v2.8's 1,400. Send-side bandwidth estimation backs a high start off within a few seconds, so on a weak uplink a share opens with a short burst of loss rather than failing. The app logs the v2.8 start next to the max when it publishes.
+FPS is a capture target and a LiveKit encoding ceiling. ScreenCaptureKit requests changed frames up to 120 Hz. Both macOS and Windows pace the latest available frame at the selected rate. A still screen, display refresh rate, encoder load or network conditions can all reduce the rate viewers receive.
+
+**The 4 Mbps start cap is not applied.** livekit 0.13 does not let the app set a start bitrate. It writes `x-google-start-bitrate` itself, in `compute_start_bitrate_kbps` in `livekit/src/rtc_engine/peer_transport.rs`. Its screen-share hint is 90% of the max, about 3,600 kbps for 720p30 or 12,600 kbps for 1080p60. A camera starts at 90% of the max but no higher than 1,000 kbps, which is below v2.8's 1,400. Send-side bandwidth estimation backs a high start off within a few seconds, so on a weak uplink a share opens with a short burst of loss rather than failing. The app logs the v2.8 start next to the max when it publishes.
 
 ## Measured on this Mac
 

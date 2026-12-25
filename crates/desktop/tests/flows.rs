@@ -3941,11 +3941,23 @@ fn voice_stage_keeps_chat_and_watched_media() {
     h.cx.simulate_keystrokes("tab");
     h.press_enter();
     h.accessible("Button", "Share window");
-    h.accessible("Button", "Quality: 1080p60");
-    h.cx.simulate_keystrokes("tab");
+    h.accessible("Button", "Resolution: 1080p");
+    h.accessible("Button", "FPS: 60");
+    h.cx.simulate_keystrokes("tab tab");
     h.press_enter();
-    h.cx.simulate_keystrokes("down down down down down enter");
-    h.accessible("Button", "Quality: 1440p30");
+    h.cx.simulate_keystrokes("down down down enter");
+    h.accessible("Button", "FPS: 120");
+    h.click("share-resolution");
+    h.cx.simulate_keystrokes("down enter");
+    h.accessible("Button", "Resolution: 720p");
+    h.accessible("Button", "FPS: 120");
+    h.click("share-resolution");
+    h.cx.simulate_keystrokes("down down down enter");
+    h.accessible("Button", "Resolution: 1440p");
+    h.accessible("Button", "FPS: 60");
+    h.click("share-fps");
+    h.cx.simulate_keystrokes("down enter");
+    h.accessible("Button", "FPS: 30");
     h.accessible("Button", "Share window");
     h.accessible("Button", "Share audio: System audio");
     h.cx.simulate_keystrokes("tab tab");
@@ -3953,7 +3965,7 @@ fn voice_stage_keeps_chat_and_watched_media() {
     h.cx.update(|window, cx| {
         assert!(!window.has_active_dialog(cx));
         let v = voice.read(cx);
-        assert_eq!(v.share_preset, ripcord_desktop::media::P1440_30);
+        assert_eq!(v.prefs.share_preset, ripcord_desktop::media::P1440_30);
         assert!(v.share_name.is_none());
     });
 
@@ -4202,6 +4214,12 @@ fn voice_stage_keeps_chat_and_watched_media() {
         cx.debug_bounds("chat-pane").is_some()
             && cx.update(|_, cx| chat.read(cx).state.my_voice().is_none())
     });
+    let mut restarted = h.relaunch();
+    let chat = restarted.chat_view();
+    restarted.cx.update(|_, cx| {
+        let voice = chat.read(cx).voice.read(cx);
+        assert_eq!(voice.prefs.share_preset, ripcord_desktop::media::P1440_30);
+    });
 }
 
 #[test]
@@ -4432,9 +4450,13 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
                 apps: vec![(17, "Music".into())],
             };
             h.cx.update(|window, cx| open_picker(weak, sources, window, cx));
-            click(h.cx, "share-quality");
+            click(h.cx, "share-resolution");
             h.cx.simulate_keystrokes("down enter");
-            h.accessible("Button", "Quality: 720p15 · Low bandwidth");
+            h.accessible("Button", "Resolution: 720p");
+            h.accessible("Button", "FPS: 60");
+            click(h.cx, "share-fps");
+            h.cx.simulate_keystrokes("down down down enter");
+            h.accessible("Button", "FPS: 120");
             h.accessible("Button", "Share audio: No audio");
             click(h.cx, "share-audio");
             h.cx.simulate_keystrokes("down down down enter");
@@ -4444,8 +4466,8 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
             h.accessible("Button", "Share test pattern");
             h.accessible("Button", "Share audio: App: Music");
             assert!(!sharing(h.cx), "selecting a source does not share it");
-            // The other source, quality, audio, Cancel, then Share.
-            h.cx.simulate_keystrokes("tab tab tab tab tab");
+            // The other source, resolution, FPS, audio, Cancel, then Share.
+            h.cx.simulate_keystrokes("tab tab tab tab tab tab");
             h.press_enter();
             assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
             rt.block_on(walt.wait_received(
@@ -4472,6 +4494,8 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
                 )
             });
             h.accessible("Button", "Share audio: No audio");
+            h.accessible("Button", "Resolution: 720p");
+            h.accessible("Button", "FPS: 120");
             click(h.cx, "share-start");
         }
         let frame = rt
@@ -4479,7 +4503,7 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
             .unwrap_or_else(|e| panic!("share round {round}: {e:#}"));
         assert_eq!((frame.width, frame.height), (1280, 720));
         h.cx.update(|_, cx| {
-            assert_eq!(voice.read(cx).read(|s| s.sharing.unwrap().1.fps), Some(15));
+            assert_eq!(voice.read(cx).read(|s| s.sharing.unwrap().1.fps), Some(120));
         });
         if round == 1 {
             // Allow the first share's jitter buffer to drain, then sample
@@ -5182,7 +5206,7 @@ fn recovery_call(outage_secs: u64) {
     });
     h.cx.update(|_, cx| {
         voice.update(cx, |v, cx| {
-            v.share_preset = ripcord_desktop::media::Preset {
+            v.prefs.share_preset = ripcord_desktop::media::Preset {
                 name: "180p30",
                 width: 320,
                 height: 180,

@@ -59,6 +59,7 @@ pub struct Prefs {
     pub processing: Processing,
     pub advanced_noise_suppression: bool,
     pub camera: Option<String>,
+    pub share_preset: Preset,
     /// v2.8's keybind format, such as `Control+Space`.
     pub push_to_talk: Option<String>,
     pub push_to_mute: Option<String>,
@@ -73,6 +74,7 @@ impl Default for Prefs {
             processing: Processing::default(),
             advanced_noise_suppression: false,
             camera: None,
+            share_preset: media::P1080_60,
             push_to_talk: None,
             push_to_mute: None,
             push_release_delay_ms: 20,
@@ -193,7 +195,6 @@ pub struct Voice {
     generation: u64,
     /// A leave and rejoin of the same channel is a different call.
     call_id: u64,
-    pub share_preset: Preset,
     /// The picker's name for what is shared, while the share lasts.
     pub share_name: Option<String>,
     pub watches: Vec<Watch>,
@@ -229,7 +230,6 @@ impl Voice {
             mic_epoch: 0,
             generation: 0,
             call_id: 0,
-            share_preset: media::P1080_60,
             share_name: None,
             watches: Vec::new(),
             preview: cx.new(|_| Stage::default()),
@@ -895,7 +895,7 @@ impl Voice {
 
     pub fn share(&mut self, source: ShareSource, sound: ShareSound, cx: &mut Context<Self>) {
         if let Some(session) = &self.session {
-            session.send(Cmd::Share(Some((source, sound, self.share_preset))));
+            session.send(Cmd::Share(Some((source, sound, self.prefs.share_preset))));
         }
         cx.notify();
     }
@@ -1236,7 +1236,7 @@ pub fn open_picker(
         let colors = palette(cx);
         let current = voice.upgrade();
         let call = current.as_ref().map(|v| v.read(cx));
-        let preset = call.map_or(media::P1080_60, |v| v.share_preset);
+        let preset = call.map_or(media::P1080_60, |v| v.prefs.share_preset);
         let allowed = call
             .filter(|v| !v.joining && v.client.status() == Status::Connected)
             .and_then(|v| v.read(|s| s.allowed))
@@ -1297,50 +1297,73 @@ pub fn open_picker(
                 "Includes other windows and tabs. Quitting the audio app ends the share."
             }
         };
-        let quality = |p: Preset| {
-            if p == media::P720_15 {
-                "720p15 · Low bandwidth"
-            } else {
-                p.name
-            }
+        let selector = |id: &'static str,
+                        title: &'static str,
+                        label: fn(Preset) -> String,
+                        options: Vec<Preset>| {
+            let choose = voice.clone();
+            h_flex()
+                .gap(space::SM)
+                .child(
+                    div()
+                        .type_role(Role::Section)
+                        .text_color(colors.heading)
+                        .child(title),
+                )
+                .child(
+                    Button::new(id)
+                        .debug_selector(move || id.into())
+                        .outline()
+                        .dropdown_caret(true)
+                        .accessibility_label(format!("{title}: {}", label(preset)))
+                        .label(label(preset))
+                        .dropdown_menu(move |mut menu, _, cx| {
+                            menu = menu.min_w(crate::ui_px(110., cx));
+                            for &p in &options {
+                                let voice = choose.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(label(p)).checked(p == preset).on_click(
+                                        move |_, _, cx| {
+                                            voice
+                                                .update(cx, |voice, cx| {
+                                                    voice.prefs.share_preset = p;
+                                                    voice.prefs.save(&voice.dir);
+                                                    cx.notify();
+                                                })
+                                                .ok();
+                                        },
+                                    ),
+                                );
+                            }
+                            menu
+                        }),
+                )
         };
-        let choose = voice.clone();
+        // Keep the current rate where possible, otherwise take the closest
+        // supported one (120 → 60 when switching to 1440p).
+        let resolutions = media::SCREEN_PRESETS
+            .chunk_by(|a, b| a.height == b.height)
+            .filter_map(|rates| {
+                rates
+                    .iter()
+                    .min_by_key(|p| p.fps.abs_diff(preset.fps))
+                    .copied()
+            })
+            .collect();
+        let rates = media::SCREEN_PRESETS
+            .into_iter()
+            .filter(|p| p.height == preset.height)
+            .collect();
         let presets = h_flex()
-            .gap(space::SM)
-            .child(
-                div()
-                    .flex_1()
-                    .type_role(Role::Section)
-                    .text_color(colors.heading)
-                    .child("Quality"),
-            )
-            .child(
-                Button::new("share-quality")
-                    .debug_selector(|| "share-quality".into())
-                    .outline()
-                    .dropdown_caret(true)
-                    .accessibility_label(format!("Quality: {}", quality(preset)))
-                    .label(quality(preset))
-                    .dropdown_menu(move |mut menu, _, cx| {
-                        menu = menu.min_w(crate::ui_px(230., cx));
-                        for p in media::SCREEN_PRESETS {
-                            let voice = choose.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(quality(p))
-                                    .checked(p == preset)
-                                    .on_click(move |_, _, cx| {
-                                        voice
-                                            .update(cx, |voice, cx| {
-                                                voice.share_preset = p;
-                                                cx.notify();
-                                            })
-                                            .ok();
-                                    }),
-                            );
-                        }
-                        menu
-                    }),
-            );
+            .justify_between()
+            .gap(space::MD)
+            .child(selector(
+                "share-resolution",
+                "Resolution",
+                |p| format!("{}p", p.height),
+                resolutions,
+            ))
+            .child(selector("share-fps", "FPS", |p| p.fps.to_string(), rates));
         let rows = pictures.iter().enumerate().map(|(ix, source)| {
             let chosen = ix == selected;
             let picked = picked.clone();
