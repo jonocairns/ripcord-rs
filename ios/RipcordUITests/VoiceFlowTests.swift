@@ -131,20 +131,29 @@ final class VoiceFlowTests: RipcordUITestCase {
         XCTAssertTrue(app.buttons["stopScreen"].wait(for: \.label, toEqual: "Screen live. Stop sharing", timeout: 15))
     }
 
+    // A test that exits while sharing must not leave approvals for the next call.
+    private func broadcastDirectory(in control: URL) throws -> URL {
+        let directory = control.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        return directory
+    }
+
+    private func broadcasts(in directory: URL) throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("live-") }
+    }
+
     @MainActor
     func testScreenBroadcastConsentAndStop() async throws {
-        let path = try fixture("RIPCORD_CONTROL_DIR")
-        try launchFresh(serverURL: fixture("RIPCORD_PROXY_URL"), environment: ["RIPCORD_SYNTHETIC_SCREEN": path])
+        let control = URL(fileURLWithPath: try fixture("RIPCORD_CONTROL_DIR"))
+        let directory = try broadcastDirectory(in: control)
+        try launchFresh(serverURL: fixture("RIPCORD_PROXY_URL"), environment: ["RIPCORD_SYNTHETIC_SCREEN": directory.path])
         let identity = "ios-share-\(UUID().uuidString.prefix(8).lowercased())"
         signIn(identity)
         let observer = try await Peer.connect(identity: identity).client
         defer { observer.close() }
         let me = observer.state().me.id
-        let control = URL(fileURLWithPath: path)
-        func broadcasts() throws -> [URL] {
-            try FileManager.default.contentsOfDirectory(at: control, includingPropertiesForKeys: nil)
-                .filter { $0.lastPathComponent.hasPrefix("live-") }
-        }
         app.buttons["channel-General Voice"].tap()
         tapJoin()
         let share = app.buttons["shareScreen"]
@@ -155,7 +164,7 @@ final class VoiceFlowTests: RipcordUITestCase {
         XCTAssertTrue(app.buttons["confirmScreen"].waitForExistence(timeout: 5))
         XCTAssertTrue(element("screenWarning").label.contains("notifications"))
         capture("screen-consent")
-        XCTAssertTrue(try broadcasts().isEmpty)
+        XCTAssertTrue(try broadcasts(in: directory).isEmpty)
         XCTAssertFalse(observer.state().voice.contains { $0.userId == me && $0.state.sharingScreen })
         app.buttons["cancelScreen"].tap()
         XCTAssertFalse(stop.exists)
@@ -169,22 +178,28 @@ final class VoiceFlowTests: RipcordUITestCase {
         app.buttons["expandScreen"].tap()
         let minimise = app.buttons["closeScreenPlayer"]
         XCTAssertTrue(minimise.wait(for: \.isHittable, toEqual: true, timeout: 5))
-        XCTAssertTrue(stop.isHittable)
-        XCTAssertLessThanOrEqual(stop.frame.maxY, minimise.frame.minY)
+        // The covered voice bar remains in the accessibility tree behind the player.
+        let stops = app.buttons.matching(identifier: "stopScreen").allElementsBoundByIndex
+        let playerStop = try XCTUnwrap(stops.first(where: \.isHittable))
+        XCTAssertLessThanOrEqual(playerStop.frame.maxY, minimise.frame.minY)
         capture("screen-live-expanded")
         minimise.tap()
         app.buttons["stopWatching"].tap()
+        app.navigationBars.buttons.firstMatch.tap()
+        let channel = app.buttons["channel-General Voice"]
+        XCTAssertTrue(channel.waitForExistence(timeout: 10))
         XCUIDevice.shared.press(.home)
         let first = try await nextSample(from: me, source: "Screenshare")
         let later = try await nextSample(from: me, source: "Screenshare")
         XCTAssertGreaterThan(later.video, first.video)
         app.activate()
-        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(channel.wait(for: \.isHittable, toEqual: true, timeout: 5))
         XCTAssertTrue(stop.wait(for: \.isHittable, toEqual: true, timeout: 5))
         capture("screen-dock")
+        XCTAssertEqual(try broadcasts(in: directory).count, 1)
         stop.tap()
         XCTAssertTrue(stop.waitForNonExistence(timeout: 5))
-        XCTAssertTrue(try broadcasts().isEmpty)
+        XCTAssertTrue(try broadcasts(in: directory).isEmpty)
         let stopped = try await nextSample(from: me, source: "Screenshare")
         let quiet = try await nextSample(from: me, source: "Screenshare")
         XCTAssertEqual(stopped.video, quiet.video)
@@ -193,7 +208,7 @@ final class VoiceFlowTests: RipcordUITestCase {
 
         startScreen()
         // ReplayKit's broadcastFinished removes the current approval.
-        try FileManager.default.removeItem(at: XCTUnwrap(broadcasts().first))
+        try FileManager.default.removeItem(at: XCTUnwrap(broadcasts(in: directory).first))
         XCTAssertTrue(stop.waitForNonExistence(timeout: 5))
         XCTAssertTrue(element("screenNotice").waitForExistence(timeout: 5))
         capture("screen-interrupted")
@@ -202,7 +217,7 @@ final class VoiceFlowTests: RipcordUITestCase {
         defer { try? FileManager.default.removeItem(at: down) }
         try Data().write(to: down)
         XCTAssertTrue(stop.waitForNonExistence(timeout: 10))
-        XCTAssertTrue(try broadcasts().isEmpty)
+        XCTAssertTrue(try broadcasts(in: directory).isEmpty)
         try FileManager.default.removeItem(at: down)
         await waitForValue(element("voiceMember-Tone"), "Speaking", timeout: 30)
         try await Task.sleep(for: .seconds(2))
@@ -218,13 +233,13 @@ final class VoiceFlowTests: RipcordUITestCase {
 
     @MainActor
     func testScreenOnlyGrantAndLeave() async throws {
-        let path = try fixture("RIPCORD_CONTROL_DIR")
-        try launchFresh(environment: ["RIPCORD_SYNTHETIC_SCREEN": path])
+        let control = URL(fileURLWithPath: try fixture("RIPCORD_CONTROL_DIR"))
+        let directory = try broadcastDirectory(in: control)
+        try launchFresh(environment: ["RIPCORD_SYNTHETIC_SCREEN": directory.path])
         let identity = "ios-stage-\(UUID().uuidString.prefix(8).lowercased())"
         signIn(identity)
         let observer = try await Peer.connect(identity: identity).client
-        let directory = URL(fileURLWithPath: path)
-        let flag = directory.appendingPathComponent("stage-speaker")
+        let flag = control.appendingPathComponent("stage-speaker")
         defer { try? FileManager.default.removeItem(at: flag); observer.close() }
         app.buttons["channel-stage"].tap()
         tapJoin()
@@ -240,12 +255,14 @@ final class VoiceFlowTests: RipcordUITestCase {
         XCTAssertTrue(element("screenNotice").waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["shareScreen"].waitForNonExistence(timeout: 10))
         XCTAssertFalse(app.buttons["stopScreen"].exists)
+        XCTAssertTrue(try broadcasts(in: directory).isEmpty)
         capture("screen-revoked")
         try grant.write(to: flag, options: .atomic)
         startScreen()
+        XCTAssertEqual(try broadcasts(in: directory).count, 1)
         app.buttons["leaveVoice"].tap()
         XCTAssertTrue(app.buttons["stopScreen"].waitForNonExistence(timeout: 5))
-        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: path).contains { $0.hasPrefix("live-") })
+        XCTAssertTrue(try broadcasts(in: directory).isEmpty)
     }
 
     @MainActor
