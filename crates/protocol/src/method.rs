@@ -91,6 +91,8 @@ macro_rules! each_method {
             SetServerLogo,
             GetStorageSettings,
             UpdateStorageSettings,
+            GetVoiceAlerts,
+            SetVoiceAlerts,
             VoiceJoin,
             VoiceRestoreOrJoin,
             VoiceLeave,

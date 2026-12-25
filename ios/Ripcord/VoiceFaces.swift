@@ -94,6 +94,7 @@ struct VoiceFaces: View {
 
 struct WatchLive: View {
     let name: String
+    let camera: Bool
     let watch: () -> Void
 
     var body: some View {
@@ -114,12 +115,13 @@ struct WatchLive: View {
             .background(RipcordTheme.palette.liveBadge, in: RoundedRectangle(cornerRadius: RipcordTheme.Radius.panel))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Watch \(name)’s screen")
-        .accessibilityIdentifier("watch-\(name)")
+        .accessibilityLabel(camera ? "Watch \(name)’s camera" : "Watch \(name)’s screen")
+        .accessibilityIdentifier(camera ? "watchCamera-\(name)" : "watch-\(name)")
     }
 
     private var sharing: some View {
-        Label("\(name) is sharing", systemImage: "rectangle.on.rectangle").font(RipcordTheme.Typography.label)
+        Label(camera ? "\(name)’s camera" : "\(name)’s screen", systemImage: camera ? "video" : "rectangle.on.rectangle")
+            .font(RipcordTheme.Typography.label)
     }
 
     private var action: some View { Text("Watch live").font(RipcordTheme.Typography.section) }

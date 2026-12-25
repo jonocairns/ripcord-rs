@@ -579,6 +579,9 @@ fn sign_in_pick_a_channel_and_see_presence() {
     };
     toggle_suppression(h.cx, true);
     if ripcord_desktop::media::ptt::SUPPORTED {
+        // Keep the complete shortcut editor below the processing controls in view.
+        h.cx.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(1100.)));
+        h.cx.run_until_parked();
         let record = |cx: &mut VisualTestContext, selector, chord: &str| {
             click(cx, selector);
             cx.simulate_keystrokes(chord);
@@ -1022,6 +1025,115 @@ fn resizing_navigation_preserves_chat_space_and_survives_relaunch() {
             .width,
         px(340.)
     );
+}
+
+#[test]
+#[ignore = "needs a server and fake audio; run by scripts/e2e.sh"]
+fn microphone_test_plays_only_locally_and_stops_before_join() {
+    assert_eq!(std::env::var("RIPCORD_FAKE_AUDIO").as_deref(), Ok("1"));
+    let mut h = open_app();
+    h.cx.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(800.)));
+    std::fs::create_dir_all(&h._dir.0).unwrap();
+    std::fs::write(
+        h._dir.0.join("voice.json"),
+        br#"{"advancedNoiseSuppression":true,"pushReleaseDelayMs":85}"#,
+    )
+    .unwrap();
+    h.sign_in(&unique("mic"));
+    let chat = h.chat_view();
+    let voice = h.cx.update(|_, cx| chat.read(cx).voice.clone());
+    let open = |h: &mut Harness| {
+        h.click("page-Voice & video");
+        h.wait_until("mic controls", |cx| cx.debug_bounds("test-mic").is_some());
+    };
+    h.click("open-settings");
+    open(&mut h);
+    let prefs = h.cx.update(|_, cx| voice.read(cx).prefs.clone());
+    assert!(prefs.advanced_noise_suppression && prefs.processing.noise_suppression);
+    assert!(prefs.processing.echo_cancellation && prefs.processing.automatic_gain_control);
+    for selector in ["voice-input", "voice-output"] {
+        h.click(selector);
+        h.cx.simulate_keystrokes("down down enter");
+    }
+    h.click("echo-cancellation");
+    h.click("noise-suppression");
+    let saved = ripcord_desktop::voice::Prefs::load(&h._dir.0);
+    assert_eq!(saved.input.as_deref(), Some("Synthetic microphone"));
+    assert_eq!(saved.output.as_deref(), Some("Synthetic headphones"));
+    assert_eq!(saved.push_release_delay_ms, 85);
+    assert!(!saved.processing.echo_cancellation && !saved.processing.noise_suppression);
+    assert!(saved.processing.automatic_gain_control && saved.advanced_noise_suppression);
+    h.click("automatic-gain-control");
+    let start = |h: &mut Harness| {
+        h.click("test-mic");
+        let meter =
+            h.cx.update(|_, cx| voice.read(cx).fake_test_playback().unwrap());
+        h.wait_until("processed tone at the local speakers", |_| {
+            meter.lock().unwrap().loud >= 12
+        });
+        h.cx.update(|_, cx| {
+            assert!(voice.read(cx).session.is_none());
+            assert!(!voice.read(cx).transmitting());
+            assert!(chat.read(cx).state.my_voice().is_none());
+        });
+        meter
+    };
+    let meter = start(&mut h);
+    h.click("mute-master");
+    let before = *meter.lock().unwrap();
+    h.wait_until("muted local output", |_| {
+        meter.lock().unwrap().chunks >= before.chunks + 20
+    });
+    assert!(meter.lock().unwrap().loud <= before.loud + 1);
+    h.click("mute-master");
+    h.click("noise-suppression");
+    // The saved advanced choice resumes and removes a steady tone.
+    let before = *meter.lock().unwrap();
+    h.wait_until("filtered playback", |_| {
+        meter.lock().unwrap().chunks >= before.chunks + 80
+    });
+    assert!(meter.lock().unwrap().loud < before.loud + 15);
+    h.click("noise-suppression");
+    let before = meter.lock().unwrap().loud;
+    h.wait_until("tone returns", |_| meter.lock().unwrap().loud > before + 12);
+    h.click("test-mic");
+    h.wait_until("test speakers released", |_| Arc::strong_count(&meter) == 1);
+    for exit in ["page-Appearance", "back-to-chat"] {
+        let meter = start(&mut h);
+        h.click(exit);
+        h.wait_until("test closed on navigation", |_| {
+            Arc::strong_count(&meter) == 1
+        });
+        if exit == "back-to-chat" {
+            h.click("open-settings");
+        }
+        open(&mut h);
+    }
+    let meter = start(&mut h);
+    h.cx.update(|window, cx| {
+        let channel = chat
+            .read(cx)
+            .ordered_channels()
+            .into_iter()
+            .find(|c| c.kind == ChannelKind::Voice)
+            .unwrap()
+            .id;
+        voice.update(cx, |v, cx| {
+            v.mic_muted = true;
+            v.join(channel, window, cx);
+            assert!(!v.testing_mic());
+        });
+    });
+    h.wait_until("muted call without test devices", |cx| {
+        Arc::strong_count(&meter) == 1 && cx.update(|_, cx| voice.read(cx).session.is_some())
+    });
+    h.click("test-mic");
+    h.cx.update(|_, cx| {
+        voice.update(cx, |v, cx| {
+            assert!(!v.testing_mic() && !v.transmitting());
+            drop(v.leave(cx));
+        })
+    });
 }
 
 #[cfg(debug_assertions)]
@@ -3829,8 +3941,23 @@ fn voice_stage_keeps_chat_and_watched_media() {
     h.cx.simulate_keystrokes("tab");
     h.press_enter();
     h.accessible("Button", "Share window");
+    h.accessible("Button", "Resolution: 1080p");
+    h.accessible("Button", "FPS: 60");
     h.cx.simulate_keystrokes("tab tab");
     h.press_enter();
+    h.cx.simulate_keystrokes("down down down enter");
+    h.accessible("Button", "FPS: 120");
+    h.click("share-resolution");
+    h.cx.simulate_keystrokes("down enter");
+    h.accessible("Button", "Resolution: 720p");
+    h.accessible("Button", "FPS: 120");
+    h.click("share-resolution");
+    h.cx.simulate_keystrokes("down down down enter");
+    h.accessible("Button", "Resolution: 1440p");
+    h.accessible("Button", "FPS: 60");
+    h.click("share-fps");
+    h.cx.simulate_keystrokes("down enter");
+    h.accessible("Button", "FPS: 30");
     h.accessible("Button", "Share window");
     h.accessible("Button", "Share audio: System audio");
     h.cx.simulate_keystrokes("tab tab");
@@ -3838,7 +3965,7 @@ fn voice_stage_keeps_chat_and_watched_media() {
     h.cx.update(|window, cx| {
         assert!(!window.has_active_dialog(cx));
         let v = voice.read(cx);
-        assert_eq!(v.share_preset, ripcord_desktop::media::P1440_30);
+        assert_eq!(v.prefs.share_preset, ripcord_desktop::media::P1440_30);
         assert!(v.share_name.is_none());
     });
 
@@ -4087,6 +4214,12 @@ fn voice_stage_keeps_chat_and_watched_media() {
         cx.debug_bounds("chat-pane").is_some()
             && cx.update(|_, cx| chat.read(cx).state.my_voice().is_none())
     });
+    let mut restarted = h.relaunch();
+    let chat = restarted.chat_view();
+    restarted.cx.update(|_, cx| {
+        let voice = chat.read(cx).voice.read(cx);
+        assert_eq!(voice.prefs.share_preset, ripcord_desktop::media::P1440_30);
+    });
 }
 
 #[test]
@@ -4317,6 +4450,13 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
                 apps: vec![(17, "Music".into())],
             };
             h.cx.update(|window, cx| open_picker(weak, sources, window, cx));
+            click(h.cx, "share-resolution");
+            h.cx.simulate_keystrokes("down enter");
+            h.accessible("Button", "Resolution: 720p");
+            h.accessible("Button", "FPS: 60");
+            click(h.cx, "share-fps");
+            h.cx.simulate_keystrokes("down down down enter");
+            h.accessible("Button", "FPS: 120");
             h.accessible("Button", "Share audio: No audio");
             click(h.cx, "share-audio");
             h.cx.simulate_keystrokes("down down down enter");
@@ -4326,7 +4466,7 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
             h.accessible("Button", "Share test pattern");
             h.accessible("Button", "Share audio: App: Music");
             assert!(!sharing(h.cx), "selecting a source does not share it");
-            // The other source, two quality choices, audio, Cancel, then Share.
+            // The other source, resolution, FPS, audio, Cancel, then Share.
             h.cx.simulate_keystrokes("tab tab tab tab tab tab");
             h.press_enter();
             assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
@@ -4354,10 +4494,17 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
                 )
             });
             h.accessible("Button", "Share audio: No audio");
+            h.accessible("Button", "Resolution: 720p");
+            h.accessible("Button", "FPS: 120");
             click(h.cx, "share-start");
         }
-        rt.block_on(walt.wait_more_frames(me, TrackSource::Screenshare, 30, WAIT))
+        let frame = rt
+            .block_on(walt.wait_more_frames(me, TrackSource::Screenshare, 30, WAIT))
             .unwrap_or_else(|e| panic!("share round {round}: {e:#}"));
+        assert_eq!((frame.width, frame.height), (1280, 720));
+        h.cx.update(|_, cx| {
+            assert_eq!(voice.read(cx).read(|s| s.sharing.unwrap().1.fps), Some(120));
+        });
         if round == 1 {
             // Allow the first share's jitter buffer to drain, then sample
             // across fresh video frames from the silent restart.
@@ -5059,7 +5206,7 @@ fn recovery_call(outage_secs: u64) {
     });
     h.cx.update(|_, cx| {
         voice.update(cx, |v, cx| {
-            v.share_preset = ripcord_desktop::media::Preset {
+            v.prefs.share_preset = ripcord_desktop::media::Preset {
                 name: "180p30",
                 width: 320,
                 height: 180,

@@ -313,6 +313,17 @@ fn method_samples() -> Vec<(&'static str, Value, Value)> {
                 "overflowAction": "prevent"}),
             storage,
         ),
+        (
+            "voiceAlerts.get",
+            json!({"deviceId": "d"}),
+            json!({"enabled": true, "eligibleChannelIds": [2, 5], "channelIds": [2]}),
+        ),
+        (
+            "voiceAlerts.set",
+            json!({"deviceId": "d", "registration": {"channelIds": [2],
+                "deviceToken": "a", "refreshToken": "b"}}),
+            none.clone(),
+        ),
         ("voice.join", join.clone(), joined.clone()),
         ("voice.restoreOrJoin", join, joined),
         ("voice.leave", none.clone(), none.clone()),

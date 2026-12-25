@@ -112,6 +112,10 @@ final class VoiceLifetimeTests: XCTestCase {
             XCTAssertTrue(hasSeat())
             XCTAssertTrue(voice.sources.contains(.camera))
             XCTAssertTrue(original.localParticipant.isMicrophoneEnabled())
+            if !loseSeat {
+                voice.shareCamera(.front)
+                try await waitFor { voice.camera.preview != nil && original.localParticipant.isCameraEnabled() }
+            }
             try Data().write(to: down)
             try await waitFor { original.connectionState == .reconnecting }
             let command = loseSeat ? "\(voice.myId) no-join" : String(voice.myId)
@@ -137,12 +141,14 @@ final class VoiceLifetimeTests: XCTestCase {
                 XCTAssertEqual(voice.channelId, channel)
                 XCTAssertEqual(voice.sources, [.microphone])
                 XCTAssertEqual(connected?.localParticipant.trackPublications.count, 1)
+                XCTAssertTrue(voice.camera.interrupted)
                 XCTAssertTrue(SyntheticAudio.recording.withLock { $0 })
                 XCTAssertTrue(hasSeat())
             }
             XCTAssertEqual(client.generation(), generation)
             XCTAssertEqual(client.status(), .connected)
             await session.signOut()
+            XCTAssertFalse(voice.camera.interrupted)
         }
 
         func testSpeakRegrantAfterServerUnpublishOpensMicInSameRoom() async throws {
@@ -258,7 +264,7 @@ final class VoiceLifetimeTests: XCTestCase {
             await session.signOut()
         }
 
-        func testFullReconnectWithMicOpen() async throws {
+        func testFullReconnectRestoresMicButRequiresExplicitCameraRestart() async throws {
             let (session, voice, channel) = try await signedIn()
             defer { voice.close() }
             var connected: Room?
@@ -267,16 +273,30 @@ final class VoiceLifetimeTests: XCTestCase {
             voice.beforeMicEnable = nil
             let room = try XCTUnwrap(connected)
             let local = room.localParticipant
-            let old = try XCTUnwrap(local.trackPublications.values.first)
+            let oldMic = try XCTUnwrap(local.localAudioTracks.first)
+            voice.shareCamera(.front)
+            try await waitFor { voice.camera.preview != nil && local.isCameraEnabled() }
+            let oldCamera = try XCTUnwrap(voice.camera.preview)
+
             try await room.debug_simulate(scenario: .fullReconnect)
             let deadline = ContinuousClock.now + .seconds(10)
-            while (local.trackPublications.isEmpty || local.trackPublications.values.first === old), .now < deadline {
+            while (!local.isMicrophoneEnabled() || local.localAudioTracks.first === oldMic), .now < deadline {
                 try await Task.sleep(for: .milliseconds(20))
             }
-            XCTAssertTrue(local.trackPublications.values.first !== old)
+            XCTAssertTrue(local.localAudioTracks.first !== oldMic)
             XCTAssertEqual(local.trackPublications.count, 1)
             XCTAssertTrue(local.isMicrophoneEnabled())
             XCTAssertTrue(SyntheticAudio.recording.withLock { $0 })
+            XCTAssertTrue(oldCamera.isMuted)
+            XCTAssertFalse(local.isCameraEnabled())
+            XCTAssertNil(voice.camera.preview)
+            XCTAssertTrue(voice.camera.interrupted)
+
+            voice.shareCamera(.back)
+            try await waitFor { voice.camera.preview != nil && local.isCameraEnabled() }
+            XCTAssertEqual(local.localVideoTracks.count, 1)
+            XCTAssertTrue(local.isMicrophoneEnabled())
+            XCTAssertFalse(voice.camera.interrupted)
             await session.signOut()
         }
 

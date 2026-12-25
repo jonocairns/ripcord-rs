@@ -65,6 +65,9 @@ final class SessionModel {
     }
     /// The voice call of the signed-in session.
     private(set) var voice: VoiceModel?
+    /// A refresh can also happen during an upload, without reconnecting.
+    private(set) var alertRevision = 0
+    @ObservationIgnored private var generation: UInt64 = 0
 
     @ObservationIgnored private(set) var client: Client?
     @ObservationIgnored private var drafts: [ChatDestination: ChatDraft] = [:]
@@ -367,7 +370,12 @@ final class SessionModel {
         drafts = drafts.filter { destination, _ in destination.room(in: snapshot, directory: directory) != nil }
         if let chat, drafts[chat.destination] == nil { self.chat = nil }
         state = snapshot
-        save(SavedSession(serverURL: clientURL, tokens: client.tokens()))
+        let current = SavedSession(serverURL: clientURL, tokens: client.tokens())
+        if status == .connected, generation != client.generation() || saved?.refreshToken != current.refreshToken {
+            generation = client.generation()
+            alertRevision += 1
+        }
+        save(current)
         // A reconnect takes the voice seat back.
         voice?.connectionChanged(status, state: snapshot)
         // The server does not replay the events missed while reconnecting.

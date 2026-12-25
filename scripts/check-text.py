@@ -56,7 +56,7 @@ for file in tracked:
 
     if file.startswith("ios/Ripcord/") and file.endswith(".swift") and not file.endswith("/RipcordTheme.swift"):
         names = "red|blue|green|yellow|orange|purple|pink|white|black|gray"
-        fixed = rf"Color\((red|hue|white|\.sRGB)|UIColor\(|Color\.({names})\b|(foregroundStyle|background|tint|fill)\(\.({names})\b"
+        fixed = rf"\bColor\((red|hue|white|\.sRGB)|UIColor\(|Color\.({names})\b|(foregroundStyle|background|tint|fill)\(\.({names})\b"
         for number, line in enumerate(Path(file).read_text().splitlines(), 1):
             if re.search(fixed, line.split("//")[0]):
                 errors.append(f"{file}:{number}: take the colour from RipcordTheme.swift: {line.strip()}")

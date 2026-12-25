@@ -17,6 +17,8 @@
 //! it back with `voice.restoreOrJoin`; kicks and bans end it at once and
 //! block restores for [`KICK_BLOCK`].
 
+pub mod alerts;
+mod apns;
 pub mod livekit;
 
 use std::{
@@ -197,6 +199,7 @@ pub fn allowed_sources(
 /// Joins or restores, as seen by the caller.
 pub struct Taken {
     pub incarnation: u64,
+    pub started_call: bool,
     pub sources: Vec<VoiceSource>,
     pub members: Vec<VoiceMember>,
     pub restored: bool,
@@ -278,6 +281,8 @@ impl Voice {
         let mut seats = self.seats();
         let mut events = Vec::new();
         let mut restored = false;
+        // Check before replacing the caller's own seat, under the same lock.
+        let started_call = !restore && !seats.values().any(|seat| seat.channel_id == channel_id);
         match seats.get_mut(&user_id) {
             Some(seat) if restore && seat.channel_id != channel_id => {
                 return Err(TakeError::WrongChannel);
@@ -351,6 +356,7 @@ impl Voice {
             .collect();
         Ok(Taken {
             incarnation: seats[&user_id].incarnation,
+            started_call,
             sources,
             members,
             restored,

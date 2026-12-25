@@ -2,6 +2,7 @@
 //! (`ripcord_e2e::peer`) against the real `livekit-server` that each server
 //! supervises, and check media by decoding it.
 
+pub mod alerts;
 pub mod enforcement;
 
 use std::time::{Duration, Instant};

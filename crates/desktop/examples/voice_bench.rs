@@ -7,11 +7,12 @@
 //! ```text
 //! voice_bench --url https://chat.example.org --identity vera --password pw [--name Vera] \
 //!   [--channel "General Voice"] [--size 1280x820] [--share-source "Exact picker label" | --share-window MAC_ID] \
-//!   [--share-audio system|"App name (pid)"] [--preset 1080p60|1440p30] [--camera] [--watch [camera|all]] \
+//!   [--share-audio system|"App name (pid)"] [--preset 1080p60] [--camera] [--watch [camera|all]] \
 //!   [--output DEVICE] [--settings voice|invites|server] [--picker] \
 //!   [--confirm-delete NAME] [--no-voice]
 //! ```
 //! For a new account set RIPCORD_BENCH_INVITE to an invite or Owner code.
+//! `--preset` accepts the picker's exact resolution and rate, e.g. `720p120` or `1440p60`.
 
 use std::{collections::HashMap, time::Duration};
 
@@ -60,6 +61,9 @@ fn main() {
             Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))
         })
         .unwrap_or((1280., 820.));
+    let preset = get("preset").map_or(media::P1080_60, |name| {
+        media::Preset::screen(&name).unwrap_or_else(|| panic!("unsupported --preset: {name}"))
+    });
     let listing = (args.contains_key("share-source") || args.contains_key("share-audio"))
         .then(|| media::capture::list_sources().expect("could not open the capture picker"));
     let sound = match get("share-audio").as_deref() {
@@ -95,10 +99,6 @@ fn main() {
         }
         (None, None) => None,
         _ => panic!("use --share-source with one exact picker label"),
-    };
-    let preset = match get("preset").as_deref() {
-        Some("1440p30") => media::P1440_30,
-        _ => media::P1080_60,
     };
     let camera = args.contains_key("camera");
     let watch = get("watch");
@@ -142,14 +142,12 @@ fn main() {
         .expect("setting the name");
     }
     drop(rt);
-    if let Some(output) = get("output") {
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("voice.json"),
-            serde_json::json!({ "output": output }).to_string(),
-        )
-        .unwrap();
-    }
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("voice.json"),
+        serde_json::json!({ "output": get("output"), "sharePreset": preset }).to_string(),
+    )
+    .unwrap();
     gpui_platform::application()
         .with_assets(ripcord_desktop::Assets)
         .run(move |cx| {
@@ -210,10 +208,7 @@ fn main() {
                         let in_voice = voice.read(cx).session.is_some();
                         if let (Some(source), true, false) = (share, in_voice, done[2]) {
                             done[2] = true;
-                            voice.update(cx, |v, cx| {
-                                v.share_preset = preset;
-                                v.share(source, sound, cx)
-                            });
+                            voice.update(cx, |v, cx| v.share(source, sound, cx));
                         }
                         if camera && in_voice && !done[0] {
                             done[0] = true;

@@ -12,12 +12,24 @@ use anyhow::{Context as _, Result};
 use sherpa_onnx::{OnlineSpeechDenoiser, OnlineSpeechDenoiserConfig};
 use tokio::sync::watch;
 
-use super::{AudioProcessingModule, CHUNK, RATE, Resample};
+use super::{AudioProcessingModule, CHUNK, Processing, RATE, Resample};
+
+impl Processing {
+    fn apm(self, advanced: bool) -> AudioProcessingModule {
+        AudioProcessingModule::new(
+            self.echo_cancellation,
+            self.automatic_gain_control,
+            true, // high-pass filter
+            self.noise_suppression && !advanced,
+        )
+    }
+}
 
 /// A quick release/repress must invalidate even a frame already in inference.
 #[derive(Default)]
 pub(super) struct Gate {
     apm: Option<AudioProcessingModule>,
+    processing: Processing,
     advanced: bool,
     reference: VecDeque<[i16; CHUNK]>,
     delay_ms: i32,
@@ -64,7 +76,7 @@ impl Gate {
         if self.reference.is_empty() {
             // Before first playback there's no echo path to preserve, and
             // priming with silence alone can drive gain into clipping.
-            *apm = AudioProcessingModule::new(true, true, true, !self.advanced);
+            *apm = self.processing.apm(self.advanced);
         } else {
             // Loud mic input can ring for 40 hops. Drain both streams together
             // off the device thread, ending with the last 100 ms of playback
@@ -153,13 +165,15 @@ pub(super) fn capture(
 pub(super) fn start(
     gate: Arc<Mutex<Gate>>,
     rx: mpsc::Receiver<(u64, Vec<i16>)>,
+    processing: Processing,
     filter: Option<OnlineSpeechDenoiser>,
     mut publish: impl FnMut(Vec<i16>) + Send + 'static,
 ) -> Result<()> {
     {
         let mut gate = gate.lock().unwrap();
+        gate.processing = processing;
         gate.advanced = filter.is_some();
-        gate.apm = Some(AudioProcessingModule::new(true, true, true, !gate.advanced));
+        gate.apm = Some(processing.apm(gate.advanced));
     }
     std::thread::Builder::new()
         .name("ripcord-mic".into())
@@ -223,13 +237,21 @@ mod tests {
 
     #[test]
     fn the_first_second_after_unmute_still_cancels_playback() {
-        let residual = rms(&simulate_echo(false));
+        let residual = rms(&simulate_echo(false, Processing::default()));
         assert!(residual < 100., "residual echo RMS: {residual}");
+        let without = rms(&simulate_echo(
+            false,
+            Processing {
+                echo_cancellation: false,
+                ..Default::default()
+            },
+        ));
+        assert!(without > 500., "echo cancellation still active: {without}");
     }
 
     #[test]
     fn quiet_unmute_keeps_local_speech_when_playback_resumes() {
-        let out = simulate_echo(true);
+        let out = simulate_echo(true, Processing::default());
         // The first 10 ms device buffer straddles unmute and is discarded.
         assert!(out[..9 * CHUNK].iter().all(|x| x.saturating_abs() <= 1));
         // Measure 100–300 ms into the overlap, after playback has reached the mic.
@@ -243,11 +265,49 @@ mod tests {
         (frame.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / frame.len() as f64).sqrt()
     }
 
-    fn simulate_echo(quiet: bool) -> Vec<i16> {
+    #[test]
+    fn default_monitor_keeps_local_speech_with_headphones() {
         let gate = Arc::new(Mutex::new(Gate::default()));
         let (tx, rx) = mpsc::channel();
         let (input, queue) = mpsc::sync_channel(5);
-        start(gate.clone(), queue, None, move |chunk| {
+        start(
+            gate.clone(),
+            queue,
+            Processing::default(),
+            None,
+            move |chunk| tx.send(chunk).unwrap(),
+        )
+        .unwrap();
+        let mut capture = capture(input, gate.clone(), RATE, 1);
+        let stop = watch::Sender::new(());
+        gate.lock().unwrap().set(Some(stop.subscribe()));
+        capture(&[0.; CHUNK], 30);
+        // Render the processed voice 30 ms later, with no acoustic echo
+        // in the microphone. Check the third second, after APM adaptation.
+        let mut history = VecDeque::from(vec![vec![0; CHUNK]; 3]);
+        let mut out = Vec::new();
+        for i in 0..300 {
+            gate.lock().unwrap().render(&history.pop_front().unwrap());
+            let near = std::array::from_fn::<_, CHUNK, _>(|j| {
+                let t = ((i % 100) * CHUNK + j) as f32 / RATE as f32;
+                let phase = std::f32::consts::TAU * (140. + 50. * t) * t;
+                0.08 * (phase.sin() + (3. * phase).sin() + 0.5 * (9. * phase).sin())
+            });
+            capture(&near, 30);
+            let chunk = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            if i >= 200 {
+                out.extend_from_slice(&chunk);
+            }
+            history.push_back(chunk);
+        }
+        assert!(rms(&out) > 1000., "lost monitored speech: {}", rms(&out));
+    }
+
+    fn simulate_echo(quiet: bool, processing: Processing) -> Vec<i16> {
+        let gate = Arc::new(Mutex::new(Gate::default()));
+        let (tx, rx) = mpsc::channel();
+        let (input, queue) = mpsc::sync_channel(5);
+        start(gate.clone(), queue, processing, None, move |chunk| {
             tx.send(chunk).unwrap()
         })
         .unwrap();
@@ -311,9 +371,15 @@ mod tests {
         let gate = Arc::new(Mutex::new(Gate::default()));
         let (tx, rx) = mpsc::channel();
         let (input, queue) = mpsc::sync_channel(5);
-        start(gate.clone(), queue, filter, move |chunk| {
-            tx.send(chunk).unwrap();
-        })
+        start(
+            gate.clone(),
+            queue,
+            Processing::default(),
+            filter,
+            move |chunk| {
+                tx.send(chunk).unwrap();
+            },
+        )
         .unwrap();
         let mut capture = capture(input.clone(), gate.clone(), 24_000, 1);
         // A pitched harmonic sweep survives the filter, unlike a steady sine.

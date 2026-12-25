@@ -10,11 +10,17 @@ Both shortcuts start off. Hold push-to-talk to speak while muted, or hold push-t
 
 Drag **Release delay** or enter a whole number from 0 to 2000 ms. Both shortcuts stay active for that long after release. The default is 20 ms. If advanced noise suppression cuts off the end of a word, try a longer delay. This also keeps the mic open longer after you release push-to-talk.
 
+## Test the microphone before joining
+
+In **Settings → Voice & video**, select a microphone and speakers, then choose **Test mic**. Use headphones to avoid feedback. Ripcord plays the processed mic through the selected output at Master output volume. The test has its own local playback queue (at most 50 ms) and no LiveKit track. Select **Stop test**, leave the page or join a call to stop it. If the selected device disconnects, check the devices and restart the test.
+
+Echo cancellation, noise suppression and automatic gain control start on, including for existing preferences. Change any of them independently during a test or call. High-pass filtering stays on. Turning off noise suppression bypasses both suppressors and remembers the Advanced choice for next time.
+
 ## Advanced noise suppression trades CPU and delay for quieter background noise
 
-Voice & video defaults to WebRTC. Advanced noise suppression replaces only the APM's noise suppressor with Electron 2.9's Ceva DPDFNet 8 HR model. Both paths keep echo cancellation, high-pass filtering and gain control. If the model cannot load, Ripcord reports the problem and uses WebRTC.
+Voice & video defaults to WebRTC. Advanced noise suppression replaces only the APM's noise suppressor with Electron 2.9's Ceva DPDFNet 8 HR model. If the model cannot load, Ripcord reports the problem and uses WebRTC.
 
-A dedicated worker processes one 10 ms frame at a time and queues at most five. If it drops at least ten frames in each of two consecutive two-second intervals, Ripcord warns the user and switches to WebRTC for the call. The saved setting stays on. Ripcord opens the devices before loading the model so a missing device doesn't trigger repeated model loads.
+A dedicated worker processes one 10 ms frame at a time and queues at most five. If it drops at least ten frames in each of two consecutive two-second intervals, Ripcord warns the user and switches to WebRTC for the test or call. The saved setting stays on. Changing devices, echo cancellation or gain won't restart Advanced. To retry, toggle Advanced or noise suppression off and on. Ripcord opens the devices before loading the model so a missing device doesn't trigger repeated model loads.
 
 Mute invalidates queued frames and inference in flight. WebRTC still processes the local mic and playback to track the echo path, but no muted frames reach the worker. On unmute Ripcord resets the resampler and model and discards the device buffer that may straddle unmute. Before the first non-silent playback it starts a fresh APM, since priming with silence alone can cause excessive gain. From then on it keeps the trained APM even between speakers. It drains delayed mic samples by processing 50 silent mic frames without publishing them, ending with the last 100 ms of playback as the echo reference. This took a median 3.1 ms on WSL.
 
@@ -75,7 +81,7 @@ Screen share, start / max kbps:
 | 3440×1440 | 2,800 / 8,500 | 5,500 / 17,000 | 8,500 / 26,000 | 13,000 / 40,000 |
 | 3840×2160 | 3,500 / 11,000 | 7,000 / 28,000 | 9,000 / 35,000 | 16,000 / 52,000 |
 
-Every screen-share start is capped at 4,000 kbps (`SCREEN_START_KBPS_CAP`).
+The policy caps the requested screen-share start at 4,000 kbps (`SCREEN_START_KBPS_CAP`).
 
 Camera, start / max kbps:
 
@@ -86,9 +92,15 @@ Camera, start / max kbps:
 | 1920×1080 | 1,400 / 2,600 | 2,200 / 4,500 | 3,500 / 7,000 | 5,200 / 10,000 |
 | 2560×1440 | 2,200 / 4,500 | 3,200 / 7,000 | 5,000 / 10,000 | 7,500 / 15,000 |
 
-The share picker offers two presets, 1080p60 and 1440p30. Both start at 4,000 kbps and peak at 14,000 kbps. The camera is 720p30, at 1,400 and 2,500 kbps. There is no high-quality option.
+The share picker starts at **1080p and 60 FPS**. Ripcord remembers the last **Resolution** and **FPS** you select on this computer, even if you cancel. Audio always starts at **No audio**. Choose 30, 60 or 120 FPS at 720p or 1080p. Switching to 1440p keeps 30 or 60 FPS and reduces 120 to 60. For the lowest bandwidth, use 720p at 30 FPS (4,000 kbps ceiling). The camera stays at 720p30, with a 2,500 kbps ceiling.
 
-**The 4 Mbps start cap is not applied.** livekit 0.13 does not let the app set a start bitrate. It writes `x-google-start-bitrate` itself, in `compute_start_bitrate_kbps` in `livekit/src/rtc_engine/peer_transport.rs`. A screen share starts at 90% of the max, so both presets start at about 12,600 kbps. A camera starts at 90% of the max but no higher than 1,000 kbps, which is below v2.8's 1,400. Send-side bandwidth estimation backs a high start off within a few seconds, so on a weak uplink a share opens with a short burst of loss rather than failing. This should be filed upstream as a way to cap or set the start. If users on weak uplinks report choppy share starts, that one line is the place to patch. The app logs the v2.8 start next to the max when it publishes.
+FPS is a capture target and a LiveKit encoding ceiling. Both macOS and Windows pace the latest available frame at the selected rate. A still screen, display refresh rate, encoder load or network conditions can all reduce the rate viewers receive.
+
+At 120 FPS, Ripcord asks Windows Graphics Capture for a 1 ms minimum update interval before starting capture. Older Windows versions that lack the setting keep their default. ScreenCaptureKit uses a 1/132 s minimum interval at 120 FPS to allow for early refreshes. At 30 and 60 FPS, Windows keeps its default and macOS keeps 1/120 s.
+
+These intervals draw on [Roomler’s Windows tests](https://github.com/gjovanov/roomler-ai/issues/2670), [OBS’s Mac tests](https://github.com/obsproject/obs-studio/pull/11896) and [Ripcord’s lower-rate capture measurements](spike-desktop-media.md). The synthetic 120 FPS tests exercise the encoder and receiver without measuring physical screen capture.
+
+**The 4 Mbps start cap is not applied.** livekit 0.13 does not let the app set a start bitrate. It writes `x-google-start-bitrate` itself, in `compute_start_bitrate_kbps` in `livekit/src/rtc_engine/peer_transport.rs`. Its screen-share hint is 90% of the max, about 3,600 kbps for 720p30 or 12,600 kbps for 1080p60. A camera starts at 90% of the max but no higher than 1,000 kbps, which is below v2.8's 1,400. Send-side bandwidth estimation backs a high start off within a few seconds, so on a weak uplink a share opens with a short burst of loss rather than failing. The app logs the v2.8 start next to the max when it publishes.
 
 ## Measured on this Mac
 
