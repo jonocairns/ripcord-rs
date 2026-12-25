@@ -300,7 +300,7 @@ pub async fn expire_logs(pool: &SqlitePool, now: i64) -> sqlx::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::ConnectOptions;
+    use sqlx::{ConnectOptions, Connection};
 
     #[tokio::test]
     async fn diagnostics_expire_at_seven_days_and_security_at_thirty() -> Result<()> {
@@ -436,6 +436,71 @@ mod tests {
         assert!(gone);
         db.close().await;
         std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    /// v2.8 must still read and write a database this server has opened, so
+    /// new columns need a default or NULL and nothing it made may change.
+    #[tokio::test]
+    async fn rust_migrations_only_add_to_the_v2_8_schema() -> Result<()> {
+        type Column = (String, String, String, bool, Option<String>, i64);
+        async fn schema(conn: &mut SqliteConnection) -> Result<(Vec<Column>, Vec<String>)> {
+            let columns = sqlx::query_as(
+                r#"SELECT t.name, c.name, c.type, c."notnull", c.dflt_value, c.pk
+                   FROM sqlite_schema t JOIN pragma_table_info(t.name) c WHERE t.type = 'table'"#,
+            )
+            .fetch_all(&mut *conn)
+            .await?;
+            let indexes = sqlx::query_scalar(
+                "SELECT sql FROM sqlite_schema WHERE type = 'index' AND sql IS NOT NULL",
+            )
+            .fetch_all(conn)
+            .await?;
+            Ok((columns, indexes))
+        }
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await?;
+        run_drizzle_migrations(&mut conn).await?;
+        let (old_columns, old_indexes) = schema(&mut conn).await?;
+        run_rust_migrations(&mut conn).await?;
+        let (columns, indexes) = schema(&mut conn).await?;
+
+        for column in &old_columns {
+            assert!(columns.contains(column), "v2.8 needs {column:?}");
+        }
+        for index in &old_indexes {
+            assert!(indexes.contains(index), "v2.8 needs {index}");
+        }
+        for column in columns
+            .iter()
+            .filter(|column| !old_columns.contains(column))
+        {
+            let (table, _, _, not_null, default, _) = column;
+            let v2_8_table = old_columns.iter().any(|(old, ..)| old == table);
+            assert!(
+                !v2_8_table || !not_null || default.is_some(),
+                "v2.8 inserts leave out {column:?}; make it nullable or give it a default"
+            );
+        }
+        Ok(())
+    }
+
+    /// v2.8 records each file's hash, so an edited copy would not match.
+    #[tokio::test]
+    async fn drizzle_files_are_the_ones_v2_8_applied() -> Result<()> {
+        let mut v2_8 = SqliteConnectOptions::new()
+            .filename("../e2e/fixtures/v2.8/db.sqlite")
+            .immutable(true)
+            .connect()
+            .await?;
+        let applied: Vec<String> =
+            sqlx::query_scalar("SELECT hash FROM __drizzle_migrations ORDER BY created_at")
+                .fetch_all(&mut v2_8)
+                .await?;
+        let ours: Vec<_> = DRIZZLE_MIGRATIONS
+            .iter()
+            .map(|(_, sql)| sha256_hex(sql))
+            .collect();
+        assert_eq!(ours, applied);
         Ok(())
     }
 
