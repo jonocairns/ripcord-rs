@@ -42,7 +42,7 @@ stage() {
   echo "iOS: $current_stage"
 }
 
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rc-target/$(basename "$rust_dir")}"
+source scripts/target-dir.sh
 ios="$rust_dir/ios"
 xcodegen=$(PATH="$PATH:/opt/homebrew/bin" command -v xcodegen) || {
   echo "xcodegen is missing: brew install xcodegen" >&2
