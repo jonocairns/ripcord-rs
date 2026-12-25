@@ -1,0 +1,57 @@
+--- a/build.rs
++++ b/build.rs
+@@ -150,6 +150,11 @@
+             println!("cargo:rustc-link-lib=dylib=dxgi");
+             println!("cargo:rustc-link-lib=dylib=dwmapi");
+             println!("cargo:rustc-link-lib=dylib=shcore");
++            println!("cargo:rustc-link-lib=dylib=mfuuid");
++            println!("cargo:rustc-link-lib=dylib=dxguid");
++            builder.define("RIPCORD_MF_H264", None)
++                .file("src/mf/mf_common.cpp")
++                .file("src/mf/h264_encoder_impl.cpp");
+ 
+             //let path = env::current_dir().unwrap();
+             //println!("cargo:rustc-link-search=native={}/vaapi-windows/x64/lib", path.display());
+--- a/src/video_encoder_factory.cpp
++++ b/src/video_encoder_factory.cpp
+@@ -46,6 +46,10 @@
+ #endif
+ #if defined(WEBRTC_USE_H264)
+ #include "api/video_codecs/video_encoder_factory_template_open_h264_adapter.h"
++#if defined(RIPCORD_MF_H264)
++#include "api/video_codecs/video_encoder_software_fallback_wrapper.h"
++#include "mf/h264_encoder_impl.h"
++#endif
+ #endif
+ #include "api/video_codecs/video_encoder_factory_template_libvpx_vp8_adapter.h"
+ #include "api/video_codecs/video_encoder_factory_template_libvpx_vp9_adapter.h"
+@@ -491,3 +495,8 @@
+   for (const auto& format : Factory().GetImplementations()) {
+     formats.push_back(WithBackend(format, VideoEncoderBackend::Software));
++#if defined(RIPCORD_MF_H264) && defined(WEBRTC_USE_H264)
++    if (IsSameCodecName(format.name, "H264")) {
++      formats.push_back(WithBackend(format, VideoEncoderBackend::Hardware));
++    }
++#endif
+   }
+@@ -597,6 +606,20 @@
+   auto stripped_format = StripBackendParameter(format);
+   bool requested_backend_unavailable = false;
+ 
++#if defined(RIPCORD_MF_H264) && defined(WEBRTC_USE_H264)
++  // Only an explicit hardware request may use MF. Auto (camera) stays stock.
++  const auto mode = stripped_format.parameters.find("packetization-mode");
++  if (requested_backend == VideoEncoderBackend::Hardware &&
++      IsSameCodecName(stripped_format.name, "H264") &&
++      mode != stripped_format.parameters.end() && mode->second == "1") {
++    if (auto sw = Factory().Create(env, stripped_format)) {
++      return webrtc::CreateVideoEncoderSoftwareFallbackWrapper(
++          env, std::move(sw),
++          std::make_unique<webrtc::MFH264EncoderImpl>(env, stripped_format), false);
++    }
++  }
++#endif
++
+   if (requested_backend == VideoEncoderBackend::Software) {
+     auto original_format =
+         webrtc::FuzzyMatchSdpVideoFormat(Factory().GetSupportedFormats(),

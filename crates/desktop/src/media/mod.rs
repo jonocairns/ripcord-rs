@@ -1481,6 +1481,11 @@ impl Worker {
                 TrackPublishOptions {
                     source: source_kind,
                     video_codec: VideoCodec::H264,
+                    #[cfg(windows)]
+                    video_encoder: match kind {
+                        Kind::Screen => livekit::options::VideoEncoderBackend::Hardware,
+                        Kind::Camera => livekit::options::VideoEncoderBackend::Auto,
+                    },
                     simulcast: false,
                     video_encoding: Some(VideoEncoding {
                         max_bitrate: max_kbps as u64 * 1000,
