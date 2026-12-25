@@ -13,7 +13,7 @@ use gpui::{
     Window, div, prelude::FluentBuilder as _,
 };
 use gpui_component::{
-    Disableable as _, Icon, Sizable as _, WindowExt as _,
+    Disableable as _, Icon, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -1222,6 +1222,14 @@ pub fn open_picker(
                 "Includes other windows and tabs. Quitting the audio app ends the share."
             }
         };
+        let quality = |p: Preset| {
+            if p == media::P720_15 {
+                "720p15 · Low bandwidth"
+            } else {
+                p.name
+            }
+        };
+        let choose = voice.clone();
         let presets = h_flex()
             .gap(space::SM)
             .child(
@@ -1231,25 +1239,33 @@ pub fn open_picker(
                     .text_color(colors.heading)
                     .child("Quality"),
             )
-            .children(media::SCREEN_PRESETS.iter().map(|p| {
-                let voice = voice.clone();
-                let p = *p;
-                Button::new(p.name)
-                    .debug_selector(move || format!("share-quality-{}", p.name))
-                    .small()
-                    .label(p.name)
-                    .toggled(p == preset)
-                    .when(p == preset, |b| b.primary())
-                    .when(p != preset, |b| b.outline())
-                    .on_click(move |_, _, cx| {
-                        voice
-                            .update(cx, |voice, cx| {
-                                voice.share_preset = p;
-                                cx.notify();
-                            })
-                            .ok();
-                    })
-            }));
+            .child(
+                Button::new("share-quality")
+                    .debug_selector(|| "share-quality".into())
+                    .outline()
+                    .dropdown_caret(true)
+                    .accessibility_label(format!("Quality: {}", quality(preset)))
+                    .label(quality(preset))
+                    .dropdown_menu(move |mut menu, _, cx| {
+                        menu = menu.min_w(crate::ui_px(230., cx));
+                        for p in media::SCREEN_PRESETS {
+                            let voice = choose.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(quality(p))
+                                    .checked(p == preset)
+                                    .on_click(move |_, _, cx| {
+                                        voice
+                                            .update(cx, |voice, cx| {
+                                                voice.share_preset = p;
+                                                cx.notify();
+                                            })
+                                            .ok();
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            );
         let rows = pictures.iter().enumerate().map(|(ix, source)| {
             let chosen = ix == selected;
             let picked = picked.clone();

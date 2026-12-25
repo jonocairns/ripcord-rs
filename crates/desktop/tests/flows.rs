@@ -3829,8 +3829,11 @@ fn voice_stage_keeps_chat_and_watched_media() {
     h.cx.simulate_keystrokes("tab");
     h.press_enter();
     h.accessible("Button", "Share window");
-    h.cx.simulate_keystrokes("tab tab");
+    h.accessible("Button", "Quality: 1080p60");
+    h.cx.simulate_keystrokes("tab");
     h.press_enter();
+    h.cx.simulate_keystrokes("down down down down down enter");
+    h.accessible("Button", "Quality: 1440p30");
     h.accessible("Button", "Share window");
     h.accessible("Button", "Share audio: System audio");
     h.cx.simulate_keystrokes("tab tab");
@@ -4317,6 +4320,9 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
                 apps: vec![(17, "Music".into())],
             };
             h.cx.update(|window, cx| open_picker(weak, sources, window, cx));
+            click(h.cx, "share-quality");
+            h.cx.simulate_keystrokes("down enter");
+            h.accessible("Button", "Quality: 720p15 · Low bandwidth");
             h.accessible("Button", "Share audio: No audio");
             click(h.cx, "share-audio");
             h.cx.simulate_keystrokes("down down down enter");
@@ -4326,8 +4332,8 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
             h.accessible("Button", "Share test pattern");
             h.accessible("Button", "Share audio: App: Music");
             assert!(!sharing(h.cx), "selecting a source does not share it");
-            // The other source, two quality choices, audio, Cancel, then Share.
-            h.cx.simulate_keystrokes("tab tab tab tab tab tab");
+            // The other source, quality, audio, Cancel, then Share.
+            h.cx.simulate_keystrokes("tab tab tab tab tab");
             h.press_enter();
             assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
             rt.block_on(walt.wait_received(
@@ -4356,8 +4362,13 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
             h.accessible("Button", "Share audio: No audio");
             click(h.cx, "share-start");
         }
-        rt.block_on(walt.wait_more_frames(me, TrackSource::Screenshare, 30, WAIT))
+        let frame = rt
+            .block_on(walt.wait_more_frames(me, TrackSource::Screenshare, 30, WAIT))
             .unwrap_or_else(|e| panic!("share round {round}: {e:#}"));
+        assert_eq!((frame.width, frame.height), (1280, 720));
+        h.cx.update(|_, cx| {
+            assert_eq!(voice.read(cx).read(|s| s.sharing.unwrap().1.fps), Some(15));
+        });
         if round == 1 {
             // Allow the first share's jitter buffer to drain, then sample
             // across fresh video frames from the silent restart.

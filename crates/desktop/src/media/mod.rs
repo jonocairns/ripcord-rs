@@ -78,6 +78,22 @@ pub struct Preset {
     pub fps: u32,
 }
 
+pub const P720_15: Preset = Preset {
+    name: "720p15",
+    width: 1280,
+    height: 720,
+    fps: 15,
+};
+pub const P720_30: Preset = Preset {
+    name: "720p30",
+    fps: 30,
+    ..P720_15
+};
+pub const P1080_30: Preset = Preset {
+    name: "1080p30",
+    fps: 30,
+    ..P1080_60
+};
 pub const P1080_60: Preset = Preset {
     name: "1080p60",
     width: 1920,
@@ -91,14 +107,9 @@ pub const P1440_30: Preset = Preset {
     fps: 30,
 };
 /// The screen-share presets the picker offers.
-pub const SCREEN_PRESETS: [Preset; 2] = [P1080_60, P1440_30];
+pub const SCREEN_PRESETS: [Preset; 5] = [P720_15, P720_30, P1080_30, P1080_60, P1440_30];
 /// v2.8's default camera size and rate.
-pub const CAMERA: Preset = Preset {
-    name: "720p30",
-    width: 1280,
-    height: 720,
-    fps: 30,
-};
+pub const CAMERA: Preset = P720_30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
@@ -2146,6 +2157,9 @@ mod tests {
     #[test]
     fn bitrates_follow_v2_8s_tables() {
         // The presets the app offers, from the tables by hand.
+        assert_eq!(bitrate_kbps(Profile::Screen, P720_15), (800, 2500));
+        assert_eq!(bitrate_kbps(Profile::Screen, P720_30), (1500, 4000));
+        assert_eq!(bitrate_kbps(Profile::Screen, P1080_30), (2800, 8500));
         assert_eq!(bitrate_kbps(Profile::Screen, P1080_60), (4000, 14000));
         assert_eq!(bitrate_kbps(Profile::Screen, P1440_30), (4000, 14000));
         assert_eq!(bitrate_kbps(Profile::Camera, CAMERA), (1400, 2500));
