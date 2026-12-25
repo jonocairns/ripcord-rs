@@ -57,31 +57,46 @@ final class VoiceNotifications: NSObject, UIApplicationDelegate, UNUserNotificat
         #if DEBUG && targetEnvironment(simulator)
             if let tap = ProcessInfo.processInfo.environment["RIPCORD_SYNTHETIC_ALERT_TAP"],
                let payload = try? JSONSerialization.jsonObject(with: Data(tap.utf8)) as? [String: Any] {
-                destination = Destination(payload)
+                receive(Destination(payload)) {}
             }
         #endif
         return true
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
-                                             didReceive response: UNNotificationResponse) async {
-        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
-              let tap = Destination(response.notification.request.content.userInfo) else { return }
-        await MainActor.run { destination = tap }
+                                             didReceive response: UNNotificationResponse,
+                                             withCompletionHandler completionHandler: @escaping @Sendable () -> Void) {
+        let tap = response.actionIdentifier == UNNotificationDefaultActionIdentifier
+            ? Destination(response.notification.request.content.userInfo) : nil
+        receive(tap, completion: completionHandler)
     }
 
-    func consumeTap(_ session: SessionModel) async -> Int64? {
+    // The delegate can run on any queue. Only pass the parsed IDs to the main
+    // actor, and finish even ignored actions without waiting for the network.
+    nonisolated func receive(_ tap: Destination?, completion: @escaping @Sendable () -> Void) {
+        Task { @MainActor in
+            if let tap { destination = tap }
+            completion()
+        }
+    }
+
+    func consumeTap(_ session: SessionModel,
+                    lookup: @MainActor (Client, String) async throws -> VoiceAlertSettings = {
+                        try await $0.voiceAlerts(deviceId: $1)
+                    }) async -> Int64? {
         guard let tap = destination, session.status == .connected, let client = session.client else { return nil }
         guard tap.server == session.state?.server.id, tap.user == session.state?.me.id else {
             destination = nil
             return nil
         }
         let revision = session.alertRevision
-        let latest = try? await client.voiceAlerts(deviceId: deviceId)
-        guard !Task.isCancelled, destination == tap, session.client === client,
+        // A dead socket can fail pending requests before Swift sees reconnecting.
+        // Keep the tap for the next alertRevision until we get a current answer.
+        guard let latest = try? await lookup(client, deviceId),
+              !Task.isCancelled, destination == tap, session.client === client,
               session.alertRevision == revision, session.status == .connected else { return nil }
         destination = nil
-        guard let latest, latest.enabled, latest.channelIds.contains(tap.channel),
+        guard latest.enabled, latest.channelIds.contains(tap.channel),
               latest.eligibleChannelIds.contains(tap.channel), session.can(.joinVoiceChannels, in: tap.channel),
               session.state?.channels.contains(where: { $0.id == tap.channel && $0.kind == .voice }) == true
         else { return nil }

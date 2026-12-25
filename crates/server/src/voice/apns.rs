@@ -17,6 +17,20 @@ struct Provider {
 }
 
 impl Provider {
+    fn from_pem(team: String, key_id: String, pem: impl std::io::Read) -> Option<Self> {
+        let key = PrivatePkcs8KeyDer::from_pem_reader(pem).ok()?;
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some(key_id);
+        let provider = Self {
+            team,
+            header,
+            key: EncodingKey::from_ec_der(key.secret_pkcs8_der()),
+            cached: Mutex::default(),
+        };
+        provider.token()?; // Validate the P-256 key before advertising support.
+        Some(provider)
+    }
+
     fn token(&self) -> Option<String> {
         let now = now_ms() / 1000;
         let mut cached = self.cached.lock().expect("APNs token lock");
@@ -81,16 +95,8 @@ impl Apns {
         if team.trim().is_empty() || key_id.trim().is_empty() || topic.trim().is_empty() {
             return None;
         }
-        let key = PrivatePkcs8KeyDer::from_pem_file(env::var_os("RIPCORD_APNS_KEY_PATH")?).ok()?;
-        let mut header = Header::new(Algorithm::ES256);
-        header.kid = Some(key_id);
-        let provider = Provider {
-            team,
-            header,
-            key: EncodingKey::from_ec_der(key.secret_pkcs8_der()),
-            cached: Mutex::default(),
-        };
-        provider.token()?; // Validate the P-256 key before advertising support.
+        let file = std::fs::File::open(env::var_os("RIPCORD_APNS_KEY_PATH")?).ok()?;
+        let provider = Provider::from_pem(team, key_id, file)?;
         let origin = if env::var("RIPCORD_APNS_SANDBOX").as_deref() == Ok("1") {
             "https://api.sandbox.push.apple.com"
         } else {
@@ -135,4 +141,25 @@ impl Apns {
             .ok()?;
         Some(response.status())
     }
+}
+
+#[test]
+fn signs_provider_token_with_disposable_key() {
+    use jsonwebtoken::{DecodingKey, Validation, decode};
+    use p256::{SecretKey, elliptic_curve::Generate, pkcs8::EncodePrivateKey};
+
+    let key = SecretKey::generate();
+    let pem = key.to_pkcs8_pem(Default::default()).unwrap();
+    let before = now_ms() / 1000;
+    let provider = Provider::from_pem("TESTTEAM".into(), "TESTKEY".into(), pem.as_bytes()).unwrap();
+    let token = provider.token().unwrap();
+
+    let public = DecodingKey::from_ec_der(&key.public_key().to_sec1_bytes());
+    let mut validation = Validation::new(Algorithm::ES256);
+    validation.set_required_spec_claims(&["iss"]); // APNs uses iat instead of exp.
+    let verified = decode::<Value>(token, &public, &validation).unwrap();
+    assert_eq!(verified.header.kid.as_deref(), Some("TESTKEY"));
+    assert_eq!(verified.claims["iss"], "TESTTEAM");
+    let issued = verified.claims["iat"].as_i64().unwrap();
+    assert!((before..=now_ms() / 1000).contains(&issued));
 }
