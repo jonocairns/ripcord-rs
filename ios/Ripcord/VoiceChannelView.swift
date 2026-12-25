@@ -58,6 +58,14 @@ struct VoiceChannelView: View {
                         if voice.sources.contains(.camera) {
                             cameraControls(voice)
                         }
+                        if voice.camera.interrupted {
+                            Label(voice.sources.contains(.camera)
+                                ? "Your camera stopped. Share it again to continue."
+                                : "Your camera stopped. Camera sharing is unavailable in this channel.",
+                                systemImage: "video.slash")
+                                .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.body)
+                                .accessibilityIdentifier("cameraInterrupted")
+                        }
                         ForEach(voice.videos, id: \.self) { video in
                             if video != voice.watching {
                                 WatchLive(name: shareName(of: video.userId, voice: voice),

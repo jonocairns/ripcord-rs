@@ -114,8 +114,8 @@ final class VoiceModel {
     /// call first.
     func join(_ channelId: Int64) async {
         guard !signingOut, joiningChannel == nil, self.channelId != channelId else { return }
-        let previous = dropMedia()
         clearCall()
+        let previous = dropMedia()
         let id = callID
         joiningChannel = channelId
         defer { if id == callID { joiningChannel = nil } }
@@ -487,6 +487,7 @@ final class VoiceModel {
 
     /// End the call before suspending so an in-flight restore can't resume it.
     private func clearCall() {
+        camera.stop()
         callID = UUID()
         seatedGeneration = nil
         joiningChannel = nil
@@ -504,7 +505,7 @@ final class VoiceModel {
     /// Detaches the room and its decoded media without ending the call.
     private func dropMedia() -> Room? {
         let room = room
-        camera.stop()
+        camera.stop(interrupted: true)
         if let room {
             AudioManager.shared.mixer.micVolume = 0
             AudioManager.shared.mixer.outputVolume = 0

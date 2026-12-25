@@ -10,6 +10,7 @@ final class CallCamera {
     private(set) var position: AVCaptureDevice.Position?
     private(set) var preview: LocalVideoTrack?
     private(set) var error: String?
+    private(set) var interrupted = false
     private(set) var busy = false
     @ObservationIgnored private var change: Task<Void, Never>?
     @ObservationIgnored private var input: LocalVideoTrack?
@@ -25,6 +26,7 @@ final class CallCamera {
         position = lens
         busy = true
         error = nil
+        interrupted = false
         action = trace
         change = Task {
             defer { if !Task.isCancelled { busy = false; change = nil } }
@@ -85,9 +87,15 @@ final class CallCamera {
     }
 
     func stop(interrupted: Bool = false) {
-        if !interrupted { error = nil }
+        if !interrupted {
+            error = nil
+            self.interrupted = false
+        }
         guard position != nil else { return }
-        if interrupted { action?.record(step: .interrupted) }
+        if interrupted {
+            action?.record(step: .interrupted)
+            self.interrupted = true
+        }
         action = nil
         position = nil
         change?.cancel()
@@ -98,12 +106,15 @@ final class CallCamera {
         if let relay { input?.remove(videoRenderer: relay) }
         relay = nil
         busy = true
-        // Stop sending immediately, even if the start or flip is still in
-        // flight. Drain it before allowing another start on this publication.
-        Task { [sending, input, change] in
-            try? await input?.stop()
+        // LiveKit republishes unmuted tracks serially. Mute the buffer
+        // without waiting for device shutdown or a flip, so a frameless
+        // camera can't hold up the mic. A pending start can still unmute.
+        Task { [sending, input, change, preview] in
+            async let stopped: Void? = try? input?.stop()
+            try? await preview?.mute()
             await change?.value
-            try? await sending?.mute()
+            if preview == nil { try? await sending?.mute() }
+            _ = await stopped
             if input?.capturer.captureState == .started { _ = try? await input?.capturer.stopCapture() }
             busy = false
         }
