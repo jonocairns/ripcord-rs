@@ -31,8 +31,8 @@ use livekit_api::{
 };
 use livekit_protocol::ParticipantPermission;
 use ripcord_desktop::media::{
-    Allowed, Cmd, Frame, Join, P1080_60, P1440_30, Preset, Session, ShareSound, ShareSource,
-    audio::Devices,
+    Allowed, Cmd, Frame, Join, P1080_60, P1080_120, P1440_30, Preset, Session, ShareSound,
+    ShareSource, audio::Devices,
 };
 
 const ROOM: &str = "media-test";
@@ -627,10 +627,11 @@ async fn advanced_noise_suppression_switches_on_the_live_mic() {
     .await;
     let mic = viewer.publication(TrackSource::Microphone).unwrap();
     let before = viewer.received(TrackSource::Microphone).frames;
-    session.send(Cmd::Devices(Devices {
+    let mut devices = Devices {
         advanced_noise_suppression: true,
         ..Default::default()
-    }));
+    };
+    session.send(Cmd::Devices(devices.clone()));
     assert!(
         loud_in_a_second(&viewer).await < 10,
         "steady tone suppressed"
@@ -644,7 +645,11 @@ async fn advanced_noise_suppression_switches_on_the_live_mic() {
         Some(mic.clone())
     );
     assert!(session.take_problem().is_none());
-    session.send(Cmd::Devices(Devices::default()));
+    session.send(Cmd::Transmit(false));
+    devices.processing.noise_suppression = false;
+    session.send(Cmd::Devices(devices));
+    assert_eq!(loud_in_a_second(&viewer).await, 0, "reopening stays muted");
+    session.send(Cmd::Transmit(true));
     assert!(loud_in_a_second(&viewer).await > 50, "the mic is back");
     assert_eq!(viewer.publication(TrackSource::Microphone), Some(mic));
     session.leave().await;
@@ -770,13 +775,19 @@ async fn mic_mute_deafen_share_watch_and_revoke() {
         "the share stays one published track"
     );
 
-    let (old_audio, _) = viewer.publication(TrackSource::ScreenshareAudio).unwrap();
-    session.send(Cmd::Share(Some((
-        ShareSource::Synthetic,
-        ShareSound::System,
-        P1440_30,
-    ))));
-    sample_share(&viewer, 2560, 1440, Some(&old_audio)).await;
+    // A rate-only change also needs a fresh encoding. Measure delivery, not
+    // a hardware-dependent minimum FPS on shared CI machines.
+    for preset in [P1080_120, P1440_30] {
+        let (old_audio, _) = viewer.publication(TrackSource::ScreenshareAudio).unwrap();
+        session.send(Cmd::Share(Some((
+            ShareSource::Synthetic,
+            ShareSound::System,
+            preset,
+        ))));
+        eprintln!("target {}", preset.name);
+        sample_share(&viewer, preset.width, preset.height, Some(&old_audio)).await;
+        assert_eq!(session.read(|s| s.sharing.unwrap().1), preset);
+    }
 
     // Revoking video unpublishes both sources and clears the preview.
     session.send(Cmd::Camera(Some("ripcord:synthetic".into())));

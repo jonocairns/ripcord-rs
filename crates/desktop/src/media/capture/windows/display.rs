@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 pub(super) use picker::{lookup, lookup_app};
 use windows::{
-    Foundation::TypedEventHandler,
+    Foundation::{TimeSpan, TypedEventHandler},
     Graphics::{Capture::Direct3D11CaptureFramePool, DirectX::DirectXPixelFormat},
     Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
 };
@@ -53,6 +53,13 @@ pub(super) fn run(worker: &mut Worker, target: &picker::Target, preset: Preset) 
     let format = DirectXPixelFormat::B8G8R8A8UIntNormalized;
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&gpu.device, format, 2, size)?;
     let session = pool.CreateCaptureSession(&target.item)?;
+    // WGC can default to 16 ms. Ask for 1 ms (100 ns ticks) and pace below.
+    // Older Windows versions lack this setting, so keep their default.
+    if preset.fps == 120
+        && let Err(error) = session.SetMinUpdateInterval(TimeSpan { Duration: 10_000 })
+    {
+        tracing::debug!(%error, "Using the default Windows capture interval");
+    }
     // Only notifications cross threads. Neither the event handler nor WGC can
     // queue an unbounded number of frames while libwebrtc is busy.
     let (wake, events) = mpsc::sync_channel(1);

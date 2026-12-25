@@ -67,16 +67,54 @@ pub fn pcm_track(name: &str) -> (LocalAudioTrack, PcmSender) {
     (track, PcmSender(native))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Processing {
+    pub echo_cancellation: bool,
+    pub noise_suppression: bool,
+    pub automatic_gain_control: bool,
+}
+
+impl Default for Processing {
+    fn default() -> Self {
+        Self {
+            echo_cancellation: true,
+            noise_suppression: true,
+            automatic_gain_control: true,
+        }
+    }
+}
+
 /// The chosen devices by name; `None` is the system default.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Devices {
     pub input: Option<String>,
     pub output: Option<String>,
+    pub processing: Processing,
     pub advanced_noise_suppression: bool,
 }
 
+impl Devices {
+    /// Device and gain edits resend the saved Advanced preference. After an
+    /// overload, only re-enable it once the user has switched suppression off.
+    pub(super) fn with_fallback(mut self, overloaded: &mut bool) -> Self {
+        if !self.processing.noise_suppression || !self.advanced_noise_suppression {
+            *overloaded = false;
+        } else if *overloaded {
+            self.advanced_noise_suppression = false;
+        }
+        self
+    }
+}
+
+const TEST_INPUT: &str = "Synthetic microphone";
+const TEST_OUTPUT: &str = "Synthetic headphones";
+
 /// The input and output device names cpal can open.
 pub fn list_devices() -> (Vec<String>, Vec<String>) {
+    if std::env::var_os("RIPCORD_FAKE_AUDIO").is_some_and(|v| v == "1") {
+        return (vec![TEST_INPUT.into()], vec![TEST_OUTPUT.into()]);
+    }
     let host = cpal::default_host();
     let names = |devices: Option<Vec<cpal::Device>>| {
         devices
@@ -221,11 +259,17 @@ pub struct Playback {
     pub loud: u64,
 }
 
+#[derive(Clone)]
+pub(super) enum MicTarget {
+    Call(PcmSender),
+    Monitor,
+}
+
 pub struct Audio {
     mixer: Mixer,
     flags: Arc<Flags>,
-    /// The mic track's sender; `None` for a listen-only session.
-    mic: Option<PcmSender>,
+    /// A local test never owns a track. Listen-only calls have no mic.
+    mic: Option<MicTarget>,
     gate: Arc<Mutex<mic::Gate>>,
     pub(super) filter_failed: bool,
     fake: Option<Arc<Mutex<Playback>>>,
@@ -243,11 +287,83 @@ impl Drop for Audio {
     }
 }
 
+/// The settings page owns the only sender. Closing it stops both devices;
+/// rapid edits during a slow open coalesce to the most recent selection.
+pub(crate) async fn monitor(
+    mut settings: tokio::sync::watch::Receiver<Devices>,
+    levels: Arc<Mutex<Mix>>,
+    playback: Arc<Mutex<Playback>>,
+    problems: &tokio::sync::mpsc::Sender<String>,
+) -> Result<()> {
+    let mut overloaded = false;
+    loop {
+        if settings.has_changed().is_err() {
+            return Ok(());
+        }
+        let devices = settings
+            .borrow_and_update()
+            .clone()
+            .with_fallback(&mut overloaded);
+        let requested = devices.clone();
+        let levels = levels.clone();
+        let playback = playback.clone();
+        let opened = tokio::task::spawn_blocking(move || {
+            Audio::start(
+                Some(MicTarget::Monitor),
+                &requested,
+                Default::default(),
+                playback,
+                Effects::default(),
+                levels,
+                Default::default(),
+            )
+        })
+        .await?;
+        // Never open the gate for a cancelled or superseded test.
+        match settings.has_changed() {
+            Err(_) => return Ok(()),
+            Ok(true) => continue,
+            Ok(false) => {}
+        }
+        let audio = opened?;
+        anyhow::ensure!(
+            (devices.input.is_none() || devices.input == audio.opened.0)
+                && (devices.output.is_none() || devices.output == audio.opened.1),
+            "Select a connected microphone and speaker."
+        );
+        if audio.filter_failed {
+            let _ = problems.try_send(
+                "Advanced noise suppression couldn't start. Testing with standard suppression."
+                    .into(),
+            );
+        }
+        let permit = tokio::sync::watch::Sender::new(());
+        audio.set_transmitting(Some(permit.subscribe()));
+        loop {
+            tokio::select! {
+                changed = settings.changed() => {
+                    if changed.is_err() { return Ok(()); }
+                    break;
+                }
+                _ = audio.lost.notified() => anyhow::bail!("Audio device disconnected."),
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                    if audio.filter_overloaded() {
+                        overloaded = true;
+                        let _ = problems.try_send("Advanced noise suppression couldn't keep up. Testing with standard suppression.".into());
+                        break;
+                    }
+                    anyhow::ensure!(!audio.default_changed(&devices), "The default audio device changed. Restart the test.");
+                }
+            }
+        }
+    }
+}
+
 impl Audio {
     /// Opens the devices: the mic only when `mic` is set, the speakers always.
     /// A stream that fails later signals `lost`.
-    pub(crate) fn start(
-        mic: Option<PcmSender>,
+    pub(super) fn start(
+        mic: Option<MicTarget>,
         devices: &Devices,
         lost: Arc<tokio::sync::Notify>,
         playback: Arc<Mutex<Playback>>,
@@ -310,18 +426,40 @@ impl Audio {
         // Don't load the model on every retry while a device is unavailable.
         let (tx, rx) = std::sync::mpsc::sync_channel(5);
         let names = self.open_streams(devices, self.mic.as_ref().map(|_| tx), stop)?;
-        if let Some(sender) = self.mic.clone() {
-            let filter = if devices.advanced_noise_suppression {
+        if let Some(target) = self.mic.clone() {
+            let advanced =
+                devices.processing.noise_suppression && devices.advanced_noise_suppression;
+            let filter = if advanced {
                 mic::load_filter()
                     .inspect_err(|error| tracing::warn!(%error, "loading DPDFNet"))
                     .ok()
             } else {
                 None
             };
-            self.filter_failed = devices.advanced_noise_suppression && filter.is_none();
-            mic::start(self.gate.clone(), rx, filter, move |chunk| {
-                let _ = sender.send(chunk);
-            })
+            self.filter_failed = advanced && filter.is_none();
+            let local = self.flags.effects.clone();
+            mic::start(
+                self.gate.clone(),
+                rx,
+                devices.processing,
+                filter,
+                move |chunk| {
+                    match &target {
+                        MicTarget::Call(sender) => {
+                            let _ = sender.send(chunk);
+                        }
+                        MicTarget::Monitor => {
+                            // A test owns a private effects queue, mixed at master volume.
+                            // Discard old audio if playback falls behind by 50 ms.
+                            let mut queue = local.0.lock().unwrap();
+                            if queue.len() >= 5 * CHUNK {
+                                queue.drain(..CHUNK);
+                            }
+                            queue.extend(chunk.into_iter().map(i32::from));
+                        }
+                    }
+                },
+            )
             .context(InputOpen)?;
         }
         Ok(names)
@@ -373,13 +511,14 @@ impl Audio {
         if let Some(playback) = &self.fake {
             spawn_fake_devices(
                 mic,
+                matches!(self.mic, Some(MicTarget::Monitor)),
                 gate,
                 self.flags.clone(),
                 self.mixer.clone(),
                 playback.clone(),
                 stop,
             );
-            return Ok((None, None));
+            return Ok((Some(TEST_INPUT.into()), Some(TEST_OUTPUT.into())));
         }
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (devices, mixer, flags, lost) = (
@@ -460,6 +599,7 @@ impl Audio {
 /// A 440 Hz tone in place of the mic, and a metered speaker sink.
 fn spawn_fake_devices(
     mic: Option<mic::Input>,
+    monitor: bool,
     gate: Arc<Mutex<mic::Gate>>,
     flags: Arc<Flags>,
     mixer: Mixer,
@@ -467,6 +607,12 @@ fn spawn_fake_devices(
     stop: std::sync::mpsc::Receiver<()>,
 ) {
     tokio::spawn(async move {
+        // The test must exercise the capture APM. Call fixtures inject a
+        // steady post-APM tone so echo from a peer cannot cancel the fixture.
+        let mut capture = mic
+            .as_ref()
+            .filter(|_| monitor)
+            .map(|tx| mic::capture(tx.clone(), gate.clone(), RATE, 1));
         let mut phase = 0f64;
         let step = 2.0 * std::f64::consts::PI * 440.0 / RATE as f64;
         let mut tick = tokio::time::interval(Duration::from_millis(10));
@@ -487,17 +633,22 @@ fn spawn_fake_devices(
                 meter.loud += u64::from(peak > 1000);
             }
             let Some(mic) = &mic else { continue };
-            let mut gate = gate.lock().unwrap();
-            let Some(generation) = gate.current() else {
-                continue;
-            };
             let chunk: Vec<i16> = (0..CHUNK)
                 .map(|_| {
                     phase += step;
                     (phase.sin() * 8000.0) as i16
                 })
                 .collect();
-            gate.enqueue(mic, generation, chunk);
+            if let Some(capture) = &mut capture {
+                gate.lock().unwrap().render(&output);
+                let tone = std::array::from_fn::<_, CHUNK, _>(|i| chunk[i] as f32 / 32768.);
+                capture(&tone, 10);
+            } else {
+                let mut gate = gate.lock().unwrap();
+                if let Some(generation) = gate.current() {
+                    gate.enqueue(mic, generation, chunk);
+                }
+            }
         }
     });
 }
@@ -728,6 +879,30 @@ fn run_devices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overload_fallback_survives_unrelated_edits_until_suppression_is_toggled() {
+        let mut overloaded = true;
+        let mut saved = Devices {
+            advanced_noise_suppression: true,
+            ..Default::default()
+        };
+        saved.processing.automatic_gain_control = false;
+        saved.processing.echo_cancellation = false;
+        saved.input = Some(TEST_INPUT.into());
+        let actual = saved.clone().with_fallback(&mut overloaded);
+        assert!(!actual.advanced_noise_suppression);
+        assert_eq!(actual.processing, saved.processing);
+        assert_eq!(actual.input, saved.input);
+        saved.processing.noise_suppression = false;
+        saved.clone().with_fallback(&mut overloaded);
+        saved.processing.noise_suppression = true;
+        assert!(
+            saved
+                .with_fallback(&mut overloaded)
+                .advanced_noise_suppression
+        );
+    }
 
     #[test]
     fn silent_drains_and_empty_callbacks_do_not_advance_playout() {

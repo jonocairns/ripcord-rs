@@ -78,11 +78,37 @@ pub struct Preset {
     pub fps: u32,
 }
 
+pub const P720_30: Preset = Preset {
+    name: "720p30",
+    width: 1280,
+    height: 720,
+    fps: 30,
+};
+pub const P720_60: Preset = Preset {
+    name: "720p60",
+    fps: 60,
+    ..P720_30
+};
+pub const P720_120: Preset = Preset {
+    name: "720p120",
+    fps: 120,
+    ..P720_30
+};
+pub const P1080_30: Preset = Preset {
+    name: "1080p30",
+    fps: 30,
+    ..P1080_60
+};
 pub const P1080_60: Preset = Preset {
     name: "1080p60",
     width: 1920,
     height: 1080,
     fps: 60,
+};
+pub const P1080_120: Preset = Preset {
+    name: "1080p120",
+    fps: 120,
+    ..P1080_60
 };
 pub const P1440_30: Preset = Preset {
     name: "1440p30",
@@ -90,15 +116,36 @@ pub const P1440_30: Preset = Preset {
     height: 1440,
     fps: 30,
 };
-/// The screen-share presets the picker offers.
-pub const SCREEN_PRESETS: [Preset; 2] = [P1080_60, P1440_30];
-/// v2.8's default camera size and rate.
-pub const CAMERA: Preset = Preset {
-    name: "720p30",
-    width: 1280,
-    height: 720,
-    fps: 30,
+pub const P1440_60: Preset = Preset {
+    name: "1440p60",
+    fps: 60,
+    ..P1440_30
 };
+/// Picker order, grouped by resolution and then ascending frame rate.
+pub const SCREEN_PRESETS: [Preset; 8] = [
+    P720_30, P720_60, P720_120, P1080_30, P1080_60, P1080_120, P1440_30, P1440_60,
+];
+/// v2.8's default camera size and rate.
+pub const CAMERA: Preset = P720_30;
+
+impl Preset {
+    pub fn screen(name: &str) -> Option<Self> {
+        SCREEN_PRESETS.into_iter().find(|p| p.name == name)
+    }
+}
+
+impl serde::Serialize for Preset {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Preset {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Ok(Self::screen(&name).unwrap_or(P1080_60))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
@@ -594,6 +641,7 @@ impl Session {
             talk_epoch: None,
             deafened: join.deafened,
             devices: join.devices,
+            filter_overloaded: false,
             watch: Vec::new(),
             subscribed: HashMap::new(),
             last_frames: HashMap::new(),
@@ -830,6 +878,7 @@ struct Worker {
     talk_epoch: Option<u64>,
     deafened: bool,
     devices: Devices,
+    filter_overloaded: bool,
     /// Watch the same participant and source even if LiveKit replaces its SID.
     watch: Vec<(String, TrackSource)>,
     /// TrackUnsubscribed fires before publication.track() is cleared. Only
@@ -998,6 +1047,7 @@ impl Worker {
                     self.stats().await;
                     if self.audio.as_ref().is_some_and(Audio::filter_overloaded) {
                         // Fall back for this call without changing the saved preference.
+                        self.filter_overloaded = true;
                         self.devices.advanced_noise_suppression = false;
                         self.problem("Advanced noise suppression couldn't keep up. Switched to standard noise suppression for this call.".into());
                         self.hearing.action.fresh("voice.input").stage(Stage::Apply, Reason::DeviceFallback);
@@ -1171,7 +1221,10 @@ impl Worker {
         }
         // Keep playback running if publishing the microphone fails.
         self.audio = None;
-        let mic = self.mic.as_ref().map(|(_, tx)| tx.clone());
+        let mic = self
+            .mic
+            .as_ref()
+            .map(|(_, tx)| audio::MicTarget::Call(tx.clone()));
         let (devices, lost) = (self.devices.clone(), self.lost.clone());
         let playback = self.shared.playback.clone();
         let effects = self.shared.effects.clone();
@@ -1386,7 +1439,7 @@ impl Worker {
                 };
                 self.device_retry = None;
                 self.audio_failed = false;
-                self.devices = devices;
+                self.devices = devices.with_fallback(&mut self.filter_overloaded);
                 self.reopen_devices(operation).await;
             }
         }
@@ -2146,8 +2199,14 @@ mod tests {
     #[test]
     fn bitrates_follow_v2_8s_tables() {
         // The presets the app offers, from the tables by hand.
+        assert_eq!(bitrate_kbps(Profile::Screen, P720_30), (1500, 4000));
+        assert_eq!(bitrate_kbps(Profile::Screen, P720_60), (2500, 7000));
+        assert_eq!(bitrate_kbps(Profile::Screen, P720_120), (4000, 11000));
+        assert_eq!(bitrate_kbps(Profile::Screen, P1080_30), (2800, 8500));
         assert_eq!(bitrate_kbps(Profile::Screen, P1080_60), (4000, 14000));
+        assert_eq!(bitrate_kbps(Profile::Screen, P1080_120), (4000, 22000));
         assert_eq!(bitrate_kbps(Profile::Screen, P1440_30), (4000, 14000));
+        assert_eq!(bitrate_kbps(Profile::Screen, P1440_60), (4000, 24000));
         assert_eq!(bitrate_kbps(Profile::Camera, CAMERA), (1400, 2500));
         // Start caps apply to screens only; tiers round up on both axes, and
         // anything bigger than the table uses its last row.
