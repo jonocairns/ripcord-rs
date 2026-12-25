@@ -34,7 +34,16 @@ final class VoiceModel {
     /// Whether the user muted, apart from deafening.
     private(set) var muteIntent = false
     private(set) var deafened = false
-    private(set) var speakerOn: Bool?
+    private(set) var speakerOn: Bool? {
+        didSet {
+            #if !targetEnvironment(simulator)
+                // Only the actual receiver route should blank the screen at the ear.
+                if speakerOn != oldValue {
+                    UIDevice.current.isProximityMonitoringEnabled = speakerOn == false
+                }
+            #endif
+        }
+    }
     @ObservationIgnored private var receiverSession: SessionRequirementHandle?
     /// Users heard in the last half second. While deafened nothing is
     /// heard, so it shows who LiveKit says is speaking instead.
@@ -211,7 +220,7 @@ final class VoiceModel {
     func refreshAudioRoute() {
         guard channelId != nil else { return }
         let outputs: [AVAudioSession.Port]
-        if AudioManager.shared.isManualRenderingMode {
+        if Self.syntheticAudio {
             // Synthetic calls have no device route. Exercise LiveKit's preference only.
             outputs = [AudioManager.shared.isSpeakerOutputPreferred ? .builtInSpeaker : .builtInReceiver]
         } else {
@@ -229,7 +238,7 @@ final class VoiceModel {
         let failure = "Couldn’t switch to the earpiece."
         if errorMessage == failure { errorMessage = nil }
         audio.isSpeakerOutputPreferred = !speakerOn
-        if speakerOn && !audio.isManualRenderingMode {
+        if speakerOn && !Self.syntheticAudio {
             // LiveKit 2.21 ignores the preference in .playback. Keep .playAndRecord
             // through listen-only, mute and room replacement. This only configures
             // the session; it neither starts input nor publishes a microphone.
@@ -461,14 +470,18 @@ final class VoiceModel {
 
     // MARK: Media
 
+    // Querying WebRTC's rendering mode can wait on its audio worker during a route change.
+    #if DEBUG && targetEnvironment(simulator)
+        private static let syntheticAudio = SyntheticAudio.enableIfRequested()
+    #else
+        private static let syntheticAudio = false
+    #endif
+
     /// The audio session for voice chat. On the simulator, with
     /// RIPCORD_SYNTHETIC_AUDIO=1, a tone replaces the host's audio devices.
     private static let captureOptions: AudioCaptureOptions = {
-        var options = AudioCaptureOptions()
-        #if DEBUG && targetEnvironment(simulator)
-            // Noise suppression otherwise learns to remove the steady tone.
-            if SyntheticAudio.enableIfRequested() { options = .noProcessing }
-        #endif
+        // Noise suppression otherwise learns to remove the steady tone.
+        let options: AudioCaptureOptions = syntheticAudio ? .noProcessing : AudioCaptureOptions()
         // The default (voice processing) keeps the input open while muted,
         // so iOS would show the microphone in use. Restarting the engine
         // without input closes it.
