@@ -17,7 +17,9 @@ use std::future::Future;
 use ripcord_protocol::{
     ErrorCode, Method,
     methods::*,
-    voice::{VoiceJoin, VoiceLeave, VoiceRestoreOrJoin, VoiceUpdateState, VoiceWatch},
+    voice::{
+        VoiceJoin, VoiceLeave, VoiceRestoreOrJoin, VoiceUpdateState, VoiceWatch, VoiceWatchTrack,
+    },
 };
 use serde_json::Value;
 
@@ -208,6 +210,9 @@ pub async fn dispatch(
         }
         VoiceLeave::NAME => call::<VoiceLeave, _, _>(params, |_| voice::leave(s)).await,
         VoiceWatch::NAME => call::<VoiceWatch, _, _>(params, |p| voice::watch(s, p)).await,
+        VoiceWatchTrack::NAME => {
+            call::<VoiceWatchTrack, _, _>(params, |p| voice::watch_track(s, p)).await
+        }
         VoiceUpdateState::NAME => {
             call::<VoiceUpdateState, _, _>(params, |p| voice::update_state(s, p)).await
         }

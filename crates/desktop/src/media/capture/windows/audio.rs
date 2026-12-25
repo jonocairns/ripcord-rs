@@ -135,7 +135,7 @@ pub(super) fn run(worker: &mut Worker, pid: Option<u32>) -> Result<()> {
         .context("Initializing COM for audio capture")?;
     let _apartment = Apartment;
 
-    // Display pins the selected PID across handoff. Keep our own handle to
+    // The picker pins the selected PID across handoff. Keep our own handle to
     // its original process and observe exit even while WASAPI has no packets.
     let process = pid
         .map(|pid| unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid).map(|h| Owned::new(h)) })
@@ -231,17 +231,17 @@ mod tests {
     }
 
     #[test]
-    fn window_includes_only_its_tree_display_excludes_our_tree() {
-        let window = target(Some(91));
-        assert_eq!(window.TargetProcessId, 91);
+    fn app_includes_only_its_tree_system_excludes_our_tree() {
+        let app = target(Some(91));
+        assert_eq!(app.TargetProcessId, 91);
         assert_eq!(
-            window.ProcessLoopbackMode,
+            app.ProcessLoopbackMode,
             PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
         );
-        let display = target(None);
-        assert_eq!(display.TargetProcessId, std::process::id());
+        let system = target(None);
+        assert_eq!(system.TargetProcessId, std::process::id());
         assert_eq!(
-            display.ProcessLoopbackMode,
+            system.ProcessLoopbackMode,
             PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
         );
     }

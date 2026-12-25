@@ -4,15 +4,14 @@
 // Screen share comes from the media spike (spikes/desktop-media), whose
 // audio half is the ScreenCaptureKit code from
 // apps/desktop/sidecar/src/macos_app_audio_capture.swift: the same 48 kHz mono
-// float target and AVAudioConverter path. One SCStream delivers full-range
-// NV12 frames, which go straight into libwebrtc's VideoToolbox encoder, and
-// the audio: the whole system except Ripcord for a display, or the window's
-// own app for a window.
+// float target and AVAudioConverter path. Full-range NV12 frames go straight
+// into libwebrtc's VideoToolbox encoder. Audio uses its own content filter.
 //
 // Every callback into Rust runs inside an autorelease pool. libwebrtc's
 // Objective-C bridge autoreleases per frame, and without a pool the frames
 // leak as IOSurfaces.
 
+import AppKit
 import AVFoundation
 import CoreMedia
 import CoreVideo
@@ -29,6 +28,20 @@ private let pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
 private let kindDisplay: Int32 = 0
 private let kindWindow: Int32 = 1
 private let kindSynthetic: Int32 = 2
+private let kindAudioApp: Int32 = 3
+
+// NSRunningApplication identifies one launch, even if the PID is reused.
+// As on Windows, refreshing the picker invalidates the previous tokens.
+private let pickerLock = NSLock()
+private var lastToken: UInt32 = 0
+private var audioApps: [UInt32: NSRunningApplication] = [:]
+
+// A minimized, hidden or off-Space app can still play sound. Keep these
+// results separate from the on-screen windows eligible for the picture.
+private func audioApplications() async throws -> [SCRunningApplication] {
+    let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+    return content.applications
+}
 
 private func fail(_ message: String) -> NSError {
     NSError(domain: "ripcordmedia", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
@@ -86,6 +99,9 @@ private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
     let audioQueue = DispatchQueue(label: "ripcord.capture.audio")
     let targetFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
     var stream: SCStream?
+    var audioStream: SCStream?
+    var appExit: DispatchSourceProcess?
+    var audioStopped = false // audioQueue only
     var timer: DispatchSourceTimer?
     var audioTimer: DispatchSourceTimer?
     var pool: CVPixelBufferPool?
@@ -96,14 +112,13 @@ private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
         super.init(ctx: ctx, fps: fps, onVideo: onVideo, onEnded: onEnded)
     }
 
-    func start(kind: Int32, id: UInt32, width: Int, height: Int, audio: Bool) async throws {
+    func start(kind: Int32, id: UInt32, width: Int, height: Int, audio: Int32, appToken: UInt32) async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let filter: SCContentFilter
         if kind == kindWindow {
             guard let window = content.windows.first(where: { $0.windowID == id }) else {
                 throw fail("That window is no longer open.")
             }
-            // Only this window reaches the share, and audio comes from its app.
             filter = SCContentFilter(desktopIndependentWindow: window)
         } else {
             guard let display = content.displays.first(where: { $0.displayID == id }) else {
@@ -122,18 +137,60 @@ private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
         configuration.pixelFormat = pixelFormat
         configuration.queueDepth = 6
         configuration.showsCursor = true
-        configuration.capturesAudio = audio
+        // Reuse the video stream only when both filters cover a whole display.
+        let combined = audio == 1 && kind == kindDisplay
+        configuration.capturesAudio = combined
         configuration.excludesCurrentProcessAudio = true
         configuration.sampleRate = 48_000
         configuration.channelCount = 1
 
         let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
+        self.stream = stream
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
-        if audio {
+        if combined {
             try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+        } else if audio != 0 {
+            guard let display = content.displays.first else { throw fail("No display for audio capture.") }
+            let audioFilter: SCContentFilter
+            switch audio {
+            case 1:
+                audioFilter = SCContentFilter(display: display, excludingWindows: [])
+            case 2:
+                let applications = try await audioApplications()
+                guard let selected = pickerLock.withLock({ audioApps[appToken] }),
+                      let app = applications.first(where: { $0.processID == selected.processIdentifier }),
+                      app.processID != ProcessInfo.processInfo.processIdentifier,
+                      !selected.isTerminated else { throw fail("That audio app is no longer available.") }
+                let exit = DispatchSource.makeProcessSource(identifier: app.processID, eventMask: .exit, queue: audioQueue)
+                exit.setEventHandler { [weak self] in
+                    self?.audioStopped = true
+                    self?.ended()
+                }
+                exit.resume()
+                appExit = exit
+                guard NSRunningApplication(processIdentifier: app.processID) == selected else {
+                    throw fail("That audio app has closed. Choose it again.")
+                }
+                audioFilter = SCContentFilter(display: display, including: [app], exceptingWindows: [])
+            default:
+                throw fail("Invalid audio choice.")
+            }
+            // This stream has no screen output. It must never supply a frame
+            // in place of the window or display chosen above.
+            let sound = SCStreamConfiguration()
+            sound.width = 2
+            sound.height = 2
+            sound.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+            sound.capturesAudio = true
+            sound.excludesCurrentProcessAudio = true
+            sound.sampleRate = 48_000
+            sound.channelCount = 1
+            let audioStream = SCStream(filter: audioFilter, configuration: sound, delegate: self)
+            self.audioStream = audioStream
+            try audioStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+            try await audioStream.startCapture()
         }
         try await stream.startCapture()
-        self.stream = stream
     }
 
     /// A moving box and stripes on a gradient, drawn into pooled NV12 buffers
@@ -190,6 +247,13 @@ private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
 
     override func stop() async {
         videoQueue.sync { stopped = true }
+        audioQueue.sync { audioStopped = true }
+        appExit?.cancel()
+        if let audioStream {
+            try? await audioStream.stopCapture()
+            try? audioStream.removeStreamOutput(self, type: .audio)
+            self.audioStream = nil
+        }
         if let stream {
             try? await stream.stopCapture()
             try? stream.removeStreamOutput(self, type: .screen)
@@ -204,7 +268,6 @@ private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        fputs("[ripcordmedia] screen capture stopped: \(error.localizedDescription)\n", stderr)
         ended()
     }
 
@@ -220,6 +283,7 @@ private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
             else { return }
             deliver(image, at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds)
         case .audio:
+            guard !audioStopped else { return }
             do {
                 let converted = try convert(sampleBuffer: sampleBuffer)
                 guard let samples = converted.floatChannelData?.pointee else { return }
@@ -347,7 +411,7 @@ private final class CameraCapture: Capture, AVCaptureVideoDataOutputSampleBuffer
     }
 }
 
-/// Lists the displays (kind 0) and windows (kind 1) that can be shared, by
+/// Lists displays (kind 0), windows (kind 1) and audio apps (kind 3) by
 /// calling `onSource` for each. Returns false when ScreenCaptureKit refuses,
 /// as it does without Screen Recording permission.
 @_cdecl("rc_list_sources")
@@ -355,9 +419,6 @@ public func rcListSources(_ ctx: UnsafeMutableRawPointer?, _ onSource: RcSourceC
     let ownPID = ProcessInfo.processInfo.processIdentifier
     let result = blocking { try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true) }
     guard case .success(let content) = result else {
-        if case .failure(let error) = result {
-            fputs("[ripcordmedia] listing sources: \(error.localizedDescription)\n", stderr)
-        }
         return false
     }
     for (index, display) in content.displays.enumerated() {
@@ -372,6 +433,22 @@ public func rcListSources(_ ctx: UnsafeMutableRawPointer?, _ onSource: RcSourceC
         let title = window.title.map { $0.isEmpty ? app.applicationName : "\(app.applicationName): \($0)" }
             ?? app.applicationName
         title.withCString { onSource(ctx, kindWindow, window.windowID, $0) }
+    }
+    let applications = blocking { try await audioApplications() }
+    pickerLock.withLock {
+        audioApps.removeAll()
+        guard case .success(let apps) = applications else { return }
+        for app in apps {
+            guard app.processID > 0, app.processID != ownPID, !app.applicationName.isEmpty,
+                  let running = NSRunningApplication(processIdentifier: app.processID),
+                  running.activationPolicy == .regular, !running.isTerminated,
+                  running.bundleIdentifier == app.bundleIdentifier, lastToken < UInt32.max
+            else { continue }
+            lastToken += 1
+            audioApps[lastToken] = running
+            let name = "\(app.applicationName) (\(app.processID))"
+            name.withCString { onSource(ctx, kindAudioApp, lastToken, $0) }
+        }
     }
     return true
 }
@@ -395,19 +472,21 @@ public func rcListCameras(_ ctx: UnsafeMutableRawPointer?, _ onCamera: RcCameraC
 /// Blocks until capture starts, so call it off the main thread.
 @_cdecl("rc_capture_start")
 public func rcCaptureStart(
-    _ kind: Int32, _ id: UInt32, _ width: Int32, _ height: Int32, _ fps: Int32, _ audio: Bool,
+    _ kind: Int32, _ id: UInt32, _ width: Int32, _ height: Int32, _ fps: Int32, _ audio: Int32, _ appToken: UInt32,
     _ ctx: UnsafeMutableRawPointer?, _ onVideo: RcVideoCallback, _ onAudio: RcAudioCallback, _ onEnded: RcEndedCallback,
     _ errorOut: UnsafeMutablePointer<CChar>, _ errorLen: Int
 ) -> UnsafeMutableRawPointer? {
     let capture = ScreenCapture(ctx: ctx, fps: Int(fps), onVideo: onVideo, onAudio: onAudio, onEnded: onEnded)
     if kind == kindSynthetic {
-        capture.startSynthetic(width: Int(width), height: Int(height), fps: Int(fps), audio: audio)
+        capture.startSynthetic(width: Int(width), height: Int(height), fps: Int(fps), audio: audio != 0)
         return Unmanaged.passRetained(capture).toOpaque()
     }
     let result = blocking {
-        try await capture.start(kind: kind, id: id, width: Int(width), height: Int(height), audio: audio)
+        try await capture.start(kind: kind, id: id, width: Int(width), height: Int(height), audio: audio, appToken: appToken)
     }
     if case .failure(let failure) = result {
+        // Either stream may already be delivering callbacks into Rust.
+        _ = blocking { await capture.stop() }
         strlcpy(errorOut, failure.localizedDescription, errorLen)
         return nil
     }

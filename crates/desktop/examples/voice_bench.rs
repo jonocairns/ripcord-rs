@@ -7,7 +7,7 @@
 //! ```text
 //! voice_bench --url https://chat.example.org --identity vera --password pw [--name Vera] \
 //!   [--channel "General Voice"] [--size 1280x820] [--share-source "Exact picker label" | --share-window MAC_ID] \
-//!   [--preset 1080p60|1440p30] [--camera] [--watch [camera]] \
+//!   [--share-audio system|"App name (pid)"] [--preset 1080p60|1440p30] [--camera] [--watch [camera|all]] \
 //!   [--output DEVICE] [--settings voice|invites|server] [--picker] \
 //!   [--confirm-delete NAME] [--no-voice]
 //! ```
@@ -28,7 +28,7 @@ use ripcord_client::{
 use ripcord_desktop::{
     app::{RipcordApp, Screen},
     chat::Action,
-    media::{self, ShareSource},
+    media::{self, ShareSound, ShareSource},
     settings::Page,
 };
 
@@ -60,12 +60,30 @@ fn main() {
             Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))
         })
         .unwrap_or((1280., 820.));
+    let listing = (args.contains_key("share-source") || args.contains_key("share-audio"))
+        .then(|| media::capture::list_sources().expect("could not open the capture picker"));
+    let sound = match get("share-audio").as_deref() {
+        None => ShareSound::Off,
+        Some("system") => ShareSound::System,
+        Some(label) => {
+            let mut matches = listing
+                .as_ref()
+                .unwrap()
+                .apps
+                .iter()
+                .filter(|(_, name)| name == label);
+            let (id, _) = matches.next().expect("no exact audio app match");
+            assert!(matches.next().is_none(), "ambiguous audio app");
+            ShareSound::App(*id)
+        }
+    };
     let share = match (get("share-source"), get("share-window")) {
         (Some(label), None) => {
             // Windows tokens belong to the enumerating process. Keep the selected
             // item, so a later window with the same title can't replace it.
-            let mut matches = media::capture::list_sources()
-                .expect("could not open the capture picker")
+            let mut matches = listing
+                .unwrap()
+                .pictures
                 .into_iter()
                 .filter(|s| s.name == label);
             let item = matches.next().expect("no exact picker label match");
@@ -83,11 +101,7 @@ fn main() {
         _ => media::P1080_60,
     };
     let camera = args.contains_key("camera");
-    // Watches the first remote screen share, or with `camera` the first camera.
-    let watch = get("watch").map(|w| match w.as_str() {
-        "camera" => TrackSource::Camera,
-        _ => TrackSource::Screenshare,
-    });
+    let watch = get("watch");
     let name = get("name");
     let page = get("settings").map(|p| match p.as_str() {
         "voice" => Page::Voice,
@@ -198,25 +212,32 @@ fn main() {
                             done[2] = true;
                             voice.update(cx, |v, cx| {
                                 v.share_preset = preset;
-                                v.share(source, cx)
+                                v.share(source, sound, cx)
                             });
                         }
                         if camera && in_voice && !done[0] {
                             done[0] = true;
                             voice.update(cx, |v, cx| v.set_camera(true, cx));
                         }
-                        if let (Some(source), true) = (watch, in_voice) {
-                            let sid = voice
-                                .read(cx)
-                                .read(|s| {
-                                    s.videos
-                                        .iter()
-                                        .find(|v| v.source == source)
-                                        .map(|v| v.sid.clone())
-                                })
-                                .flatten();
-                            if sid.is_some() && sid != voice.read(cx).watching() {
-                                voice.update(cx, |v, cx| v.watch(sid, cx));
+                        if let (Some(mode), true) = (watch.as_deref(), in_voice) {
+                            let source = if mode == "camera" {
+                                TrackSource::Camera
+                            } else {
+                                TrackSource::Screenshare
+                            };
+                            let videos = voice.read(cx).read(|s| s.videos.clone()).unwrap();
+                            for video in videos {
+                                if mode != "all" && video.source != source {
+                                    continue;
+                                }
+                                if let Some(user) =
+                                    ripcord_desktop::voice::user_id_of(&video.identity)
+                                {
+                                    voice.update(cx, |v, cx| v.watch(user, video.source, true, cx));
+                                }
+                                if mode != "all" {
+                                    break;
+                                }
                             }
                         }
                         if let (Some(page), false) = (page, done[3]) {

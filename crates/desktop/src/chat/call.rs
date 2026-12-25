@@ -102,6 +102,11 @@ pub(super) struct CallButtons {
     pub leave: Button,
 }
 
+// Keep the six controls on one line when wrapping would cost a row of video.
+fn narrow_stage(width: Pixels) -> bool {
+    width < logical(ui(328.))
+}
+
 pub(crate) fn voice_tile(
     name: &str,
     user_id: i64,
@@ -177,8 +182,9 @@ impl ChatView {
     ) -> impl IntoElement {
         let colors = palette(cx);
         let voice = self.voice.read(cx);
-        let buttons = self.call_buttons(false, window, cx);
-        let compact = width < super::CHAT_WIDTH && crate::app::windows_frame(window, cx);
+        let buttons = self.call_buttons(Some(width), window, cx);
+        let compact = width < logical(ui(320.))
+            || (width < super::CHAT_WIDTH && crate::app::windows_frame(window, cx));
         let channel = self.state.channels.get(&id).map_or("Voice", |c| &c.name);
         let mut seats = self.state.voice_members(id);
         seats.sort_by_cached_key(|seat| self.member_name(seat.user_id).to_lowercase());
@@ -273,8 +279,8 @@ impl ChatView {
                             })),
                     ),
             )
-            .children(self.render_media(cx))
-            .when(!voice.stage.read(cx).watching, |el| {
+            .children(self.render_media(width, cx))
+            .when(self.inline_watches(cx).next().is_none(), |el| {
                 el.child(
                     v_flex()
                         .id("voice-tiles")
@@ -296,16 +302,23 @@ impl ChatView {
                     .gap(space::SM)
                     .pb(space::LG)
                     .pt(space::SM)
+                    .when(narrow_stage(width), |el| el.gap(space::XS).pb(space::SM))
                     .child(buttons.camera)
                     .child(buttons.mic)
                     .child(buttons.sound)
-                    .child(self.audio_mixer(id, false, cx))
+                    .child(self.audio_mixer(id, Some(width), cx))
                     .child(buttons.share)
                     .child(buttons.leave),
             )
     }
 
-    pub(super) fn audio_mixer(&self, room: i64, compact: bool, cx: &App) -> impl IntoElement {
+    pub(super) fn audio_mixer(
+        &self,
+        room: i64,
+        stage_width: Option<Pixels>,
+        cx: &App,
+    ) -> impl IntoElement {
+        let compact = stage_width.is_none();
         let mut members: Vec<_> = self
             .state
             .voice_members(room)
@@ -323,6 +336,7 @@ impl ChatView {
         let output = self.voice.read(cx).output.clone();
         let id = if compact { "mixer" } else { "stage-mixer" };
         let trigger = mixer_control(id, output.read(cx).master_muted(), compact, cx)
+            .when(stage_width.is_some_and(narrow_stage), |b| b.size(ui(30.)))
             .debug_selector(move || id.into());
         crate::mixer::popover(trigger, output, members)
     }
@@ -341,7 +355,14 @@ impl ChatView {
             h_flex()
                 .flex_none()
                 .gap(space::XS)
-                .when(tile, |el| el.absolute().top(space::SM).right(space::SM))
+                .when(tile, |el| {
+                    el.absolute()
+                        .top(space::SM)
+                        .left(space::SM)
+                        .right(space::SM)
+                        .flex_wrap()
+                        .justify_end()
+                })
                 .when(state.webcam_enabled, |el| {
                     el.child(self.watch_button(seat.user_id, TrackSource::Camera, tile, cx))
                 })
@@ -360,7 +381,10 @@ impl ChatView {
     ) -> Button {
         let voice = self.voice.read(cx);
         let sid = voice.video_of(user, source);
-        let watching = sid.is_some() && sid == voice.watching();
+        let watching = voice
+            .watches
+            .iter()
+            .any(|w| w.user == user && w.source == source);
         let (id, what, badge) = if source == TrackSource::Camera {
             ("watch-camera", "camera", "CAM")
         } else {
@@ -373,7 +397,14 @@ impl ChatView {
         } else {
             "Live"
         };
-        let label = format!("{action}: {}’s {what}", self.member_name(user));
+        let name = self.member_name(user);
+        let (caption, label) = if tile && (watching || sid.is_some()) {
+            let caption = format!("{action} {what}");
+            let label = format!("{caption}: {name}");
+            (caption, label)
+        } else {
+            (badge.to_owned(), format!("{action}: {name}’s {what}"))
+        };
         Button::new((id, user as u64))
             .debug_selector(move || {
                 if tile {
@@ -384,25 +415,20 @@ impl ChatView {
             })
             .compact()
             .xsmall()
-            .label(if tile && sid.is_some() {
-                format!("Watch {what}")
-            } else {
-                badge.to_owned()
-            })
+            .label(caption)
             .accessibility_label(label.clone())
             .toggled(watching)
             .when(watching, |b| b.primary())
             .when(!watching, |b| b.danger())
             // Outside the call, the badge still reports who's streaming.
-            .when(sid.is_none(), |b| {
+            .when(sid.is_none() && !watching, |b| {
                 let colors = palette(cx);
                 b.disabled(true).bg(colors.raised).text_color(colors.danger)
             })
             .tooltip(label)
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.voice.update(cx, |voice, cx| {
-                    voice.watch(if watching { None } else { sid.clone() }, cx)
-                })
+                this.voice
+                    .update(cx, |voice, cx| voice.watch(user, source, !watching, cx))
             }))
     }
 
@@ -411,8 +437,14 @@ impl ChatView {
         self.status == Status::Reconnecting || (voice.joining && voice.session.is_some())
     }
 
-    pub(super) fn call_buttons(&self, compact: bool, window: &Window, cx: &App) -> CallButtons {
+    pub(super) fn call_buttons(
+        &self,
+        stage_width: Option<Pixels>,
+        window: &Window,
+        cx: &App,
+    ) -> CallButtons {
         use CallTone::*;
+        let compact = stage_width.is_none();
         let colors = palette(cx);
         let voice = self.voice.read(cx);
         let (allowed, sharing, camera) = voice
@@ -427,6 +459,7 @@ impl ChatView {
         let held_mute = !muted && allowed.mic && !voice.transmitting();
         let control = |id: &'static str, label, icon, tone| {
             call_control(id, label, icon, tone, cx)
+                .when(stage_width.is_some_and(narrow_stage), |b| b.size(ui(30.)))
                 .debug_selector(move || {
                     if compact {
                         id.into()

@@ -45,6 +45,22 @@ After 50 warm-up frames, ONNX Runtime 1.24.4 processed 1,000 frames of synthetic
 
 On an M4 Pro, Core ML with CPU and GPU enabled preferred the CPU for all 927 operations. It averaged 4.41 ms against 4.21 ms for the CPU provider. Revisit GPU support if a test under game load shows fewer missed audio deadlines or better game frame times.
 
+## Every share starts with No audio selected
+
+The screen picker separates what people see from what they hear. **No audio** leaves the mic alone. **System audio** includes other calls and notifications but excludes Ripcord. An app choice includes its other windows and tabs. Windows uses WASAPI to include that process and its descendants. macOS uses a separate ScreenCaptureKit audio stream when the picture and audio need different filters. A missing or closed app never falls back to system audio.
+
+Before shipping, share a window with another app's sound, then a display with the same sound. Play an unrelated tone throughout. Check that it reaches the viewer only with **System audio**, and that restarting without audio keeps the picture and mic working. Quit the audio app before confirmation and during capture. The first should refuse to start and the second should stop the share.
+
+On macOS, minimize the audio app, hide it or move it to another Space. Check each state both before opening the picker and after selecting the app. Its audio should remain available without adding off-screen windows to the picture list. On Windows, try a UWP app: the frame stays in the picture list, but only its CoreWindow process should appear for audio. A missing or ambiguous owner should leave the frame available for video without offering the shared frame host for sound.
+
+If a minimized Windows app disappears from the audio list, restore it and reopen the picker. Windows can detach the app from its host window when minimized, leaving Ripcord unable to identify whose sound to capture.
+
+## Watch several streams in one call
+
+Select **LIVE** or **CAM** beside a participant to add their screen or camera to the grid. **Stop watching** removes just that video. Stopping a screen also silences its audio without muting the person’s voice or their camera.
+
+Update the server before the desktop clients if you rely on viewer sounds. Older servers can carry the videos but don’t understand the new per-stream `voice.watchTrack` notifications. The updated server still accepts `voice.watch` from clients that watch one stream at a time.
+
 ## Bitrates follow v2.8, except the screen-share start cap
 
 The tables are v2.8's `screen` and `camera` tables from `apps/client/src/components/voice-provider/video/video-bitrate-policy.ts`, unchanged. A preset picks the first row whose pixel count is at least its own, then the first column whose frame rate is at least its own. Video is H.264, one layer without simulcast, with `MaintainFramerateAndResolution`.
