@@ -11,6 +11,7 @@ mod messages;
 mod roles;
 mod users;
 mod voice;
+mod voice_alerts;
 
 use std::future::Future;
 
@@ -203,6 +204,12 @@ pub async fn dispatch(
         }
         UpdateStorageSettings::NAME => {
             call::<UpdateStorageSettings, _, _>(params, |p| media::update_storage(s, p)).await
+        }
+        GetVoiceAlerts::NAME => {
+            call::<GetVoiceAlerts, _, _>(params, |p| voice_alerts::get(s, p)).await
+        }
+        SetVoiceAlerts::NAME => {
+            call::<SetVoiceAlerts, _, _>(params, |p| voice_alerts::set(s, p)).await
         }
         VoiceJoin::NAME => call::<VoiceJoin, _, _>(params, |p| voice::join(s, p)).await,
         VoiceRestoreOrJoin::NAME => {

@@ -9,9 +9,10 @@ targets:
       properties:
         RTCAppGroupIdentifier: group.nz.ripcord.Ripcord
         RTCScreenSharingExtension: nz.ripcord.Ripcord.broadcast
+        RipcordVoiceAlerts: true
     settings:
       base:
-        "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]": Broadcast/Screen.entitlements
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]": Local.entitlements
   Broadcast:
     type: app-extension
     platform: iOS

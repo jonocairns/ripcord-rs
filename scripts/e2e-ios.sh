@@ -154,7 +154,9 @@ xcode xcrun simctl bootstatus "$simulator" -b >/dev/null
 
 stage 'start server, seed fixture and join peer'
 mkdir -p "$work/data"
-RIPCORD_DATA_DIR="$work/data" RIPCORD_HOST=127.0.0.1 RIPCORD_PORT=0 \
+# Accept synthetic subscriptions, discard pushes without contacting Apple.
+unset RIPCORD_APNS_TEAM_ID RIPCORD_APNS_KEY_ID RIPCORD_APNS_KEY_PATH
+RIPCORD_DATA_DIR="$work/data" RIPCORD_HOST=127.0.0.1 RIPCORD_PORT=0 RIPCORD_E2E_APNS_PORT=0 \
   RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE=1000 RUST_LOG=info,ripcord_server::voice::livekit=error,livekit=warn \
   "$CARGO_TARGET_DIR/debug/ripcord-server" >"$work/server.out" 2>"$work/server.log" &
 server_pid=$!

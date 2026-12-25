@@ -31,14 +31,16 @@ use ripcord_client::protocol::{
     http::{LoginMode, LoginRequest, LoginResponse, Verify2faRequest},
     methods::{
         ChangePassword, ChangePasswordParams, CreateGroup, CreateGroupParams, DeleteMessage,
-        DeleteTempFile, EditMessage, EditMessageParams, LeaveGroup, LeaveGroupParams, ListMessages,
-        ListMessagesParams, MarkChannelRead, MarkDirectRead, MarkDirectReadParams, MarkReadParams,
-        MessageIdParams, OwnerResetParams, PasswordAndCodeParams, PasswordParams, RemovePreview,
-        RemoveReaction, RenameGroup, RenameGroupParams, ResetPasswordParams, ResetUserPassword,
-        ResetUserTotp, SendDirect, SendDirectParams, SendMessage, SendMessageParams,
-        SetDirectBlock, SetDirectBlockParams, SignOutEverywhere, SignalTyping, TempFileIdParams,
+        DeleteTempFile, EditMessage, EditMessageParams, GetVoiceAlerts, LeaveGroup,
+        LeaveGroupParams, ListMessages, ListMessagesParams, MarkChannelRead, MarkDirectRead,
+        MarkDirectReadParams, MarkReadParams, MessageIdParams, OwnerResetParams,
+        PasswordAndCodeParams, PasswordParams, RemovePreview, RemoveReaction, RenameGroup,
+        RenameGroupParams, ResetPasswordParams, ResetUserPassword, ResetUserTotp, SendDirect,
+        SendDirectParams, SendMessage, SendMessageParams, SetDirectBlock, SetDirectBlockParams,
+        SetVoiceAlerts, SetVoiceAlertsParams, SignOutEverywhere, SignalTyping, TempFileIdParams,
         ToggleReaction, ToggleReactionParams, TotpConfirm, TotpConfirmParams, TotpDisable,
-        TotpRegenerateRecoveryCodes, TotpSetup, TotpSetupOutput, TypingParams,
+        TotpRegenerateRecoveryCodes, TotpSetup, TotpSetupOutput, TypingParams, VoiceAlertDevice,
+        VoiceAlertRegistration, VoiceAlertSettings,
     },
     voice::{
         VoiceJoin, VoiceJoinOutput, VoiceJoinParams, VoiceLeave, VoiceRestoreOrJoin,
@@ -742,6 +744,35 @@ impl Client {
             .await
     }
 
+    pub async fn voice_alerts(
+        &self,
+        device_id: String,
+    ) -> Result<VoiceAlertSettings, RipcordError> {
+        self.request::<GetVoiceAlerts>(VoiceAlertDevice { device_id })
+            .await
+    }
+
+    /// Read the current refresh token here, after the iOS permission prompt.
+    /// Removing the registration does not need an APNs token.
+    pub async fn set_voice_alerts(
+        &self,
+        device_id: String,
+        channel_ids: Vec<i64>,
+        device_token: String,
+    ) -> Result<(), RipcordError> {
+        let registration = (!channel_ids.is_empty()).then(|| VoiceAlertRegistration {
+            channel_ids,
+            device_token,
+            refresh_token: self.tokens().refresh_token,
+        });
+        self.request::<SetVoiceAlerts>(SetVoiceAlertsParams {
+            device_id,
+            registration,
+        })
+        .await?;
+        Ok(())
+    }
+
     /// Takes a seat in a voice channel, leaving any other first. Needs
     /// `JoinVoiceChannels` and the channel's `Join`. Connect the LiveKit SDK
     /// to the server's own origin, with `ws` or `wss` in place of `http` or
@@ -1162,6 +1193,13 @@ pub enum VoiceSource {
     ScreenShare,
     ScreenShareAudio,
     Unknown,
+}
+
+#[uniffi::remote(Record)]
+pub struct VoiceAlertSettings {
+    pub enabled: bool,
+    pub eligible_channel_ids: Vec<i64>,
+    pub channel_ids: Vec<i64>,
 }
 
 #[uniffi::remote(Record)]

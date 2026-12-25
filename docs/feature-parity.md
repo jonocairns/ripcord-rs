@@ -21,6 +21,7 @@ This compares [Ripcord v2.9.0](https://github.com/jonocairns/ripcord/releases/ta
 | 7 | Pop-out video | Move a stream to another monitor, control its audio and return it to the call without duplicate playback. |
 | 8 | Fullscreen video | Fill the screen with one stream and return to the previous layout without stopping it. |
 | 9 | Pin a video | Keep one stream large while the other cameras and shares stay visible. |
+| 17 | [iOS voice alerts](self-hosting.md#optional-ios-voice-alerts) | Choose channels per device in **You → Voice alerts**. The first manual join to an empty channel can send a push. Tapping opens the channel without joining. Requires APNs and a provisioned local build. |
 
 Update the server before desktop clients for [per-stream viewer sounds](c3-desktop-voice.md#watch-several-streams-in-one-call).
 
@@ -39,7 +40,6 @@ This order assumes a small group playing games and watching shares on Windows an
 | 14 | Stream zoom and pan | Read small text on a shared screen without asking the sender to change resolution. |
 | 15 | iOS camera sharing | Turn on the front or rear camera in a call, see a local preview, flip cameras and stop video without leaving voice. Watch another member’s camera on iOS too. |
 | 16 | iOS screen sharing | Start an iPhone screen broadcast with explicit system confirmation, show other apps while staying in the call and stop from Ripcord or iOS. |
-| 17 | iOS voice alerts | Opt into push notifications when someone joins a chosen channel. A [Live Activity](../ios/Ripcord/VoiceActivity.swift) only tracks a call already joined. |
 | 18 | iOS speaker toggle | Switch between speaker and earpiece during a call from the voice controls. |
 | 19 | Camera resolution and frame rate | Choose a supported combination instead of the fixed 720p30 preset. |
 | 20 | Mirror own camera | Flip the local preview without flipping the outgoing picture. |

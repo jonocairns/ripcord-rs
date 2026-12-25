@@ -4,6 +4,7 @@ import SwiftUI
 
 @main
 struct RipcordApp: App {
+    @UIApplicationDelegateAdaptor(VoiceNotifications.self) private var notifications
     @State private var session = SessionModel()
     @Environment(\.scenePhase) private var scenePhase
 
@@ -18,7 +19,11 @@ struct RipcordApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView(session: session)
+                .environmentObject(notifications)
                 .tint(RipcordTheme.palette.accent)
+                .onChange(of: session.phase) { _, phase in
+                    if phase == .signedOut { notifications.reset() }
+                }
                 .task {
                     // The unit tests run inside the app; they bring their own
                     // sessions.

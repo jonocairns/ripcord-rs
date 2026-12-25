@@ -25,7 +25,7 @@ Desktop, iOS and the server must trace routine interactions and failures with Op
 
 ## Dropped or deferred in v1
 
-The served browser client, threads, expiring attachment links, plugins, IPTV, the PlainTransport app-audio ingest (replaced by a screen-share-audio track), APNs voice alerts, server self-update, Sentry, and the activity-log viewer. The activity log is still written.
+The served browser client, threads, expiring attachment links, plugins, IPTV, the PlainTransport app-audio ingest (replaced by a screen-share-audio track), server self-update, Sentry, and the activity-log viewer. The activity log is still written. Rank 17 adds [optional iOS voice alerts](self-hosting.md#optional-ios-voice-alerts) beyond the original scope.
 
 ## Protocol shape
 
