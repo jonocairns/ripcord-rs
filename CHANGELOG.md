@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.0](https://github.com/jonocairns/ripcord-rs/compare/v0.2.0...v0.3.0) (2026-12-26)
+
+
+### Features
+
+* keep Windows video pop-outs on top ([#81](https://github.com/jonocairns/ripcord-rs/issues/81)) ([477624a](https://github.com/jonocairns/ripcord-rs/commit/477624abf1ba19c6b88199ed5f89d743195fd67f))
+
+
+### Bug Fixes
+
+* end Windows screen sharing when the shared window closes ([#79](https://github.com/jonocairns/ripcord-rs/issues/79)) ([7b89cca](https://github.com/jonocairns/ripcord-rs/commit/7b89cca465eadd38242be75c84ac43ff3b0c6833))
+* float Jump to latest over iOS chat history ([#83](https://github.com/jonocairns/ripcord-rs/issues/83)) ([4a2ef62](https://github.com/jonocairns/ripcord-rs/commit/4a2ef628519563a4de8cb9391e0b2282af242c47))
+* keep Back in place when swiping out of iOS chat ([#82](https://github.com/jonocairns/ripcord-rs/issues/82)) ([511d567](https://github.com/jonocairns/ripcord-rs/commit/511d56780286490777faa3d0497830eff6b938a2))
+* keep Windows screen shares running through fullscreen changes ([#78](https://github.com/jonocairns/ripcord-rs/issues/78)) ([d887a0e](https://github.com/jonocairns/ripcord-rs/commit/d887a0e58fe282c7f3e49f7fbb26b42b7d014a07))
+
 ## 0.2.0 (2026-12-26)
 
 
