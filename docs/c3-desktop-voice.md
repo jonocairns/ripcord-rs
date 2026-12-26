@@ -65,6 +65,10 @@ If a minimized Windows app disappears from the audio list, restore it and reopen
 
 Select **LIVE** or **CAM** beside a participant to add their screen or camera to the grid. **Stop watching** removes just that video. Stopping a screen also silences its audio without muting the person’s voice or their camera.
 
+Hover over a shared screen to zoom with **−** and **+**, or pinch on a trackpad. In the grid, hold Ctrl (⌘ on Mac) while scrolling to zoom at the pointer. In a pop-out or fullscreen, scroll without a modifier. Drag to pan and click the percentage to fit the whole screen again. Each share keeps its own view as you move it between windows.
+
+For keyboard control, Tab to a zoom button. Use **+** and **−** to zoom, the arrow keys to pan and **0** to reset.
+
 Update the server before the desktop clients if you rely on viewer sounds. Older servers can carry the videos but don’t understand the new per-stream `voice.watchTrack` notifications. The updated server still accepts `voice.watch` from clients that watch one stream at a time.
 
 ## Bitrates follow v2.8, except the screen-share start cap

@@ -107,6 +107,7 @@ impl ChatView {
             });
         }
         self.video_windows.insert(id);
+        stage.update(cx, |stage, _| stage.detached = true);
         cx.notify();
         let owner = cx.entity();
         Some(cx.new(|cx: &mut Context<VideoWindow>| {
@@ -126,7 +127,8 @@ impl ChatView {
                 cx.observe_release_in(&owner, window, |_, _, window, _| window.remove_window());
             let owner = owner.downgrade();
             let chat = owner.clone();
-            cx.on_release(move |_, cx| {
+            cx.on_release(move |video, cx| {
+                video.stage.update(cx, |stage, _| stage.detached = false);
                 owner
                     .update(cx, |chat, cx| {
                         chat.video_windows.remove(&id);
