@@ -33,6 +33,12 @@ case "${RIPCORD_IOS_SHARD:-all}" in
   *) echo 'RIPCORD_IOS_SHARD must be all, voice or rest' >&2; exit 2 ;;
 esac
 
+# The simulator intermittently delivers the first camera frames late (#63).
+# Keep the test in local runs unless explicitly matching CI for release checks.
+if [ "${GITHUB_ACTIONS:-}" = true ] || [ "${RIPCORD_IOS_SKIP_FLAKY_CAMERA:-}" = 1 ]; then
+  filter+=(-skip-testing:RipcordUITests/VoiceFlowTests/testBothCamerasAndWatchingAnotherCamera)
+fi
+
 stage() {
   if [ -n "${current_stage:-}" ]; then
     echo "iOS: $current_stage took $((SECONDS - started))s"
