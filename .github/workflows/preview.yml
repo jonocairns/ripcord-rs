@@ -59,7 +59,8 @@ jobs:
           permission-contents: write
           permission-workflows: write
           permission-issues: write
-          permission-pull-requests: read
+          # publish.sh changes the release PR's labels through the Issues API.
+          permission-pull-requests: write
       - name: Publish only this release merge and verify its tag
         env:
           GH_TOKEN: ${{ steps.publisher.outputs.token }}
@@ -69,6 +70,9 @@ jobs:
   refresh:
     needs: publish
     uses: ./.github/workflows/release-please.yml
+    secrets:
+      RELEASE_BOT_APP_ID: ${{ secrets.RELEASE_BOT_APP_ID }}
+      RELEASE_BOT_PRIVATE_KEY: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
 
   # These intermediates are public. Only stage the named compiler outputs,
   # never a configured bundle, signing material or the Cargo target tree.
