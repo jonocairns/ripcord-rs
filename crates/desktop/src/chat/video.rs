@@ -136,14 +136,24 @@ impl ChatView {
             })
             .detach();
             cx.observe_window_bounds(window, |this, window, cx| {
+                let fullscreen = window.is_fullscreen();
                 if !cfg!(target_os = "macos")
                     && this.from_grid_fullscreen
                     && this.was_fullscreen
-                    && !window.is_fullscreen()
+                    && !fullscreen
                 {
                     window.remove_window();
                 }
-                this.was_fullscreen = window.is_fullscreen();
+                // GPUI preserves the Windows stacking order through fullscreen.
+                // Suspend the pin so switching apps can cover the fullscreen video.
+                #[cfg(windows)]
+                if this.stay_on_top && fullscreen != this.was_fullscreen {
+                    let applied = set_topmost(window, !fullscreen, cx);
+                    if !fullscreen && !applied {
+                        this.stay_on_top = false;
+                    }
+                }
+                this.was_fullscreen = fullscreen;
                 cx.notify();
             })
             .detach();
@@ -161,6 +171,8 @@ impl ChatView {
                 focus,
                 from_grid_fullscreen: fullscreen,
                 was_fullscreen: false,
+                #[cfg(windows)]
+                stay_on_top: false,
                 _subscriptions: [ended, signed_out],
             }
         }))
@@ -220,22 +232,42 @@ struct VideoWindow {
     focus: FocusHandle,
     from_grid_fullscreen: bool,
     was_fullscreen: bool,
+    #[cfg(windows)]
+    stay_on_top: bool,
     _subscriptions: [Subscription; 2],
+}
+
+#[cfg(windows)]
+fn set_topmost(window: &mut Window, on: bool, cx: &mut App) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    };
+
+    let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    if let Some(hwnd) = crate::app::hwnd(window) {
+        // SAFETY: this is the live pop-out's HWND, used only on its UI thread.
+        match unsafe { SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, flags) } {
+            Ok(()) => return true,
+            Err(error) => tracing::warn!(%error, "could not change video window stacking"),
+        }
+    }
+    window.push_notification(Notification::error("Could not change Stay on top."), cx);
+    false
 }
 
 impl VideoWindow {
     fn return_to_call(&self, window: &Window, cx: &mut Context<Self>) {
         let chat = self.chat.clone();
         let video = window.window_handle();
+        #[cfg(windows)]
+        let pinned = self.stay_on_top && !window.is_fullscreen();
         // Let the click finish before closing its window. If Settings needs
         // confirmation, keep the video detached until the user agrees.
         cx.defer(move |cx| {
             let Some(owner) = chat.upgrade() else { return };
             cx.with_window(owner.entity_id(), |main, cx| {
                 main.activate_window();
-                if main.has_active_dialog(cx) {
-                    return;
-                }
                 let leave = move |main: &mut Window, cx: &mut App| {
                     if video.update(cx, |_, w, _| w.remove_window()).is_err() {
                         return; // The stream ended while the dialog was open.
@@ -248,12 +280,19 @@ impl VideoWindow {
                     })
                     .ok();
                 };
-                if let Some(settings) = owner.read(cx).settings.clone() {
-                    settings.update(cx, |settings, cx| {
-                        settings.confirm_close("the call", main, cx, leave)
-                    });
-                } else {
-                    leave(main, cx);
+                if !main.has_active_dialog(cx) {
+                    if let Some(settings) = owner.read(cx).settings.clone() {
+                        settings.update(cx, |settings, cx| {
+                            settings.confirm_close("the call", main, cx, leave)
+                        });
+                    } else {
+                        leave(main, cx);
+                    }
+                }
+                // Activating the main window cannot raise its dialog above a pinned video.
+                #[cfg(windows)]
+                if pinned && main.has_active_dialog(cx) {
+                    let _ = video.update(cx, |_, w, _| w.minimize_window());
                 }
             });
         });
@@ -310,27 +349,51 @@ impl Render for VideoWindow {
                     &self.name,
                 )))
             })
-            .child(fps_button(&self.stage, &self.title, cx).debug_selector(|| "window-fps".into()))
-            .child(
-                Button::new("window-fullscreen")
-                    .debug_selector(|| "window-fullscreen".into())
+            .child(fps_button(&self.stage, &self.title, cx).debug_selector(|| "window-fps".into()));
+        #[cfg(windows)]
+        let controls = controls.when(!fullscreen, |el| {
+            let pinned = self.stay_on_top;
+            el.child(
+                Button::new("window-stay-on-top")
+                    .debug_selector(|| "window-stay-on-top".into())
                     .small()
-                    .ghost()
-                    .icon(if fullscreen {
-                        IconName::Minimize
+                    .when(pinned, |b| b.primary().icon(IconName::PinOff))
+                    .when(!pinned, |b| b.ghost().icon(IconName::Pin))
+                    .toggled(pinned)
+                    .accessibility_label("Stay on top")
+                    .tooltip(if pinned {
+                        "Turn off Stay on top"
                     } else {
-                        IconName::Maximize
+                        "Stay on top"
                     })
-                    .accessibility_label(toggle)
-                    .tooltip(toggle)
-                    .on_click(move |_, window, _| {
-                        if direct {
-                            window.remove_window();
-                        } else {
-                            window.toggle_fullscreen();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if set_topmost(window, !this.stay_on_top, cx) {
+                            this.stay_on_top = !this.stay_on_top;
+                            cx.notify();
                         }
-                    }),
-            );
+                    })),
+            )
+        });
+        let controls = controls.child(
+            Button::new("window-fullscreen")
+                .debug_selector(|| "window-fullscreen".into())
+                .small()
+                .ghost()
+                .icon(if fullscreen {
+                    IconName::Minimize
+                } else {
+                    IconName::Maximize
+                })
+                .accessibility_label(toggle)
+                .tooltip(toggle)
+                .on_click(move |_, window, _| {
+                    if direct {
+                        window.remove_window();
+                    } else {
+                        window.toggle_fullscreen();
+                    }
+                }),
+        );
         v_flex()
             .id("video-window")
             .track_focus(&self.focus)

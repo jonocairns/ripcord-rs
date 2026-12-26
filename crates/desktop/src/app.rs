@@ -121,13 +121,24 @@ pub(crate) fn open_dialog(
     })
 }
 
+#[cfg(windows)]
+pub(crate) fn hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return None;
+    };
+    Some(HWND(handle.hwnd.get() as *mut _))
+}
+
 // GPUI's Windows zoom() only maximizes. Post the matching system command for
 // accessibility requests so Restore works and Close follows the OS close path.
 #[cfg(windows)]
 fn invoke_caption(window: &Window, area: WindowControlArea) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::{
-        Foundation::{HWND, LPARAM, WPARAM},
+        Foundation::{LPARAM, WPARAM},
         UI::WindowsAndMessaging::{
             PostMessageW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, WM_SYSCOMMAND,
         },
@@ -139,14 +150,8 @@ fn invoke_caption(window: &Window, area: WindowControlArea) {
         WindowControlArea::Close => SC_CLOSE,
         WindowControlArea::Drag => return,
     };
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return;
-    };
+    let Some(hwnd) = hwnd(window) else { return };
     // SAFETY: the HWND belongs to this live window and the command holds no pointers.
-    let hwnd = HWND(handle.hwnd.get() as *mut _);
     if let Err(error) = unsafe {
         PostMessageW(
             Some(hwnd),
