@@ -689,7 +689,9 @@ final class DirectFlowTests: RipcordUITestCase {
             app.scrollViews.firstMatch.swipeDown(velocity: .fast)
         }
         await waitUntil(start, NSPredicate(format: "isHittable == true"), timeout: 5)
-        XCTAssertTrue(app.buttons["jumpToLatest"].waitForExistence(timeout: 5))
+        let jump = app.buttons["jumpToLatest"]
+        XCTAssertTrue(jump.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.scrollViews.firstMatch.frame.contains(jump.frame), "Jump should float over history")
         let hidden = try await poster.sendMessage(channelId: id, content: "Below the fold", files: [])
         XCTAssertTrue(message(containing: "Below the fold").waitForExistence(timeout: 10))
         XCTAssertFalse(message(containing: "Below the fold").isHittable)

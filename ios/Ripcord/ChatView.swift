@@ -28,6 +28,7 @@ struct ChatView: View {
     @State private var choosingPhoto = false
     @State private var photo: PhotosPickerItem?
     @State private var followingLatest = true
+    @State private var jumpHeight: CGFloat = 0
     @State private var userScrolling = false
     @State private var bottomVisible = true
     @State private var barWidth: CGFloat = 0
@@ -358,6 +359,28 @@ struct ChatView: View {
             if followingLatest { proxy.scrollTo(Self.bottomId, anchor: .bottom) }
         }
         .clipped()
+        .overlay(alignment: .bottom) {
+            if !followingLatest {
+                Button {
+                    followingLatest = true
+                    withAnimation { proxy.scrollTo(Self.bottomId, anchor: .bottom) }
+                } label: {
+                    Label(
+                        dynamicTypeSize.isAccessibilitySize ? "Latest" : "Jump to latest",
+                        systemImage: "arrow.down"
+                    )
+                    .font(RipcordTheme.Typography.title).foregroundStyle(RipcordTheme.palette.accent)
+                    .padding(.horizontal, RipcordTheme.Space.lg).frame(minHeight: RipcordTheme.Size.touch)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(RipcordTheme.palette.controlBorder))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Jump to latest messages")
+                .accessibilityIdentifier("jumpToLatest")
+                .padding(.horizontal, RipcordTheme.Space.md).padding(.bottom, RipcordTheme.Space.sm)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { jumpHeight = $0 }
+            }
+        }
     }
 
     private static let bottomId = "chatBottom"
@@ -505,11 +528,13 @@ struct ChatView: View {
     /// Track the end of each DM, not row creation: the stack lays out even
     /// offscreen rows. A tall message is read when its last line is visible.
     private func readMarker(_ id: Int64) -> some View {
-        Color.clear.frame(height: 1).accessibilityHidden(true)
+        // A last line behind the floating button isn't readable yet.
+        let covered = followingLatest ? 0 : jumpHeight
+        return Color.clear.frame(height: 1).accessibilityHidden(true)
             .onDisappear { visible.remove(id) }
             .onGeometryChange(for: Bool.self) { proxy in
                 guard let viewport = proxy.bounds(of: .scrollView) else { return false }
-                return viewport.minY <= 0 && viewport.maxY >= proxy.size.height
+                return viewport.minY <= 0 && viewport.maxY >= proxy.size.height + covered
             } action: { shown in
                 if shown { visible.insert(id) } else { visible.remove(id) }
             }
@@ -637,24 +662,6 @@ struct ChatView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(RipcordTheme.palette.dangerSurface)
                     .accessibilityIdentifier("chatReconnecting")
-            }
-            if !followingLatest {
-                Button {
-                    followingLatest = true
-                    withAnimation { proxy.scrollTo(Self.bottomId, anchor: .bottom) }
-                } label: {
-                    Label(
-                        dynamicTypeSize.isAccessibilitySize ? "Latest" : "Jump to latest",
-                        systemImage: "arrow.down"
-                    )
-                    .font(RipcordTheme.Typography.title).foregroundStyle(RipcordTheme.palette.accent)
-                    .padding(.horizontal, RipcordTheme.Space.lg).frame(minHeight: RipcordTheme.Size.touch)
-                    .background(RipcordTheme.palette.raised, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Jump to latest messages")
-                .accessibilityIdentifier("jumpToLatest")
-                .padding(.horizontal, RipcordTheme.Space.md).padding(.vertical, RipcordTheme.Space.sm)
             }
             if let line = chat?.typing.line(names: names, now: .now) {
                 Text(line)
