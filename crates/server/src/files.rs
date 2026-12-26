@@ -149,7 +149,7 @@ impl FileStore {
                 ));
             }
             if my_bytes + size > max * TEMP_USER_BYTES_FACTOR
-                || total_bytes + size > max * TEMP_TOTAL_BYTES_FACTOR
+                || total_bytes + size > max.saturating_mul(TEMP_TOTAL_BYTES_FACTOR)
             {
                 crate::diagnostics::cause(ripcord_protocol::diagnostics::Reason::QuotaExceeded);
                 return Err(ApiError::rate_limited(
@@ -247,6 +247,10 @@ fn temp_not_found() -> ApiError {
 /// for all of them together. Returns their `files` ids in order. Fails
 /// without promoting any when a file is missing or a quota is exceeded.
 pub async fn promote(state: &AppState, user_id: i64, temp_ids: &[String]) -> ApiResult<Vec<i64>> {
+    // A text-only message must not enforce a lowered quota or evict files.
+    if temp_ids.is_empty() {
+        return Ok(Vec::new());
+    }
     let store = &state.files;
     let _guard = store.promoting.lock().await;
     let mut unique: Vec<String> = Vec::new();
@@ -335,20 +339,19 @@ async fn make_room(state: &AppState, user_id: i64, size: i64) -> ApiResult<()> {
     if freed < over {
         return Err(full("Server storage limit exceeded"));
     }
-    for id in doomed {
-        remove_file(state, id).await?;
-    }
+    crate::chat::remove_attachments(state, &doomed).await?;
     Ok(())
 }
 
-/// Deletes a stored file's row, its attachment links, and its bytes. Rows
-/// that point at it (emoji, avatars) are cleared by the foreign keys.
-pub async fn remove_file(state: &AppState, file_id: i64) -> sqlx::Result<()> {
+/// Deletes a stored file and its bytes. Returns the messages that lost an
+/// attachment. Other references (emoji, avatars) clear via foreign keys.
+pub async fn remove_file(state: &AppState, file_id: i64) -> sqlx::Result<Vec<i64>> {
     let mut tx = state.db.write.begin().await?;
-    sqlx::query("DELETE FROM message_files WHERE file_id = ?")
-        .bind(file_id)
-        .execute(&mut *tx)
-        .await?;
+    let messages =
+        sqlx::query_scalar("DELETE FROM message_files WHERE file_id = ? RETURNING message_id")
+            .bind(file_id)
+            .fetch_all(&mut *tx)
+            .await?;
     let name: Option<String> = sqlx::query_scalar("DELETE FROM files WHERE id = ? RETURNING name")
         .bind(file_id)
         .fetch_optional(&mut *tx)
@@ -359,7 +362,7 @@ pub async fn remove_file(state: &AppState, file_id: i64) -> sqlx::Result<()> {
     {
         tracing::warn!(code = ?error.kind(), "deleting a stored file");
     }
-    Ok(())
+    Ok(messages)
 }
 
 pub async fn storage_settings(pool: &SqlitePool) -> sqlx::Result<StorageSettings> {
@@ -381,7 +384,17 @@ pub async fn storage_settings(pool: &SqlitePool) -> sqlx::Result<StorageSettings
         quota,
         quota_per_user,
         overflow_action: overflow_action_from_db(&action),
+        used_bytes: None,
     })
+}
+
+/// Only scan stored files for the operator's report, not on every HTTP upload.
+pub async fn storage_report(pool: &SqlitePool) -> sqlx::Result<StorageSettings> {
+    let mut settings = storage_settings(pool).await?;
+    settings.used_bytes = sqlx::query_scalar("SELECT COALESCE(SUM(size), 0) FROM files")
+        .fetch_one(pool)
+        .await?;
+    Ok(settings)
 }
 
 pub fn overflow_action_from_db(value: &str) -> StorageOverflowAction {

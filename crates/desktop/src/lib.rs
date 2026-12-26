@@ -49,6 +49,7 @@ gpui_kit_assets::icon_assets!(
         Trash,
         UserRound,
         Server,
+        HardDrive,
         Link2,
         FaceSlightlySmiling,
         Camera,

@@ -274,7 +274,7 @@ async fn require_storage_access(state: &AppState, user_id: i64) -> ApiResult<()>
 
 pub async fn get_storage((state, session): Ctx<'_>) -> ApiResult<StorageSettings> {
     require_storage_access(state, session.user_id).await?;
-    Ok(files::storage_settings(&state.db.read).await?)
+    Ok(files::storage_report(&state.db.read).await?)
 }
 
 pub async fn update_storage(
@@ -320,5 +320,5 @@ pub async fn update_storage(
     .await?;
     activity(&mut tx, "EDIT_SERVER_SETTINGS", Some(session.user_id), None).await?;
     tx.commit().await?;
-    Ok(files::storage_settings(&state.db.read).await?)
+    Ok(files::storage_report(&state.db.read).await?)
 }

@@ -278,32 +278,6 @@ async fn publish_update(state: &AppState, message_id: i64) -> ApiResult<Message>
         .ok_or_else(|| not_found("Message"))
 }
 
-/// Deletes a message and its attachments, and tells its channel.
-async fn delete_with_files(state: &AppState, message_id: i64, channel_id: i64) -> ApiResult<()> {
-    let file_ids: Vec<i64> =
-        sqlx::query_scalar("SELECT file_id FROM message_files WHERE message_id = ?")
-            .bind(message_id)
-            .fetch_all(&state.db.read)
-            .await?;
-    sqlx::query("DELETE FROM messages WHERE id = ?")
-        .bind(message_id)
-        .execute(&state.db.write)
-        .await?;
-    for file_id in file_ids {
-        files::remove_file(state, file_id).await?;
-    }
-    access::send_to_viewers(
-        state,
-        channel_id,
-        Event::MessageDeleted(MessageDeleted {
-            id: message_id,
-            channel_id,
-        }),
-    )
-    .await?;
-    Ok(())
-}
-
 pub async fn delete(ctx: Ctx<'_>, p: MessageIdParams) -> ApiResult<Empty> {
     let (state, session) = ctx;
     let _lock = lock_direct(state, p.message_id).await;
@@ -339,7 +313,7 @@ pub async fn delete(ctx: Ctx<'_>, p: MessageIdParams) -> ApiResult<Empty> {
     .await?;
     require_author_or_moderator(ctx, row.user_id, "delete this message").await?;
     let _guard = state.message_updates.lock().await;
-    delete_with_files(state, row.id, row.channel_id).await?;
+    chat::delete_with_files(state, row.id, row.channel_id).await?;
     Ok(Empty {})
 }
 
@@ -613,14 +587,7 @@ pub async fn delete_attachment(ctx: Ctx<'_>, p: FileIdParams) -> ApiResult<Empty
     )
     .await?;
     require_author_or_moderator(ctx, row.user_id, "delete this file").await?;
-    files::remove_file(state, p.file_id).await?;
-    let _guard = state.message_updates.lock().await;
-    let message = load(state, message_id).await?;
-    if message.content.trim().is_empty() && message.files.is_empty() {
-        delete_with_files(state, message_id, message.channel_id).await?;
-    } else {
-        access::send_to_viewers(state, message.channel_id, Event::MessageUpdated(message)).await?;
-    }
+    chat::remove_attachments(state, &[p.file_id]).await?;
     Ok(Empty {})
 }
 
