@@ -4,6 +4,11 @@ on:
     branches: [main]
   # Catch up on feature merges that arrived while the release was pending a tag.
   workflow_call:
+    secrets:
+      RELEASE_BOT_APP_ID:
+        required: true
+      RELEASE_BOT_PRIVATE_KEY:
+        required: true
 
 permissions:
   contents: read
