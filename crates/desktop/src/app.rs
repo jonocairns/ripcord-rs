@@ -529,6 +529,7 @@ impl RipcordApp {
     fn show_chat(&mut self, connected: Connected, window: &mut Window, cx: &mut Context<Self>) {
         let dir = self.store.dir.clone();
         let session = connected.session.clone();
+        crate::idle::start(&connected.client, cx);
         let view = cx.new(|cx| ChatView::new(connected, dir, window, cx));
         self._subscription = Some(cx.subscribe_in(
             &view,
