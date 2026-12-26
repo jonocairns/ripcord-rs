@@ -100,9 +100,9 @@ struct ChatView: View {
             } else if let channel {
                 if #available(iOS 26, *) {
                     ToolbarItem(placement: .topBarLeading) {
-                        // Leave room for Back, the visible actions, two side margins and two gaps.
+                        // Allow for the wider native margins on large phones and a gap on each side of the title.
                         let buttons = CGFloat(1 + actions) * RipcordTheme.Size.touch
-                        let available = barWidth - buttons - 4 * RipcordTheme.Space.lg
+                        let available = barWidth - buttons - 2 * (RipcordTheme.Space.xl + RipcordTheme.Space.lg)
                         channelTitle(channel)
                             .frame(maxWidth: max(0, available), alignment: .leading)
                             .fixedSize(horizontal: true, vertical: false)

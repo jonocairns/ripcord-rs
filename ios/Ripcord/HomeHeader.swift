@@ -17,7 +17,8 @@ struct HomeHeader: View {
                 // A visible root bar lets UIKit transition the items in place as chat slides away.
                 GeometryReader { bounds in
                     let actionWidth = tab == .you ? 0 : RipcordTheme.Size.touch + RipcordTheme.Space.lg
-                    let available = bounds.size.width - 2 * RipcordTheme.Space.lg - actionWidth
+                    // Wide phones need larger native margins or UIKit moves both items into More.
+                    let available = bounds.size.width - 2 * RipcordTheme.Space.xl - actionWidth
                     Color.clear.toolbar {
                         ToolbarItem(placement: .topBarLeading) {
                             title.lineLimit(1)

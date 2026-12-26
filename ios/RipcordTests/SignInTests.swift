@@ -27,7 +27,7 @@ final class SignInTests: XCTestCase {
         XCTAssertEqual(client.status(), .connected)
 
         let state = client.state()
-        XCTAssertEqual(state.server.name, "ripcord")
+        XCTAssertEqual(state.server.name, "Weekend Warriors United")
         XCTAssertEqual(state.me.identity, "ios-a-\(run)")
         // The seeded channels, then the fixture's: a member sees the
         // read-only #announcements but not the private #moderators.
@@ -35,7 +35,7 @@ final class SignInTests: XCTestCase {
             state.channels.map(\.name),
             [
                 "General Text", "General Voice", "General Text 2", "General Voice 2", "announcements",
-                "history", "stage", "gallery",
+                "history", "stage", "gallery", "network-and-infrastructure",
             ])
         XCTAssertTrue(client.hasChannelPermission(channelId: state.channels[0].id, permission: .sendMessages))
         XCTAssertFalse(client.hasPermission(permission: .manageChannels))

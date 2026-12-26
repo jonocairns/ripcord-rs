@@ -105,10 +105,16 @@ final class DirectFlowTests: RipcordUITestCase {
         XCTAssertEqual(history.messages.map(\.content), ["Just for you"])
         back()
         tap("tabChannels")
-        openChannel("General Text")
+        let channel = "network-and-infrastructure"
+        openChannel(channel)
+        XCTAssertEqual(title.label, channel)
         XCTAssertFalse(app.buttons["unreadDirects"].exists)
+        composer.tap()
+        tap("dismissKeyboard")
         let reply = try await sam.sendMessage(channelId: pair.id, content: "Got it!", files: [])
         await waitUntil(app.buttons["unreadDirects"], NSPredicate(format: "label CONTAINS '1 unread'"))
+        XCTAssertTrue(app.buttons["showMembers"].isHittable)
+        XCTAssertTrue(app.buttons["unreadDirects"].isHittable)
         capture("direct-unread-in-channel")
         // All three actions should stay one tap away, without opening an overflow menu.
         composer.tap()
