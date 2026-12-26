@@ -2,6 +2,8 @@
 
 These are the scope decisions that the code cannot show. The first build is finished: [feature-parity.md](feature-parity.md) ranks what comes next, [stack-decision.md](stack-decision.md) says why each library was chosen, and [PRD.md](../PRD.md) sets the security and privacy requirements.
 
+The [saved servers PRD](saved-servers.md) describes how desktop and iOS clients will switch between saved logins while connecting to one server at a time.
+
 ## Kept from v2.8
 
 - The SQLite schema, so rolling back means starting the old server. `crates/server/src/db.rs` tests this.
