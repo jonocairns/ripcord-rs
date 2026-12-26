@@ -15,6 +15,8 @@ The WebSocket protocol is new and has no event replay: a reconnecting client tak
 
 The served browser client, threads, expiring attachment links, plugins, IPTV, server self-update, Sentry, and the activity-log viewer. The server still writes the activity log. [iOS voice alerts](self-hosting.md#optional-ios-voice-alerts) were added after v1 and are optional.
 
+The [message threads PRD](threads/PRD.md) proposes bringing threads to text channels and DMs after the initial port. It describes a design, not a shipped capability.
+
 ## Memory budgets
 
 Chase these only as far as the budget, not further. [memory.md](memory.md) and [c3-desktop-voice.md](c3-desktop-voice.md#measured-on-this-mac) have the measurements.
