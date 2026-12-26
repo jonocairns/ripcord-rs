@@ -348,7 +348,7 @@
                     VStack(spacing: 0) {
                         HomeHeader(tab: tab, server: "Game night", avatar: avatar, reconnecting: reconnecting, canSend: true,
                                    serverMenu: { showMembers = true }, members: { showMembers = true },
-                                   newMessage: { section = .messages; selection = .composer; composing = true })
+                                   newMessage: { section = .messages; selection = .composer; composing = true }, inline: true)
                             .popover(isPresented: $showMembers) {
                                 Text("Game night: Ben, Maya and River").padding().presentationCompactAdaptation(.popover)
                             }

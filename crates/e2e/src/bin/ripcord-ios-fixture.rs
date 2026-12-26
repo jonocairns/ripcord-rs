@@ -32,7 +32,8 @@ use ripcord_client::{
             MarkChannelRead, MarkReadParams, RemoveUserRole, SendMessage, SendMessageParams,
             SetChannelOverride, SetChannelOverrideParams, SetStatus, SetStatusParams,
             ToggleReaction, ToggleReactionParams, UpdateChannel, UpdateChannelParams,
-            UpdateProfile, UpdateProfileParams, UserRoleParams,
+            UpdateProfile, UpdateProfileParams, UpdateServerSettings, UpdateServerSettingsParams,
+            UserRoleParams,
         },
     },
 };
@@ -220,6 +221,21 @@ async fn main() -> Result<()> {
         "gallery",
         text_category,
         "Pictures and files",
+        false,
+    )
+    .await?;
+    // Exercise both native toolbars with names near their length limits.
+    owner
+        .request::<UpdateServerSettings>(UpdateServerSettingsParams {
+            name: Some("Weekend Warriors United".into()),
+            ..Default::default()
+        })
+        .await?;
+    create(
+        ChannelKind::Text,
+        "network-and-infrastructure",
+        text_category,
+        "Home networking",
         false,
     )
     .await?;

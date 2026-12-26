@@ -32,7 +32,6 @@ struct ChannelListView: View {
                 Group {
                     if let state = session.state { home(state).accessibilityHidden(sheet != nil) }
                 }
-                .toolbar(.hidden, for: .navigationBar)
                 .navigationDestination(for: HomeRoute.self) { route in
                     switch route {
                     case .password: ChangePasswordView(session: session)

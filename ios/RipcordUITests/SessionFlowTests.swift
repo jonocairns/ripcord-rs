@@ -11,7 +11,9 @@ final class SessionFlowTests: RipcordUITestCase {
         capture("sign-in")
         signIn()
 
-        XCTAssertEqual(app.buttons["serverMenu"].label, "ripcord")
+        XCTAssertEqual(app.buttons["serverMenu"].label, "Weekend Warriors United")
+        XCTAssertTrue(app.buttons["serverMenu"].isHittable)
+        XCTAssertTrue(app.buttons["showMembers"].isHittable)
         XCTAssertTrue(app.buttons["tabChannels"].isSelected)
         for name in ["General Text", "General Text 2"] {
             XCTAssertTrue(app.buttons["channel-\(name)"].exists, name)

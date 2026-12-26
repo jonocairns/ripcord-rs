@@ -30,6 +30,7 @@ struct ChatView: View {
     @State private var followingLatest = true
     @State private var userScrolling = false
     @State private var bottomVisible = true
+    @State private var barWidth: CGFloat = 0
     @FocusState private var composing: Bool
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -85,72 +86,34 @@ struct ChatView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background { RipcordTheme.palette.chat.ignoresSafeArea() }
-        .navigationTitle(channel?.title ?? "")
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { barWidth = $0 }
+        .navigationTitle(destination.isDirect ? channel?.title ?? "" : "")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(RipcordTheme.palette.navigation, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
         .toolbar {
-            ToolbarItem(placement: .principal) {
-                if let channel, let ids = channel.memberIds {
+            let actions = (destination.isDirect ? 0 : 1) + (otherUnread > 0 ? 1 : 0) + (composing ? 1 : 0)
+            if let channel, let ids = channel.memberIds {
+                ToolbarItem(placement: .principal) {
                     conversationTitle(channel, memberIds: ids)
-                } else if let channel {
-                    HStack(spacing: RipcordTheme.Space.sm) {
-                        Image(systemName: "number").foregroundStyle(RipcordTheme.palette.accent)
-                            .accessibilityHidden(true)
-                        Text(channel.name).foregroundStyle(RipcordTheme.palette.heading).lineLimit(1)
+                }
+            } else if let channel {
+                if #available(iOS 26, *) {
+                    ToolbarItem(placement: .topBarLeading) {
+                        // Allow for the wider native margins on large phones and a gap on each side of the title.
+                        let buttons = CGFloat(1 + actions) * RipcordTheme.Size.touch
+                        let available = barWidth - buttons - 2 * (RipcordTheme.Space.xl + RipcordTheme.Space.lg)
+                        channelTitle(channel)
+                            .frame(maxWidth: max(0, available), alignment: .leading)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
-                    .font(RipcordTheme.Typography.title)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityValue(channel.welcomeTopic ?? "")
-                    .accessibilityAddTraits(.isHeader)
-                    .accessibilityIdentifier("chatTitle")
+                    .sharedBackgroundVisibility(.hidden)
+                } else {
+                    ToolbarItem(placement: .principal) { channelTitle(channel) }
                 }
             }
-            if otherUnread > 0 {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(action: showInbox) {
-                        Image(systemName: "bubble.left.and.bubble.right")
-                            .foregroundStyle(RipcordTheme.palette.secondary)
-                            .overlay(alignment: .topTrailing) {
-                                Circle().fill(RipcordTheme.palette.heading).frame(width: 10, height: 10)
-                                    .overlay(Circle().stroke(RipcordTheme.palette.navigation, lineWidth: 2))
-                                    .offset(x: 3, y: -3)
-                            }
-                            .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Direct messages, \(otherUnread) unread")
-                    .accessibilityHint("Opens the inbox")
-                    .accessibilityIdentifier("unreadDirects")
-                }
-            }
-            if !destination.isDirect {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showingMembers = true
-                    } label: {
-                        Image(systemName: "person.2")
-                            .foregroundStyle(RipcordTheme.palette.secondary)
-                            .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Members")
-                    .accessibilityIdentifier("showMembers")
-                }
-            }
-            if composing {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        composing = false
-                    } label: {
-                        Image(systemName: "keyboard.chevron.compact.down")
-                            .foregroundStyle(RipcordTheme.palette.secondary)
-                            .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Dismiss keyboard")
-                    .accessibilityIdentifier("dismissKeyboard")
-                }
+            if actions > 0 {
+                ToolbarItem(placement: .topBarTrailing) { chatActions }
             }
         }
         .task(id: channel?.id) {
@@ -251,6 +214,62 @@ struct ChatView: View {
             photo = nil
             Task { await chat.attach(item) }
         }
+    }
+
+    // Individual toolbar items add spacing that can push keyboard dismissal into More.
+    private var chatActions: some View {
+        HStack(spacing: 0) {
+            if otherUnread > 0 {
+                Button(action: showInbox) {
+                    Image(systemName: "bubble.left.and.bubble.right")
+                        .overlay(alignment: .topTrailing) {
+                            Circle().fill(RipcordTheme.palette.heading).frame(width: 10, height: 10)
+                                .overlay(Circle().stroke(RipcordTheme.palette.navigation, lineWidth: 2))
+                                .offset(x: 3, y: -3)
+                        }
+                        .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Direct messages, \(otherUnread) unread")
+                .accessibilityHint("Opens the inbox")
+                .accessibilityIdentifier("unreadDirects")
+            }
+            if !destination.isDirect {
+                Button { showingMembers = true } label: {
+                    Image(systemName: "person.2")
+                        .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Members")
+                .accessibilityIdentifier("showMembers")
+            }
+            if composing {
+                Button { composing = false } label: {
+                    Image(systemName: "keyboard.chevron.compact.down")
+                        .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Dismiss keyboard")
+                .accessibilityIdentifier("dismissKeyboard")
+            }
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(RipcordTheme.palette.secondary)
+        .fixedSize()
+    }
+
+    private func channelTitle(_ channel: ChatRoom) -> some View {
+        HStack(spacing: RipcordTheme.Space.sm) {
+            Image(systemName: "number").foregroundStyle(RipcordTheme.palette.accent)
+                .accessibilityHidden(true)
+            Text(channel.name).foregroundStyle(RipcordTheme.palette.heading).lineLimit(1)
+        }
+        .font(RipcordTheme.Typography.title)
+        .accessibilityElement(children: .combine)
+        .accessibilityShowsLargeContentViewer { Text(channel.title) }
+        .accessibilityValue(channel.welcomeTopic ?? "")
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityIdentifier("chatTitle")
     }
 
     private func conversationTitle(_ room: ChatRoom, memberIds: [Int64]) -> some View {
