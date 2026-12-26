@@ -1,5 +1,5 @@
-//! Windows Graphics Capture. Picker entries hold the OS capture object, not a
-//! reusable HWND/HMONITOR. The worker never reopens a source by handle or name.
+//! Windows Graphics Capture. Only the original OS capture object supplies
+//! frames. The worker never reopens a source by handle or name.
 
 mod gpu;
 mod picker;

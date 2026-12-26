@@ -39,6 +39,8 @@ use super::{ShareSource, Source, Sources};
 
 pub(in super::super) struct Target {
     pub item: GraphicsCaptureItem,
+    // The HWND and its original PID are only for checking window lifetime.
+    window: Option<(isize, u32)>,
     closed: Arc<AtomicBool>,
     closed_token: i64,
 }
@@ -46,6 +48,14 @@ pub(in super::super) struct Target {
 impl Target {
     pub fn check_open(&self) -> Result<()> {
         ensure!(!self.closed.load(Ordering::Acquire), "Shared source closed");
+        // WGC can queue Closed on the picker thread, which has no message
+        // loop. A minimized or static window still has its original owner.
+        if let Some((hwnd, pid)) = self.window {
+            ensure!(
+                window_matches(HWND(hwnd as *mut _), pid),
+                "Shared window closed"
+            );
+        }
         Ok(())
     }
 }
@@ -136,13 +146,16 @@ fn window_owner(hwnd: HWND) -> Option<(u32, OwnedHandle)> {
     }
 }
 
+fn window_matches(hwnd: HWND, pid: u32) -> bool {
+    let mut current = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut current)) != 0 && current == pid }
+}
+
 fn pin_owner(hwnd: HWND, pid: u32) -> Option<(u32, OwnedHandle)> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let owner = OwnedHandle::from_raw_handle(handle.0);
-        let mut current = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut current));
-        (pid == current).then_some((pid, owner))
+        window_matches(hwnd, pid).then_some((pid, owner))
     }
 }
 
@@ -267,7 +280,7 @@ pub(super) fn enumerate() -> Result<Sources> {
         interop
             .CreateForMonitor::<GraphicsCaptureItem>(m)
             .ok()
-            .map(|item| (item, false))
+            .map(|item| (item, None))
     });
     let mut owners = HashMap::new();
     let windows = windows.into_iter().filter_map(|hwnd| unsafe {
@@ -279,24 +292,22 @@ pub(super) fn enumerate() -> Result<Sources> {
         } else {
             interop.CreateForWindow::<GraphicsCaptureItem>(hwnd).ok()
         };
-        let mut current = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut current));
-        if pid != current {
+        if !window_matches(hwnd, pid) {
             return None;
         }
         if let Some((app, process)) = audio_owner(hwnd, (pid, handle)) {
             owners.entry(app).or_insert(process);
         }
-        item.map(|item| (item, true))
+        item.map(|item| (item, Some((hwnd.0 as isize, pid))))
     });
 
     let mut picker = PICKER.lock().unwrap();
     picker.entries.clear();
     picker.apps.clear();
     let mut sources = Sources::default();
-    for (item, is_window) in displays.chain(windows) {
+    for (item, window) in displays.chain(windows) {
         let Ok(size) = item.Size() else { continue };
-        let name = if !is_window {
+        let name = if window.is_none() {
             format!(
                 "Screen {} ({}×{})",
                 sources.pictures.len() + 1,
@@ -325,7 +336,7 @@ pub(super) fn enumerate() -> Result<Sources> {
             .last
             .checked_add(1)
             .context("Picker tokens exhausted")?;
-        let source = if is_window {
+        let source = if window.is_some() {
             ShareSource::Window(picker.last)
         } else {
             ShareSource::Display(picker.last)
@@ -334,6 +345,7 @@ pub(super) fn enumerate() -> Result<Sources> {
             source,
             Arc::new(Target {
                 item,
+                window,
                 closed,
                 closed_token,
             }),
@@ -370,6 +382,36 @@ pub(super) fn enumerate() -> Result<Sources> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_a_window_ends_its_lifetime_even_while_the_process_runs() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow};
+        use windows::core::w;
+
+        // A hidden window needs neither a capture device nor a message loop.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                None,
+                Default::default(),
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let pid = std::process::id();
+        assert!(window_matches(hwnd, pid));
+        assert!(!window_matches(hwnd, pid + 1));
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+        assert!(!window_matches(hwnd, pid));
+    }
 
     #[test]
     fn a_frame_needs_one_distinct_core_app_for_audio() {
