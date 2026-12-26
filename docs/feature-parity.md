@@ -21,6 +21,7 @@ This compares [Ripcord v2.9.0](https://github.com/jonocairns/ripcord/releases/ta
 | 7 | Pop-out video | Move a stream to another monitor, control its audio and return it to the call without duplicate playback. |
 | 8 | Fullscreen video | Fill the screen with one stream and return to the previous layout without stopping it. |
 | 9 | Pin a video | Keep one stream large while the other cameras and shares stay visible. |
+| 14 | [Stream zoom and pan](c3-desktop-voice.md#watch-several-streams-in-one-call) | Zoom a shared screen up to 5× and drag to read small text. Each viewer controls their own view. |
 | 15 | iOS camera sharing | Start a front or rear camera, preview it, flip cameras and stop video without leaving voice. Watch another member’s camera too. |
 | 16 | iOS screen sharing | Confirm a ReplayKit broadcast in iOS and Ripcord, share other apps without their audio and stop from either place. Requires the provisioned local broadcast extension. |
 | 17 | [iOS voice alerts](self-hosting.md#optional-ios-voice-alerts) | Choose channels per device in **You → Voice alerts**. The first manual join to an empty channel can send a push. Tapping opens the channel without joining. Requires APNs and a provisioned local build. |
@@ -54,7 +55,6 @@ This order assumes a small group playing games and watching shares on Windows an
 | 11 | Microphone test | Hear the selected mic and its processing before joining a call, without transmitting to anyone. |
 | 12 | Microphone input level | Adjust what others hear without changing the system input level. |
 | 13 | Mic processing controls | Switch echo cancellation, noise suppression and automatic gain control independently. Today only advanced suppression has a switch. |
-| 14 | Stream zoom and pan | Read small text on a shared screen without asking the sender to change resolution. |
 | 19 | Camera resolution and frame rate | Choose a supported combination instead of the fixed 720p30 preset. |
 | 20 | Mirror own camera | Flip the local preview without flipping the outgoing picture. |
 | 21 | Channel voice bitrate | Set 64, 96 or 128 kbps and have the mic publisher apply the channel setting. The server already stores it. |

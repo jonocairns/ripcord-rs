@@ -5,6 +5,8 @@
 //! `voice.restoreOrJoin` after a reconnect, and leaves when the server
 //! removes the seat. Each watched video has its own [`Stage`].
 
+mod zoom;
+
 use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
@@ -1056,8 +1058,9 @@ impl Voice {
             (true, None) => self.watches.push(Watch {
                 user,
                 source,
-                stage: cx.new(|_| Stage {
+                stage: cx.new(|cx| Stage {
                     watching: true,
+                    zoom: (source == TrackSource::Screenshare).then(|| zoom::Zoom::new(cx)),
                     ..Default::default()
                 }),
                 sid: None,
@@ -1543,6 +1546,8 @@ pub struct Stage {
     pub watching: bool,
     /// Whether the frame rate shows over the video.
     pub show_fps: bool,
+    pub(crate) detached: bool,
+    zoom: Option<zoom::Zoom>,
     /// The image drawn last, dropped from the sprite atlas once a newer frame
     /// replaces it on screen. Frames are images outside macOS.
     #[cfg(not(target_os = "macos"))]
@@ -1564,19 +1569,22 @@ impl Stage {
 }
 
 impl Render for Stage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(not(target_os = "macos"))]
         {
             let current = self.frame.as_ref().map(|f| f.0.id);
             if let Some(drawn) = self.drawn.take()
                 && Some(drawn.0.id) != current
             {
-                cx.drop_image(drawn.0, Some(_window));
+                cx.drop_image(drawn.0, Some(window));
             }
             self.drawn = self.frame.clone();
         }
         let colors = palette(cx);
         let content = match &self.frame {
+            Some(frame) if let Some(zoom) = &self.zoom => {
+                zoom.render(frame, window, cx).into_any_element()
+            }
             #[cfg(target_os = "macos")]
             Some(frame) => gpui::surface(frame.0.clone())
                 .size_full()
