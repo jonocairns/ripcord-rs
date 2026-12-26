@@ -110,6 +110,12 @@ final class DirectFlowTests: RipcordUITestCase {
         let reply = try await sam.sendMessage(channelId: pair.id, content: "Got it!", files: [])
         await waitUntil(app.buttons["unreadDirects"], NSPredicate(format: "label CONTAINS '1 unread'"))
         capture("direct-unread-in-channel")
+        // All three actions should stay one tap away, without opening an overflow menu.
+        composer.tap()
+        XCTAssertTrue(app.buttons["dismissKeyboard"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(app.buttons["showMembers"].isHittable)
+        XCTAssertTrue(app.buttons["unreadDirects"].isHittable)
+        tap("dismissKeyboard")
         tap("unreadDirects")
         let row = "direct-\(pair.id)"
         await waitUntil(app.buttons[row], NSPredicate(format: "label CONTAINS '1 unread'"))

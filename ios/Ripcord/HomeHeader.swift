@@ -9,51 +9,92 @@ struct HomeHeader: View {
     let serverMenu: () -> Void
     let members: () -> Void
     let newMessage: () -> Void
-    @Environment(\.dynamicTypeSize) private var typeSize
+    var inline = false
 
     var body: some View {
+        Group {
+            if #available(iOS 26, *), !inline {
+                // A visible root bar lets UIKit transition the items in place as chat slides away.
+                GeometryReader { bounds in
+                    let actionWidth = tab == .you ? 0 : RipcordTheme.Size.touch + RipcordTheme.Space.lg
+                    let available = bounds.size.width - 2 * RipcordTheme.Space.lg - actionWidth
+                    Color.clear.toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            title.lineLimit(1)
+                                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                                .frame(maxWidth: max(0, available), alignment: .leading)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .sharedBackgroundVisibility(.hidden)
+                        if tab != .you {
+                            ToolbarItem(placement: .topBarTrailing) { actions }
+                                .sharedBackgroundVisibility(.hidden)
+                        }
+                    }
+                }
+                .frame(height: RipcordTheme.Space.md)
+                .toolbar(.visible, for: .navigationBar)
+                .toolbarBackground(.hidden, for: .navigationBar)
+                .navigationBarTitleDisplayMode(.inline)
+            } else {
+                // The component library embeds the same controls inside its scrollable sample.
+                HStack(spacing: RipcordTheme.Space.lg) {
+                    title.lineLimit(inline ? 1 : 2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    actions
+                }
+                .padding(.horizontal, RipcordTheme.Space.lg)
+                .padding(.vertical, RipcordTheme.Space.md)
+                .toolbar(.hidden, for: .navigationBar)
+            }
+        }
+        .background {
+            DuskBackdrop().padding(.bottom, -RipcordTheme.Radius.home).ignoresSafeArea(edges: .top)
+        }
+    }
+
+    private var title: some View {
         let p = RipcordTheme.palette
-        HStack(spacing: RipcordTheme.Space.md) {
+        return HStack(spacing: RipcordTheme.Space.md) {
             switch tab {
             case .channels:
                 Button(action: serverMenu) {
                     HStack(spacing: RipcordTheme.Space.sm) {
-                        Text(server).lineLimit(2).minimumScaleFactor(0.6).multilineTextAlignment(.leading)
-                            .frame(maxHeight: typeSize.isAccessibilitySize ? nil : RipcordTheme.Size.touch)
+                        Text(server).minimumScaleFactor(0.6).multilineTextAlignment(.leading)
                         Image(systemName: "chevron.right").font(RipcordTheme.Typography.title)
                             .foregroundStyle(p.body).accessibilityHidden(true)
                     }
                     .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
                     .contentShape(Rectangle())
                 }
+                .accessibilityShowsLargeContentViewer { Text(server) }
                 .accessibilityHint("Opens server menu").accessibilityIdentifier("serverMenu")
-                Spacer(minLength: 0)
-                action("Members", icon: "person.2.fill", perform: members).accessibilityIdentifier("showMembers")
             case .messages:
                 Text("Messages").accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 0)
-                action("New message", icon: "square.and.pencil", perform: newMessage)
-                    .disabled(!canSend).accessibilityIdentifier("newMessage")
             case .you:
                 avatar.overlay(alignment: .bottomTrailing) {
                     PresenceDot(color: reconnecting ? p.away : p.online, background: p.homeStart)
                 }
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(avatar.name).lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
-                        .minimumScaleFactor(0.6).truncationMode(.middle)
+                    Text(avatar.name).minimumScaleFactor(0.6).truncationMode(.middle)
                     Text(reconnecting ? "Reconnecting" : "Online")
                         .font(RipcordTheme.Typography.section).foregroundStyle(p.body)
                 }
                 .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 0)
             }
         }
         .buttonStyle(.plain)
         .font(RipcordTheme.Typography.home).foregroundStyle(p.heading)
-        .padding(.horizontal, RipcordTheme.Space.xl).padding(.vertical, RipcordTheme.Space.sm)
-        .frame(minHeight: RipcordTheme.Size.touch + 2 * RipcordTheme.Space.md)
-        .background {
-            DuskBackdrop().padding(.bottom, -RipcordTheme.Radius.home).ignoresSafeArea(edges: .top)
+    }
+
+    @ViewBuilder private var actions: some View {
+        switch tab {
+        case .channels:
+            action("Members", icon: "person.2.fill", perform: members).accessibilityIdentifier("showMembers")
+        case .messages:
+            action("New message", icon: "square.and.pencil", perform: newMessage)
+                .disabled(!canSend).accessibilityIdentifier("newMessage")
+        case .you: EmptyView()
         }
     }
 
@@ -63,7 +104,10 @@ struct HomeHeader: View {
                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                 .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
                 .background(RipcordTheme.palette.headerAction, in: Circle())
-        }.accessibilityLabel(label)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(RipcordTheme.palette.heading)
+        .accessibilityLabel(label)
     }
 }
 
