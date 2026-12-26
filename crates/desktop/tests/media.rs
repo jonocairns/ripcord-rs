@@ -1051,6 +1051,26 @@ async fn camera_preview_and_remote_decode_are_independent_of_watching() {
         viewer.received(TrackSource::Camera).frames > 0
     })
     .await;
+    let preview_matches = |mirrored: bool| {
+        let frame = session.read(|s| s.preview()).unwrap();
+        // macOS uses a native surface and a different moving test pattern.
+        #[cfg(target_os = "macos")]
+        {
+            frame_width(&frame) == if mirrored { 320 } else { 1280 }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let pixels = frame.0.as_bytes(0).unwrap();
+            let orange = [0, frame_width(&frame) - 1].map(|x| {
+                let bgra = &pixels[4 * x..][..4];
+                bgra[0] < 40 && bgra[1] > 150 && bgra[2] > 230
+            });
+            orange == [!mirrored, mirrored]
+        }
+    };
+    assert!(preview_matches(false));
+    session.set_mirror_preview(true);
+    wait_until("mirrored preview", || preview_matches(true)).await;
     let mut previews = session.subscribe_preview();
     let before = viewer.received(TrackSource::Camera).frames;
     let start = Instant::now();
@@ -1058,10 +1078,7 @@ async fn camera_preview_and_remote_decode_are_independent_of_watching() {
         for _ in 0..15 {
             previews.changed().await.unwrap();
             let preview = session.read(|s| s.preview()).unwrap();
-            assert_eq!(
-                frame_width(&preview),
-                if cfg!(target_os = "macos") { 1280 } else { 320 }
-            );
+            assert_eq!(frame_width(&preview), 320);
         }
     })
     .await
@@ -1076,6 +1093,8 @@ async fn camera_preview_and_remote_decode_are_independent_of_watching() {
     );
     assert_eq!((remote.width, remote.height), (1280, 720));
     assert!(remote.frames > before + 1);
+    session.set_mirror_preview(false);
+    wait_until("original preview", || preview_matches(false)).await;
     session.send(Cmd::Camera(None));
     assert!(session.read(|s| s.preview().is_none()));
     wait_until("camera stopped", || session.read(|s| s.camera.is_none())).await;

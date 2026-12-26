@@ -180,7 +180,7 @@ pub struct Sink {
     pub dropped: AtomicU64,
     /// Only camera sinks notify the local preview. A late driver can only
     /// write to its own slot, never to the replacement camera's.
-    pub(super) preview_frames: Option<watch::Sender<()>>,
+    pub(super) preview: Option<Arc<super::CameraPreview>>,
     latest: Mutex<Option<Frame>>,
     /// Called once if capture stops on its own: a closed window, an unplugged
     /// camera, or revoked permission. Runs on a capture thread.
@@ -205,7 +205,7 @@ impl Sink {
             audio,
             frames: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
-            preview_frames: None,
+            preview: None,
             latest: Mutex::default(),
             on_end: Box::new(ended),
             ended: AtomicBool::new(false),
@@ -231,8 +231,8 @@ impl Sink {
 
     fn end(&self) {
         if !self.ended.swap(true, Ordering::AcqRel) {
-            if let Some(frames) = &self.preview_frames {
-                frames.send_replace(());
+            if let Some(preview) = &self.preview {
+                preview.frames.send_replace(());
             }
             (self.on_end)();
         }
@@ -255,13 +255,14 @@ impl Sink {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
         // The small preview needs only every other frame of the 30 fps camera.
-        if let Some(frames) = &self.preview_frames
+        if let Some(preview) = &self.preview
             && index.is_multiple_of(2)
             && self.active()
         {
-            let preview = Frame::thumbnail(frame.buffer.as_ref());
-            *self.latest.lock().unwrap() = preview;
-            frames.send_replace(());
+            let mirror = preview.mirror.load(Ordering::Relaxed);
+            let thumbnail = Frame::thumbnail(frame.buffer.as_ref(), mirror);
+            *self.latest.lock().unwrap() = thumbnail;
+            preview.frames.send_replace(());
         }
     }
 
@@ -483,6 +484,17 @@ fn synthetic(sink: &Sink, preset: Preset) {
             row = (row + 3) % preset.height as usize;
             u.fill(128);
             v.fill(128);
+            // An orange top-left corner makes camera orientation visible.
+            if sink.preview.is_some() {
+                for (plane, width, value) in
+                    [(y, stride, 170), (u, stride / 2, 48), (v, stride / 2, 178)]
+                {
+                    let rows = plane.len() / width / 3;
+                    for line in plane.chunks_exact_mut(width).take(rows) {
+                        line[..width / 4].fill(value);
+                    }
+                }
+            }
             sink.video(buffer);
             video_due = video_due.max(now - period) + period;
         }
