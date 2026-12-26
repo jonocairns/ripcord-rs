@@ -65,18 +65,24 @@ impl Readback {
         frame: &Direct3D11CaptureFrame,
         size: SizeInt32,
         preset: Preset,
-    ) -> Result<I420Buffer> {
+    ) -> Result<Option<I420Buffer>> {
         let surface = frame.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?;
         let (w, h) = (size.Width as u32, size.Height as u32);
-        let mut buffer = I420Buffer::new(w, h);
+        let mut buffer;
         unsafe {
             let texture: ID3D11Texture2D = surface.GetInterface()?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             texture.GetDesc(&mut desc);
             ensure!(
-                desc.Width >= w && desc.Height >= h && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM,
+                desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM,
                 "Unexpected capture surface"
             );
+            // Even after Recreate, WGC can pair the new ContentSize with an
+            // old, clipped texture. Wait for a complete frame before readback.
+            if desc.Width < w || desc.Height < h {
+                return Ok(None);
+            }
+            buffer = I420Buffer::new(w, h);
             let dims = (desc.Width, desc.Height);
             if self.staging.as_ref().is_none_or(|(s, _)| *s != dims) {
                 desc.Usage = D3D11_USAGE_STAGING;
@@ -115,11 +121,11 @@ impl Readback {
             self.context.Unmap(staging, 0);
         }
         let dims = fit(w, h, preset.width, preset.height);
-        Ok(if dims == (w, h) {
+        Ok(Some(if dims == (w, h) {
             buffer
         } else {
             buffer.scale(dims.0 as i32, dims.1 as i32)
-        })
+        }))
     }
 }
 
