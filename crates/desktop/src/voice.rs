@@ -382,8 +382,15 @@ impl Voice {
     ) {
         let call_id = self.call_id;
         let generation = self.client.generation();
+        let client = Arc::downgrade(&self.client);
+        let channel_id = output.channel_id;
         let join = Join {
             allowed: allowed(&output.sources),
+            mic_settings: Box::new(move || {
+                let state = client.upgrade()?.state();
+                let channel = state.channels.get(&channel_id)?;
+                Some((channel.voice_bitrate, channel.voice_dtx))
+            }),
             transmitting: false,
             deafened: self.deafened,
             devices: self.prefs.devices(),

@@ -45,7 +45,9 @@ use std::{
 use anyhow::{Context as _, Result};
 use futures_util::StreamExt;
 use livekit::{
-    options::{DegradationPreference, TrackPublishOptions, VideoCodec, VideoEncoding},
+    options::{
+        AudioEncoding, DegradationPreference, TrackPublishOptions, VideoCodec, VideoEncoding,
+    },
     prelude::*,
     webrtc::{
         audio_source::{AudioSourceOptions, RtcAudioSource, native::NativeAudioSource},
@@ -542,9 +544,14 @@ impl Shared {
     }
 }
 
+/// Read the channel's (bitrate in bits/s, DTX) at publication time, including
+/// after a room replacement or a late grant to speak.
+pub type MicSettings = Box<dyn Fn() -> Option<(i64, bool)> + Send + Sync>;
+
 /// The session's settings at join.
 pub struct Join {
     pub allowed: Allowed,
+    pub mic_settings: MicSettings,
     pub transmitting: bool,
     pub deafened: bool,
     pub devices: Devices,
@@ -630,6 +637,7 @@ impl Session {
             room,
             audio: None,
             mix: join.mix,
+            mic_settings: join.mic_settings,
             mic: None,
             screen: None,
             camera: None,
@@ -861,6 +869,7 @@ struct Worker {
     room: Arc<Room>,
     audio: Option<Audio>,
     mix: Arc<Mutex<audio::Mix>>,
+    mic_settings: MicSettings,
     /// The mic publication and its sender, kept across device changes:
     /// each republish leaves a transceiver behind in livekit 0.13.
     mic: Option<(LocalTrackPublication, PcmSender)>,
@@ -1204,6 +1213,12 @@ impl Worker {
             if !self.transmitting() {
                 track.mute();
             }
+            // The limit is for Opus. LiveKit's redundant audio adds RTP payload.
+            let (bitrate, dtx) = (self.mic_settings)().unwrap_or((96_000, false));
+            let max_bitrate = match bitrate {
+                64_000 | 96_000 | 128_000 => bitrate as u64,
+                _ => 96_000,
+            };
             let publication = self
                 .room
                 .local_participant()
@@ -1211,6 +1226,8 @@ impl Worker {
                     LocalTrack::Audio(track),
                     TrackPublishOptions {
                         source: TrackSource::Microphone,
+                        audio_encoding: Some(AudioEncoding { max_bitrate }),
+                        dtx,
                         ..Default::default()
                     },
                 )
