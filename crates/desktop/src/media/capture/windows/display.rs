@@ -123,8 +123,10 @@ pub(super) fn run(worker: &mut Worker, target: &picker::Target, preset: Preset) 
                 continue;
             }
             let now = Instant::now();
+            let Some(buffer) = gpu.convert(&frame, content, preset)? else {
+                continue;
+            };
             due = (due + interval).max(now + interval / 2);
-            let buffer = gpu.convert(&frame, content, preset)?;
             drop(frame);
             if worker.stopped() {
                 break;
