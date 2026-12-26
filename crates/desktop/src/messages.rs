@@ -23,13 +23,14 @@ use gpui::{
 };
 use gpui_component::{
     Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonVariant, ButtonVariants as _},
     h_flex,
     message_scroller::{MessageScroller, MessageScrollerState},
     text::{
         MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextView,
         markdown_ast,
     },
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -39,8 +40,9 @@ use ripcord_client::{
     protocol::{
         ChannelKind, ErrorCode, Event, FileRef, LinkPreview, Message, Permission,
         methods::{
-            DeleteMessage, EditMessage, EditMessageParams, ListMessages, ListMessagesParams,
-            MessageIdParams, RemovePreview, RemoveReaction, ToggleReaction, ToggleReactionParams,
+            DeleteAttachment, DeleteMessage, EditMessage, EditMessageParams, FileIdParams,
+            ListMessages, ListMessagesParams, MessageIdParams, RemovePreview, RemoveReaction,
+            ToggleReaction, ToggleReactionParams,
         },
     },
 };
@@ -177,6 +179,28 @@ impl MessageRow {
             )
             .child(v_flex().flex_1().min_w_0().children(header).child(body))
     }
+}
+
+fn remove_button(key: &'static str, id: i64, colors: &Palette) -> gpui::Stateful<gpui::Div> {
+    h_flex()
+        .id((key, id as u64))
+        .debug_selector(move || format!("{key}-{id}"))
+        .role(gpui::Role::Button)
+        .tab_index(0)
+        .absolute()
+        .top(ui(-9.))
+        .size(ui(22.))
+        .justify_center()
+        .rounded_full()
+        .bg(colors.raised)
+        .border_1()
+        .border_color(colors.rule)
+        .opacity(0.)
+        .group_hover("message-row", |s| s.opacity(1.))
+        .focus_visible(|s| s.opacity(1.).border_color(colors.focus))
+        .hover(|s| s.bg(colors.selected))
+        .cursor_pointer()
+        .child("×")
 }
 
 pub(crate) fn reaction_chip(
@@ -777,6 +801,47 @@ impl MessageList {
         });
     }
 
+    fn confirm_remove_attachment(
+        &self,
+        file_id: i64,
+        name: &str,
+        deletes_message: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let detail = if deletes_message {
+            format!("Removing “{name}” will also delete the message because it has no text.")
+        } else {
+            format!("“{name}” will be removed for everyone.")
+        };
+        let list = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
+            let list = list.clone();
+            dialog
+                .confirm()
+                .centered()
+                .width(ui_px(400., cx))
+                .title("Remove attachment?")
+                .description(detail.clone())
+                .ok_text("Remove")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    list.update(cx, |this, cx| {
+                        let params = FileIdParams { file_id };
+                        call::<DeleteAttachment, _>(
+                            &this.client,
+                            params,
+                            window,
+                            cx,
+                            |_, _, _, _| {},
+                        );
+                    })
+                    .ok();
+                    true
+                })
+        });
+    }
+
     fn link_preview(
         &self,
         id: i64,
@@ -888,27 +953,9 @@ impl MessageList {
             .child(card)
             .when(removable, |el| {
                 el.child(
-                    h_flex()
-                        .id(("remove-preview", id as u64))
-                        .debug_selector(move || format!("remove-preview-{id}"))
-                        .role(gpui::Role::Button)
+                    remove_button("remove-preview", id, colors)
                         .aria_label("Remove preview")
-                        .tab_index(0)
-                        .absolute()
-                        .top(ui(-9.))
                         .right(ui(-9.))
-                        .size(ui(22.))
-                        .justify_center()
-                        .rounded_full()
-                        .bg(colors.raised)
-                        .border_1()
-                        .border_color(colors.rule)
-                        .opacity(0.)
-                        .group_hover("message-row", |s| s.opacity(1.))
-                        .focus_visible(|s| s.opacity(1.).border_color(colors.focus))
-                        .hover(|s| s.bg(colors.selected))
-                        .cursor_pointer()
-                        .child("×")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let params = MessageIdParams { message_id: id };
                             call::<RemovePreview, _>(
@@ -971,17 +1018,32 @@ impl MessageList {
         });
         let attachments = message.files.iter().filter(|_| !direct).map(|file| {
             let url = self.url(file);
+            let file_id = file.id;
+            // Keep the control clear of the message toolbar on narrow rows.
+            let remove = mine.then(|| {
+                let name = file.original_name.clone();
+                let deletes_message = message.files.len() == 1 && message.content.trim().is_empty();
+                remove_button("remove-attachment", file_id, colors)
+                    .left(ui(-9.))
+                    .aria_label(SharedString::from(format!("Remove {name}")))
+                    .tooltip(|window, cx| Tooltip::new("Remove attachment").build(window, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        // The corner overlaps the file’s Save button.
+                        cx.stop_propagation();
+                        this.confirm_remove_attachment(file_id, &name, deletes_message, window, cx)
+                    }))
+            });
             if file.mime_type.starts_with("image/") {
                 // Cap the width before applying the aspect ratio. On one box
                 // GPUI measures the row at the uncapped height, shifting the
                 // tail on resize. Reserve 360×240 until the cache decodes it.
-                let file_id = file.id;
                 let ratio = self
                     .thumbnails
                     .read(cx)
                     .aspect_ratio(&url)
                     .unwrap_or(360. / 240.);
                 div()
+                    .relative()
                     .self_start()
                     .mt(space::SM)
                     .w_full()
@@ -1000,11 +1062,11 @@ impl MessageList {
                                 .object_fit(ObjectFit::Contain),
                         ),
                     )
+                    .children(remove)
                     .into_any_element()
             } else {
                 let client = self.client.clone();
                 let name = file.original_name.replace(['/', '\\', ':'], "_");
-                let file_id = file.id;
                 let open = media_extension(&name, &file.mime_type).map(|extension| {
                     let url = url.clone();
                     Button::new(("open-media", file_id as u64))
@@ -1085,12 +1147,14 @@ impl MessageList {
                             .child(human_size(file.size)),
                     );
                 h_flex()
+                    .relative()
                     .mt(space::SM)
                     .w(ui(360.))
                     .max_w_full()
                     .gap(space::SM)
                     .child(save)
                     .children(open)
+                    .children(remove)
                     .into_any_element()
             }
         });

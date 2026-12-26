@@ -2640,6 +2640,96 @@ fn preview_opens_the_link_and_leaves_the_message_on_removal() {
 
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
+fn attachment_removal_keeps_the_rest_of_the_message_for_everyone() {
+    let server = OwnServer::start();
+    let mut author = open_app();
+    author.sign_in_at(&server.url(), "maya");
+    let chat = author.chat_view();
+    let (client, channel_id) = author.cx.update(|_, cx| {
+        let chat = chat.read(cx);
+        (chat.client.clone(), chat.selected.unwrap())
+    });
+    let mut reader = open_app();
+    reader.sign_in_at(&server.url(), "lee");
+    let chat = reader.chat_view();
+    let list = reader.cx.update(|_, cx| chat.read(cx).messages.clone());
+    let auth = Auth::new(&server.url());
+    let rt = tokio();
+    let upload = |name: &str, bytes: &[u8]| {
+        rt.block_on(auth.upload(&client.tokens().token, name, bytes.to_vec()))
+            .unwrap()
+            .id
+    };
+    let send = |content: &str, files| {
+        rt.block_on(client.request::<SendMessage>(SendMessageParams {
+            channel_id,
+            content: content.into(),
+            files,
+        }))
+        .unwrap()
+    };
+    let png = include_bytes!("../../../spikes/desktop-chat/assets/emoji/cat.png");
+    let post = send(
+        "Keep this",
+        vec![upload("cat.png", png), upload("note.txt", b"Hi")],
+    );
+    let remove = |id: i64| -> &'static str { format!("remove-attachment-{id}").leak() };
+    let image = remove(post.files[0].id);
+    let note = remove(post.files[1].id);
+    let download = format!("download-{}", post.files[1].id).leak();
+    reader.wait_until("another member can save the file", |cx| {
+        cx.debug_bounds(download).is_some()
+    });
+    assert!(reader.cx.debug_bounds(note).is_none());
+    author.cx.simulate_accessibility_activation();
+    author.wait_until("attachment controls", |cx| cx.debug_bounds(note).is_some());
+    author.accessible("Button", "Remove note.txt");
+    author.click(note);
+    assert!(!author.cx.did_prompt_for_new_path());
+    author.accessible("AlertDialog", "Remove attachment?");
+    author.cx.simulate_keystrokes("escape");
+    author.click(image);
+    author.cx.simulate_keystrokes("tab enter");
+    reader.wait_until("only the selected image disappears", |cx| {
+        cx.update(|_, cx| {
+            list.read(cx)
+                .messages
+                .iter()
+                .any(|m| m.id == post.id && m.content == post.content && m.files == post.files[1..])
+        })
+    });
+    author.wait_until("image control gone", |cx| cx.debug_bounds(image).is_none());
+    author.click(note);
+    author.cx.simulate_keystrokes("tab enter");
+    reader.wait_until("text remains after the last file", |cx| {
+        cx.update(|_, cx| {
+            list.read(cx)
+                .messages
+                .iter()
+                .any(|m| m.id == post.id && m.content == post.content && m.files.is_empty())
+        })
+    });
+
+    // Moderators still have whole-message deletion, but only the author sees ×.
+    let only = send("", vec![upload("only.txt", b"Only file")]);
+    let button = remove(only.files[0].id);
+    author.wait_until("file-only message", |cx| cx.debug_bounds(button).is_some());
+    let mut owner = open_app();
+    owner.enter(&server.url(), "owner", false);
+    let delete = format!("delete-{}", only.id).leak();
+    owner.wait_until("whole-message deletion", |cx| {
+        cx.debug_bounds(delete).is_some()
+    });
+    assert!(owner.cx.debug_bounds(button).is_none());
+    author.click(button);
+    author.cx.simulate_keystrokes("tab enter");
+    owner.wait_until("file-only message deleted", |cx| {
+        cx.debug_bounds(delete).is_none()
+    });
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
 fn attachment_open_hands_only_a_completed_local_copy_to_the_player() {
     let mut h = open_app();
     h.sign_in(&unique("listener"));
