@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ripcord · Message threads</title>
+<style>
+@font-face{font-family:Figtree;src:url('../../assets/fonts/figtree/Figtree-Regular.ttf')}
+@font-face{font-family:Figtree;font-weight:600 900;src:url('../../assets/fonts/figtree/Figtree-SemiBold.ttf')}
+*{box-sizing:border-box}
+:root{color-scheme:light dark;--paper:light-dark(#f4f4f6,#141419);--ink:light-dark(#292932,#f4f4f7);--line:light-dark(#d1d1da,#454550);--hint:light-dark(#565664,#b0b1c0);--accent:light-dark(#562daa,#baabff)}
+body{margin:0;padding:0 20px;background:var(--paper);color:var(--ink);font:14px/1.45 Figtree,system-ui,sans-serif}
+main{max-width:1320px;margin:auto}
+.tools,.choices,header,button,.person,.meta,footer,.rail h2,.entry,.filter,.error{display:flex;align-items:center;gap:8px}
+.tools,.choices{flex-wrap:wrap}.tools{justify-content:space-between;padding:18px 0 12px;gap:12px}
+h1,h2,p{margin:0}h1{font-size:20px;line-height:26px}p{color:var(--hint)}
+button,select,input{font:inherit;color:inherit}button,select{cursor:pointer;border:1px solid var(--line);border-radius:8px;background:transparent;padding:6px 10px;min-height:34px;justify-content:center;font-weight:600}
+option{background:var(--paper);color:var(--ink)}button:hover,select:hover{background:color-mix(in srgb,currentColor 7%,transparent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.8;flex:none}
+.foot{padding:10px 0 16px;text-align:center;font-size:13px}
+#app{color-scheme:dark;--nav:#1d1e25;--chat:#25262e;--raised:#30313b;--sel:#373841;--heading:#f4f4f7;--body:#e1e1ea;--sub:#b0b1c0;--accent:#baabff;--rule:#ffffff20;--danger:#ffa0ae;--ink:#1d1e25;--mention:#d4caff;
+  display:flex;height:clamp(520px,calc(100dvh - 130px),820px);margin:auto;overflow:hidden;border:1px solid var(--rule);border-radius:12px;background:var(--chat);color:var(--body);font:16px/22px Figtree,system-ui,sans-serif}
+#app.ios{max-width:390px;height:clamp(510px,calc(100dvh - 135px),760px);font:16px/22px -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}
+#app.light{color-scheme:light;--nav:#edecf3;--chat:#faf9fd;--raised:#f0eff6;--sel:#e5e4ee;--heading:#1d1e25;--body:#292932;--sub:#565664;--accent:#562daa;--rule:#00000020;--danger:#a31f38;--ink:white;--mention:#421887}
+#app button{border:none;min-height:32px;padding:4px 8px;color:var(--accent);font-size:14px}
+#app.ios button{min-height:44px;min-width:44px}
+#app button:hover{background:var(--sel)}
+.rail,.pane{display:flex;flex-direction:column;min-width:0}
+.rail{flex:0 0 248px;background:var(--nav);padding:0 10px 12px;overflow:auto}
+.rail h2,header{min-height:48px;color:var(--heading);font-size:16px;font-weight:600;border-bottom:1px solid var(--rule);flex:none}
+.rail h2{padding:0 8px;margin-bottom:8px}.rail h2 img{width:26px;height:26px;border-radius:7px}
+.rail h3{font-size:13px;font-weight:600;color:var(--sub);margin:18px 8px 6px}
+#app .room{width:100%;justify-content:start;color:var(--body);font-size:15px;font-weight:400;margin-bottom:3px;gap:10px}
+.room[aria-current]{background:var(--sel)}.room[aria-current] svg,.badge,.glyph{color:var(--accent)}
+.badge{display:inline-flex;align-items:center;gap:4px;margin-left:auto;font-size:13px;font-weight:600}.badge svg{width:16px;height:16px}
+.person{margin-top:auto;padding:12px 6px 0;border-top:1px solid var(--rule);font-size:14px;line-height:18px}
+.person small{display:block}.person small:before{content:'';display:inline-block;background:#50ca92;width:7px;height:7px;border-radius:50%;margin-right:5px}
+.pane{flex:1}.side{border-left:1px solid var(--rule);flex:0 0 clamp(360px,34%,440px)}
+header{padding:0 14px;gap:8px}header small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:400}
+header button:last-child,.meta time.push{margin-left:auto}header strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+header .glyph{display:flex}header .glyph svg{width:22px;height:22px}
+.scroll{flex:1;overflow:auto;scrollbar-width:thin;scrollbar-color:var(--sel) transparent;padding-bottom:14px;overscroll-behavior:contain}
+.meta{line-height:20px;flex-wrap:wrap;gap:4px 9px;margin-bottom:3px}strong{color:var(--heading)}
+time,small,.dim{color:var(--sub);font-size:13px;line-height:18px;font-weight:400}time{font-size:12px}
+.msg{display:flex;align-items:flex-start;gap:16px;padding:10px 16px;overflow-wrap:anywhere;text-align:left}
+.copy{min-width:0;flex:1}.avatar{flex:none;border-radius:50%;display:inline-grid;place-items:center;color:#f4f4f7;width:40px;height:40px;font:600 17px Figtree,sans-serif}
+.room .avatar{width:28px;height:28px;font-size:13px}.person .avatar{width:34px;height:34px}
+.scene{width:min(100%,370px);height:104px;object-fit:cover;display:block;margin:9px 0 2px;border-radius:8px}
+.open{background:color-mix(in srgb,var(--accent) 7%,transparent);box-shadow:inset 3px 0 var(--accent)}
+.separator{display:flex;align-items:center;gap:10px;margin:14px 16px 8px;color:var(--sub);font-size:13px;font-weight:600}
+.separator:before,.separator:after{content:'';flex:1;height:1px;background:var(--rule)}
+.fresh{color:var(--accent)}.fresh:before,.fresh:after{background:var(--accent)}
+#app .summary{margin:4px 0 0 -6px;padding:3px 6px;gap:6px;flex-wrap:wrap;justify-content:flex-start;text-align:left;line-height:18px}
+.summary svg{width:17px}.summary small:before{content:'· ';margin-right:3px}.summary b,.counts b{font-size:13px;color:var(--accent)}
+.root{background:color-mix(in srgb,var(--raised) 55%,var(--chat));padding-block:18px;border-bottom:1px solid var(--rule)}
+.root+.dim{display:block;margin:16px 16px 2px;font-weight:600}
+.entry{padding:0 8px 0 14px;background:var(--raised);border:1px solid var(--rule);border-radius:12px;min-height:52px;width:100%}
+.entry:focus-within{outline:2px solid var(--accent)}input{background:transparent;border:none;flex:1;min-width:0;padding:0}input::placeholder{color:var(--sub)}input:focus{outline:none}
+#app .send{background:var(--accent);color:var(--ink);border-radius:50%;padding:6px;width:32px;height:32px}
+#app.ios .send{background:none;color:var(--accent)}#app.ios .send svg{width:25px;height:25px}
+#app .send:disabled{background:none;color:var(--sub);cursor:default}
+footer{padding:12px;flex:none}form{flex:1;min-width:0}#app .return{width:100%;min-height:52px;justify-content:space-between;background:var(--raised);padding:10px 14px;flex-wrap:wrap}
+.error{justify-content:space-between;font-size:14px;color:var(--danger);margin:0 0 6px 4px}
+.filter{padding:12px 16px;border-bottom:1px solid var(--rule)}#app .filter button{flex:1;color:var(--sub)}#app .filter [aria-pressed=true]{background:var(--sel);color:var(--heading)}
+#app .item{width:100%;font:inherit;color:var(--body);border-bottom:1px solid var(--rule);border-radius:0;padding:16px;gap:12px;align-items:flex-start;justify-content:flex-start;text-align:left;overflow-wrap:anywhere}
+.excerpt{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}.counts{display:flex;gap:10px;align-items:center;margin-top:6px;color:var(--sub);font-size:14px}
+.empty{text-align:center;margin:32px 16px;color:var(--sub)}.empty button{margin:6px auto}
+.ios header{background:var(--nav);padding:4px 10px;justify-content:space-between}.ios header strong{display:grid;justify-items:center;line-height:20px}.ios header button:last-child{margin:0}
+.ios .msg{gap:12px}.ios .meta{font-size:15px}.ios .entry{border-radius:24px}.ios footer{padding-bottom:18px}
+#app:not(.split) .side{border:0;flex:1}#app:not(.split) .main.covered,#app.compact .rail{display:none}
+@media(max-width:760px){
+  body{padding:0 8px}.tools{padding:10px 2px;gap:8px}.tools p{font-size:13px}
+  .choices{display:grid;width:100%;grid-template-columns:1fr 1fr;gap:5px}
+  .choices select,.choices button{min-width:0;padding:4px 6px;font-size:14px;min-height:44px}
+  #app,#app.ios{height:clamp(465px,calc(100dvh - 255px),760px)}
+  header{padding:0 8px}.foot{font-size:12px}.msg{padding-inline:12px;gap:10px}
+}
+</style>
+<main>
+  <div class="tools">
+    <div><h1>Ripcord threads</h1><p>Open the Threads list. Reply to last Tuesday’s plan, then return to chat.</p></div>
+    <div class="choices">
+      <select id="device" aria-label="Layout"><option value="desktop">Desktop</option><option value="ios">iOS dark</option><option value="light">iOS light</option></select>
+      <select id="room" aria-label="Conversation"><option value="channel">Channel</option><option value="pair">Direct message</option><option value="group">Group DM</option></select>
+      <select id="example" aria-label="Example"><option value="thread">Thread</option><option value="chat">Chat</option><option value="list">Threads list</option><option value="start">First reply</option><option value="deleted">Deleted original</option><option value="failed">Failed send</option></select>
+      <button id="reset">Reset</button>
+    </div>
+  </div>
+  <div id="app"></div>
+  <p class="foot">Local example only. Opening a thread simulates reading it. Reset clears your changes.</p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const paths = {
+  thread:'M3 4h13v10H8l-5 4z M19 9h2v12l-4-4h-6',
+  channel:'M10 3 6 21M18 3l-4 18M4 9h17M3 15h17',
+  back:'m14 5-7 7 7 7', close:'M6 6l12 12M6 18 18 6',
+  send:'M12 20V4M5 11l7-7 7 7', reply:'m9 5-6 6 6 6M4 11h9q8 0 8 9',
+  group:'M3 19v-2a5 5 0 0 1 5-5h2a5 5 0 0 1 5 5v2M9 3a3.5 3.5 0 1 0 .01 0M16 4q6 3 0 6M17 13q4 1 4 6'
+};
+const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[name]}"/></svg>`;
+const colors = {Maia:'#306a60',Sam:'#295181',Jo:'#67508d',Niko:'#8c4939',Pip:'#883967'};
+const avatar = name => `<span class="avatar" aria-hidden="true" style="background:${colors[name]}">${name[0]}</span>`;
+const escapeText = s => s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const titles = {channel:'games', pair:'Maia', group:'Friday crew'};
+const label = room => (room==='channel'?'#':'') + titles[room];
+function sample(room) {
+  const pair = room==='pair';
+  return [
+    {id:'old',name:'Jo',time:'Last Tuesday',body:'Which save should we use on Friday?',unread:2,replies:[
+      ['Maia','Tue, 7:14 pm','The lake house one?'],['Jo','Tue, 7:18 pm','That’s the one with the new dock.'],
+      [pair?'Maia':'Niko','8:46 pm','Found the backup from Sunday.'],['Maia','8:48 pm','It loads! The boats are still there.']]},
+    {id:'thread',name:'Maia',time:'7:32 pm',body:'Anyone up for co-op tonight? I can host from eight.',unread:1,replies:[
+      ['Jo','7:34 pm','I’m in. Do I need the new patch?'],[pair?'Maia':'Sam','7:39 pm','Yep, give it ten minutes to download.'],
+      ['Maia','8:42 pm','Server’s up now. Meet at the lake house?']]},
+    {id:'start',name:pair?'Jo':'Pip',time:'8:14 pm',body:'Should we start a fresh world next weekend?',unread:0,replies:[]},
+    {id:'deleted',deleted:true,unread:0,replies:[['Jo','6:02 pm','I can take the first shift.'],['Maia','6:15 pm','Perfect. I’ll take over after dinner.']]}
+  ];
+}
+const fresh = () => ({rooms:Object.fromEntries(Object.keys(titles).map(k=>[k,sample(k)])), drafts:{'channel/chat':'I’ll bring the map'}, scroll:{}, sent:{}, failed:{}, filter:{}, divider:{}, device:innerWidth<600?'ios':'desktop'});
+let state=fresh();
+const count = room => state.rooms[room].filter(r=>r.unread).length;
+const qty = n => `${n} ${n===1?'reply':'replies'}`;
+function go(page,via='',room=state.room){
+  location.hash=[room,page,via].filter(Boolean).join('/');
+  route();
+}
+function route(){
+  let [room,page,via]=location.hash.slice(1).split('/');
+  if(!Object.hasOwn(titles,room)) room='channel';
+  if(!['thread','old','deleted','start','chat','list','failed'].includes(page)) page='thread';
+  const key=room+'/'+page;
+  if(page==='list' && !state.filter[room]) state.filter[room]=count(room)?'Unread':'All';
+  if(page==='failed' && state.page!=='failed'){
+    state.drafts[key]='On my way. I’ll bring the boat.';
+    state.failed[key]=true;
+  }
+  const root=state.rooms[room].find(r=>r.id===(page==='failed'?'thread':page));
+  if(root && state.key!==key){
+    state.divider[key]=root.unread?root.replies.length-root.unread:-1;
+    root.unread=0;
+  }
+  Object.assign(state,{room,page,via:via==='list'&&root?'list':'chat',root,key,hash:location.hash});
+  render();
+}
+function rail(){
+  const row = room => `<button class="room" data-room="${room}" ${room===state.room?'aria-current="page"':''}>
+    ${room==='pair'?avatar('Maia'):icon(room)}${titles[room]}
+    ${count(room)?`<span class="badge" aria-label="${count(room)} unread threads">${icon('thread')}${count(room)}</span>`:''}</button>`;
+  return `<aside class="rail"><h2><img src="../../crates/desktop/src/mark.png" alt="">The Hideout</h2>
+    <h3>Direct Messages</h3>${row('pair')}${row('group')}<h3>Text Channels</h3>${row('channel')}
+    <div class="person">${avatar('Jo')}<div><strong>Jo</strong><small>Online</small></div></div></aside>`;
+}
+function message(name,time,body,extra='',style=''){
+  return `<div class="msg ${style}">${avatar(name)}<div class="copy"><div class="meta"><strong>${name}</strong><time>${time}</time></div>${escapeText(body)}${extra}</div></div>`;
+}
+function summary(r){
+  return `<button class="summary" data-open="${r.id}">${r.replies.length?
+    `${icon('thread')}${qty(r.replies.length)} <small>${r.replies.at(-1)[1]}</small>${r.unread?`<b>· ${r.unread} new</b>`:''}`:
+    `${icon('reply')}Reply in thread`}</button>`;
+}
+function composer(){
+  const {root,room,key}=state;
+  const hint=root?'Reply in thread':'Message '+label(room);
+  return `<footer><form>${state.failed[key]?'<div role="alert" class="error">Reply not sent. Connection interrupted.<button type="submit">Retry</button></div>':''}
+    <div class="entry"><input aria-label="${hint}" placeholder="${hint}" autocomplete="off" maxlength="500"><button class="send" aria-label="${root?'Send reply':'Send message'}" disabled>${icon('send')}</button></div></form></footer>`;
+}
+function mainChat(){
+  const {room,page,root}=state, pair=room==='pair', n=count(room), covered=page!=='chat';
+  const row=id=>{
+    const r=state.rooms[room].find(item=>item.id===id);
+    return message(r.name,r.time,r.body,summary(r),r===root?'open':'');
+  };
+  return `<section class="pane main ${covered?'covered':''}" aria-label="Conversation"><header><span class="glyph">${pair?icon('thread'):icon(room)}</span><strong>${titles[room]}</strong>
+    <button data-page="list" aria-label="${n?`Unread threads (${n})`:'Threads'}">${icon('thread')}${state.device==='desktop'&&n?'Unread threads':'Threads'}${n?` (${n})`:''}</button></header>
+    <div class="scroll"><div class="separator">Today</div>
+    ${message(pair?'Maia':'Niko','7:08 pm','The new valley looks so good at dusk.',room!=='channel'?'':'<img class="scene" alt="Lilac mountain ridges and a lake at sunset" src="../../crates/desktop/src/dusk.png">')}
+    ${message('Jo','7:12 pm','That’s going straight on my desktop.')}
+    ${row('thread')}
+    ${message(pair?'Maia':'Sam','7:58 pm','The update fixed the sound issue for me.')}
+    ${row('start')}
+    ${(state.sent[room]||[]).map(s=>message('Jo','Now',s)).join('')}</div>
+    ${covered?`<footer><button class="return" data-page="chat">Return to chat <small>${state.drafts[room+'/chat']?'Draft saved':label(room)}</small></button></footer>`:composer()}</section>`;
+}
+function threadList(){
+  const {room}=state,filter=state.filter[room];
+  const rows=state.rooms[room].filter(r=>r.replies.length&&(filter==='All'||r.unread));
+  return `<div class="filter">${['Unread','All'].map(f=>`<button data-filter="${f}" aria-pressed="${filter===f}">${f}${f==='Unread'?` (${count(room)})`:''}</button>`).join('')}</div>
+    <div class="scroll">${rows.map(r=>`<button class="item" data-open="${r.id}">${r.deleted?icon('thread'):avatar(r.name)}<span class="copy">
+    <span class="meta"><strong>${r.deleted?'Message deleted':r.name}</strong>${r.id==='old'?'<time>Last Tuesday</time>':''}<time class="push">${r.replies.at(-1)[1]}</time></span>
+    <span class="excerpt">${r.body||''}</span><span class="counts">${qty(r.replies.length)} ${r.unread?`<b>${r.unread} new</b>`:''}</span></span></button>`).join('')||'<div class="empty">You’re caught up.<button data-filter="All">All threads</button></div>'}</div>`;
+}
+function thread(){
+  const r=state.root;
+  return `<div class="scroll">${r.deleted?'<div class="msg root dim">Message deleted</div>':message(r.name,r.time,r.body,'','root')}
+    <span class="dim">${r.replies.length?qty(r.replies.length):'No replies yet. Be the first to reply.'}</span>
+    ${r.replies.map(([author,time,body],i)=>(i===state.divider[state.key]?'<div class="separator fresh">New replies</div>':'')+message(author,time,body)).join('')}</div>${composer()}`;
+}
+function panel(){
+  const list=state.page==='list', ios=state.device!=='desktop';
+  const back=`<button data-page="${list?'chat':state.via}" aria-label="Back to ${!list&&state.via==='list'?'threads':'chat'}">${icon(ios||state.via==='list'?'back':'close')}</button>`;
+  const title=`<strong tabindex="-1">${list?'Threads':'Thread'}${ios?`<small>${label(state.room)}</small>`:''}</strong>`;
+  return `<section class="pane side" aria-label="${list?'Threads':'Thread'}"><header>${ios?back+title+'<span style="width:44px"></span>':title+`<small>${label(state.room)}</small>`+back}</header>${list?threadList():thread()}</section>`;
+}
+function layout(){
+  const app=$('app'), desktop=state.device==='desktop', rail=desktop&&app.clientWidth>=720;
+  app.classList.toggle('compact',!rail);
+  app.classList.toggle('split',desktop && app.clientWidth-(rail?248:0)>=800);
+}
+function render(){
+  const {room,page,device,key}=state;
+  $('room').value=room;$('device').value=device;$('example').value=page==='old'?'thread':page;
+  const app=$('app');app.className=device==='desktop'?'':'ios '+device;
+  app.innerHTML=rail()+mainChat()+(page==='chat'?'':panel());layout();
+  const chat=app.querySelector('.main .scroll');
+  chat.scrollTop=state.scroll[room]||0;
+  chat.onscroll=()=>{if(chat.clientHeight)state.scroll[room]=chat.scrollTop};
+  const input=app.querySelector('input');
+  if(input){
+    input.value=state.drafts[key]||'';
+    input.oninput=()=>{state.drafts[key]=input.value;app.querySelector('.send').disabled=!input.value.trim()};
+    input.oninput();
+    input.form.onsubmit=e=>{
+      e.preventDefault();if(!input.value.trim()) return;
+      if(state.root){
+        state.root.replies.push(['Jo','Now',input.value.trim()]);
+        const roots=state.rooms[room];roots.unshift(...roots.splice(roots.indexOf(state.root),1));
+      }else (state.sent[room]??=[]).push(input.value.trim());
+      delete state.drafts[key];delete state.failed[key];
+      if(page==='failed')go('thread');else render();
+      const active=app.querySelector('.side .scroll')||app.querySelector('.main .scroll');
+      active.scrollTop=active.scrollHeight;app.querySelector('input').focus();
+    };
+  }
+}
+$('app').onclick=e=>{
+  const b=e.target.closest('button');if(!b)return;
+  const {room,open,page,filter}=b.dataset;
+  if(room)go('chat','',room);
+  else if(open)go(open,state.page==='list'?'list':'chat');
+  else if(page){if(page==='list'&&state.via!=='list')delete state.filter[state.room];go(page)}
+  else if(filter){state.filter[state.room]=filter;render();$('app').querySelector(`[data-filter="${filter}"]`).focus();return}
+  else return;
+  $('app').querySelector('.side strong,.main:not(.covered) button')?.focus({preventScroll:true});
+};
+$('device').onchange=e=>{state.device=e.target.value;render()};
+$('room').onchange=e=>go('chat','',e.target.value);
+$('example').onchange=e=>go(e.target.value);
+$('reset').onclick=()=>{const {room,device}=state;state=fresh();state.device=device;go('chat','',room)};
+addEventListener('keydown',e=>{if(e.key==='Escape'&&state.page!=='chat')go(state.via)});
+addEventListener('hashchange',()=>{if(location.hash!==state.hash)route()});
+addEventListener('resize',layout);
+route();
+</script>
+</html>
