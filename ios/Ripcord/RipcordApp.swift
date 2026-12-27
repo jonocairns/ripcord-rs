@@ -4,7 +4,7 @@ import SwiftUI
 
 @main
 struct RipcordApp: App {
-    @UIApplicationDelegateAdaptor(VoiceNotifications.self) private var notifications
+    @UIApplicationDelegateAdaptor(PushNotifications.self) private var notifications
     @State private var session = SessionModel()
     @Environment(\.scenePhase) private var scenePhase
 
@@ -30,6 +30,7 @@ struct RipcordApp: App {
                     guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
                     else { return }
                     await session.resume()
+                    if session.phase == .signedOut { notifications.reset() }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: AVCaptureSession.wasInterruptedNotification)
                     .merge(with: NotificationCenter.default.publisher(for: AVCaptureSession.runtimeErrorNotification))

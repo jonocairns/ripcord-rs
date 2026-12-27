@@ -39,6 +39,8 @@ For TestFlight, add environment secrets `ASC_PRIVATE_KEY` (the complete .p8 file
 
 Use one reusable **Apple Distribution** identity for both targets. In [Apple Developer](https://developer.apple.com/account/resources/certificates/list), use an existing certificate whose private key you hold, or create one using a CSR from Keychain Access. Export the identity with its private key as a password-protected `.p12`. Create two **App Store Connect** provisioning profiles with that same certificate, one for `io.github.jonocairns.ripcord.preview` and one for `io.github.jonocairns.ripcord.preview.VoiceWidget`. Register the explicit widget ID first if missing.
 
+**Before releasing the first push-capable build**, enable Push Notifications on the app ID and regenerate the app profile with `aps-environment` set to `production`. Replace `APP_PROFILE_BASE64` below. The widget does not need push. The archive check requires the entitlement even if the server has not enabled delivery yet.
+
 From the repo on a trusted Mac, use your own paths outside the checkout. Enter the export password at the hidden prompt. Keep the files and password out of Git, artifacts and logs.
 
 ```sh
@@ -73,6 +75,16 @@ The receiver checks the Tailscale peer's tag and the active deploy job at the pu
 Tycho verifies the image tag, ID and revision, checks the LAN bindings, backs up the stopped server's data and starts the replacement with all Linux capabilities dropped and privilege escalation disabled. The job succeeds only after Tycho confirms the running revision and `/healthz` including the database. An unhealthy replacement triggers rollback. The previous container stays stopped after a successful upgrade.
 
 The private ZIP, DMG and `revision` are in `/mnt/cache/appdata/ripcord-preview-deploy/latest/`. Copy them from a trusted machine with `scp 'tycho:/mnt/cache/appdata/ripcord-preview-deploy/latest/Ripcord-Preview-*' .`. No download port is exposed.
+
+### Enable Preview notifications on Tycho
+
+Install the reviewed [swap script](../scripts/preview/tycho.sh) on Tycho before configuring push. **Keep the APNs key on Tycho**, separate from the App Store Connect upload key, GitHub secrets, downloads and database backups. Use a production APNs signing key restricted to `io.github.jonocairns.ripcord.preview`. Allow outbound HTTPS to `api.push.apple.com` on port 443.
+
+Create a root-only directory at `/mnt/cache/appdata/ripcord-preview-deploy/apns` with three files: `AuthKey_<key-id>.p8` (the private key, mode 600), `team-id` and `key-id` (each a single ten-character ID). The next swap mounts just the key read-only and sets the Preview topic. A missing directory leaves push off on a new installation. An incomplete configuration blocks the swap.
+
+To rotate, add the new key file and change `key-id`. To disable delivery on the next swap, create an empty file named `disabled` in that directory. Remove the marker to re-enable. Keep the old key file in place until neither the current nor previous container references it. Docker needs the original file to restart a container during rollback.
+
+Check [notification preferences](self-hosting.md#optional-ios-notifications) on a physical TestFlight device. With Ripcord in the background, send a DM and a mention from another account. Check the banners, tap destinations and a muted channel. Keep the same chat open in the foreground and check that it stays quiet.
 
 ## Recover a failed deployment
 

@@ -31,14 +31,16 @@ use ripcord_client::protocol::{
     http::{LoginMode, LoginRequest, LoginResponse, Verify2faRequest},
     methods::{
         ChangePassword, ChangePasswordParams, CreateGroup, CreateGroupParams, DeleteMessage,
-        DeleteTempFile, EditMessage, EditMessageParams, GetVoiceAlerts, LeaveGroup,
-        LeaveGroupParams, ListMessages, ListMessagesParams, MarkChannelRead, MarkDirectRead,
-        MarkDirectReadParams, MarkReadParams, MessageIdParams, OwnerResetParams,
-        PasswordAndCodeParams, PasswordParams, RemovePreview, RemoveReaction, RenameGroup,
-        RenameGroupParams, ResetPasswordParams, ResetUserPassword, ResetUserTotp, SendDirect,
-        SendDirectParams, SendMessage, SendMessageParams, SetDirectBlock, SetDirectBlockParams,
-        SetVoiceAlerts, SetVoiceAlertsParams, SignOutEverywhere, SignalTyping, TempFileIdParams,
-        ToggleReaction, ToggleReactionParams, TotpConfirm, TotpConfirmParams, TotpDisable,
+        DeleteTempFile, EditMessage, EditMessageParams, GetPushSettings, GetVoiceAlerts,
+        LeaveGroup, LeaveGroupParams, ListMessages, ListMessagesParams, MarkChannelRead,
+        MarkDirectRead, MarkDirectReadParams, MarkReadParams, MessageIdParams, OwnerResetParams,
+        PasswordAndCodeParams, PasswordParams, PushPreferences, PushRegistration, PushSettings,
+        RemovePreview, RemoveReaction, RenameGroup, RenameGroupParams, ResetPasswordParams,
+        ResetUserPassword, ResetUserTotp, SendDirect, SendDirectParams, SendMessage,
+        SendMessageParams, SetDirectBlock, SetDirectBlockParams, SetPushSettings,
+        SetPushSettingsParams, SetVoiceAlerts, SetVoiceAlertsParams, SignOutEverywhere,
+        SignalTyping, TempFileIdParams, TextAlertMode, TextAlertOverride, ToggleReaction,
+        ToggleReactionParams, TotpConfirm, TotpConfirmParams, TotpDisable,
         TotpRegenerateRecoveryCodes, TotpSetup, TotpSetupOutput, TypingParams, VoiceAlertDevice,
         VoiceAlertRegistration, VoiceAlertSettings,
     },
@@ -744,6 +746,30 @@ impl Client {
             .await
     }
 
+    pub async fn push_settings(&self, device_id: String) -> Result<PushSettings, RipcordError> {
+        self.request::<GetPushSettings>(VoiceAlertDevice { device_id })
+            .await
+    }
+
+    pub async fn set_push_settings(
+        &self,
+        device_id: String,
+        preferences: Option<PushPreferences>,
+        device_token: String,
+    ) -> Result<(), RipcordError> {
+        let registration = preferences.map(|preferences| PushRegistration {
+            preferences,
+            device_token,
+            refresh_token: self.tokens().refresh_token,
+        });
+        self.request::<SetPushSettings>(SetPushSettingsParams {
+            device_id,
+            registration,
+        })
+        .await?;
+        Ok(())
+    }
+
     pub async fn voice_alerts(
         &self,
         device_id: String,
@@ -1200,6 +1226,35 @@ pub struct VoiceAlertSettings {
     pub enabled: bool,
     pub eligible_channel_ids: Vec<i64>,
     pub channel_ids: Vec<i64>,
+}
+
+#[uniffi::remote(Enum)]
+pub enum TextAlertMode {
+    All,
+    Mentions,
+    Off,
+}
+
+#[uniffi::remote(Record)]
+pub struct TextAlertOverride {
+    pub channel_id: i64,
+    pub mode: TextAlertMode,
+}
+
+#[uniffi::remote(Record)]
+pub struct PushPreferences {
+    pub direct_messages: bool,
+    pub default_text: TextAlertMode,
+    pub text_overrides: Vec<TextAlertOverride>,
+    pub voice_channel_ids: Vec<i64>,
+}
+
+#[uniffi::remote(Record)]
+pub struct PushSettings {
+    pub enabled: bool,
+    pub eligible_voice_channel_ids: Vec<i64>,
+    pub eligible_text_channel_ids: Vec<i64>,
+    pub preferences: Option<PushPreferences>,
 }
 
 #[uniffi::remote(Record)]

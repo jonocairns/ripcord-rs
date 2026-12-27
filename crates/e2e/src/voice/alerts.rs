@@ -1,14 +1,22 @@
 //! Real RPCs and HTTP/2 posts to a loopback-only stand-in. No Apple credentials.
 
 use super::*;
+use crate::messaging::send;
 use axum::{
     Json, Router,
     extract::Path,
     http::{HeaderMap, StatusCode, Version},
     routing::post,
 };
-use ripcord_client::protocol::methods::{
-    GetVoiceAlerts, SetVoiceAlerts, SetVoiceAlertsParams, VoiceAlertDevice, VoiceAlertRegistration,
+use ripcord_client::protocol::{
+    Message,
+    methods::{
+        CreateGroup, CreateGroupParams, EditMessage, EditMessageParams, GetPushSettings,
+        GetVoiceAlerts, LeaveGroup, LeaveGroupParams, PushPreferences, PushRegistration,
+        SendDirect, SendDirectParams, SetDirectBlock, SetDirectBlockParams, SetPushSettings,
+        SetPushSettingsParams, SetVoiceAlerts, SetVoiceAlertsParams, TextAlertMode,
+        TextAlertOverride, VoiceAlertDevice, VoiceAlertRegistration,
+    },
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -30,6 +38,57 @@ fn register(id: u8, token: &str, session: &Tokens, channels: &[i64]) -> SetVoice
     }
 }
 
+fn push(
+    id: u8,
+    token: &str,
+    session: &Tokens,
+    preferences: &PushPreferences,
+) -> SetPushSettingsParams {
+    SetPushSettingsParams {
+        device_id: device(id).device_id,
+        registration: Some(PushRegistration {
+            device_token: token.into(),
+            refresh_token: session.refresh_token.clone(),
+            preferences: preferences.clone(),
+        }),
+    }
+}
+
+async fn expect_push(
+    rx: &mut tokio::sync::mpsc::Receiver<(String, Value, bool)>,
+    recipient: &Ready,
+    message: &Message,
+    kind: &str,
+    phones: &[&str],
+) -> Result<()> {
+    let text = match kind {
+        "direct-message" => "You have a new direct message.",
+        "channel-message" => "You have a new channel message.",
+        "mention" => "Someone mentioned you.",
+        _ => bail!("unexpected kind"),
+    };
+    let mut received = vec![];
+    for _ in phones {
+        let (token, body, valid) = timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .with_context(|| format!("missing {kind} push"))?
+            .context("mock closed")?;
+        ensure(
+            valid
+                && body
+                    == json!({
+                        "kind": kind, "serverId": recipient.server.id, "userId": recipient.me.id,
+                        "channelId": message.channel_id, "messageId": message.id,
+                        "aps": {"sound": "default", "alert": {"title": "Ripcord", "body": text}},
+                    }),
+            "unexpected, duplicate or non-private message push",
+        )?;
+        received.push(token);
+    }
+    received.sort();
+    ensure(received == phones, "wrong phones received a message")
+}
+
 pub async fn run(env: &Env) -> Result<()> {
     let (_, normal, _, _) = owner(env).await?;
     let defaults = normal.request::<GetVoiceAlerts>(device(1)).await?;
@@ -41,6 +100,8 @@ pub async fn run(env: &Env) -> Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let mock_port = listener.local_addr()?.port().to_string();
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = release.clone();
     let router = Router::new().route(
         "/3/device/{token}",
         post(
@@ -49,18 +110,37 @@ pub async fn run(env: &Env) -> Result<()> {
                   headers: HeaderMap,
                   Json(body): Json<Value>| {
                 let tx = tx.clone();
+                let gate = gate.clone();
                 async move {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs();
+                    let lifetime = if body["kind"] == "voice-activity" {
+                        60
+                    } else {
+                        86_400
+                    };
+                    let expiration = headers["apns-expiration"]
+                        .to_str()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap();
                     let valid = version == Version::HTTP_2
                         && headers["apns-topic"] == "test.ripcord"
                         && headers["apns-push-type"] == "alert"
-                        && headers.contains_key("apns-expiration")
+                        && expiration.abs_diff(now + lifetime) <= 10
                         && headers["authorization"] == "Bearer synthetic";
                     let status = if token == "beef" {
                         StatusCode::GONE
                     } else {
                         StatusCode::OK
                     };
+                    let hold = token == "fac0" || token == "fac1";
                     let _ = tx.send((token, body, valid)).await;
+                    if hold {
+                        let _ = gate.acquire().await;
+                    }
                     status
                 }
             },
@@ -219,6 +299,258 @@ pub async fn run(env: &Env) -> Result<()> {
             .is_err(),
         "410 device still active",
     )?;
+    let legacy = b.request::<GetPushSettings>(device(1)).await?;
+    ensure(
+        legacy.preferences
+            == Some(PushPreferences {
+                direct_messages: false,
+                default_text: TextAlertMode::Off,
+                text_overrides: vec![],
+                voice_channel_ids: both.to_vec(),
+            }),
+        "legacy voice selection must not opt into messages",
+    )?;
+    let (reader_session, reader, profile, _) = connect(&auth, "reader", "reader-password").await?;
+    let id = profile.me.id;
+    let initial = reader.request::<GetPushSettings>(device(7)).await?;
+    let general = *initial
+        .eligible_text_channel_ids
+        .first()
+        .context("public text channel")?;
+    ensure(
+        initial.enabled
+            && initial.preferences.is_none()
+            && !initial.eligible_text_channel_ids.contains(&public),
+        "push requires opt-in",
+    )?;
+    let extra = a
+        .request::<CreateChannel>(CreateChannelParams {
+            kind: ChannelKind::Text,
+            name: "extras".into(),
+            category_id: ready.categories[0].id,
+        })
+        .await?
+        .id;
+    let secret = a
+        .request::<CreateChannel>(CreateChannelParams {
+            kind: ChannelKind::Text,
+            name: "confidential".into(),
+            category_id: ready.categories[0].id,
+        })
+        .await?
+        .id;
+    set_override(&a, secret, id, &[ViewChannel]).await?;
+    a.request::<UpdateChannel>(UpdateChannelParams {
+        channel_id: secret,
+        private: Some(true),
+        ..Default::default()
+    })
+    .await?;
+
+    use TextAlertMode::{All, Mentions, Off};
+    let defaults = PushPreferences {
+        direct_messages: true,
+        default_text: Mentions,
+        text_overrides: vec![],
+        voice_channel_ids: vec![],
+    };
+    let phone = PushPreferences {
+        text_overrides: vec![TextAlertOverride {
+            channel_id: extra,
+            mode: All,
+        }],
+        voice_channel_ids: vec![public],
+        ..defaults.clone()
+    };
+    let tablet = PushPreferences {
+        direct_messages: false,
+        default_text: All,
+        text_overrides: vec![
+            TextAlertOverride {
+                channel_id: general,
+                mode: Off,
+            },
+            TextAlertOverride {
+                channel_id: extra,
+                mode: Mentions,
+            },
+        ],
+        voice_channel_ids: vec![],
+    };
+    reader
+        .request::<SetPushSettings>(push(7, "f001", &reader_session, &phone))
+        .await?;
+    reader
+        .request::<SetPushSettings>(push(8, "f002", &reader_session, &tablet))
+        .await?;
+    a.request::<SetPushSettings>(push(
+        9,
+        "f003",
+        &actor,
+        &PushPreferences {
+            default_text: All,
+            ..defaults.clone()
+        },
+    ))
+    .await?;
+    ensure(
+        reader
+            .request::<GetPushSettings>(device(8))
+            .await?
+            .preferences
+            == Some(tablet.clone())
+            && reader
+                .request::<GetVoiceAlerts>(device(7))
+                .await?
+                .channel_ids
+                == [public],
+        "per-device choices and legacy readback",
+    )?;
+    let mention = format!("🎉 <@{id}> <@{id}> <@{}>", ready.me.id);
+    send(&a, general, &format!("\\<@{id}> and **\\<@{id}>**")).await?;
+    let ordinary = send(
+        &a,
+        general,
+        &format!("@reader `<@{id}>` \\<@{id}> <@{id}0>\n```\n<@{id}>\n```"),
+    )
+    .await?;
+    a.request::<EditMessage>(EditMessageParams {
+        message_id: ordinary.id,
+        content: mention.clone(),
+    })
+    .await?;
+    let tagged = send(&a, general, &mention).await?;
+    expect_push(&mut rx, &profile, &tagged, "mention", &["f001"]).await?;
+    let plain = send(&a, extra, "one override").await?;
+    expect_push(&mut rx, &profile, &plain, "channel-message", &["f001"]).await?;
+    let tagged = send(&a, extra, &mention).await?;
+    expect_push(&mut rx, &profile, &tagged, "mention", &["f001", "f002"]).await?;
+    let hidden = send(&a, secret, "private-body-canary").await?;
+    expect_push(&mut rx, &profile, &hidden, "channel-message", &["f002"]).await?;
+
+    let pair = a
+        .request::<SendDirect>(SendDirectParams {
+            peer_id: id,
+            content: "DM-canary".into(),
+            files: vec![],
+        })
+        .await?;
+    expect_push(&mut rx, &profile, &pair, "direct-message", &["f001"]).await?;
+    let group = a
+        .request::<CreateGroup>(CreateGroupParams {
+            user_ids: vec![id, member.me.id],
+            name: Some("group-name-canary".into()),
+        })
+        .await?;
+    let group_message = send(&a, group.id, &mention).await?;
+    expect_push(
+        &mut rx,
+        &profile,
+        &group_message,
+        "direct-message",
+        &["f001"],
+    )
+    .await?;
+    reader
+        .request::<SetDirectBlock>(SetDirectBlockParams {
+            user_id: ready.me.id,
+            blocked: true,
+        })
+        .await?;
+    send(&a, group.id, &mention).await?;
+    send(&a, general, &mention).await?;
+    ensure(
+        timeout(Duration::from_millis(300), rx.recv())
+            .await
+            .is_err(),
+        "blocked sender alerted",
+    )?;
+    reader
+        .request::<SetDirectBlock>(SetDirectBlockParams {
+            user_id: ready.me.id,
+            blocked: false,
+        })
+        .await?;
+
+    // A legacy renewal can update voice channels but not message preferences.
+    reader
+        .request::<SetVoiceAlerts>(register(7, "f001", &reader_session, &[public]))
+        .await?;
+    ensure(
+        reader
+            .request::<GetPushSettings>(device(7))
+            .await?
+            .preferences
+            == Some(phone),
+        "legacy renewal reset message preferences",
+    )?;
+
+    // Hold *both* HTTP/2 responses: whichever arrives first must not prevent
+    // the other request. Later jobs must still respect changes while queued.
+    let other = login(&auth, "reader", "reader-password").await?;
+    reader
+        .request::<SetPushSettings>(push(7, "fac0", &reader_session, &defaults))
+        .await?;
+    reader
+        .request::<SetPushSettings>(push(10, "fac1", &other, &defaults))
+        .await?;
+    let held = send(&a, pair.channel_id, "hold").await?;
+    timeout(
+        Duration::from_secs(2),
+        expect_push(
+            &mut rx,
+            &profile,
+            &held,
+            "direct-message",
+            &["fac0", "fac1"],
+        ),
+    )
+    .await
+    .context("a held APNs response stalled another phone")??;
+    send(&a, secret, &mention).await?;
+    send(&a, group.id, &mention).await?;
+    let remaining = send(&a, extra, &mention).await?;
+    set_override(&a, secret, id, &[]).await?;
+    reader
+        .request::<LeaveGroup>(LeaveGroupParams {
+            channel_id: group.id,
+        })
+        .await?;
+    auth.logout(&other.refresh_token).await?;
+    reader
+        .request::<SetPushSettings>(SetPushSettingsParams {
+            device_id: device(8).device_id,
+            registration: None,
+        })
+        .await?;
+    release.close();
+    // The phone is still subscribed to mentions in extra. Its next push
+    // proves the queue drained without the private channel or group alerts.
+    expect_push(&mut rx, &profile, &remaining, "mention", &["fac0"]).await?;
+    ensure(
+        timeout(Duration::from_millis(300), rx.recv())
+            .await
+            .is_err(),
+        "revoked or opted-out device alerted",
+    )?;
+    let saved = reader.request::<GetPushSettings>(device(8)).await?;
+    ensure(
+        saved.preferences.is_none() && !saved.eligible_text_channel_ids.contains(&secret),
+        "opt-out and access readback",
+    )?;
+    let invalid = PushPreferences {
+        text_overrides: vec![TextAlertOverride {
+            channel_id: secret,
+            mode: All,
+        }],
+        ..defaults
+    };
+    expect_err(
+        reader
+            .request::<SetPushSettings>(push(7, "f001", &reader_session, &invalid))
+            .await,
+        ErrorCode::Forbidden,
+    )?;
     b.request::<SetVoiceAlerts>(SetVoiceAlertsParams {
         device_id: device(1).device_id,
         registration: None,
@@ -236,7 +568,9 @@ pub async fn run(env: &Env) -> Result<()> {
     ensure(
         !logs.contains(&renewed.refresh_token)
             && !logs.contains(&device(1).device_id)
+            && !logs.contains(&reader_session.refresh_token)
+            && !logs.contains("-canary")
             && !logs.contains("/3/device/"),
-        "private data in voice alert logs",
+        "private data in notification logs",
     )
 }

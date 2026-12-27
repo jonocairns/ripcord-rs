@@ -28,8 +28,8 @@ struct AccountSettings: View {
                 }
             }
             .accessibilityIdentifier("twoFactor")
-            if VoiceNotifications.available {
-                NavigationLink("Voice alerts", value: HomeRoute.alerts)
+            if PushNotifications.available {
+                NavigationLink("Notifications", value: HomeRoute.alerts)
             }
             ForEach(session.state?.me.resetNotices ?? [], id: \.self) { Text($0) }
         }

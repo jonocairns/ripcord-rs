@@ -6,6 +6,7 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         RipcordInitialServer: $(RIPCORD_PREVIEW_URL)
+        RipcordVoiceAlerts: true
         ITSAppUsesNonExemptEncryption: false
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -23,6 +24,7 @@ targets:
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: Apple Distribution
         PROVISIONING_PROFILE_SPECIFIER: $(PREVIEW_APP_PROFILE)
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]": Preview.entitlements
         CODE_SIGNING_ALLOWED: YES
   VoiceWidget:
     settings:

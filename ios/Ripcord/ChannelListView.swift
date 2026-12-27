@@ -15,9 +15,10 @@ struct ChannelListView: View {
     }
 
     let session: SessionModel
-    @EnvironmentObject private var notifications: VoiceNotifications
+    @EnvironmentObject private var notifications: PushNotifications
     @Environment(\.scenePhase) private var scenePhase
     @State private var path: [HomeRoute] = []
+    @State private var chatRevision = 0
     @State private var sheet: Sheet?
     @State private var tab = HomeTab.channels
     @State private var showAll = false
@@ -36,7 +37,7 @@ struct ChannelListView: View {
                     switch route {
                     case .password: ChangePasswordView(session: session)
                     case .twoFactor: TwoFactorView(session: session)
-                    case .alerts: VoiceAlertSettingsView(session: session)
+                    case .alerts: NotificationSettingsView(session: session)
                     case .about: AboutView()
                     case .room(let destination): room(destination)
                     }
@@ -65,10 +66,17 @@ struct ChannelListView: View {
             notifications.reload(session)
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active, !notifications.working { notifications.reload(session) }
+            if phase == .active { notifications.reload(session) }
+        }
+        .onChange(of: path.last, initial: true) { _, route in
+            if case .room(let room) = route { notifications.visibleRoom = room }
+            else { notifications.visibleRoom = nil }
         }
         .task(id: AlertRoute(tap: notifications.destination, revision: session.alertRevision)) {
-            if let id = await notifications.consumeTap(session) { open(.channel(id)) }
+            guard let room = await notifications.consumeTap(session) else { return }
+            // A sheet or attachment viewer can cover the very chat we need to reveal.
+            if path.last == .room(room), notifications.visibleRoom == nil { chatRevision += 1 }
+            open(room)
         }
         .onChange(of: session.state) { _, state in
             guard let state else { return }
@@ -85,7 +93,7 @@ struct ChannelListView: View {
     }
 
     private struct AlertRoute: Equatable {
-        let tap: VoiceNotifications.Destination?
+        let tap: PushNotifications.Destination?
         let revision: Int
     }
 
@@ -99,6 +107,7 @@ struct ChannelListView: View {
                 path = []
             }
             .id(destination)
+            .id(chatRevision)
         }
     }
 

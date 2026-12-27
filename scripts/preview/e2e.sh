@@ -62,11 +62,21 @@ if RIPCORD_PREVIEW_PROXY=missing bash "$work/swap.sh" "$ip" "$revision" "$image"
 # The server itself has a dynamic address on the same bridge.
 if RIPCORD_PREVIEW_PROXY=$name bash "$work/swap.sh" "$ip" "$revision" "$image"; then exit 1; fi
 if CURL_CA_BUNDLE="$work/missing.pem" bash "$work/swap.sh" "$ip" "$revision" "$image"; then exit 1; fi
+apns=$work/data-deploy/apns
+mkdir -p "$apns"
+if bash "$work/swap.sh" "$ip" "$revision" "$image"; then exit 1; fi
+echo TESTTEAM01 >"$apns/team-id"
+echo TESTKEY001 >"$apns/key-id"
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$apns/AuthKey_TESTKEY001.p8"
 test ! -e "$work/data.backup.tgz"
 test "$(docker inspect -f '{{.State.Running}}' "$name")" = true
 bash "$work/swap.sh" "$ip" "$revision" "$image"
 current=$(docker inspect -f '{{.Id}}' "$name")
 test "$(docker inspect -f '{{.Image}}' "$name")" = "$image"
+docker inspect "$current" | jq -e '.[0] |
+  any(.Mounts[]; .Destination == "/run/secrets/ripcord-apns.p8" and .RW == false) and
+  (.Config.Env | contains(["RIPCORD_APNS_TEAM_ID=TESTTEAM01", "RIPCORD_APNS_KEY_ID=TESTKEY001",
+    "RIPCORD_APNS_KEY_PATH=/run/secrets/ripcord-apns.p8", "RIPCORD_APNS_TOPIC=io.github.jonocairns.ripcord.preview"]))' >/dev/null
 proxy_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$name-proxy")
 docker inspect "$current" | jq -e --arg proxy "$proxy_ip" '
   .[0] | (.HostConfig.PortBindings["4991/tcp"] == null) and
@@ -80,12 +90,17 @@ bash "$work/swap.sh" "$ip" "$revision" "$image"
 test "$(docker inspect -f '{{.Id}}' "$name")" = "$current"
 test ! -e "$work/data.backup.previous.tgz"
 echo updated >"$work/data/upload"
+touch "$apns/disabled"
 docker tag "$name:bad" "$tag"
 if bash "$work/swap.sh" "$ip" bad "$(docker image inspect -f '{{.Id}}' "$tag")"; then exit 1; fi
 test "$(docker inspect -f '{{.Id}}' "$name")" = "$current"
+docker exec "$current" cat /run/secrets/ripcord-apns.p8 | cmp - "$apns/AuthKey_TESTKEY001.p8"
 test "$(docker image inspect -f '{{.Id}}' "$tag")" = "$image"
 test "$(tar -xOf "$work/data.backup.previous.tgz" ./upload)" = keep
 test "$(tar -xOf "$work/data.backup.tgz" ./upload)" = updated
 test "$(cat "$work/data/upload")" = updated
+bash "$work/swap.sh" "$ip" "$revision" "$image"
+docker inspect "$name" | jq -e '.[0] | (.HostConfig.Binds | length) == 1 and
+  all(.Config.Env[]; startswith("RIPCORD_APNS_") | not)' >/dev/null
 curl --noproxy '*' -fsS "$RIPCORD_PREVIEW_URL/healthz" | jq -e '.checks.db == true'
 echo 'Preview upgrade, repeat and failed update rollback passed'

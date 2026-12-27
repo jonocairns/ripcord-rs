@@ -17,6 +17,7 @@ struct ChatView: View {
     @State private var next: ChatDestination?
     @State private var visible: Set<Int64> = []
     @Environment(\.scenePhase) private var scenePhase
+    @EnvironmentObject private var notifications: PushNotifications
     @State private var deleting: Message?
     /// The message the reaction picker is open for.
     @State private var reactingTo: Message?
@@ -55,6 +56,10 @@ struct ChatView: View {
         var unread = state.directUnread
         if let id = channel?.id { unread[id] = nil }
         return unread.values.reduce(0, +)
+    }
+
+    private var covered: Bool {
+        showingMembers || reactingTo != nil || viewing != nil || previewFile != nil || choosingPhoto
     }
 
     private var readThrough: Int64? {
@@ -128,6 +133,9 @@ struct ChatView: View {
             await chat.reload()
         }
         .onDisappear { session.closeChat(chat) }
+        .onChange(of: covered, initial: true) { _, covered in
+            notifications.visibleRoom = covered ? nil : destination
+        }
         .task(id: readThrough) { [readThrough] in
             guard let readThrough else { return }
             try? await Task.sleep(for: .milliseconds(250))

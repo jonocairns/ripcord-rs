@@ -167,6 +167,9 @@ pub async fn send(ctx: Ctx<'_>, p: SendMessageParams) -> ApiResult<Message> {
     tx.commit().await?;
     let message = load(state, id).await?;
     access::send_to_viewers(state, p.channel_id, Event::MessageCreated(message.clone())).await?;
+    if let Some(alerts) = &state.alerts {
+        alerts.message(&message);
+    }
     if let Some(url) = preview::first_link(&p.content) {
         state.previews.enqueue(id, url);
     }

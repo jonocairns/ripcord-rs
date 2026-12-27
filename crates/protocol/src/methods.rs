@@ -33,6 +33,58 @@ method!(
 method!(SignOutEverywhere, "auth.signOutEverywhere", Empty => Empty);
 method!(GetVoiceAlerts, "voiceAlerts.get", VoiceAlertDevice => VoiceAlertSettings);
 method!(SetVoiceAlerts, "voiceAlerts.set", SetVoiceAlertsParams => Empty);
+method!(GetPushSettings, "push.get", VoiceAlertDevice => PushSettings);
+method!(SetPushSettings, "push.set", SetPushSettingsParams => Empty);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TextAlertMode {
+    All,
+    Mentions,
+    Off,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextAlertOverride {
+    pub channel_id: i64,
+    pub mode: TextAlertMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushPreferences {
+    pub direct_messages: bool,
+    pub default_text: TextAlertMode,
+    pub text_overrides: Vec<TextAlertOverride>,
+    pub voice_channel_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushSettings {
+    /// Server capability, independent of this installation's opt-in.
+    pub enabled: bool,
+    pub eligible_voice_channel_ids: Vec<i64>,
+    pub eligible_text_channel_ids: Vec<i64>,
+    pub preferences: Option<PushPreferences>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetPushSettingsParams {
+    pub device_id: String,
+    /// Null opts out of all alerts and removes the saved preferences.
+    pub registration: Option<PushRegistration>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushRegistration {
+    pub preferences: PushPreferences,
+    pub device_token: String,
+    pub refresh_token: String,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
