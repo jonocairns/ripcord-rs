@@ -414,6 +414,71 @@ fn sign_in_and_create_account_are_separate_choices() {
 
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
+fn automatic_idle_follows_system_input_across_sessions_and_reconnects() {
+    use ripcord_client::protocol::{
+        PresenceStatus::{Away, Idle, Online},
+        methods::{SetStatus, SetStatusParams},
+    };
+
+    let mut host = OwnServer::start();
+    let mut h = open_app();
+    let (input, elapsed) = tokio::sync::watch::channel(Duration::ZERO);
+    h.cx.update(|_, cx| cx.set_global(ripcord_desktop::idle::FakeIdle(elapsed)));
+    h.sign_in_at(&host.url(), &unique("idle"));
+    let chat = h.chat_view();
+    let client = h.cx.update(|_, cx| chat.read(cx).client.clone());
+    let rt = tokio();
+    let sample = |h: &mut Harness, inactive, advance| {
+        input.send_replace(Duration::from_secs(inactive));
+        h.cx.executor().advance_clock(Duration::from_secs(advance));
+        h.cx.run_until_parked();
+        // An empty profile update returns the server's member snapshot after
+        // any report queued on this socket, even when presence didn't change.
+        let member = rt
+            .block_on(client.request::<UpdateProfile>(UpdateProfileParams::default()))
+            .unwrap();
+        h.cx.run_until_parked();
+        member.status
+    };
+
+    h.cx.deactivate_window();
+    assert_eq!(sample(&mut h, 1, 600), Online);
+    assert_eq!(sample(&mut h, 299, 298), Online);
+    assert_eq!(sample(&mut h, 300, 2), Idle);
+
+    let generation = client.generation();
+    host.stop();
+    host.run();
+    h.wait_until("fresh connection", |_| {
+        client.generation() > generation && client.status() == Status::Connected
+    });
+    assert_eq!(sample(&mut h, 302, 2), Idle);
+
+    let auth = Auth::new(&host.url());
+    let (other, _, _events) = rt.block_on(auth.connect(&client.tokens().token)).unwrap();
+    h.wait_until("active on another device", |_| {
+        client.state().my_member().unwrap().status == Online
+    });
+    assert_eq!(sample(&mut h, 362, 60), Online);
+    // Manual Online resets both sockets without changing the visible status.
+    let set = |status, auto| {
+        rt.block_on(other.request::<SetStatus>(SetStatusParams { status, auto }))
+            .unwrap()
+            .status
+    };
+    assert_eq!(set(Online, false), Online);
+    assert_eq!(set(Away, true), Online);
+    assert_eq!(sample(&mut h, 372, 10), Online);
+    assert_eq!(sample(&mut h, 422, 50), Idle);
+    assert_eq!(sample(&mut h, 0, 2), Online);
+
+    assert_eq!(sample(&mut h, 300, 300), Idle);
+    assert_eq!(set(Away, false), Away);
+    assert_eq!(sample(&mut h, 0, 2), Away);
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
 fn sign_in_pick_a_channel_and_see_presence() {
     let host = OwnServer::start();
     let mut h = open_app();

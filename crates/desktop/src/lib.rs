@@ -9,6 +9,7 @@ pub mod app;
 pub mod chat;
 pub mod composer;
 pub mod connect;
+pub mod idle;
 #[cfg(debug_assertions)]
 mod library;
 pub mod media;
