@@ -1,15 +1,18 @@
 //! Desktop updates live across sign-in, sign-out and closing the last window.
 
+use std::{f32::consts::TAU, time::Duration};
+
 use gpui::{
-    Anchor, App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
-    Window, div, prelude::FluentBuilder as _, px,
+    Anchor, Animation, AnimationExt as _, App, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, PathBuilder, Styled as _, Window, canvas, div, point,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::Dialog,
     h_flex,
-    progress::{Progress, ProgressCircle},
+    progress::Progress,
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -17,7 +20,7 @@ use gpui_kit_assets::IconName;
 use crate::{
     chat::call::account_control,
     messages::human_size,
-    theme::{HoverButton, Role, TypeStyle as _, palette, radius, space},
+    theme::{HoverButton, Role, TypeStyle as _, palette, radius, resolve, space},
     ui, ui_px,
     updates::{Status, Updater},
     voice::Voice,
@@ -200,16 +203,65 @@ impl gpui::RenderOnce for UpdateIcon {
         let scale = |n| if caption { px(n) } else { ui_px(n, cx) };
         let mut trigger = div().relative().child(HoverButton("update-action", button));
         if matches!(self.status, Status::Downloading { .. }) {
-            trigger = trigger.child(
-                ProgressCircle::new("update-ring")
+            let stroke = scale(1.5);
+            let corner = resolve(radius::CONTROL, cx);
+            let track = if progress.is_some() { 0.2 } else { 0.7 };
+            let outline = gpui_base::Progress::new("update-outline")
+                .absolute()
+                .inset_0()
+                .accessibility_label("Update download")
+                .indeterminate(progress.is_none())
+                .value(progress.unwrap_or_default() as f32)
+                .rounded(corner)
+                .border(stroke)
+                .border_color(colors.accent.opacity(track));
+            let outline = if progress.is_none() && !cx.reduce_motion() {
+                outline
+                    .with_animation(
+                        "update-pulse",
+                        Animation::new(Duration::from_millis(1500)).repeat(),
+                        |outline, t| outline.opacity(0.7 - 0.3 * (TAU * t).cos()),
+                    )
+                    .into_any_element()
+            } else {
+                outline.into_any_element()
+            };
+            trigger = trigger.child(outline);
+            if let Some(p) = progress.filter(|&p| p > 0) {
+                trigger = trigger.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            // One dash traces the requested fraction of the stroke's centre line.
+                            let b = bounds.inset(stroke / 2.);
+                            let r = corner - stroke / 2.;
+                            let radii = point(r, r);
+                            let length = (b.size.width + b.size.height - r * 4.) * 2. + r * TAU;
+                            let mut path = PathBuilder::stroke(stroke);
+                            if p < 100 {
+                                path = path.dash_array(&[length * (p as f32 / 100.), length]);
+                            }
+                            path.move_to(b.top_center());
+                            let (x, y, right, bottom) = (b.left(), b.top(), b.right(), b.bottom());
+                            for (start, end) in [
+                                (point(right - r, y), point(right, y + r)),
+                                (point(right, bottom - r), point(right - r, bottom)),
+                                (point(x + r, bottom), point(x, bottom - r)),
+                                (point(x, y + r), point(x + r, y)),
+                            ] {
+                                path.line_to(start);
+                                path.arc_to(radii, px(0.), false, true, end);
+                            }
+                            path.close();
+                            if let Ok(path) = path.build() {
+                                window.paint_path(path, colors.accent);
+                            }
+                        },
+                    )
                     .absolute()
-                    .inset_0()
-                    .size(scale(28.))
-                    .color(colors.accent)
-                    .accessibility_label("Update download")
-                    .loading(progress.is_none() && !cx.reduce_motion())
-                    .value(progress.unwrap_or_default() as f32),
-            );
+                    .inset_0(),
+                );
+            }
         }
         if ready {
             trigger = trigger.child(
