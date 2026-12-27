@@ -20,6 +20,8 @@ pub mod settings;
 mod sounds;
 pub mod store;
 pub mod theme;
+#[cfg(any(windows, test))]
+mod updates;
 pub mod voice;
 
 use gpui::App;
@@ -33,6 +35,8 @@ gpui_kit_assets::icon_assets!(
         Ban,
         Check,
         Settings,
+        Download,
+        RefreshCw,
         ArrowLeft,
         ChevronRight,
         ChevronDown,
@@ -139,7 +143,7 @@ pub fn init(cx: &mut App) {
         gpui::KeyBinding::new(
             "enter",
             gpui::Unbind(<gpui_component::dialog::Confirm as gpui::Action>::name_for_type().into()),
-            Some("PeopleDialog || ComponentLibrary || SharePicker"),
+            Some("PeopleDialog || ComponentLibrary || SharePicker || DesktopUpdates"),
         ),
     ]);
     theme::init(cx);

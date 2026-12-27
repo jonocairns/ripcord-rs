@@ -3644,7 +3644,13 @@ impl Render for ChatView {
                     .min_h_0()
                     .flex()
                     .child(self.render_channels(cx)),
-            )
+            );
+        #[cfg(any(windows, test))]
+        let sidebar = sidebar.children(crate::app::updates::button(
+            crate::app::updates::Location::Chat,
+            cx,
+        ));
+        let sidebar = sidebar
             .child(self.account_panel(Some(settings), window, cx))
             .when(limit > Panel::Channels.min(), |el| {
                 el.child(Panel::Channels.handle(sidebar_width, limit, cx.weak_entity(), cx))
