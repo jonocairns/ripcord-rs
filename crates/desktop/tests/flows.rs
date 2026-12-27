@@ -1656,6 +1656,160 @@ fn an_owner_sets_the_server_password_and_registration_from_access() {
 
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
+fn storage_counts_stored_files_and_confirms_automatic_deletion() {
+    use ripcord_client::protocol::{Empty, StorageOverflowAction, methods::GetStorageSettings};
+
+    let host = OwnServer::start();
+    let mut h = open_app();
+    h.cx.simulate_accessibility_activation();
+    h.cx.simulate_resize(gpui::size(gpui::px(1080.), gpui::px(860.)));
+    h.enter(&host.url(), "owner", false);
+    let chat = h.chat_view();
+    let client = h.cx.update(|_, cx| chat.read(cx).client.clone());
+    let rt = tokio();
+    let read = || {
+        rt.block_on(client.request::<GetStorageSettings>(Empty {}))
+            .unwrap()
+    };
+    let file = rt
+        .block_on(client.upload("test.bin", vec![1; 768]))
+        .unwrap();
+    assert_eq!(read().used_bytes, Some(0));
+    rt.block_on(client.request::<SendMessage>(SendMessageParams {
+        channel_id: 1,
+        content: "attachment".into(),
+        files: vec![file.id],
+    }))
+    .unwrap();
+
+    h.cx.update(|w, cx| chat.update(cx, |chat, cx| chat.open_settings(w, cx)));
+    h.click("page-Storage");
+    h.wait_until("storage limits", |cx| {
+        cx.debug_bounds("server-quota").is_some()
+    });
+    h.accessible("Label", "768 B used");
+    let edit = |h: &mut Harness, id, text: &str| {
+        h.click(id);
+        h.cx.dispatch_action(gpui_component::input::SelectAll);
+        h.cx.simulate_input(text);
+        h.cx.run_until_parked();
+    };
+    edit(&mut h, "file-limit", "900 B");
+    edit(&mut h, "user-quota", "4 KiB");
+    edit(&mut h, "server-quota", "0");
+    h.click("delete-oldest");
+    h.click("page-Overview");
+    h.click("page-Storage");
+    h.click("save-storage");
+    assert!(h.cx.update(|w, cx| w.has_active_dialog(cx)));
+    h.press_enter();
+    assert_eq!(read().overflow_action, StorageOverflowAction::Prevent);
+    h.click("save-storage");
+    h.click("allow-deletion");
+    h.wait_until("unlimited quota", |cx| {
+        cx.debug_bounds("draft-Storage").is_none()
+    });
+    h.accessible("Label", "Unlimited quota");
+    let saved = read();
+    assert_eq!(saved.overflow_action, StorageOverflowAction::DeleteOldFiles);
+    assert_eq!(
+        (saved.max_file_size, saved.quota, saved.quota_per_user),
+        (900, 0, 4096)
+    );
+
+    // A finite quota activates the saved policy even without touching the selector.
+    edit(&mut h, "server-quota", "512 B");
+    h.click("save-storage");
+    assert!(h.cx.update(|w, cx| w.has_active_dialog(cx)));
+    let dialog = h.cx.update(|w, _| w.debug_a11y_tree_json().unwrap());
+    assert!(dialog.contains("256 B over the proposed 512 B quota"));
+    h.cx.simulate_keystrokes("escape");
+    assert_eq!(read().quota, 0);
+    edit(&mut h, "server-quota", "1 KiB");
+    h.click("save-storage");
+    h.click("allow-deletion");
+    h.wait_until("finite quota", |cx| {
+        cx.debug_bounds("draft-Storage").is_none()
+    });
+    h.accessible("Label", "256 B remaining");
+    h.click("prevent");
+    h.click("allow-uploads");
+    h.click("save-storage");
+    h.wait_until("uploads disabled", |cx| {
+        cx.debug_bounds("draft-Storage").is_none()
+    });
+    assert!(!read().uploads_enabled);
+    assert!(rt.block_on(client.upload("disabled.bin", vec![1])).is_err());
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn storage_follows_either_permission_and_closes_on_revocation() {
+    use ripcord_client::protocol::{
+        Empty,
+        methods::{GetStorageSettings, UpdateStorageParams, UpdateStorageSettings},
+    };
+    let host = OwnServer::start();
+    let auth = Auth::new(&host.url());
+    let rt = tokio();
+    let mut tokens = register(&auth, &rt, "owner");
+    let owner = rt.block_on(Client::connect(auth, &mut tokens)).unwrap();
+    let state = owner.state();
+    let role = state.roles.values().find(|r| r.is_default).unwrap();
+    let grant = |permissions| {
+        rt.block_on(owner.request::<UpdateRole>(UpdateRoleParams {
+            role_id: role.id,
+            name: role.name.clone(),
+            color: role.color.clone(),
+            permissions,
+        }))
+        .unwrap();
+    };
+    let mut h = open_app();
+    h.enter(&host.url(), "operator", true);
+    let chat = h.chat_view();
+    let member = h.cx.update(|_, cx| chat.read(cx).client.clone());
+    h.cx.update(|w, cx| chat.update(cx, |chat, cx| chat.open_settings(w, cx)));
+    h.cx.run_until_parked();
+    for permission in [Permission::ManageStorage, Permission::ManageSettings] {
+        assert!(h.cx.debug_bounds("page-Storage").is_none());
+        assert!(
+            matches!(rt.block_on(member.request::<GetStorageSettings>(Empty {})),
+            Err(ripcord_client::Error::Api(body)) if body.code == ErrorCode::Forbidden)
+        );
+        grant(vec![permission]);
+        h.wait_until("storage access", |cx| {
+            cx.debug_bounds("page-Storage").is_some()
+        });
+        h.click("page-Storage");
+        h.wait_until("storage settings", |cx| {
+            cx.debug_bounds("allow-uploads").is_some()
+        });
+        let before = rt
+            .block_on(member.request::<GetStorageSettings>(Empty {}))
+            .unwrap();
+        h.click("allow-uploads");
+        h.click("save-storage");
+        h.wait_until("saved storage", |cx| {
+            cx.debug_bounds("draft-Storage").is_none()
+        });
+        let after = rt
+            .block_on(owner.request::<GetStorageSettings>(Empty {}))
+            .unwrap();
+        assert_ne!(before.uploads_enabled, after.uploads_enabled);
+        grant(role.permissions.clone());
+        h.wait_until("storage access revoked", |cx| {
+            cx.debug_bounds("page-Storage").is_none() && cx.debug_bounds("allow-uploads").is_none()
+        });
+        assert!(
+            matches!(rt.block_on(member.request::<UpdateStorageSettings>(UpdateStorageParams::default())),
+            Err(ripcord_client::Error::Api(body)) if body.code == ErrorCode::Forbidden)
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
 fn an_owner_opens_every_admin_page() {
     let host = OwnServer::start();
     let mut h = open_app();
@@ -1673,6 +1827,7 @@ fn an_owner_opens_every_admin_page() {
             Page::Appearance,
             Page::Voice,
             Page::Server,
+            Page::Storage,
             Page::Channels,
             Page::Roles,
             Page::Invites,
@@ -1702,6 +1857,7 @@ fn an_owner_opens_every_admin_page() {
     for (selector, page) in [
         ("page-Voice & video", Page::Voice),
         ("page-Overview", Page::Server),
+        ("page-Storage", Page::Storage),
         ("page-Channels", Page::Channels),
         ("page-Roles", Page::Roles),
         ("page-Invites", Page::Invites),

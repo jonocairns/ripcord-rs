@@ -196,6 +196,9 @@ pub struct StorageSettings {
     /// One user's stored files together.
     pub quota_per_user: i64,
     pub overflow_action: StorageOverflowAction,
+    /// Bytes counted against the server quota. Older servers omit this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_bytes: Option<i64>,
 }
 
 /// What a new file does when stored files would pass `quota`.

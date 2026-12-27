@@ -1354,7 +1354,7 @@ pub async fn read_state(env: &Env) -> Result<()> {
 
 pub async fn uploads_and_range(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
-    let olive = user(&auth, OWNER, &env.owner).await?;
+    let mut olive = user(&auth, OWNER, &env.owner).await?;
     let uma = user(&auth, "uma", &env.owner).await?;
     let mut ulf = user(&auth, "ulf", &env.owner).await?;
     let channel_id = channel(&olive, "uploads", false).await?;
@@ -1584,6 +1584,9 @@ pub async fn uploads_and_range(env: &Env) -> Result<()> {
         .await?
         .avatar
         .context("an avatar")?;
+    let secret = channel(&olive, "private-uploads", true).await?;
+    hidden(&mut ulf.events, secret).await?;
+    grant(&olive, secret, uma.ready.me.id).await?;
     let overflow = async {
         set_storage(UpdateStorageParams {
             quota: Some(250_000),
@@ -1591,26 +1594,106 @@ pub async fn uploads_and_range(env: &Env) -> Result<()> {
             ..Default::default()
         })
         .await?;
-        let first = attach_sized(&auth, &uma, channel_id, "first.bin", size).await?;
-        let second = attach_sized(&auth, &uma, channel_id, "second.bin", size).await?;
+        let upload = |name, size| auth.upload(&uma.tokens.token, name, sample(size));
+        let first = uma
+            .conn
+            .request::<SendMessage>(SendMessageParams {
+                channel_id: secret,
+                content: String::new(),
+                files: vec![upload("first.bin", size).await?.id],
+            })
+            .await?;
+        let second = uma
+            .conn
+            .request::<SendMessage>(SendMessageParams {
+                channel_id: secret,
+                content: "keep the caption".into(),
+                files: vec![
+                    upload("second.bin", size).await?.id,
+                    upload("keep.bin", 200).await?.id,
+                ],
+            })
+            .await?;
         attach_sized(&auth, &uma, channel_id, "third.bin", size).await?;
+        wait_for(&mut olive.events, |e| {
+            matches!(e, Event::MessageDeleted(d) if d.id == first.id && d.channel_id == secret)
+                .then_some(())
+        })
+        .await?;
         let status = |file: &FileRef| {
             http()
                 .get(auth.file_url(file))
-                .header("x-token", &ulf.tokens.token)
+                .header("x-token", &uma.tokens.token)
                 .send()
         };
         ensure(
-            status(&first).await?.status() == 404,
+            status(&first.files[0]).await?.status() == 404,
             "the oldest attachment was deleted to make room",
         )?;
         ensure(
-            status(&second).await?.status() == 200,
+            status(&second.files[0]).await?.status() == 200,
             "the newer attachment stays",
         )?;
         ensure(
             status(&avatar).await?.status() == 200,
             "the avatar is not deleted for room",
+        )?;
+
+        // Lowering the quota leaves the server over capacity. Text must still
+        // work under either policy, without triggering a single eviction.
+        for policy in [
+            StorageOverflowAction::Prevent,
+            StorageOverflowAction::DeleteOldFiles,
+        ] {
+            let before = set_storage(UpdateStorageParams {
+                quota: Some(150_000),
+                overflow_action: Some(policy),
+                ..Default::default()
+            })
+            .await?;
+            send(&uma.conn, channel_id, "just text").await?;
+            let after = olive.conn.request::<GetStorageSettings>(Empty {}).await?;
+            ensure(
+                before.used_bytes == after.used_bytes
+                    && status(&second.files[0]).await?.status() == 200,
+                "text alone leaves attachments intact",
+            )?;
+        }
+        // A profile upload by a non-viewer can evict a private attachment.
+        let banner = auth
+            .upload(&ulf.tokens.token, "wide.png", sample(100))
+            .await?;
+        ulf.conn
+            .request::<SetBanner>(SetImageParams {
+                file_id: Some(banner.id),
+            })
+            .await?;
+        let kept = updated(&mut olive.events, second.id).await?;
+        ensure(
+            kept.content == second.content && kept.files == second.files[1..],
+            "viewers see the surviving text and attachment",
+        )?;
+        let history = uma
+            .conn
+            .request::<ListMessages>(ListMessagesParams {
+                channel_id: secret,
+                before: None,
+                limit: None,
+            })
+            .await?;
+        ensure(
+            history.messages == [kept],
+            "no empty post remains in history",
+        )?;
+        let barrier = send(&olive.conn, channel_id, "after eviction").await?;
+        let events = collect_until(
+            &mut ulf.events,
+            |e| matches!(e, Event::MessageCreated(m) if m.id == barrier.id),
+        )
+        .await?;
+        ensure(
+            !events.iter().any(|e| about(e, secret)),
+            "private eviction events stay private",
         )?;
         anyhow::Ok(())
     }

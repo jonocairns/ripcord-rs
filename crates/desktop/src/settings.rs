@@ -11,6 +11,7 @@ mod admin;
 mod appearance;
 pub(crate) mod avatar;
 mod delay;
+mod storage;
 pub(crate) use delay::ReleaseDelay;
 
 use gpui::{
@@ -71,6 +72,7 @@ pub enum Page {
     Appearance,
     Voice,
     Server,
+    Storage,
     Channels,
     Roles,
     Invites,
@@ -84,6 +86,7 @@ impl Page {
             Page::Appearance => "Appearance",
             Page::Voice => "Voice & video",
             Page::Server => "Overview",
+            Page::Storage => "Storage",
             Page::Channels => "Channels",
             Page::Roles => "Roles",
             Page::Invites => "Invites",
@@ -97,6 +100,7 @@ impl Page {
             Page::Appearance => IconName::Monitor,
             Page::Voice => IconName::Mic,
             Page::Server => IconName::Server,
+            Page::Storage => IconName::HardDrive,
             Page::Channels => IconName::Hash,
             Page::Roles => IconName::Shield,
             Page::Invites => IconName::Link2,
@@ -187,6 +191,7 @@ pub struct SettingsView {
     pub page: Page,
     page_changed: Option<std::time::Instant>,
     appearance: Option<appearance::Preview>,
+    storage: storage::Storage,
     pub inputs: Inputs,
     /// `Me::totp_enabled` holds until the next `ready`, so enrolment here
     /// tracks its own result.
@@ -540,6 +545,7 @@ impl SettingsView {
             page: Page::Account,
             page_changed: None,
             appearance: None,
+            storage: storage::Storage::default(),
             inputs,
             totp_setup: None,
             recovery_codes: Vec::new(),
@@ -589,7 +595,11 @@ impl SettingsView {
             })
         });
         self.state = state;
-        if !self.pages().contains(&self.page) {
+        let pages = self.pages();
+        if !pages.contains(&Page::Storage) {
+            self.storage = storage::Storage::default();
+        }
+        if !pages.contains(&self.page) {
             self.page = Page::Account;
         }
         self.open_created(window, cx);
@@ -615,6 +625,11 @@ impl SettingsView {
     pub fn pages(&self) -> Vec<Page> {
         let s = &self.state;
         let mut pages = vec![Page::Account, Page::Appearance, Page::Voice, Page::Server];
+        if s.has_permission(Permission::ManageStorage)
+            || s.has_permission(Permission::ManageSettings)
+        {
+            pages.push(Page::Storage);
+        }
         if s.has_permission(Permission::ManageChannels)
             || s.has_permission(Permission::ManageCategories)
             || s.has_permission(Permission::ManageChannelPermissions)
@@ -634,6 +649,9 @@ impl SettingsView {
     }
 
     pub fn open(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pages().contains(&page) {
+            return;
+        }
         self.stop_recording(cx);
         self.focus.focus(window, cx);
         if self.page != page {
@@ -645,6 +663,9 @@ impl SettingsView {
             self.page_changed = Some(cx.background_executor().now());
         }
         self.page = page;
+        if page == Page::Storage && !self.has_draft(page, cx) {
+            self.request_storage(None, window, cx);
+        }
         if page == Page::Invites {
             call::<ListInvites, _>(
                 &self.client,
@@ -1119,6 +1140,7 @@ impl SettingsView {
                 self.state.has_permission(Permission::ManageSettings)
                     && (self.server_dirty(cx) || !value(&inputs.server_password, cx).is_empty())
             }
+            Page::Storage => self.storage.dirty(cx),
             Page::Channels => {
                 !self.channel_drafts.is_empty()
                     || self
@@ -3375,6 +3397,7 @@ impl Render for SettingsView {
             Page::Appearance => self.render_appearance(stacked, cx),
             Page::Voice => self.render_voice(stacked, cx),
             Page::Server => self.render_server(cx),
+            Page::Storage => self.render_storage(stacked, cx),
             Page::Channels => self.render_channels(content_width < px(592.), cx),
             Page::Roles => self.render_roles(cx),
             Page::Invites => self.render_invites(cx),
