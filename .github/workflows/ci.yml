@@ -42,7 +42,9 @@ jobs:
           persist-credentials: false
       - name: Test release selection and check package versions
         if: github.event_name != 'workflow_dispatch'
-        run: bash scripts/preview/release-test.sh
+        run: |
+          bash scripts/preview/release-test.sh
+          bash scripts/windows/release-test.sh
       - name: Test suite selection and check the text rules
         if: github.event_name != 'workflow_dispatch'
         run: |
@@ -83,6 +85,8 @@ jobs:
             Remove-Item -Recurse -Force $prebuilt
             cargo clean --locked -p sherpa-onnx-sys
           }
+      - run: ./scripts/windows/install-nsis.ps1
+      - run: ./scripts/test-windows-installer.ps1
       - run: ./scripts/cargo-windows.ps1 test --locked -p ripcord-desktop --lib
       - name: Test desktop media against LiveKit 1.14.0
         env:
