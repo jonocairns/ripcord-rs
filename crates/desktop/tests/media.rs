@@ -382,6 +382,7 @@ async fn call(codec: VideoCodec, audio: TrackSource) -> (LiveKit, Viewer, Sessio
     let viewer = Viewer::join(&url, codec, audio).await;
     let join = Join {
         allowed: Allowed::ALL,
+        mic_settings: Box::new(|| Some((96_000, false))),
         transmitting: true,
         deafened: false,
         devices: Devices::default(),
@@ -1171,6 +1172,14 @@ async fn livekit_restart_preserves_media_and_controls() {
                 .is_some_and(|(sid, muted)| sid != old && muted != active)
         })
         .await;
+        // The channel disables DTX, unlike the SDK default.
+        let mic = viewer.publication(TrackSource::Microphone).unwrap().0;
+        let desktop = &viewer.room.remote_participants()[&ParticipantIdentity("desktop".into())];
+        assert!(
+            desktop.track_publications()[&mic]
+                .audio_features()
+                .contains(&livekit_protocol::AudioTrackFeature::TfNoDtx)
+        );
         if !active {
             stopped(&viewer).await;
             assert_eq!(loud_in_a_second(&viewer).await, 0);
