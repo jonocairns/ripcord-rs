@@ -10,6 +10,8 @@ To run a server, see [docs/self-hosting.md](docs/self-hosting.md). For the desig
 
 See [Ripcord v2.9 feature parity](docs/feature-parity.md) for the ranked gaps and what to test before switching from Electron.
 
+The [Windows installer and automatic updater](docs/windows-updates.md) target stable x64 releases. **There is no public feed yet.** Preview stays private. Upgrade Preview, portable ZIPs, macOS and Linux manually.
+
 ## Development
 
 Everything runs through the Nix shell, which provides rustup; `rust-toolchain.toml` pins Rust.

@@ -1,10 +1,10 @@
 # Ripcord v2.9 feature parity
 
-**All 24 in-scope items are on `main`: 22 features and two voice compatibility fixes.** Ranks 21 and 22 cover using stored channel settings. Editing them in the app is out of scope.
+**The port covers 25 items: 23 features and two voice compatibility fixes.** Windows automatic updates need a signed stable release before rollout. Ranks 21 and 22 cover using stored channel settings. Editing them in the app is out of scope.
 
 Before switching the group, [check calls, screen sharing and audio isolation on real devices and rehearse the migration](#what-to-verify-before-switching).
 
-This compares [Ripcord v2.9.0](https://github.com/jonocairns/ripcord/releases/tag/v2.9.0) with this checkout. The [original inventory](feature-inventory.md) describes v2.8. Ranks identify the original items so earlier plans still make sense. The count excludes [15 deferred items](#deferred-features), [five deliberate differences](#deliberate-differences) and the [public release milestone](#public-release-milestone).
+This compares [Ripcord v2.9.0](https://github.com/jonocairns/ripcord/releases/tag/v2.9.0) with this checkout. The [original inventory](feature-inventory.md) describes v2.8. Ranks identify the original items so earlier plans still make sense. The count excludes [14 deferred items](#deferred-features), [five deliberate differences](#deliberate-differences) and the [public release milestone](#public-release-milestone).
 
 ## Before the next Preview
 
@@ -40,6 +40,7 @@ Check audio isolation and playback on real devices before a group game night. A 
 | 26 | [Remove one attachment](https://github.com/jonocairns/ripcord-rs/pull/85) | Remove a file from your own channel message on desktop without losing text or other files. Ripcord warns you if removing the last file will delete the message. |
 | 27 | [Storage controls](https://github.com/jonocairns/ripcord-rs/pull/89) | In desktop Settings, turn uploads on or off and set file size, server and per-user limits. When the server quota fills, refuse uploads or automatically delete the oldest attachments. This also removes messages left with no text or files. |
 | 28 | Storage usage | See how much of the server quota stored files use and how much remains. Free disk space is separate. |
+| 40 | [Windows automatic updates](windows-updates.md) | Installed stable x64 builds with trusted keys download verified updates and install on quit or **Restart to update**. Preview stays manual. |
 
 Update the server before desktop clients for [per-stream viewer sounds](c3-desktop-voice.md#watch-several-streams-in-one-call) and storage usage. Older servers can delete attachments on a text-only send if automatic deletion is enabled and usage exceeds the quota.
 
@@ -76,7 +77,6 @@ Revisit these when the group needs them. The [port plan](plan.md) and [security 
 | 37 | Linux share audio | Tackle system or app audio after Linux screen capture, where the audio backend supports it. |
 | 38 | Linux global voice shortcuts | Revisit push-to-talk and push-to-mute on X11 or Wayland when someone games on Linux. |
 | 39 | Linux webcam capture | Add camera publishing when someone needs to use a webcam on Linux. |
-| 40 | Windows automatic updates | Manual upgrades are practical for a private group. Stable signed releases come first. |
 | 41 | Browser client | Useful for guests, but requires another client to maintain. Everyone switching today needs a native app. |
 | 42 | Plugin commands and settings | Revisit when a group relies on a specific plugin. The old JavaScript runtime does not carry over. |
 | 43 | Plugin-provided audio and video | Only needed for integrations that inject external streams into calls. |
