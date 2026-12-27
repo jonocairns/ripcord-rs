@@ -2,6 +2,7 @@
 # The iOS end-to-end tests. Build the app and tests before starting the
 # server and media peer. Each CI shard gets a fresh data dir and simulator.
 # RIPCORD_IOS_SHARD=voice runs VoiceFlowTests; rest runs everything else.
+# Use push for just the synthetic notification and reconnect checks.
 # By default run the entire scheme in one invocation. The script
 # seeds it with crates/e2e's ripcord-ios-fixture (an Owner, a second member,
 # a private channel in a second category, and a custom emoji and a post with
@@ -30,7 +31,8 @@ case "${RIPCORD_IOS_SHARD:-all}" in
   all) ;;
   voice) filter=(-only-testing:RipcordUITests/VoiceFlowTests) ;;
   rest) filter=(-skip-testing:RipcordUITests/VoiceFlowTests) ;;
-  *) echo 'RIPCORD_IOS_SHARD must be all, voice or rest' >&2; exit 2 ;;
+  push) filter=(-only-testing:RipcordTests/ReconnectTests -only-testing:RipcordUITests/NotificationFlowTests) ;;
+  *) echo 'RIPCORD_IOS_SHARD must be all, voice, rest or push' >&2; exit 2 ;;
 esac
 
 # The simulator intermittently delivers the first camera frames late (#63).
@@ -219,7 +221,7 @@ xcode TEST_RUNNER_RIPCORD_SERVER_URL="$url" "${fixture_env[@]}" \
   TEST_RUNNER_RIPCORD_CONTROL_DIR="$work/control" \
   TEST_RUNNER_RIPCORD_SCREENSHOT_DIR="${RIPCORD_IOS_SCREENSHOT_DIR:-}" \
   xcodebuild test-without-building "${args[@]}" "${filter[@]}"
-if [ "${RIPCORD_IOS_SHARD:-all}" != rest ]; then
+if [ "${RIPCORD_IOS_SHARD:-all}" = all ] || [ "$RIPCORD_IOS_SHARD" = voice ]; then
   python3 scripts/check-diagnostics.py --voice "$work/server.log" ios
 fi
 stage "tests passed against $url"
