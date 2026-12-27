@@ -55,6 +55,7 @@ value() { plutil -extract "$1" raw "$app/Info.plist"; }
 test "$(value CFBundleIdentifier)" = "$bundle"
 test "$(value CFBundleVersion)" = "$GITHUB_RUN_NUMBER"
 test "$(value RipcordInitialServer)" = "$RIPCORD_PREVIEW_URL"
+test "$(value RipcordVoiceAlerts)" = true
 test "$(value ITSAppUsesNonExemptEncryption)" = false
 test -n "$(value NSCameraUsageDescription)"
 if [[ -z ${key:-} ]]; then
@@ -62,6 +63,7 @@ if [[ -z ${key:-} ]]; then
   exit 0
 fi
 codesign --verify --strict --deep "$app"
+test "$(codesign -d --entitlements - --xml "$app" | plutil -extract aps-environment raw -)" = production
 test "$(bash scripts/preview/release-sha.sh)" = "$GITHUB_SHA"
 options="$RUNNER_TEMP/export.plist"
 plutil -create xml1 "$options"

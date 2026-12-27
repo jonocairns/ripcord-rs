@@ -25,13 +25,36 @@ verify() {
 
 # Refuse drift rather than replacing a different installation or a missing disk.
 test -d "$data"
-old=$(docker inspect --type container "$name" | jq -er --arg ip "$ip" --arg bind "$data:$mount" --arg network "$name" '
+apns=$data-deploy/apns
+key=/run/secrets/ripcord-apns.p8
+push=()
+push_env=()
+if [[ -d $apns && ! -f $apns/disabled ]]; then
+  team=$(cat "$apns/team-id")
+  kid=$(cat "$apns/key-id")
+  [[ $team =~ ^[A-Z0-9]{10}$ && $kid =~ ^[A-Z0-9]{10}$ ]]
+  [[ -s $apns/AuthKey_$kid.p8 && -f $apns/AuthKey_$kid.p8 ]]
+  push_env=("RIPCORD_APNS_TEAM_ID=$team" "RIPCORD_APNS_KEY_ID=$kid" "RIPCORD_APNS_KEY_PATH=$key"
+            RIPCORD_APNS_TOPIC=io.github.jonocairns.ripcord.preview)
+  push=(-v "$apns/AuthKey_$kid.p8:$key:ro")
+  for setting in "${push_env[@]}"; do push+=(-e "$setting"); done
+fi
+# A rollback restarts the old container with its original bind, even after rotation.
+current=$(docker inspect --type container "$name")
+old_kid=$(jq -r '.[0].Config.Env[] | select(startswith("RIPCORD_APNS_KEY_ID=")) | split("=")[1]' <<<"$current")
+binds=("$data:$mount")
+if [[ -n $old_kid ]]; then
+  [[ $old_kid =~ ^[A-Z0-9]{10}$ && -f $apns/AuthKey_$old_kid.p8 ]]
+  binds+=("$apns/AuthKey_$old_kid.p8:$key:ro")
+fi
+old=$(jq -er --arg ip "$ip" --arg network "$name" --args '
   .[0] | select(.State.Running and .HostConfig.NetworkMode == $network and
     (.NetworkSettings.Networks | keys) == [$network] and
-    .HostConfig.Binds == [$bind] and .HostConfig.PortBindings == {
+    (.HostConfig.Binds | sort) == ($ARGS.positional | sort) and
+    .HostConfig.PortBindings == {
       "41000/tcp":[{HostIp:$ip,HostPort:"41000"}],
       "41000/udp":[{HostIp:$ip,HostPort:"41000"}]} and
-    (.Config.Env | index("RIPCORD_RTC_IP="+$ip) != null and index("RIPCORD_RTC_PORT=41000") != null)) | .Id')
+    (.Config.Env | index("RIPCORD_RTC_IP="+$ip) != null and index("RIPCORD_RTC_PORT=41000") != null)) | .Id' "${binds[@]}" <<<"$current")
 docker image inspect "$tag" | jq -e --arg image "$image" --arg rev "$revision" '
   .[0] | .Id == $image and .Architecture == "amd64" and .Os == "linux" and
     .Config.Labels["org.opencontainers.image.revision"] == $rev' >/dev/null
@@ -45,8 +68,9 @@ proxy_ip=$(docker inspect --type container "${RIPCORD_PREVIEW_PROXY:?}" | jq -er
   exit 1
 }
 proxy="RIPCORD_TRUSTED_PROXIES=$proxy_ip"
-if docker inspect "$old" | jq -e --arg image "$image" --arg proxy "$proxy" '
-  .[0] | .Image == $image and (.Config.Env | index($proxy) != null)' >/dev/null; then
+if jq -e --arg image "$image" --arg proxy "$proxy" --args '
+  .[0] | .Image == $image and (.Config.Env | index($proxy) != null) and
+  ([.Config.Env[] | select(startswith("RIPCORD_APNS_"))] | sort) == ($ARGS.positional | sort)' "${push_env[@]}" <<<"$current" >/dev/null; then
   verify
   echo "Preview $revision already healthy"
   exit 0
@@ -56,7 +80,7 @@ healthy || { echo 'Preview HTTPS health check failed before swap' >&2; exit 1; }
 old_image=$(docker inspect -f '{{.Image}}' "$old")
 candidate=$(docker create --pull=never --name "$name-next" --network "$name" --restart unless-stopped \
   --security-opt no-new-privileges --cap-drop ALL \
-  -v "$data:$mount" -e "RIPCORD_RTC_IP=$ip" -e RIPCORD_RTC_PORT=41000 -e "$proxy" \
+  -v "$data:$mount" -e "RIPCORD_RTC_IP=$ip" -e RIPCORD_RTC_PORT=41000 -e "$proxy" "${push[@]}" \
   -p "$ip:41000:41000/tcp" -p "$ip:41000:41000/udp" "$image")
 
 rollback() {

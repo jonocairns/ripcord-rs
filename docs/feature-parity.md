@@ -31,7 +31,7 @@ Check audio isolation and playback on real devices before a group game night. A 
 | 14 | [Stream zoom and pan](c3-desktop-voice.md#watch-several-streams-in-one-call) | Zoom a shared screen up to 5× and drag to read small text. Each viewer controls their own view. |
 | 15 | iOS camera sharing | Start a front or rear camera, preview it, flip cameras and stop video without leaving voice. Watch another member’s camera too. |
 | 16 | iOS screen sharing | Confirm a ReplayKit broadcast in iOS and Ripcord, share other apps without their audio and stop from either place. Requires the provisioned local broadcast extension. |
-| 17 | [iOS voice alerts](self-hosting.md#optional-ios-voice-alerts) | Choose channels per device in **You → Voice alerts**. The first manual join to an empty channel can send a push. Tapping opens the channel without joining. Requires APNs and a provisioned local build. |
+| 17 | [iOS voice alerts](self-hosting.md#optional-ios-notifications) | Choose channels per device in **You → Notifications**. The first manual join to an empty channel can send a push. Tapping opens the channel without joining. |
 | 18 | iOS speaker toggle | Switch between speaker and earpiece from the iPhone call bar, including in listen-only calls. The choice lasts through reconnects. The switch hides on external outputs and devices without an earpiece. |
 | 20 | [Mirror camera preview](https://github.com/jonocairns/ripcord-rs/pull/87) | Flip your desktop self-view horizontally. Other people still see the original picture. Screen shares stay unchanged. |
 | 21 | [Stored channel voice bitrate](https://github.com/jonocairns/ripcord-rs/pull/88) | The desktop mic uses the channel’s saved 64, 96 or 128 kbps Opus target. New channels default to 96 kbps. Packet-loss protection can add traffic beyond that rate. |
@@ -45,7 +45,7 @@ Update the server before desktop clients for [per-stream viewer sounds](c3-deskt
 
 ### iOS device checks and signing
 
-The local candidate includes ranks 15–18. **The default project and signed Preview omit the broadcast extension and push capability.** For cross-app sharing and voice alerts, run `ios/build-xcframework.sh --device`, then `xcodegen generate --spec ios/screen.yml`. The [local project](../ios/screen.yml) still needs signing and provisioning. The app and extension need the same App Group. Alerts also require [APNs configuration](self-hosting.md#optional-ios-voice-alerts).
+The local candidate includes ranks 15–18. **Preview supports push but omits the broadcast extension.** The default project omits both. For cross-app sharing and development push, run `ios/build-xcframework.sh --device`, then `xcodegen generate --spec ios/screen.yml`. The [local project](../ios/screen.yml) still needs signing and provisioning. The app and extension need the same App Group. Alerts also require [APNs configuration](self-hosting.md#optional-ios-notifications).
 
 In a call, choose **Share screen**, confirm the iOS broadcast, then choose **Share with this call** in Ripcord. The extension ignores audio and sends no frames until that last tap. A Control Center start alone cannot publish. Switch apps, then stop from iOS or the **Screen live** bar. Check `voice.screen` for permission, capture and publish outcomes. The simulator tests use generated frames, not ReplayKit.
 
@@ -92,7 +92,7 @@ These capabilities are implemented. Hardware and release checks remain separate 
 | Accounts and administration | Registration, invites, sign-in, session restore, 2FA and recovery codes, profiles, roles, categories, channels, private overrides, moderation and Owner resets. |
 | Channel chat | History, Markdown, edits, deletion, uploads, reactions, custom emoji, mentions, typing, unread counts, reconnect and [link preview cards](../crates/desktop/src/messages.rs). |
 | Desktop calls | Join, leave, mute, deafen, listen-only, speaking indicators, reconnect, device selection, call and watcher sounds, and [DPDFNet 8 HR](c3-desktop-voice.md). Windows and macOS also have global voice shortcuts with release delay, cameras and sharing with audio. |
-| iOS | Saved sign-in, channel chat, photo uploads, reactions, editing, 2FA setup and Live Activities. Calls support listen-only, the iPhone speaker switch, camera sharing and watching cameras or screens with audio. The [local project](#ios-device-checks-and-signing) adds cross-app screen broadcasts and opt-in voice alerts. |
+| iOS | Saved sign-in, channel chat, photo uploads, reactions, editing, 2FA setup, Live Activities and [notifications](self-hosting.md#optional-ios-notifications) for DMs, mentions, channel messages and voice. Calls support listen-only, the iPhone speaker switch, camera sharing and watching cameras or screens with audio. The [local project](#ios-device-checks-and-signing) adds cross-app screen broadcasts. |
 | Beyond v2.9 | One-to-one and group DMs, blocking, OS credential storage on desktop, sign out everywhere and current-access checks on attachment downloads. |
 
 ## Deliberate differences
