@@ -1,23 +1,26 @@
 //! Desktop updates live across sign-in, sign-out and closing the last window.
 
 use gpui::{
-    App, InteractiveElement as _, ParentElement as _, Styled as _, div, prelude::FluentBuilder as _,
+    Anchor, App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    Sizable as _,
+    Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::Dialog,
     h_flex,
-    progress::Progress,
+    progress::{Progress, ProgressCircle},
     v_flex,
 };
 use gpui_kit_assets::IconName;
 
 use crate::{
+    chat::call::account_control,
     messages::human_size,
-    theme::{Role, TypeStyle as _, palette, space},
-    ui_px,
+    theme::{HoverButton, Role, TypeStyle as _, palette, radius, space},
+    ui, ui_px,
     updates::{Status, Updater},
+    voice::Voice,
 };
 
 impl gpui::Global for Updater {}
@@ -76,80 +79,239 @@ fn restart(cx: &mut App) {
     .detach();
 }
 
-pub(crate) enum Location {
-    Caption,
-    Chat,
-    Settings,
-}
-
 fn percent(bytes: u64, total: Option<u64>) -> Option<u64> {
     total
         .filter(|&n| n > 0)
         .map(|n| (100 * u128::from(bytes.min(n)) / u128::from(n)) as u64)
 }
 
-pub(crate) fn button(location: Location, cx: &App) -> Option<Button> {
-    let updater = cx.try_global::<Updater>()?;
-    let button = Button::new("desktop-updates")
+fn button(voice: Option<Entity<Voice>>, compact: bool) -> Button {
+    let voice = voice.map(|v| v.downgrade());
+    Button::new("desktop-updates")
         .debug_selector(|| "desktop-updates".into())
         .ghost()
         .flex_none()
-        .on_click(|_, window, cx| {
-            super::open_dialog(window, cx, |dialog, _, cx| {
+        .on_click(move |_, window, cx| {
+            let voice = voice.clone();
+            super::open_dialog(window, cx, move |dialog, _, cx| {
                 let Some(updater) = cx.try_global::<Updater>() else {
                     return dialog;
                 };
-                details(dialog, &updater.status.borrow(), cx)
+                let in_call = voice
+                    .as_ref()
+                    .and_then(|v| v.upgrade())
+                    .is_some_and(|v| v.read(cx).channel_id.is_some());
+                details(dialog, &updater.status.borrow(), compact, in_call, cx)
             });
-        });
-    if matches!(location, Location::Settings) {
-        return Some(button.accessibility_label("Desktop updates"));
-    }
-    let status = updater.status.borrow();
-    let colors = palette(cx);
-    let (label, icon, color) = match &*status {
-        Status::Checking | Status::Current | Status::Failed(None)
-            if matches!(location, Location::Chat) =>
-        {
-            return None;
-        }
-        Status::Checking => ("Checking…".into(), IconName::RefreshCw, colors.secondary),
-        Status::Current => ("Updates".into(), IconName::RefreshCw, colors.secondary),
-        Status::Downloading { bytes, total, .. } => (
-            match percent(*bytes, *total) {
-                Some(p) => format!("Downloading · {p}%"),
-                None => format!("Downloading · {}", human_size(*bytes as i64)),
-            },
-            IconName::Download,
-            colors.accent,
-        ),
-        Status::Ready(_) => ("Update ready".into(), IconName::RefreshCw, colors.accent),
-        Status::Failed(Some(_)) => ("Update available".into(), IconName::Download, colors.accent),
-        Status::Failed(None) => ("Check failed".into(), IconName::RefreshCw, colors.secondary),
-        Status::Untrusted => ("Update blocked".into(), IconName::Shield, colors.danger),
-    };
-    let button = button
-        .icon(icon)
-        .text_color(color)
-        .accessibility_label(format!("Ripcord updates: {label}"))
-        .label(label);
-    Some(if matches!(location, Location::Caption) {
-        button.xsmall().mr(space::SM)
-    } else {
-        button.small().mx(space::SM).bg(colors.raised)
-    })
+        })
 }
 
-fn details(dialog: Dialog, status: &Status, cx: &App) -> Dialog {
+pub(crate) fn settings_button(voice: Option<Entity<Voice>>, cx: &App) -> Option<Button> {
+    cx.try_global::<Updater>()?;
+    Some(button(voice, false).accessibility_label("Desktop updates"))
+}
+
+#[derive(IntoElement)]
+pub(crate) struct UpdateIcon {
+    voice: Option<Entity<Voice>>,
+    status: Status,
+}
+
+pub(crate) fn icon(voice: Option<&Entity<Voice>>, cx: &App) -> Option<UpdateIcon> {
+    let status = cx.try_global::<Updater>()?.status.borrow();
+    match &*status {
+        Status::Checking | Status::Current | Status::Failed(None) => None,
+        _ => Some(UpdateIcon {
+            voice: voice.cloned(),
+            status: status.clone(),
+        }),
+    }
+}
+
+impl gpui::RenderOnce for UpdateIcon {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = palette(cx);
+        let caption = self.voice.is_none();
+        let ready = matches!(self.status, Status::Ready(_));
+        let mut progress = None;
+        let (label, description, icon) = match &self.status {
+            Status::Downloading {
+                release,
+                bytes,
+                total,
+            } => {
+                progress = percent(*bytes, *total);
+                let label = progress.map_or_else(
+                    || "Downloading update".into(),
+                    |p| format!("Downloading update · {p}%"),
+                );
+                (
+                    label,
+                    download_size(&release.version, *bytes, *total),
+                    IconName::Download,
+                )
+            }
+            Status::Ready(release) => (
+                "Update ready to install".into(),
+                format!("Ripcord {}", release.version),
+                IconName::RotateCw,
+            ),
+            Status::Failed(Some(release)) => (
+                "Update available".into(),
+                format!("Retry or download Ripcord {} manually.", release.version),
+                IconName::Download,
+            ),
+            Status::Untrusted => (
+                "Update blocked".into(),
+                "Ripcord couldn’t verify this update.".into(),
+                IconName::Shield,
+            ),
+            _ => unreachable!(),
+        };
+        let focus = window.use_state(cx, |_, cx| cx.focus_handle());
+        let hovered = window.use_state(cx, |_, _| false);
+        let keyboard_focus = window.last_input_was_keyboard() && focus.read(cx).is_focused(window);
+        let show = (*hovered.read(cx) || keyboard_focus)
+            && !window.has_active_dialog(cx)
+            && !window.has_active_sheet(cx);
+        let button = button(self.voice, true)
+            .map(|b| {
+                if caption {
+                    // The native caption stays at the OS scale, even at 150% app zoom.
+                    b.with_size(px(20.)).size(px(28.)).cursor_pointer()
+                } else {
+                    account_control(b, cx)
+                }
+            })
+            .track_focus(focus.read(cx))
+            .icon(icon)
+            .text_color(if matches!(self.status, Status::Untrusted) {
+                colors.danger
+            } else {
+                colors.accent
+            })
+            .accessibility_label(format!("{label}: {description}"))
+            .on_hover(move |over, _, cx| {
+                hovered.update(cx, |value, cx| {
+                    *value = *over;
+                    cx.notify();
+                })
+            });
+        let scale = |n| if caption { px(n) } else { ui_px(n, cx) };
+        let mut trigger = div().relative().child(HoverButton("update-action", button));
+        if matches!(self.status, Status::Downloading { .. }) {
+            trigger = trigger.child(
+                ProgressCircle::new("update-ring")
+                    .absolute()
+                    .inset_0()
+                    .size(scale(28.))
+                    .color(colors.accent)
+                    .accessibility_label("Update download")
+                    .loading(progress.is_none() && !cx.reduce_motion())
+                    .value(progress.unwrap_or_default() as f32),
+            );
+        }
+        if ready {
+            trigger = trigger.child(
+                h_flex()
+                    .absolute()
+                    .bottom_0()
+                    .right_0()
+                    .justify_center()
+                    .size(scale(11.))
+                    .rounded_full()
+                    .bg(colors.accent)
+                    .border_1()
+                    .border_color(if caption {
+                        colors.navigation
+                    } else {
+                        colors.raised
+                    })
+                    .child(
+                        Icon::new(IconName::Check)
+                            .with_size(scale(9.))
+                            .text_color(colors.navigation),
+                    ),
+            );
+        }
+        gpui_base::Popup::new("update-preview", trigger)
+            .flex_none()
+            .anchor(if caption {
+                Anchor::TopRight
+            } else {
+                Anchor::BottomRight
+            })
+            .offset(if caption { px(8.) } else { ui_px(18., cx) })
+            .when(show, |popup| {
+                let mut card = v_flex()
+                    .debug_selector(|| "update-notes".into())
+                    .w(ui(256.))
+                    .p(space::LG)
+                    .gap(space::XS)
+                    .shadow_lg()
+                    .rounded(radius::PANEL)
+                    .bg(colors.raised)
+                    .type_role(Role::Timestamp)
+                    .text_color(colors.secondary)
+                    .child(
+                        div()
+                            .type_role(Role::Title)
+                            .text_color(colors.heading)
+                            .child(label),
+                    )
+                    .child(description);
+                if let Status::Ready(release) = self.status {
+                    // GPUI clamps each paragraph separately. Keep the preview to
+                    // one paragraph; Settings preserves the original line breaks.
+                    let notes = release
+                        .notes
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !notes.is_empty() {
+                        card = card.child(
+                            div()
+                                .mt(space::SM)
+                                .type_role(Role::Label)
+                                .text_color(colors.body)
+                                .line_clamp(5)
+                                .text_ellipsis()
+                                .child(gpui::text!(notes)),
+                        );
+                    }
+                    card = card.child(
+                        div()
+                            .mt(space::SM)
+                            .border_t_1()
+                            .border_color(colors.rule)
+                            .pt(space::SM)
+                            .text_color(colors.accent)
+                            .child("Click to restart or install on quit"),
+                    );
+                }
+                popup.content(card)
+            })
+    }
+}
+
+fn download_size(version: &str, bytes: u64, total: Option<u64>) -> String {
+    let size = human_size(bytes as i64);
+    match total.filter(|&n| n > 0) {
+        Some(n) => format!("Ripcord {version} · {size} of {}", human_size(n as i64)),
+        None => format!("Ripcord {version} · {size}"),
+    }
+}
+
+fn details(dialog: Dialog, status: &Status, compact: bool, in_call: bool, cx: &App) -> Dialog {
     let colors = palette(cx);
     let (title, description, release) = match status {
         Status::Checking => (
-            "Checking for updates…",
+            "Checking for updates…".into(),
             format!("You’re using Ripcord {}.", env!("CARGO_PKG_VERSION")),
             None,
         ),
         Status::Current => (
-            "Ripcord is up to date",
+            "Ripcord is up to date".into(),
             format!("You’re using Ripcord {}.", env!("CARGO_PKG_VERSION")),
             None,
         ),
@@ -157,28 +319,22 @@ fn details(dialog: Dialog, status: &Status, cx: &App) -> Dialog {
             release,
             bytes,
             total,
-        } => {
-            let size = human_size(*bytes as i64);
-            let progress = match total.filter(|&n| n > 0) {
-                Some(n) => format!("{size} of {}", human_size(n as i64)),
-                None => size,
-            };
-            (
-                "Downloading update",
-                format!("Version {} · {progress}", release.version),
-                Some(release),
-            )
-        }
-        Status::Ready(release) => (
-            "Update ready",
-            format!(
-                "Version {} installs when you restart or close Ripcord.",
-                release.version
-            ),
+        } => (
+            "Downloading update".into(),
+            download_size(&release.version, *bytes, *total),
             Some(release),
         ),
+        Status::Ready(release) => (
+            format!("Restart Ripcord to install {}?", release.version),
+            if in_call {
+                "Restarting will disconnect you from voice. If you wait, Ripcord will install the update when you quit."
+            } else {
+                "If you wait, Ripcord will install the update when you quit."
+            }.into(),
+            (!compact).then_some(release),
+        ),
         Status::Failed(Some(release)) => (
-            "Update available",
+            "Update available".into(),
             format!(
                 "Ripcord couldn’t update automatically. You can download the installer for version {}.",
                 release.version
@@ -186,12 +342,12 @@ fn details(dialog: Dialog, status: &Status, cx: &App) -> Dialog {
             Some(release),
         ),
         Status::Failed(None) => (
-            "Update check failed",
+            "Update check failed".into(),
             "Ripcord couldn’t check for updates. Try again later.".into(),
             None,
         ),
         Status::Untrusted => (
-            "Update blocked",
+            "Update blocked".into(),
             "Ripcord couldn’t verify this update, so it wasn’t installed.".into(),
             None,
         ),
@@ -236,7 +392,14 @@ fn details(dialog: Dialog, status: &Status, cx: &App) -> Dialog {
     }
     let dialog = dialog
         .centered()
-        .w(ui_px(460., cx))
+        .w(ui_px(
+            if compact && matches!(status, Status::Ready(_)) {
+                400.
+            } else {
+                460.
+            },
+            cx,
+        ))
         .title(title)
         .child(body);
     if matches!(status, Status::Checking | Status::Downloading { .. }) {
@@ -247,13 +410,20 @@ fn details(dialog: Dialog, status: &Status, cx: &App) -> Dialog {
         .justify_end()
         .gap(space::SM);
     let actions = if matches!(status, Status::Ready(_)) {
-        actions.child(
-            Button::new("restart-update")
-                .debug_selector(|| "restart-update".into())
-                .primary()
-                .label("Restart to update")
-                .on_click(|_, _, cx| restart(cx)),
-        )
+        actions
+            .child(
+                Button::new("later-update")
+                    .outline()
+                    .label("Later")
+                    .on_click(|_, window, cx| window.close_dialog(cx)),
+            )
+            .child(
+                Button::new("restart-update")
+                    .debug_selector(|| "restart-update".into())
+                    .primary()
+                    .label("Restart now")
+                    .on_click(|_, _, cx| restart(cx)),
+            )
     } else {
         let manual = matches!(status, Status::Failed(Some(_)));
         actions
@@ -300,6 +470,42 @@ mod tests {
     use gpui::{AppContext as _, px, size};
 
     #[gpui::test]
+    fn keyboard_preview_fits_below_the_caption_button(cx: &mut gpui::TestAppContext) {
+        struct Caption;
+        impl gpui::Render for Caption {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                h_flex().justify_end().child(UpdateIcon {
+                    voice: None,
+                    status: Status::Ready(Release {
+                        version: "1.2.3".into(),
+                        notes: "• Fixed voice chat.\n".repeat(40),
+                        url: String::new(),
+                    }),
+                })
+            }
+        }
+        cx.update(|cx| {
+            crate::init(cx);
+            crate::apply_zoom(150, cx);
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| Caption);
+            gpui_component::Root::new(view, window, cx)
+        });
+        cx.simulate_resize(size(px(640.), px(480.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("update-notes").is_none());
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        let button = cx.debug_bounds("desktop-updates").unwrap();
+        let notes = cx.debug_bounds("update-notes").unwrap();
+        assert!(notes.top() >= button.bottom() && notes.bottom() <= px(480.));
+        cx.simulate_mouse_move(gpui::point(px(30.), px(440.)), None, Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("update-notes").is_none());
+    }
+
+    #[gpui::test]
     fn open_dialog_drops_notes_and_installer_when_trust_changes(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::init(cx);
@@ -320,7 +526,7 @@ mod tests {
         let (tx, rx) = tokio::sync::watch::channel(Status::Ready(release.clone()));
         cx.update(|window, cx| {
             crate::app::open_dialog(window, cx, move |dialog, _, cx| {
-                details(dialog, &rx.borrow(), cx)
+                details(dialog, &rx.borrow(), false, false, cx)
             });
         });
         for (status, notes, download, restart) in [
@@ -335,7 +541,7 @@ mod tests {
             let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
             assert_eq!(tree.contains("Fixed voice chat."), notes);
             assert_eq!(tree.contains("Download installer"), download);
-            assert_eq!(tree.contains("Restart to update"), restart);
+            assert_eq!(tree.contains("Restart now"), restart);
         }
     }
 }

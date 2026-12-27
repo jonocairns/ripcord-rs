@@ -37,6 +37,7 @@ gpui_kit_assets::icon_assets!(
         Settings,
         Download,
         RefreshCw,
+        RotateCw,
         ArrowLeft,
         ChevronRight,
         ChevronDown,

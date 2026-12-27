@@ -231,9 +231,7 @@ impl Render for WindowsFrame {
             .when(!integrated, |el| {
                 let el = el.child(div().flex_1().min_w_0().child(caption()));
                 #[cfg(any(windows, test))]
-                let el = el.when(!overlay, |el| {
-                    el.children(updates::button(updates::Location::Caption, cx))
-                });
+                let el = el.when(!overlay, |el| el.children(updates::icon(None, cx)));
                 el
             })
             .children(controls.into_iter().map(|(area, name, icon)| {

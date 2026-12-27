@@ -3245,8 +3245,7 @@ impl SettingsView {
         for page in self.pages() {
             #[cfg(any(windows, test))]
             if page == Page::Server
-                && let Some(button) =
-                    crate::app::updates::button(crate::app::updates::Location::Settings, cx)
+                && let Some(button) = crate::app::updates::settings_button(self.voice(cx), cx)
             {
                 nav = nav.child(HoverButton(
                     "desktop-updates",

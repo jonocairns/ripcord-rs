@@ -2439,7 +2439,12 @@ impl ChatView {
                     )
                     .child(HoverButton("mic", buttons.mic))
                     .child(HoverButton("sound", buttons.sound))
-                    .children(settings.map(|b| HoverButton("settings", b))),
+                    .when_some(settings, |row, button| {
+                        let row = row.child(HoverButton("settings", button));
+                        #[cfg(any(windows, test))]
+                        let row = row.children(crate::app::updates::icon(Some(&self.voice), cx));
+                        row
+                    }),
             )
     }
 
@@ -3644,13 +3649,7 @@ impl Render for ChatView {
                     .min_h_0()
                     .flex()
                     .child(self.render_channels(cx)),
-            );
-        #[cfg(any(windows, test))]
-        let sidebar = sidebar.children(crate::app::updates::button(
-            crate::app::updates::Location::Chat,
-            cx,
-        ));
-        let sidebar = sidebar
+            )
             .child(self.account_panel(Some(settings), window, cx))
             .when(limit > Panel::Channels.min(), |el| {
                 el.child(Panel::Channels.handle(sidebar_width, limit, cx.weak_entity(), cx))

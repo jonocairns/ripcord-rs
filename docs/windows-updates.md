@@ -8,7 +8,9 @@ Use `Ripcord-<version>-windows-x64-setup.exe` from an approved [release](https:/
 
 Ripcord keeps settings and session metadata in `%APPDATA%\Ripcord` and credentials in the Windows vault. Upgrades and uninstall leave them alone. Sign out first to remove a saved session. Preview has a separate profile. Portable ZIPs, Preview builds, development builds, macOS and Linux require manual upgrades.
 
-Installed stable x64 builds with a trusted key check on startup and every six hours. Ripcord downloads newer verified versions in the background and retries temporary failures after 15, 30 and 45 seconds. Open **Update ready** to see the release notes. Choose **Restart to update** to apply it immediately, or quit normally to install without reopening. Closing a pop-out isn't quitting.
+Installed stable x64 builds with a trusted key check on startup and every six hours. Ripcord downloads newer verified versions in the background and retries temporary failures after 15, 30 and 45 seconds.
+
+Hover over or tab to the update icon beside Settings (in the title bar when signed out) to see download progress or preview the release notes. Open **Settings → Desktop updates** for the full notes or to check manually. When the icon shows a check mark, select it and choose **Restart now** to install immediately. **Later** keeps Ripcord running and installs on normal quit without reopening. Closing a pop-out isn't quitting.
 
 An ordinary download failure lets you retry or open the verified release's installer link. **Update blocked** means Ripcord couldn't verify the update. Don't install a copy from another link. Check with the release owner. If setup fails, check for another running copy and enough disk space, then reopen Ripcord and check again.
 
@@ -26,7 +28,7 @@ The first command uses a temporary signing certificate, a small test app and a u
 Before rollout, rehearse two actual release builds in an isolated Windows account. Use disposable signing keys, the same `-InstallerTestId` (a fresh 32-digit hexadecimal GUID) for both builds and a scratch `RIPCORD_DESKTOP_DIR`. In the test source copy only, compile in the test public key and point `DOWNLOADS` at a local HTTPS fixture with its own trusted test certificate. Mirror the two paths below. Never add a runtime feed or key override. Sign the final installer bytes with `node scripts/windows/sign-update.mjs dist` from the newer checkout, supplying the test key and `UPDATE_NOTES` through the environment.
 
 1. Install the older build, change an appearance setting and sign in to a test server. Serve changed notes, a wrong signature and then modified installer bytes. Check that each is blocked and that quitting leaves the old installation intact.
-2. Serve the original files. Check progress, notes, normal quit with no relaunch, then the installed version and saved settings and session. Repeat from the older build with **Restart to update** and check that only one new app opens.
+2. Serve the original files. Check progress, notes, normal quit with no relaunch, then the installed version and saved settings and session. Repeat from the older build with **Restart now** and check that only one new app opens.
 3. Confirm the new app doesn't download itself, and Preview and portable copies don't contact the fixture. Uninstall and check the profile survives. Discard the test keys, packages and account.
 
 ## Enable the stable channel separately

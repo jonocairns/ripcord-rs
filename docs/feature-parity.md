@@ -40,7 +40,7 @@ Check audio isolation and playback on real devices before a group game night. A 
 | 26 | [Remove one attachment](https://github.com/jonocairns/ripcord-rs/pull/85) | Remove a file from your own channel message on desktop without losing text or other files. Ripcord warns you if removing the last file will delete the message. |
 | 27 | [Storage controls](https://github.com/jonocairns/ripcord-rs/pull/89) | In desktop Settings, turn uploads on or off and set file size, server and per-user limits. When the server quota fills, refuse uploads or automatically delete the oldest attachments. This also removes messages left with no text or files. |
 | 28 | Storage usage | See how much of the server quota stored files use and how much remains. Free disk space is separate. |
-| 40 | [Windows automatic updates](windows-updates.md) | Installed stable x64 builds with trusted keys download verified updates and install on quit or **Restart to update**. Preview stays manual. |
+| 40 | [Windows automatic updates](windows-updates.md) | Installed stable x64 builds with trusted keys download verified updates and install on quit or **Restart now**. Preview stays manual. |
 
 Update the server before desktop clients for [per-stream viewer sounds](c3-desktop-voice.md#watch-several-streams-in-one-call) and storage usage. Older servers can delete attachments on a text-only send if automatic deletion is enabled and usage exceeds the quota.
 

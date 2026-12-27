@@ -69,7 +69,7 @@ pub(crate) fn call_control(
     }
 }
 
-pub(super) fn account_control(button: Button, cx: &App) -> Button {
+pub(crate) fn account_control(button: Button, cx: &App) -> Button {
     button
         .ghost()
         .with_size(ui_px(24., cx))
