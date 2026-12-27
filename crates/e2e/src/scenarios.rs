@@ -1049,6 +1049,7 @@ pub async fn idle_timeout(env: &Env) -> Result<()> {
     .await?;
     ripcord_e2e::setup::open(&auth, &owner).await?;
     let tokens = login(&auth, "sid", "sid-password").await?;
+    let (sender, _, _) = auth.connect(&owner.token).await?;
     let ws_url = format!("{}/ws", env.idle_url.replacen("http://", "ws://", 1));
     let auth_frame = serde_json::json!({"t": "auth", "token": tokens.token}).to_string();
 
@@ -1059,15 +1060,20 @@ pub async fn idle_timeout(env: &Env) -> Result<()> {
     pinging.send(Message::text(auth_frame)).await?;
     let start = Instant::now();
 
-    // Each registration is a user.created event for the silent client.
-    let feeder = tokio::spawn({
-        let auth = auth.clone();
-        async move {
-            // Aborted once the silent socket closes.
-            for i in 0..1000 {
-                let _ = login(&auth, &format!("feeder{i}"), "feeder-password").await;
-                tokio::time::sleep(Duration::from_millis(200)).await;
+    // Keep events flowing without making the three-second window depend on password hashing.
+    let feeder = tokio::spawn(async move {
+        for status in [PresenceStatus::Away, PresenceStatus::Online]
+            .into_iter()
+            .cycle()
+        {
+            if sender
+                .request::<SetStatus>(SetStatusParams { status, auto: true })
+                .await
+                .is_err()
+            {
+                break;
             }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     });
     let pinger = tokio::spawn(async move {
@@ -1101,7 +1107,7 @@ pub async fn idle_timeout(env: &Env) -> Result<()> {
                 ));
             }
             Ok(Some(Ok(Message::Text(text)))) => {
-                if text.as_str().contains(r#""t":"ev""#) {
+                if text.as_str().contains(r#""e":"user.presence""#) {
                     events += 1;
                 }
             }
