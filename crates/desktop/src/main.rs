@@ -96,6 +96,8 @@ fn main() {
         .run(|cx| {
             ripcord_desktop::init(cx);
             #[cfg(windows)]
+            ripcord_desktop::app::start_updates(cx);
+            #[cfg(windows)]
             gpui_component::Theme::update(cx, |theme| {
                 theme.sheet.margin_top = ripcord_desktop::app::CAPTION_HEIGHT;
             });

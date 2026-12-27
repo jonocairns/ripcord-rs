@@ -85,7 +85,9 @@ The tarball ran under Xvfb with Mesa's lavapipe, a software Vulkan, against the 
 - With `RIPCORD_FAKE_AUDIO=1` (the container has no sound card), it joined General Voice, and the Mac's peer received its tone. Share and Camera were disabled.
 - It watched the peer's share at 30 fps through the new image path (`c4-linux-xvfb-watching.png`). RSS stayed between 216 and 230 MB over 80 s while watching, so frames are released from the sprite atlas. On a software renderer this figure says nothing about a real GPU.
 
-## Windows: build configs and a cross-compiled debug build
+## Windows: portable ZIP and stable installer
+
+The [Windows release guide](windows-updates.md) covers the per-user installer, Authenticode, the signed update feed and Windows tests added after this packaging investigation. The original cross-build results below describe that earlier snapshot.
 
 - `crates/desktop/build.rs` embeds `apps/desktop/assets/icons/icon.ico` as resource 1, because GPUI loads resource 1 as the window and taskbar icon.
 - `.cargo/config.toml` links the static C runtime on Windows, because LiveKit's prebuilt libwebrtc is built with `/MT`. That also means the zip needs no Visual C++ redistributable.

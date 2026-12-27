@@ -1,6 +1,11 @@
 //! The window's root view: sign-in until a session connects, then chat. A
 //! saved session reconnects at launch without asking again.
 
+#[cfg(any(windows, test))]
+pub(crate) mod updates;
+#[cfg(any(windows, test))]
+pub use updates::start_updates;
+
 use std::{
     path::PathBuf,
     sync::{Arc, LazyLock, OnceLock},
@@ -168,8 +173,8 @@ impl Render for WindowsFrame {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let integrated = matches!(&self.0.read(cx).screen, Screen::Chat(chat) if !chat.read(cx).state.me.must_change_password);
         // Sheets and tall dialogs can start immediately below the 32px caption.
-        let height = if integrated && !window.has_active_sheet(cx) && !window.has_active_dialog(cx)
-        {
+        let overlay = window.has_active_sheet(cx) || window.has_active_dialog(cx);
+        let height = if integrated && !overlay {
             resolve(size::HEADER, cx) - px(1.)
         } else {
             size::TITLE_BAR
@@ -224,7 +229,10 @@ impl Render for WindowsFrame {
                 gpui_component::GlobalState::suppress_text_selection(cx)
             })
             .when(!integrated, |el| {
-                el.child(div().flex_1().min_w_0().child(caption()))
+                let el = el.child(div().flex_1().min_w_0().child(caption()));
+                #[cfg(any(windows, test))]
+                let el = el.when(!overlay, |el| el.children(updates::icon(None, cx)));
+                el
             })
             .children(controls.into_iter().map(|(area, name, icon)| {
                 let close = area == WindowControlArea::Close;

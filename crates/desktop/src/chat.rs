@@ -2439,7 +2439,12 @@ impl ChatView {
                     )
                     .child(HoverButton("mic", buttons.mic))
                     .child(HoverButton("sound", buttons.sound))
-                    .children(settings.map(|b| HoverButton("settings", b))),
+                    .when_some(settings, |row, button| {
+                        let row = row.child(HoverButton("settings", button));
+                        #[cfg(any(windows, test))]
+                        let row = row.children(crate::app::updates::icon(Some(&self.voice), cx));
+                        row
+                    }),
             )
     }
 

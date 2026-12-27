@@ -3243,6 +3243,20 @@ impl SettingsView {
             .p(space::SM)
             .gap(ui(2.));
         for page in self.pages() {
+            #[cfg(any(windows, test))]
+            if page == Page::Server
+                && let Some(button) = crate::app::updates::settings_button(self.voice(cx), cx)
+            {
+                nav = nav.child(HoverButton(
+                    "desktop-updates",
+                    button
+                        .px(space::SM)
+                        .h(size::CHANNEL_ROW)
+                        .cursor_pointer()
+                        .child(row(IconName::RefreshCw, "Desktop updates", false))
+                        .when(icons_only, |b| b.tooltip("Desktop updates")),
+                ));
+            }
             let draft = self.has_draft(page, cx);
             if !icons_only && matches!(page, Page::Account | Page::Server) {
                 nav = nav.child(

@@ -29,7 +29,8 @@ while IFS= read -r path; do
     ios/* | scripts/e2e-ios.sh | crates/ffi/*) linux=true mac_ios=true ;;
     # Both Apple clients run against the server.
     crates/server/*) linux=true mac_desktop=true mac_ios=true ;;
-    .github/* | scripts/preview/* | scripts/desktop-windows.ps1 | scripts/desktop-linux.sh | \
+    .github/* | scripts/preview/* | scripts/windows/* | scripts/test-windows-installer.ps1 | \
+      scripts/desktop-windows.ps1 | scripts/desktop-windows.nsi | scripts/desktop-linux.sh | \
       crates/desktop/src/media/capture/windows*) linux=true windows=true ;;
     crates/desktop/* | scripts/desktop-app.sh) linux=true windows=true mac_desktop=true ;;
     *) all ;;
