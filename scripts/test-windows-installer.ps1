@@ -151,6 +151,9 @@ try {
     Run-Setup $last "/UPDATEPID=$($quitting.Id) /RESTART"
     Check-Install '1.0.0'
     for ($i = 0; $i -lt 100 -and !(Test-Path launches); $i++) { Start-Sleep -Milliseconds 100 }
+    # The fixture writes launches before it releases Ripcord.exe. Uninstall rejects a running app.
+    Get-Process -Name Ripcord -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq "$install\Ripcord.exe" } | Wait-Process -Timeout 10
     if ((Get-Content launches -Raw) -ne '1.0.0') { throw 'Wrong app launched after update' }
     Start-Process "$install\Uninstall.exe" '/S' -Wait
     if ((Get-Content "$install\keep.txt") -ne 'user data' -or (Get-ChildItem $install -Force).Count -ne 1 -or
