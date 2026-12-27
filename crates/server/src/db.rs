@@ -227,6 +227,18 @@ async fn run_rust_migrations(conn: &mut SqliteConnection) -> Result<()> {
             .await
             .context("adding messages.preview_removed")?;
     }
+    // A legacy installation only opted into its selected voice channels.
+    let has_alerts: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('voice_alert_devices') WHERE name = 'message_alerts')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !has_alerts {
+        sqlx::raw_sql("ALTER TABLE voice_alert_devices ADD COLUMN message_alerts text")
+            .execute(&mut *conn)
+            .await
+            .context("adding voice_alert_devices.message_alerts")?;
+    }
     sqlx::raw_sql(include_str!("direct.sql"))
         .execute(conn)
         .await

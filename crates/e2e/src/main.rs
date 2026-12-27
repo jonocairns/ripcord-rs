@@ -281,7 +281,7 @@ async fn main() -> Result<()> {
     )
     .await;
     run(
-        "voice alerts: first manual join and device privacy",
+        "message and voice alerts: routing and device privacy",
         f,
         voice::alerts::run(&env),
     )

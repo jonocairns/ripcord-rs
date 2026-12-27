@@ -82,7 +82,7 @@ impl Apns {
         let sender = Self::configured();
         if sender.is_none() {
             tracing::warn!(
-                "Voice alerts disabled: check APNs signing key, key ID, team ID and topic"
+                "Notifications disabled: check APNs signing key, key ID, team ID and topic"
             );
         }
         sender

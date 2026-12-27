@@ -114,7 +114,7 @@ async fn grant(owner: &User, channel_id: i64, user_id: i64) -> Result<()> {
     Ok(())
 }
 
-async fn send(
+pub(crate) async fn send(
     conn: &Connection,
     channel_id: i64,
     content: &str,

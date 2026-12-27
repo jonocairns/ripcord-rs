@@ -93,6 +93,8 @@ macro_rules! each_method {
             UpdateStorageSettings,
             GetVoiceAlerts,
             SetVoiceAlerts,
+            GetPushSettings,
+            SetPushSettings,
             VoiceJoin,
             VoiceRestoreOrJoin,
             VoiceLeave,

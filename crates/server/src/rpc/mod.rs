@@ -8,10 +8,10 @@ mod channels;
 pub(crate) mod directs;
 mod media;
 mod messages;
+mod push;
 mod roles;
 mod users;
 mod voice;
-mod voice_alerts;
 
 use std::future::Future;
 
@@ -206,11 +206,13 @@ pub async fn dispatch(
             call::<UpdateStorageSettings, _, _>(params, |p| media::update_storage(s, p)).await
         }
         GetVoiceAlerts::NAME => {
-            call::<GetVoiceAlerts, _, _>(params, |p| voice_alerts::get(s, p)).await
+            call::<GetVoiceAlerts, _, _>(params, |p| push::get_voice(s, p)).await
         }
         SetVoiceAlerts::NAME => {
-            call::<SetVoiceAlerts, _, _>(params, |p| voice_alerts::set(s, p)).await
+            call::<SetVoiceAlerts, _, _>(params, |p| push::set_voice(s, p)).await
         }
+        GetPushSettings::NAME => call::<GetPushSettings, _, _>(params, |p| push::get(s, p)).await,
+        SetPushSettings::NAME => call::<SetPushSettings, _, _>(params, |p| push::set(s, p)).await,
         VoiceJoin::NAME => call::<VoiceJoin, _, _>(params, |p| voice::join(s, p)).await,
         VoiceRestoreOrJoin::NAME => {
             call::<VoiceRestoreOrJoin, _, _>(params, |p| voice::restore_or_join(s, p)).await

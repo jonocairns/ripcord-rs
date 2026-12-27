@@ -335,6 +335,9 @@ pub(super) async fn send(
             .hub
             .send_to_user(recipient, Event::MessageCreated(message.clone()));
     }
+    if let Some(alerts) = &state.alerts {
+        alerts.message(&message);
+    }
     Ok(message)
 }
 
