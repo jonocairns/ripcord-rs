@@ -61,6 +61,7 @@ pub struct Prefs {
     pub processing: Processing,
     pub advanced_noise_suppression: bool,
     pub camera: Option<String>,
+    pub mirror_camera_preview: bool,
     pub share_preset: Preset,
     /// v2.8's keybind format, such as `Control+Space`.
     pub push_to_talk: Option<String>,
@@ -76,6 +77,7 @@ impl Default for Prefs {
             processing: Processing::default(),
             advanced_noise_suppression: false,
             camera: None,
+            mirror_camera_preview: false,
             share_preset: media::P1080_60,
             push_to_talk: None,
             push_to_mute: None,
@@ -431,6 +433,7 @@ impl Voice {
         let mut changes = session.subscribe();
         let mut frames = session.subscribe_frames();
         let mut previews = session.subscribe_preview();
+        session.set_mirror_preview(self.prefs.mirror_camera_preview);
         self.mic_epoch = session.read(|s| s.mic_epoch);
         self.generation = self.client.generation();
         self.session = Some(session);
@@ -1153,6 +1156,7 @@ impl Voice {
             test.devices.send_replace(self.prefs.devices());
         }
         if let Some(session) = &self.session {
+            session.set_mirror_preview(self.prefs.mirror_camera_preview);
             if devices_changed {
                 session.send(Cmd::Devices(self.prefs.devices()));
             }

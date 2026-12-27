@@ -322,15 +322,29 @@ unsafe impl Send for Frame {}
 pub struct Frame(pub Arc<gpui::RenderImage>);
 
 impl Frame {
-    /// Keep native camera surfaces on macOS. Elsewhere scale before BGRA
-    /// conversion so a small preview never uploads a full-size texture.
-    fn thumbnail(buffer: &dyn VideoBuffer) -> Option<Frame> {
-        #[cfg(not(target_os = "macos"))]
+    /// Keep the native macOS surface unless we need a private copy to flip.
+    fn thumbnail(buffer: &dyn VideoBuffer, mirror: bool) -> Option<Frame> {
+        if !mirror && (cfg!(target_os = "macos") || buffer.width() <= 320) {
+            return Self::new(buffer);
+        }
+        let mut preview = buffer.to_i420();
         if buffer.width() > 320 {
             let height = (buffer.height() * 320 / buffer.width()).max(1);
-            return Self::new(&buffer.to_i420().scale(320, height as i32));
+            preview = preview.scale(320, height as i32);
         }
-        Self::new(buffer)
+        if mirror {
+            // Reverse the visible samples of each row, excluding stride padding.
+            let width = preview.width() as usize;
+            let chroma = preview.chroma_width() as usize;
+            let (sy, su, sv) = preview.strides();
+            let (y, u, v) = preview.data_mut();
+            for (plane, stride, samples) in [(y, sy, width), (u, su, chroma), (v, sv, chroma)] {
+                for row in plane.chunks_exact_mut(stride as usize) {
+                    row[..samples].reverse();
+                }
+            }
+        }
+        Self::new(&preview)
     }
 
     /// VideoToolbox decodes straight into a CVPixelBuffer. After a reconnect
@@ -520,6 +534,12 @@ enum Request {
     Resume,
 }
 
+#[derive(Default)]
+struct CameraPreview {
+    frames: watch::Sender<()>,
+    mirror: AtomicBool,
+}
+
 struct Shared {
     snapshot: Mutex<Snapshot>,
     playback: Arc<Mutex<audio::Playback>>,
@@ -531,7 +551,7 @@ struct Shared {
     /// Wakes on each new frame of any watched video, apart from `changed`,
     /// so the UI redraws only the video.
     frames: watch::Sender<()>,
-    preview_frames: watch::Sender<()>,
+    preview: Arc<CameraPreview>,
 }
 
 impl Shared {
@@ -618,7 +638,7 @@ impl Session {
             }),
             changed: watch::Sender::new(()),
             frames: watch::Sender::new(()),
-            preview_frames: watch::Sender::new(()),
+            preview: Arc::default(),
         });
         let (ended_tx, ended_rx) = mpsc::unbounded_channel();
         let (stop_mic, mic_permit) = watch::channel(());
@@ -687,7 +707,7 @@ impl Session {
             Cmd::Share(Some(_)) => Some(self.stop_share.subscribe()),
             Cmd::Camera(None) => {
                 self.stop_camera.send_replace(());
-                self.shared.preview_frames.send_replace(());
+                self.shared.preview.frames.send_replace(());
                 None
             }
             Cmd::Share(None) => {
@@ -769,7 +789,11 @@ impl Session {
 
     /// Wakes when a camera preview frame arrives or is cleared.
     pub fn subscribe_preview(&self) -> watch::Receiver<()> {
-        self.shared.preview_frames.subscribe()
+        self.shared.preview.frames.subscribe()
+    }
+
+    pub fn set_mirror_preview(&self, mirror: bool) {
+        self.shared.preview.mirror.store(mirror, Ordering::Relaxed);
     }
 
     /// Stop delivery on the caller's thread, before scheduling teardown.
@@ -1641,7 +1665,7 @@ impl Worker {
         )?;
         let video = self.camera.as_ref().expect("published above");
         let mut sink = self.sink(Kind::Camera, ShareSound::Off, video, stop);
-        sink.preview_frames = Some(self.shared.preview_frames.clone());
+        sink.preview = Some(self.shared.preview.clone());
         if !sink.active() {
             action.stage(Stage::Capture, Reason::Cancelled);
             return Ok(());
@@ -1664,14 +1688,14 @@ impl Worker {
             s.camera = Some(id);
             s.camera_sink = camera_sink;
         });
-        self.shared.preview_frames.send_replace(());
+        self.shared.preview.frames.send_replace(());
         Ok(())
     }
 
     async fn stop_video(&mut self, kind: Kind) {
         if kind == Kind::Camera {
             self.shared.snapshot.lock().unwrap().camera_sink = Default::default();
-            self.shared.preview_frames.send_replace(());
+            self.shared.preview.frames.send_replace(());
         }
         if let Some(video) = self.slot(kind) {
             video.mute();

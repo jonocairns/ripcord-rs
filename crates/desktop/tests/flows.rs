@@ -1116,6 +1116,10 @@ fn microphone_test_plays_only_locally_and_stops_before_join() {
     let prefs = h.cx.update(|_, cx| voice.read(cx).prefs.clone());
     assert!(prefs.advanced_noise_suppression && prefs.processing.noise_suppression);
     assert!(prefs.processing.echo_cancellation && prefs.processing.automatic_gain_control);
+    assert!(!prefs.mirror_camera_preview);
+    if ripcord_desktop::media::capture::SUPPORTED {
+        h.click("mirror-camera-preview");
+    }
     for selector in ["voice-input", "voice-output"] {
         h.click(selector);
         h.cx.simulate_keystrokes("down down enter");
@@ -1123,6 +1127,10 @@ fn microphone_test_plays_only_locally_and_stops_before_join() {
     h.click("echo-cancellation");
     h.click("noise-suppression");
     let saved = ripcord_desktop::voice::Prefs::load(&h._dir.0);
+    assert_eq!(
+        saved.mirror_camera_preview,
+        ripcord_desktop::media::capture::SUPPORTED
+    );
     assert_eq!(saved.input.as_deref(), Some("Synthetic microphone"));
     assert_eq!(saved.output.as_deref(), Some("Synthetic headphones"));
     assert_eq!(saved.push_release_delay_ms, 85);

@@ -897,6 +897,14 @@ impl SettingsView {
                     cx,
                     |p, v| p.camera = v,
                 ))
+                .child(toggle(
+                    "mirror-camera-preview",
+                    "Mirror camera preview",
+                    "Flip your view horizontally. Others still see the original picture.",
+                    prefs.mirror_camera_preview,
+                    false,
+                    |p, on| p.mirror_camera_preview = on,
+                ))
             })
             .child(section_break(cx))
             .child(div().mb(space::SM).child(heading("Microphone processing")))
