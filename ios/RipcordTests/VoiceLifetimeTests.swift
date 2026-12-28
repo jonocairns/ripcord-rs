@@ -75,6 +75,182 @@ final class VoiceLifetimeTests: XCTestCase {
             XCTAssertTrue(condition(), file: file, line: line)
         }
 
+        // Only deliver the connection changes under test. SessionModel's
+        // normal refresh on an unrelated event could rescue a stalled call.
+        // Keep LiveKit off the proxy so cutting Ripcord doesn't cut both.
+        private func isolatedCall() async throws -> (Client, VoiceModel, Int64) {
+            let (session, _, channel) = try await signedIn(proxy: true)
+            let client = try XCTUnwrap(session.client)
+            let url = try XCTUnwrap(ProcessInfo.processInfo.environment["RIPCORD_SERVER_URL"])
+            let voice = VoiceModel(client: client, serverURL: url, myId: client.state().me.id)
+            addTeardownBlock { @MainActor in
+                voice.beforeResumingJoin = nil
+                voice.beforeMicEnable = nil
+                await voice.leave()
+                await session.signOut()
+            }
+            return (client, voice, channel)
+        }
+
+        func testMediaLostWhileRestoreOpensMic() async throws {
+            let (_, voice, channel) = try await isolatedCall()
+            // Leave the mic unpublished so recovery must open it.
+            voice.beforeMicEnable = { _ in throw LiveKitError(.insufficientPermissions) }
+            await voice.join(channel)
+            var lost: Room?
+            var replacement: Room?
+            voice.beforeMicEnable = { room in
+                if lost != nil { replacement = room; return }
+                lost = room
+                room.removeAllDelegates()
+                await room.disconnect()
+                voice.roomDisconnected(room, reason: .timedOut)
+                throw CancellationError()
+            }
+            await voice.recover()
+            XCTAssertNotNil(lost)
+            try await waitFor { replacement?.localParticipant.isMicrophoneEnabled() == true }
+            XCTAssertEqual(voice.channelId, channel)
+            XCTAssertNil(voice.errorMessage)
+        }
+
+        func testReconnectDuringReplacementConnect() async throws {
+            try await reconnect(at: .connected)
+        }
+
+        func testReconnectAfterReplacementAdmission() async throws {
+            try await reconnect(at: .restored)
+        }
+
+        func testReconnectAfterInitialAdmission() async throws {
+            try await reconnect(at: .admitted)
+        }
+
+        private func reconnect(at boundary: VoiceModel.JoinStep) async throws {
+            let (client, voice, channel) = try await isolatedCall()
+            let control = try XCTUnwrap(ProcessInfo.processInfo.environment["RIPCORD_CONTROL_DIR"])
+            let down = URL(fileURLWithPath: control).appendingPathComponent("proxy-down")
+            defer { try? FileManager.default.removeItem(at: down) }
+            var room: Room?
+            voice.beforeMicEnable = { room = $0 }
+            if boundary != .admitted { await voice.join(channel) }
+            let original = room
+            let generation = client.generation()
+            var restored: [UInt64] = []
+            var cut = false
+            voice.beforeResumingJoin = { step in
+                if step == .restored { restored.append(client.generation()) }
+                guard step == boundary, !cut else { return }
+                cut = true
+                try Data().write(to: down)
+                try await self.waitFor { client.status() == .reconnecting }
+                voice.connectionChanged(client.status(), state: client.state())
+                try FileManager.default.removeItem(at: down)
+                try await self.waitFor { client.status() == .connected && client.generation() > generation }
+                voice.connectionChanged(client.status(), state: client.state())
+            }
+            if let original {
+                await original.disconnect()
+            } else {
+                await voice.join(channel)
+            }
+            try await waitFor { cut && room !== original && room?.localParticipant.isMicrophoneEnabled() == true }
+            XCTAssertGreaterThan(client.generation(), generation)
+            try await waitFor { restored.last == client.generation() }
+            XCTAssertEqual(restored, boundary == .admitted ? [client.generation()] : [generation, client.generation()])
+            XCTAssertEqual(voice.channelId, channel)
+            XCTAssertNil(voice.errorMessage)
+        }
+
+        func testPendingTerminalReasonWinsOverRestore() async throws {
+            for reason in [LiveKitErrorType.participantRemoved, .duplicateIdentity] {
+                let (client, voice, channel) = try await isolatedCall()
+                var room: Room?
+                voice.beforeMicEnable = { room = $0 }
+                await voice.join(channel)
+                let original = try XCTUnwrap(room)
+                // Hold back the delegate until after recovery, with the room
+                // ending either before the request or while it is in flight.
+                if reason == .participantRemoved {
+                    original.removeAllDelegates()
+                    await original.disconnect()
+                    voice.beforeResumingJoin = { _ in XCTFail("Restored before learning why the room ended") }
+                } else {
+                    voice.beforeResumingJoin = { step in
+                        guard step == .restored else { return }
+                        original.removeAllDelegates()
+                        await original.disconnect()
+                    }
+                }
+                await voice.recover()
+                XCTAssertEqual(original.connectionState, .disconnected)
+                XCTAssertTrue(client.state().voice.contains { $0.userId == voice.myId })
+                voice.roomDisconnected(original, reason: reason)
+                XCTAssertNil(voice.channelId)
+                XCTAssertTrue(room === original)
+                XCTAssertEqual(voice.errorMessage, reason == .duplicateIdentity
+                    ? "Voice moved to another device." : "You were removed from voice.")
+            }
+        }
+
+        func testReplacementFailureWhileRipcordIsDownWaitsForReconnect() async throws {
+            let (session, voice, channel) = try await signedIn(proxy: true)
+            let client = try XCTUnwrap(session.client)
+            let control = try XCTUnwrap(ProcessInfo.processInfo.environment["RIPCORD_CONTROL_DIR"])
+            let down = URL(fileURLWithPath: control).appendingPathComponent("proxy-down")
+            defer {
+                try? FileManager.default.removeItem(at: down)
+                voice.beforeResumingJoin = nil
+                voice.close()
+            }
+            var room: Room?
+            voice.beforeMicEnable = { room = $0 }
+            await voice.join(channel)
+            let original = try XCTUnwrap(room)
+            voice.beforeResumingJoin = { step in
+                guard step == .restored else { return }
+                voice.beforeResumingJoin = nil
+                original.removeAllDelegates()
+                await original.disconnect()
+                voice.roomDisconnected(original, reason: .timedOut)
+                // The replacement now has a token, but cannot reach /rtc.
+                try Data().write(to: down)
+                try await self.waitFor { client.status() == .reconnecting }
+            }
+            await voice.recover()
+            XCTAssertEqual(client.status(), .reconnecting)
+            XCTAssertEqual(voice.channelId, channel)
+            XCTAssertNil(voice.errorMessage)
+            try FileManager.default.removeItem(at: down)
+            try await waitFor { room !== original && room?.localParticipant.isMicrophoneEnabled() == true }
+            await session.signOut()
+        }
+
+        func testRestoreDoesNotLoopWhileLiveKitReconnects() async throws {
+            let (session, voice, channel) = try await signedIn(proxy: true)
+            let control = try XCTUnwrap(ProcessInfo.processInfo.environment["RIPCORD_CONTROL_DIR"])
+            let down = URL(fileURLWithPath: control).appendingPathComponent("rtc-down")
+            defer {
+                try? FileManager.default.removeItem(at: down)
+                voice.close()
+            }
+            var room: Room?
+            voice.beforeMicEnable = { room = $0 }
+            await voice.join(channel)
+            let original = try XCTUnwrap(room)
+            try Data().write(to: down)
+            try await waitFor { original.connectionState == .reconnecting }
+            var restores = 0
+            voice.beforeResumingJoin = { if $0 == .restored { restores += 1 } }
+            await voice.recover()
+            XCTAssertEqual(original.connectionState, .reconnecting)
+            try FileManager.default.removeItem(at: down)
+            try await waitFor { original.connectionState == .connected }
+            XCTAssertEqual(restores, 1)
+            XCTAssertEqual(voice.channelId, channel)
+            await session.signOut()
+        }
+
         func testRevokedVideoDuringSignallingLossRenewsRoom() async throws {
             try await revokeDuringSignallingLoss(loseSeat: false)
         }
@@ -399,7 +575,7 @@ final class VoiceLifetimeTests: XCTestCase {
     }
 
     func testLateFailureCannotLeaveAReplacementInTheSameChannel() async throws {
-        for boundary in [VoiceModel.JoinStep.admitted, .connected] {
+        for boundary in [VoiceModel.JoinStep.admitted, .connected, .restored] {
             let (session, voice, channel) = try await signedIn()
             defer { voice.beforeResumingJoin = nil; voice.close() }
             voice.beforeResumingJoin = { step in
@@ -410,6 +586,7 @@ final class VoiceLifetimeTests: XCTestCase {
                 throw CancellationError()
             }
             await voice.join(channel)
+            if boundary == .restored { await voice.recover() }
             XCTAssertNil(voice.beforeResumingJoin)
             XCTAssertEqual(voice.channelId, channel)
             XCTAssertNil(voice.errorMessage)
