@@ -545,16 +545,30 @@ mod tests {
             gpui_component::Root::new(view, window, cx)
         });
         cx.simulate_resize(size(px(640.), px(480.)));
+        cx.simulate_accessibility_activation();
+        let notes_visible = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, _| {
+                window
+                    .debug_a11y_tree_json()
+                    .unwrap()
+                    .contains("Fixed voice chat.")
+            })
+        };
         cx.run_until_parked();
-        assert!(cx.debug_bounds("update-notes").is_none());
+        assert!(!notes_visible(cx));
         cx.simulate_keystrokes("tab");
         cx.run_until_parked();
-        let button = cx.debug_bounds("desktop-updates").unwrap();
-        let notes = cx.debug_bounds("update-notes").unwrap();
-        assert!(notes.top() >= button.bottom() && notes.bottom() <= px(480.));
+        assert!(notes_visible(cx));
+        // GPUI only records selector bounds in debug builds.
+        #[cfg(debug_assertions)]
+        {
+            let button = cx.debug_bounds("desktop-updates").unwrap();
+            let notes = cx.debug_bounds("update-notes").unwrap();
+            assert!(notes.top() >= button.bottom() && notes.bottom() <= px(480.));
+        }
         cx.simulate_mouse_move(gpui::point(px(30.), px(440.)), None, Default::default());
         cx.run_until_parked();
-        assert!(cx.debug_bounds("update-notes").is_none());
+        assert!(!notes_visible(cx));
     }
 
     #[gpui::test]
