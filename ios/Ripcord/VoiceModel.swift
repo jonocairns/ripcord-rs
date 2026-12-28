@@ -89,7 +89,7 @@ final class VoiceModel {
     @ObservationIgnored private var reportingState = false
     @ObservationIgnored private var latestChange: VoiceTrace?
     #if DEBUG
-        enum JoinStep { case admitted, restored, connected }
+        enum JoinStep { case admitted, restoring, restored, readmitted, connected }
         @ObservationIgnored var beforeResumingJoin: ((JoinStep) async throws -> Void)?
         @ObservationIgnored var beforeMicEnable: ((Room) async throws -> Void)?
     #endif
@@ -98,6 +98,7 @@ final class VoiceModel {
     @ObservationIgnored private var generation: UInt64 = 0
     @ObservationIgnored private var seatedGeneration: UInt64?
     @ObservationIgnored private var restoring = false
+    @ObservationIgnored private var removedDuringRestore: UUID?
     @ObservationIgnored private var restoreTrace: VoiceTrace?
     @ObservationIgnored private var reconnectTrace: VoiceTrace?
     @ObservationIgnored private var audioProbe: PlaybackProbe?
@@ -360,12 +361,18 @@ final class VoiceModel {
         if state.voice.contains(where: { $0.userId == myId && $0.channelId == channelId }) {
             seatedGeneration = current
         } else if seatedGeneration == current {
-            close()
-            InteractionSounds.play(.leave)
-            errorMessage = "You were removed from voice."
+            removedFromVoice()
             return false
         }
         return true
+    }
+
+    private func removedFromVoice() {
+        let removed = restoring ? callID : nil
+        close()
+        removedDuringRestore = removed
+        InteractionSounds.play(.leave)
+        errorMessage = "You were removed from voice."
     }
 
     private func needsRecovery(_ channelId: Int64, _ state: ClientState) -> Bool {
@@ -412,17 +419,26 @@ final class VoiceModel {
         screen.stop(interrupted: true)
         let id = callID
         var connectionLost = false
+        var freshSeat = false
         restoring = true
         updateActivity()
         defer {
             if id == callID {
+                let active = client.status() == .connected && checkSeat(channelId, client.state())
                 restoring = false
                 updateActivity()
                 // A reconnect or a lost room can arrive during any await.
                 // LiveKit's own reconnect, by itself, needs no further request.
-                if client.status() == .connected, checkSeat(channelId, client.state()),
-                    generation != client.generation() || (room == nil && !connectionLost) {
+                if active, generation != client.generation() || (room == nil && !connectionLost) {
                     scheduleRecovery()
+                }
+            }
+            // The old seat expired but restoreOrJoin created another. Only
+            // release that grant if no transfer or new call took its place.
+            if freshSeat, removedDuringRestore == id {
+                Task {
+                    guard removedDuringRestore == id, client.generation() == generation else { return }
+                    try? await client.voiceLeave()
                 }
             }
         }
@@ -432,7 +448,18 @@ final class VoiceModel {
         }
         let trace = restoreTrace
         do {
+            #if DEBUG
+                try await beforeResumingJoin?(.restoring)
+                guard id == callID else { return }
+            #endif
             let joined = try await restoreSeat(channelId, trace: trace)
+            freshSeat = !joined.restored
+            // Grace can expire between checking the seat and taking it back.
+            // LiveKit stores the removal reason before dispatching its delegate.
+            if id == callID, let room, room.connectionState == .disconnected,
+                room.disconnectError?.type == .participantRemoved {
+                roomDisconnected(room, reason: .participantRemoved)
+            }
             guard id == callID, room?.connectionState != .disconnected else { return }
             let revoked = !Set(sources).isSubset(of: joined.sources)
             if joined.restored, !revoked, let room, !republishExpired {
@@ -466,7 +493,7 @@ final class VoiceModel {
         let joined = try await client.voiceRestoreOrJoin(
             channelId: channelId, micMuted: micMuted, soundMuted: deafened, trace: trace)
         #if DEBUG
-            try await beforeResumingJoin?(.restored)
+            try await beforeResumingJoin?(joined.restored ? .restored : .readmitted)
         #endif
         return joined
     }
@@ -599,6 +626,7 @@ final class VoiceModel {
         screen.stop()
         callID = UUID()
         seatedGeneration = nil
+        removedDuringRestore = nil
         joiningChannel = nil
         restoring = false
         restoreTrace = nil
@@ -1078,16 +1106,15 @@ final class VoiceModel {
         case .serverPingTimedOut?, .timedOut?: trace?.record(step: .disconnectTimeout)
         default: trace?.record(step: .disconnected)
         }
-        _ = dropMedia()
         switch reason {
-        case .participantRemoved?, .duplicateIdentity?:
-            // The server ended the seat, or another device holds it now.
+        case .participantRemoved?:
+            removedFromVoice()
+        case .duplicateIdentity?:
+            close()
             InteractionSounds.play(.leave)
-            clearCall()
-            errorMessage =
-                reason == .duplicateIdentity
-                ? "Voice moved to another device." : "You were removed from voice."
+            errorMessage = "Voice moved to another device."
         default:
+            _ = dropMedia()
             // An in-flight restore rechecks the seat and room on exit.
             if !restoring { scheduleRecovery() }
         }

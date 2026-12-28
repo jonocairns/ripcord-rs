@@ -193,6 +193,68 @@ final class VoiceLifetimeTests: XCTestCase {
             }
         }
 
+        func testRemovalOverlappingFreshAdmissionReleasesOnlyTheAbandonedSeat() async throws {
+            let (observer, _, _) = try await signedIn()
+            let peer = try XCTUnwrap(observer.client)
+            let control = try XCTUnwrap(ProcessInfo.processInfo.environment["RIPCORD_CONTROL_DIR"])
+            let down = URL(fileURLWithPath: control).appendingPathComponent("proxy-down")
+            defer { try? FileManager.default.removeItem(at: down) }
+            enum Ending { case pending, removed, snapshot, transferred, rejoined }
+            for ending in [Ending.pending, .removed, .snapshot, .transferred, .rejoined] {
+                let (client, voice, channel) = try await isolatedCall()
+                func listed() -> Bool { peer.state().voice.contains { $0.userId == voice.myId } }
+                var room: Room?
+                voice.beforeMicEnable = { room = $0 }
+                await voice.join(channel)
+                let original = try XCTUnwrap(room)
+                original.removeAllDelegates()
+                try Data().write(to: down)
+                try await waitFor { client.status() == .reconnecting }
+                try FileManager.default.removeItem(at: down)
+                try await waitFor { client.status() == .connected && listed() }
+                var fresh = false
+                var removal: ClientState?
+                voice.beforeResumingJoin = { step in
+                    if step == .restoring {
+                        // Expire the grace seat via the same server removal
+                        // path as the timer without waiting a minute.
+                        try await client.voiceLeave()
+                        try await self.waitFor {
+                            !listed() && original.connectionState == .disconnected
+                                && !client.state().voice.contains { $0.userId == voice.myId }
+                        }
+                        removal = client.state()
+                        XCTAssertEqual(original.disconnectError?.type, .participantRemoved)
+                    } else if step == .readmitted {
+                        fresh = true
+                        try await self.waitFor { listed() }
+                        voice.beforeResumingJoin = nil
+                        if ending == .snapshot {
+                            voice.connectionChanged(.connected, state: try XCTUnwrap(removal))
+                        } else if ending != .pending {
+                            voice.roomDisconnected(original, reason: ending == .transferred ? .duplicateIdentity : .participantRemoved)
+                        }
+                        if ending == .rejoined { await voice.join(channel) }
+                    }
+                }
+                await voice.recover()
+                XCTAssertTrue(fresh)
+                if ending == .pending { voice.roomDisconnected(original, reason: .participantRemoved) }
+                if ending == .rejoined || ending == .transferred {
+                    XCTAssertEqual(voice.channelId, ending == .rejoined ? channel : nil)
+                    XCTAssertEqual(voice.errorMessage, ending == .rejoined ? nil : "Voice moved to another device.")
+                    _ = try await client.voiceUpdateState(micMuted: nil, soundMuted: nil, trace: nil)
+                    XCTAssertTrue(listed())
+                } else {
+                    XCTAssertNil(voice.channelId)
+                    XCTAssertEqual(voice.errorMessage, "You were removed from voice.")
+                    try await waitFor { !listed() }
+                }
+                XCTAssertEqual(client.status(), .connected)
+            }
+            await observer.signOut()
+        }
+
         func testReplacementFailureWhileRipcordIsDownWaitsForReconnect() async throws {
             let (session, voice, channel) = try await signedIn(proxy: true)
             let client = try XCTUnwrap(session.client)
