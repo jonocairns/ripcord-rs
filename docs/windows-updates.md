@@ -1,10 +1,20 @@
 # Windows installation and updates
 
-**Stable distribution is off until the owner provisions signing and publishes the first installer.** Neither a feature merge nor a [Preview release](preview.md) does this. Preview's encrypted packages can contain a private server address. Never upload them, a configured directory or its `server.txt` to a public release.
+The public Windows x64 installer has no preconfigured server. Ask your host privately for the HTTPS address and enter it at first sign-in. [Preview](preview.md) uses a separate profile and can contain a private address. Never upload Preview packages, a configured directory or its `server.txt` to a public release.
 
 ## Installing and upgrading
 
-Use `Ripcord-<version>-windows-x64-setup.exe` from an approved [release](https://github.com/jonocairns/ripcord-rs/releases). Check its Windows publisher before first use. Setup installs for the current user in `%LOCALAPPDATA%\Programs\Ripcord`, adds a Start menu shortcut and registers an uninstaller. It doesn't need administrator access. Close Ripcord before upgrading manually. If an older Electron installation owns the same location or shortcut, resolve that conflict first. Setup won't replace an unknown installation.
+Download [Ripcord 0.3.0 for Windows x64](https://github.com/jonocairns/ripcord-rs/releases/download/v0.3.0/Ripcord-0.3.0-windows-x64-setup.exe). Ripcord signs the app and setup with a self-signed certificate, so Windows may show **Unknown publisher**. Before running setup, open PowerShell in the download folder and run:
+
+```powershell
+Get-FileHash .\Ripcord-0.3.0-windows-x64-setup.exe -Algorithm SHA256
+```
+
+The hash for **0.3.0 only** must match `026faa43a4d94d1c012e6901b0d41cea192c9c4034cbdd542cfe515310bee6d2` (ignore letter case). If it differs, don't run the file. Don't install a certificate into your trusted roots.
+
+If SmartScreen shows **Windows protected your PC**, choose **More info → Run anyway** only after verifying the hash. If Smart App Control or your organisation blocks setup, stop. Don't disable security protections to install Ripcord.
+
+Setup installs for the current user in `%LOCALAPPDATA%\Programs\Ripcord`, adds a Start menu shortcut and registers an uninstaller. It doesn't need administrator access. Close Ripcord before upgrading manually. If an older Electron installation owns the same location or shortcut, resolve that conflict first. Setup won't replace an unknown installation.
 
 Ripcord keeps settings and session metadata in `%APPDATA%\Ripcord` and credentials in the Windows vault. Upgrades and uninstall leave them alone. Sign out first to remove a saved session. Preview has a separate profile. Portable ZIPs, Preview builds, development builds, macOS and Linux require manual upgrades.
 
@@ -31,7 +41,7 @@ Before rollout, rehearse two actual release builds in an isolated Windows accoun
 2. Serve the original files. Check progress, notes, normal quit with no relaunch, then the installed version and saved settings and session. Repeat from the older build with **Restart now** and check that only one new app opens.
 3. Confirm the new app doesn't download itself, and Preview and portable copies don't contact the fixture. Uninstall and check the profile survives. Discard the test keys, packages and account.
 
-## Enable the stable channel separately
+## Maintain the stable channel separately
 
 Complete the [public distribution checks](../PRD.md#each-distribution-stage-has-its-own-checks) before release. Restrict the two GitHub environments below to reviewed `main` runs and require owner approval. Use environment secrets, never repository-wide signing secrets.
 

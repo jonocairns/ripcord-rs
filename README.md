@@ -8,9 +8,11 @@ A self-hosted, Discord-like chat app with voice, video and screen share, built f
 
 To run a server, see [docs/self-hosting.md](docs/self-hosting.md). For the design and its reasons, see [docs/plan.md](docs/plan.md) and [docs/stack-decision.md](docs/stack-decision.md).
 
+You can [report a security issue privately](https://github.com/jonocairns/ripcord-rs/security/advisories/new). Leave out private server addresses, credentials and message content.
+
 See [Ripcord v2.9 feature parity](docs/feature-parity.md) for the ranked gaps and what to test before switching from Electron.
 
-The [Windows installer and automatic updater](docs/windows-updates.md) target stable x64 releases. **There is no public feed yet.** Preview stays private. Upgrade Preview, portable ZIPs, macOS and Linux manually.
+For Windows x64, [check and install the signed setup](docs/windows-updates.md#installing-and-upgrading) to get automatic updates. Ask your host privately for the server address. Preview stays private. Upgrade Preview, portable ZIPs, macOS and Linux manually.
 
 ## Development
 

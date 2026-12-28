@@ -133,24 +133,78 @@ Ripcord then takes the client address from `X-Forwarded-For`, reading it from th
 
 Everything Ripcord keeps is in the volume at `/root/.config/sharkord`: the database (`db.sqlite` with its `-wal` and `-shm` files), uploaded files (`uploads/` and `public/`), and unfinished uploads (`tmp/`). A volume from v2.8 also holds `mediasoup/`, `interface/`, `drizzle/`, `logs/` and `plugins/`; Ripcord ignores them, and v2.8 needs them if you roll back.
 
-Back up with the container stopped, so the database files are consistent. These commands reach the data through the `ripcord` container, so they work whether it is a named volume (Compose calls it `<project>_ripcord_data`) or a directory such as v2.8's `./data`:
+### Encrypt a stopped snapshot
 
-```sh
-docker compose stop ripcord
-docker run --rm --volumes-from ripcord -v "$PWD":/backup debian:trixie-slim \
-  tar czf /backup/ripcord-$(date +%F).tar.gz -C /root/.config/sharkord .
-docker compose start ripcord
+Use Bash, Docker Compose and [age](https://age-encryption.org/). On a trusted recovery machine, run `age-keygen -o ripcord.key` once. Keep the private key offline, separate from the backups, with a second secure copy. Put only its public recipient (`age-keygen -y ripcord.key`) in `ripcord.recipient` beside the Compose file. Losing the private key loses the backups.
+
+From the Compose directory with Ripcord running, stop writes briefly and stream the entire volume into an encrypted file outside the volume. Keep the original container until the backup finishes. The subshell restarts it even if the pipeline fails.
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  archive="ripcord-$(date -u +%Y%m%dT%H%M%SZ).tar.gz.age"
+  source_id=$(docker compose ps -q ripcord)
+  test -n "$source_id"
+  docker compose stop ripcord
+  trap 'docker compose start ripcord || exit 1' EXIT
+  docker run --rm --network none --volumes-from "$source_id:ro" debian:trixie-slim \
+    tar czf - -C /root/.config/sharkord . | age -R ripcord.recipient -o "$archive.partial"
+  mv "$archive.partial" "$archive"
+  echo "$archive"
+)
 ```
 
-Check that the archive is not empty with `tar tzf ripcord-<date>.tar.gz | head`. To restore one, empty the data and unpack it the same way:
+Keep dated copies off-host with restricted access and a retention limit. Back up the Compose file, proxy configuration and deployment secrets separately under encryption. Check `/healthz` after restart. Test restores regularly on an isolated machine without push credentials.
 
-```sh
-docker compose stop ripcord
-docker run --rm --volumes-from ripcord -v "$PWD":/backup debian:trixie-slim sh -c \
-  'find /root/.config/sharkord -mindepth 1 -delete &&
-   tar xzf /backup/ripcord-2026-12-11.tar.gz -C /root/.config/sharkord'
-docker compose start ripcord
+### Restore v0.3.0 and invalidate sessions
+
+**Keep the restored server isolated. Do not create accounts, even temporary Owners, until more than 24 hours after the old server last ran.** A restore can reuse the ID of an account created after the snapshot. That account’s access token could then open the new account until it expires. Check both clocks and leave registration closed. For a drill while the original is running, use existing test accounts only.
+
+Use a trusted archive, the matching server version and an **empty, new volume**. Never unpack over the working database. On the recovery machine set `archive` to the encrypted file's path and make `ripcord.key` available securely. Stop if any command fails. Discard a failed restore volume, even if it looks complete.
+
+```bash
+(
+  set -euo pipefail
+  volume="ripcord-restore-$(date -u +%Y%m%dT%H%M%SZ)-$RANDOM"
+  if docker volume inspect "$volume" >/dev/null 2>&1; then exit 1; fi
+  docker volume create "$volume" >/dev/null
+  echo "Recovery volume: $volume"
+  age -d -i ripcord.key "$archive" | docker run --rm -i --network none \
+    -v "$volume:/data" debian:trixie-slim tar xzf - -C /data
+  docker run --rm -i --network none -v "$volume:/data" python:3.13-slim python - <<'PY'
+import secrets, sqlite3
+db = sqlite3.connect('file:/data/db.sqlite?mode=rw', uri=True)
+db.execute('PRAGMA foreign_keys = ON')
+if db.execute('PRAGMA integrity_check').fetchall() != [('ok',)] or db.execute('PRAGMA foreign_key_check').fetchone():
+    raise SystemExit('Database check failed')
+with db:
+    db.execute('UPDATE users SET token_version = ?', (secrets.randbits(61) + 2**61,))
+    db.execute('DELETE FROM voice_alert_devices')
+    db.execute('DELETE FROM refresh_tokens')
+    db.execute('DELETE FROM owner_setup')
+    db.execute('DELETE FROM invites')
+    db.execute('UPDATE settings SET allow_new_users = 0')
+db.close()
+PY
+  echo "Ready for isolated checks: $volume"
+)
 ```
+
+Each restore gives existing accounts a fresh session version, clears refresh sessions, push registrations, Owner codes and invites, and closes registration. **Keep `settings.auth_token_secret` intact**: it also protects authenticator secrets.
+
+Review changes since the snapshot with the Owner before allowing members back in. Restoring can undo 2FA enrolment, reactivate a lost authenticator or spent recovery codes, and bring back old passwords, deleted accounts and permissions. Reapply removals, bans and resets. Restrict access to affected accounts until their owners have secured them again.
+
+In a separate Compose project, replace the top-level `volumes` block with the following, substituting the printed volume name. Keep the service mount unchanged. Use a unique container name, loopback-only ports and no public proxy for the drill.
+
+```yaml
+volumes:
+  ripcord_data:
+    external: true
+    name: RECOVERY_VOLUME_NAME
+```
+
+Start with `docker compose up -d`. Check `/healthz`, refusal of a saved session, fresh sign-in including 2FA, message history and an attachment. For a real cutover, stop the old server and keep its volume offline. Restore HTTPS routing only after the checks and the 24-hour wait. Have everyone sign in again and issue fresh invites as needed. Never bring an old snapshot back online without repeating session invalidation.
 
 ## Set up the first Owner
 
@@ -207,7 +261,7 @@ For local checks, `RIPCORD_E2E_ONLY='voice alerts' scripts/e2e.sh` tests message
 
 Ripcord preserves existing accounts, registration settings and invites. Old ownership tokens no longer work. Users need the new Ripcord desktop app: the v2.8 apps and the browser client cannot connect to this server.
 
-1. Back up the data as above, with v2.8 stopped. v2.8's Compose file also named its container `ripcord`, so the same commands work.
+1. Stop v2.8 and keep its container. Follow [the encrypted backup steps](#encrypt-a-stopped-snapshot), using `source_id=ripcord` for the stopped v2.8 container instead of the `docker compose ps` lookup. Omit the `stop` and `trap` lines so it stays stopped. Verify the archive before continuing.
 2. **Set `RIPCORD_RTC_IP` before you swap the image, or voice breaks.** v2.8 found its public IP by itself, and its Compose file set no address; Ripcord does not look it up, and without the setting announces the container's private address. See [Set the announced address](#set-the-announced-address-or-voice-will-not-connect).
 3. Check your other settings. Ripcord reads `SHARKORD_PORT`, `SHARKORD_WEBRTC_PORT`, `SHARKORD_WEBRTC_IPV4_ANNOUNCED_ADDRESS` (and the older `SHARKORD_WEBRTC_ANNOUNCED_ADDRESS`), and `port` under `[server]` in `config.ini`. It does not read the `[webRtc]` section of `config.ini`, so move a media port or address set there into the environment. v2.8 trusted any private-range proxy by default when `SHARKORD_TRUST_PROXY` was on; Ripcord trusts only what `RIPCORD_TRUSTED_PROXIES` lists. `RIPCORD_CLIENT_IP_HEADER` is not supported.
 4. Change `image:` to `ripcord-server` and add `RIPCORD_RTC_IP` and `RIPCORD_TRUSTED_PROXIES` under `environment:`. Keep the volume and media ports. Restrict the HTTP port to the [HTTPS proxy](#put-a-reverse-proxy-with-tls-in-front), then run `docker compose up -d`. Check that `docker logs ripcord` shows no `RIPCORD_RTC_IP is not set` warning.
@@ -215,7 +269,7 @@ Ripcord preserves existing accounts, registration settings and invites. Old owne
 
 ### Roll back by starting v2.8 on the same volume
 
-Stop Ripcord, set `image:` back to your v2.8 tag, and start it. Everything written since the upgrade stays: Ripcord only adds to the schema. **Messages the new server wrote show as raw Markdown text in v2.8**, such as `**bold**` with its asterisks, because v2.8 expects HTML. Restoring the backup instead gives the exact old state but loses everything since the upgrade.
+Stop Ripcord, set `image:` back to your v2.8 tag, and start it. Everything written since the upgrade stays: Ripcord only adds to the schema. **Messages the new server wrote show as raw Markdown text in v2.8**, such as `**bold**` with its asterisks, because v2.8 expects HTML. The v0.3.0 session invalidation commands require tables missing from an original v2.8 backup. Use the matching version’s recovery procedure for that archive.
 
 ## For maintainers: check LiveKit's pion fork before re-pinning
 

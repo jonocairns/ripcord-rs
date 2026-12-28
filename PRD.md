@@ -73,10 +73,14 @@ Defer disappearing messages, manual membership approvals, a moderation inbox, co
 
 ## Each distribution stage has its own checks
 
+Release Windows, macOS and Docker independently. Each public release needs the five protections, applicable repository and packaged upgrade tests, independent review, a security contact, tested HTTPS setup and [tested encrypted backup and restore instructions](docs/self-hosting.md#encrypt-a-stopped-snapshot) that invalidate restored sessions. Publish verified packages through GitHub releases. Exclude private Preview settings and signing secrets.
+
 | Stage | What must be ready |
 | --- | --- |
 | Private Preview | Test the five protections with private desktop builds and internal TestFlight. Public signing and store approval do not block testing. |
-| Public Docker and desktop | Pass the five checks, applicable repository and packaged upgrade tests, and independent review. Publish verified packages through GitHub releases. Sign Windows builds, sign and notarise macOS builds, and publish signed checksums and image digests. Exclude private Preview settings and signing secrets. Provide a security contact, tested HTTPS setup and operator-managed encrypted backup and restore instructions, including invalidating restored sessions. |
+| Public Windows x64 | Sign the app and installer, publish the installer and verify its signed checksum through the live update feed. |
+| Public macOS | Sign and notarise the app and publish signed checksums. |
+| Public Docker | Publish signed checksums and image digests. |
 | Public iOS | Before App Store submission, verify the same protections on iOS plus in-app account deletion distinct from leaving, reporting, blocking, filtering, timely moderation, privacy disclosures and a published contact. |
 
 The first public release requires no v2.8 migration, compatibility or rollback project. Existing data stays untouched. Only [installed stable Windows x64 builds](docs/windows-updates.md) receive verified automatic updates. Preview, portable ZIPs, macOS and Linux upgrade manually. E2EE, a built-in backup service and minimum client versions remain out of scope.
