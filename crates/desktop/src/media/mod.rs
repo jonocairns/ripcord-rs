@@ -500,6 +500,16 @@ impl Snapshot {
     }
 }
 
+/// These end the call, not just this room. In particular, our own
+/// ClientInitiated close during replacement is not a removal.
+pub(crate) fn terminal_disconnect(reason: livekit::DisconnectReason) -> Option<&'static str> {
+    match reason {
+        livekit::DisconnectReason::ParticipantRemoved => Some("You were removed from voice."),
+        livekit::DisconnectReason::DuplicateIdentity => Some("Voice moved to another device."),
+        _ => None,
+    }
+}
+
 pub enum Cmd {
     /// Sets the mic state, cancelling any previous temporary talk override.
     Transmit(bool),
@@ -973,10 +983,11 @@ pub fn memory_mb() -> (f64, f64) {
 impl Worker {
     async fn run(
         mut self,
-        mut events: mpsc::UnboundedReceiver<RoomEvent>,
+        events: mpsc::UnboundedReceiver<RoomEvent>,
         mut cmds: mpsc::UnboundedReceiver<Request>,
         mut ended: mpsc::UnboundedReceiver<(Kind, ShareSound)>,
     ) {
+        let mut events = Some(events);
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         let mut progress = tokio::time::interval(Duration::from_millis(400));
         progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -988,10 +999,15 @@ impl Worker {
                     Some(Request::Control(cmd, stop)) => self.command(cmd, stop).await,
                     Some(Request::SignallingLost) => self.signalling_lost = true,
                     Some(Request::Restore { url, token, allowed, restored, action, done }) => {
+                        let ended = self.shared.snapshot.lock().unwrap().ended;
+                        if let Some(message) = ended.and_then(terminal_disconnect) {
+                            let _ = done.send(Err(anyhow::anyhow!(message)));
+                            continue;
+                        }
                         self.hearing = Probe::new(action.clone(), None);
                         self.stream_audio.clear();
                         self.check_captures().await;
-                        if restored && self.room.connection_state() != ConnectionState::Disconnected {
+                        if restored && ended.is_none() && self.room.connection_state() != ConnectionState::Disconnected {
                             if self.room.connection_state() == ConnectionState::Connected {
                                 self.media_restored();
                                 self.sync_remote(false);
@@ -1005,9 +1021,24 @@ impl Worker {
                             // Keep processing stops and capture-end callbacks
                             // while the new connection is in flight.
                             let old = self.room.clone();
+                            let mut old_events = events.take();
+                            let shared = self.shared.clone();
                             replacement.spawn(async move {
                                 let _ = old.close().await;
-                                let connected = diagnostics::connect(&url, &token, &action).await;
+                                // LiveKit queues one final reason before close completes.
+                                // Check it before connecting as the same identity, which
+                                // could otherwise displace the user's other device.
+                                if let Some(events) = &mut old_events {
+                                    while let Ok(event) = events.try_recv() {
+                                        if let RoomEvent::Disconnected { reason } = event
+                                            && let Some(message) = terminal_disconnect(reason)
+                                        {
+                                            shared.update(|s| s.ended = Some(reason));
+                                            return (Err(anyhow::anyhow!(message)), done);
+                                        }
+                                    }
+                                }
+                                let connected = diagnostics::connect(&url, &token, &action).await.map_err(Into::into);
                                 (connected, done)
                             });
                         }
@@ -1030,14 +1061,14 @@ impl Worker {
                     let (connected, done) = result.expect("connecting to voice");
                     let result = match connected {
                         Ok((room, new_events)) => {
-                            events = new_events;
+                            events = Some(new_events);
                             self.replace_room(room).await
                         }
-                        Err(error) => Err(error.into()),
+                        Err(error) => Err(error),
                     };
                     let _ = done.send(result);
                 }
-                Some(event) = events.recv(), if replacement.is_empty() => self.event(event).await,
+                Some(event) = async { events.as_mut()?.recv().await } => self.event(event).await,
                 Some((kind, sound)) = ended.recv() => {
                     // A previous capture can finish during a switch. Its
                     // queued notification must not stop the replacement.
@@ -1169,7 +1200,12 @@ impl Worker {
         });
         // Publish muted. Voice confirms the call is still current and sends
         // the latest controls after any stops queued during publication.
-        self.open_audio().await?;
+        if let Err(error) = self.open_audio().await {
+            // A newer Ripcord connection may retry. It must not reuse a
+            // connected room that never finished setting up its audio.
+            let _ = self.room.close().await;
+            return Err(error);
+        }
         self.sync_remote(false);
         self.check_captures().await;
         for kind in [Kind::Screen, Kind::Camera] {

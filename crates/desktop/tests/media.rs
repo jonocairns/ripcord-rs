@@ -559,6 +559,70 @@ async fn deafen_and_leave_stop_playback_while_the_media_worker_is_stalled() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs livekit-server; run by scripts/e2e.sh"]
+async fn a_replacement_cannot_undo_recorded_removal() {
+    removal_during_restore(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs livekit-server; run by scripts/e2e.sh"]
+async fn a_replacement_cannot_undo_queued_removal() {
+    removal_during_restore(true).await;
+}
+
+async fn removal_during_restore(queued: bool) {
+    let (livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
+    wait_until("published mic", || {
+        viewer.publication(TrackSource::Microphone).is_some()
+    })
+    .await;
+    let restore = || {
+        session.restore(
+            format!("ws://127.0.0.1:{}", livekit.port),
+            token("desktop"),
+            Allowed {
+                mic: false,
+                ..Allowed::ALL
+            },
+            false,
+            ripcord_client::diagnostics::Action::local("voice.restoreOrJoin"),
+        )
+    };
+    let changes = session.subscribe();
+    // Block the worker at its snapshot notification, after it has chosen
+    // to replace the room but before it can close it or read more events.
+    let stall = queued.then(|| changes.borrow());
+    let pending = queued.then(restore);
+    if queued {
+        wait_until("replacement started", || !session.read(|s| s.allowed.mic)).await;
+    }
+    let rooms = RoomClient::with_api_key(
+        &format!("http://127.0.0.1:{}", livekit.port),
+        "devkey",
+        SECRET,
+    );
+    rooms.remove_participant(ROOM, "desktop").await.unwrap();
+    wait_until("desktop removed", || {
+        viewer.publication(TrackSource::Microphone).is_none()
+    })
+    .await;
+    let removed =
+        || session.read(|s| s.ended == Some(livekit::DisconnectReason::ParticipantRemoved));
+    if !queued {
+        wait_until("worker recorded removal", removed).await;
+    }
+    drop(stall);
+    let result = pending.unwrap_or_else(restore).await.unwrap();
+    assert!(
+        removed(),
+        "lost removal (queued: {queued}, result: {result:?})"
+    );
+    assert!(result.is_err());
+    session.leave().await;
+    viewer.room.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs livekit-server; run by scripts/e2e.sh"]
 async fn a_late_mic_grant_cannot_revive_a_previous_talk_press() {
     let (livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
     session.send(Cmd::Transmit(false));

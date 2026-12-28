@@ -3757,8 +3757,8 @@ fn video_window(h: &mut Harness, action: &'static str) -> VisualTestContext {
     video
 }
 
-fn grid_viewer(
-    server: &OwnServer,
+fn voice_viewer(
+    url: &str,
 ) -> (
     Harness,
     i64,
@@ -3766,7 +3766,7 @@ fn grid_viewer(
     Arc<Client>,
 ) {
     let mut h = open_app();
-    h.sign_in_at(&server.url(), "viewer");
+    h.sign_in_at(url, "viewer");
     let chat = h.chat_view();
     let (room, voice, client) = h.cx.update(|window, cx| {
         window.activate_window();
@@ -3826,7 +3826,7 @@ fn grid_frames(
 fn voice_grid_keeps_two_shares_and_a_camera_independent() {
     use TrackSource::{Camera, Screenshare};
     let server = OwnServer::start();
-    let (mut h, room, voice, client) = grid_viewer(&server);
+    let (mut h, room, voice, client) = voice_viewer(&server.url());
     let rt = tokio();
     let auth = Auth::new(&server.url());
     let publisher = |name, size, camera, tone| {
@@ -4094,7 +4094,7 @@ fn voice_grid_resumes_after_livekit_restart() {
     use ripcord_client::protocol::{Empty, voice::VoiceLeave};
 
     let server = OwnServer::start();
-    let (mut h, room, voice, client) = grid_viewer(&server);
+    let (mut h, room, voice, client) = voice_viewer(&server.url());
     let rt = tokio();
     let auth = Auth::new(&server.url());
     let tokens = register(&auth, &rt, "alex");
@@ -4989,7 +4989,7 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
         .unwrap();
     let (owner, ready, _events) = rt.block_on(auth.connect(&tokens.token)).unwrap();
     let (rtc, media) = tokio::sync::watch::channel(true);
-    let (proxy, online) = rt.block_on(proxy_with_media(host.port, Some(media)));
+    let (proxy, online) = rt.block_on(proxy_with_media(host.port, Some(media), None, None));
     let mut h = open_app();
     let (keys, input) = tokio::sync::watch::channel(Vec::new());
     h.cx.update(|_, cx| cx.set_global(ripcord_desktop::media::ptt::FakeKeys(input)));
@@ -5269,12 +5269,14 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
 /// Cut only the desktop's WebSocket and LiveKit signalling. The other peer
 /// stays on the server directly; no host network settings change.
 async fn signalling_proxy(port: u16) -> (String, tokio::sync::watch::Sender<bool>) {
-    proxy_with_media(port, None).await
+    proxy_with_media(port, None, None, None).await
 }
 
 async fn proxy_with_media(
     port: u16,
     media: Option<tokio::sync::watch::Receiver<bool>>,
+    disconnect: Option<livekit::DisconnectReason>,
+    delay: Option<Arc<tokio::sync::Barrier>>,
 ) -> (String, tokio::sync::watch::Sender<bool>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -5286,12 +5288,14 @@ async fn proxy_with_media(
         while let Ok((mut client, _)) = proxy.accept().await {
             let mut connection = status.clone();
             let media = media.clone();
+            let delay = delay.clone();
             tokio::spawn(async move {
                 let mut prefix = [0; 8];
                 if client.read_exact(&mut prefix).await.is_err() {
                     return;
                 }
-                if &prefix == b"GET /rtc" {
+                let rtc = &prefix == b"GET /rtc";
+                if rtc {
                     connection = media;
                 }
                 if !*connection.borrow_and_update() {
@@ -5302,7 +5306,20 @@ async fn proxy_with_media(
                         return;
                     }
                     tokio::select! {
-                        _ = connection.changed() => (),
+                        _ = connection.changed() => {
+                            if rtc && let Some(reason) = disconnect {
+                                if let Some(delay) = delay {
+                                    delay.wait().await; // stopped forwarding the old room
+                                    delay.wait().await; // deliver its delayed end event
+                                }
+                                // Binary WebSocket frame: SignalResponse.leave (field 8),
+                                // LeaveRequest.reason (field 2), action defaults to disconnect.
+                                let leave = [0x82, 4, 0x42, 2, 0x10, reason as u8];
+                                client.write_all(&leave).await.unwrap();
+                                // Don't forward a second, competing reason from the server.
+                                tokio::io::copy(&mut client, &mut tokio::io::sink()).await.ok();
+                            }
+                        },
                         _ = tokio::io::copy_bidirectional(&mut server, &mut client) => (),
                     }
                 }
@@ -5449,6 +5466,214 @@ fn an_owner_manages_a_member_with_named_confirmations() {
     h.wait_until("bob deleted", |cx| {
         cx.update(|_, cx| !chat.read(cx).state.members.contains_key(&bob))
     });
+}
+
+fn restores(server: &OwnServer) -> usize {
+    voice_requests(server, "voice.restoreOrJoin")
+}
+
+fn voice_requests(server: &OwnServer, operation: &str) -> usize {
+    let operation = format!(r#""operation":"{operation}""#);
+    std::fs::read_to_string(server.data.0.join("server.log"))
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains(&operation) && line.contains(r#""source":"server""#))
+        .count()
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn voice_restores_the_seat_if_ripcord_reconnects_before_handling_join() {
+    let server = OwnServer::start();
+    let rt = tokio();
+    let (url, online) = rt.block_on(signalling_proxy(server.port));
+    let (mut h, room, voice, client) = voice_viewer(&url);
+    let generation = client.generation();
+    h.cx.update(|window, cx| voice.update(cx, |v, cx| v.join(room, window, cx)));
+    // Let the network complete the join and reconnect without pumping GPUI.
+    let mut changes = client.subscribe();
+    rt.block_on(async {
+        tokio::time::timeout(WAIT, async {
+            while client.state().my_voice().is_none() {
+                changes.changed().await.unwrap();
+            }
+            online.send_replace(true);
+            while client.generation() == generation {
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    });
+    h.wait_until("joined on the new connection", |cx| {
+        cx.update(|_, cx| {
+            let v = voice.read(cx);
+            assert_eq!(v.channel_id, Some(room));
+            !v.joining && v.session.is_some()
+        })
+    });
+    assert_eq!(restores(&server), 1);
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn voice_releases_a_new_seat_when_the_old_room_reports_removal() {
+    use livekit::DisconnectReason::{DuplicateIdentity, ParticipantRemoved};
+    use ripcord_client::protocol::{Empty, voice::VoiceLeave};
+
+    for (reason, rejoin) in [
+        (ParticipantRemoved, false),
+        (ParticipantRemoved, true),
+        (DuplicateIdentity, true),
+    ] {
+        let server = OwnServer::start();
+        let rt = tokio();
+        let (rtc, media) = tokio::sync::watch::channel(true);
+        let delay = Arc::new(tokio::sync::Barrier::new(2));
+        let (url, online) = rt.block_on(proxy_with_media(
+            server.port,
+            Some(media),
+            Some(reason),
+            Some(delay.clone()),
+        ));
+        let (mut h, room, voice, client) = voice_viewer(&url);
+        h.cx.update(|window, cx| voice.update(cx, |v, cx| v.join(room, window, cx)));
+        h.wait_until("desktop joined", |cx| {
+            cx.update(|_, cx| voice.read(cx).session.is_some())
+        });
+        let generation = client.generation();
+        let mut changes = client.subscribe();
+        // Simulate grace expiry without waiting a minute. Keep the old room's
+        // removal in transit until the reconnect has acquired a fresh seat.
+        rt.block_on(async {
+            tokio::time::timeout(WAIT, async {
+                rtc.send_replace(true);
+                delay.wait().await;
+                client.request::<VoiceLeave>(Empty {}).await.unwrap();
+                online.send_replace(true);
+                while client.generation() == generation {
+                    changes.changed().await.unwrap();
+                }
+                assert!(client.state().my_voice().is_none());
+                h.cx.update(|window, cx| voice.update(cx, |v, cx| v.reconnected(window, cx)));
+                // Don't pump GPUI until both the new seat and the terminal event exist.
+                while client.state().my_voice().is_none() {
+                    changes.changed().await.unwrap();
+                }
+                delay.wait().await;
+                while h.cx.update(|_, cx| voice.read(cx).read(|s| s.ended)) != Some(Some(reason)) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        });
+        h.wait_until("call ended locally", |cx| {
+            cx.update(|_, cx| voice.read(cx).channel_id.is_none())
+        });
+        assert_eq!(restores(&server), 1);
+        if rejoin {
+            h.cx.update(|window, cx| voice.update(cx, |v, cx| v.join(room, window, cx)));
+            h.wait_until("new call in the same room", |cx| {
+                cx.update(|_, cx| voice.read(cx).session.is_some())
+            });
+            assert!(client.state().my_voice().is_some());
+        } else {
+            h.wait_until("fresh seat released after removal", |_| {
+                client.state().my_voice().is_none()
+            });
+        }
+        // One leave simulates expiry. Only a removal warrants a second.
+        assert_eq!(
+            voice_requests(&server, "voice.leave"),
+            1 + usize::from(reason == ParticipantRemoved)
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn voice_restores_a_timeout_once_and_leaves_on_replacement_failure() {
+    let server = OwnServer::start();
+    let rt = tokio();
+    let (rtc, media) = tokio::sync::watch::channel(true);
+    let (url, _online) = rt.block_on(proxy_with_media(
+        server.port,
+        Some(media),
+        Some(livekit::DisconnectReason::ConnectionTimeout),
+        None,
+    ));
+    let (mut h, room, voice, client) = voice_viewer(&url);
+    h.cx.update(|window, cx| voice.update(cx, |v, cx| v.join(room, window, cx)));
+    h.wait_until("desktop joined", |cx| {
+        cx.update(|_, cx| voice.read(cx).session.is_some())
+    });
+    let generation = client.generation();
+    rtc.send_replace(true);
+    h.wait_until("replacement connected", |cx| {
+        cx.update(|_, cx| {
+            let v = voice.read(cx);
+            assert_eq!(v.channel_id, Some(room));
+            restores(&server) > 0 && !v.joining && v.read(|s| s.ended.is_none()) == Some(true)
+        })
+    });
+    assert_eq!(restores(&server), 1);
+    rtc.send_replace(false);
+    h.wait_until("failed replacement released the seat", |cx| {
+        client.state().my_voice().is_none()
+            && cx.update(|_, cx| voice.read(cx).channel_id.is_none())
+    });
+    assert_eq!(restores(&server), 2);
+    assert_eq!(client.generation(), generation);
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn voice_waits_for_signalling_after_timeout_but_not_after_removal_or_move() {
+    use livekit::DisconnectReason::{ConnectionTimeout, DuplicateIdentity, ParticipantRemoved};
+    for reason in [ConnectionTimeout, DuplicateIdentity, ParticipantRemoved] {
+        let server = OwnServer::start();
+        let rt = tokio();
+        let (rtc, media) = tokio::sync::watch::channel(true);
+        let (url, online) = rt.block_on(proxy_with_media(
+            server.port,
+            Some(media),
+            Some(reason),
+            None,
+        ));
+        let (mut h, room, voice, client) = voice_viewer(&url);
+        h.cx.update(|window, cx| voice.update(cx, |v, cx| v.join(room, window, cx)));
+        h.wait_until("desktop joined", |cx| {
+            cx.update(|_, cx| voice.read(cx).session.is_some())
+        });
+        online.send_replace(false);
+        h.wait_until("Ripcord offline", |_| {
+            client.status() == Status::Reconnecting
+        });
+        assert!(client.state().my_voice().is_some());
+        rtc.send_replace(true);
+        if reason != ConnectionTimeout {
+            h.wait_until("call ended while offline", |cx| {
+                cx.update(|_, cx| voice.read(cx).channel_id.is_none())
+            });
+            assert_eq!(restores(&server), 0);
+        } else {
+            h.wait_until("waiting for Ripcord", |cx| {
+                cx.update(|_, cx| {
+                    let v = voice.read(cx);
+                    !v.joining && v.read(|s| s.ended) == Some(Some(reason))
+                })
+            });
+            online.send_replace(true);
+            h.wait_until("recovered after reconnect", |cx| {
+                cx.update(|_, cx| {
+                    let v = voice.read(cx);
+                    !v.joining && v.read(|s| s.ended) == Some(None)
+                })
+            });
+            assert_eq!(restores(&server), 1);
+        }
+    }
 }
 
 #[test]
