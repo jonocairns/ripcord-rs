@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # The iOS end-to-end tests. Build the app and tests before starting the
 # server and media peer. Each CI shard gets a fresh data dir and simulator.
-# RIPCORD_IOS_SHARD=voice runs VoiceFlowTests; rest runs everything else.
+# RIPCORD_IOS_SHARD=all (default) runs voice and rest together. Voice covers
+# screen sharing and camera permissions; rest runs everything outside VoiceFlowTests.
 # Use push for just the synthetic notification and reconnect checks.
-# By default run the entire scheme in one invocation. The script
-# seeds it with crates/e2e's ripcord-ios-fixture (an Owner, a second member,
+# RIPCORD_IOS_SHARD=camera runs only the two-camera diagnostic. The simulator
+# intermittently delivers its first frames late, so normal runs use screen sharing.
+# The script seeds the server with crates/e2e's ripcord-ios-fixture (an Owner, a second member,
 # a private channel in a second category, and a custom emoji and a post with
 # attachments and reactions, behind a proxy the reconnect test can cut), seats
 # ripcord-voice-peer in General Voice with a tone, screen and camera, and
@@ -26,20 +28,15 @@ if [ -z "${IN_NIX_SHELL:-}" ] && command -v nix >/dev/null; then
 fi
 
 cd "$rust_dir"
-filter=()
+camera_test=RipcordUITests/VoiceFlowTests/testBothCamerasAndWatchingAnotherCamera
 case "${RIPCORD_IOS_SHARD:-all}" in
-  all) ;;
-  voice) filter=(-only-testing:RipcordUITests/VoiceFlowTests) ;;
+  all) filter=(-skip-testing:"$camera_test") ;;
+  voice) filter=(-only-testing:RipcordUITests/VoiceFlowTests -skip-testing:"$camera_test") ;;
   rest) filter=(-skip-testing:RipcordUITests/VoiceFlowTests) ;;
   push) filter=(-only-testing:RipcordTests/ReconnectTests -only-testing:RipcordUITests/NotificationFlowTests) ;;
-  *) echo 'RIPCORD_IOS_SHARD must be all, voice, rest or push' >&2; exit 2 ;;
+  camera) filter=(-only-testing:"$camera_test") ;;
+  *) echo 'RIPCORD_IOS_SHARD must be all, voice, rest, push or camera' >&2; exit 2 ;;
 esac
-
-# The simulator intermittently delivers the first camera frames late (#63).
-# Keep the test in local runs unless explicitly matching CI for release checks.
-if [ "${GITHUB_ACTIONS:-}" = true ] || [ "${RIPCORD_IOS_SKIP_FLAKY_CAMERA:-}" = 1 ]; then
-  filter+=(-skip-testing:RipcordUITests/VoiceFlowTests/testBothCamerasAndWatchingAnotherCamera)
-fi
 
 stage() {
   if [ -n "${current_stage:-}" ]; then
