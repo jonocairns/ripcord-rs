@@ -195,10 +195,11 @@ pub struct Voice {
     sent: Option<(bool, bool)>,
     /// Changes even if a fast revoke/regrant coalesces into one notification.
     mic_epoch: u64,
-    /// The client's generation when the session connected.
+    /// The Ripcord connection on which we requested the seat.
     generation: u64,
     /// A leave and rejoin of the same channel is a different call.
     call_id: u64,
+    seat_request_done: Option<tokio::sync::oneshot::Receiver<()>>,
     /// The picker's name for what is shared, while the share lasts.
     pub share_name: Option<String>,
     pub watches: Vec<Watch>,
@@ -234,6 +235,7 @@ impl Voice {
             mic_epoch: 0,
             generation: 0,
             call_id: 0,
+            seat_request_done: None,
             share_name: None,
             watches: Vec::new(),
             preview: cx.new(|_| Stage::default()),
@@ -325,6 +327,25 @@ impl Voice {
         .flatten()
     }
 
+    // Tokio may start tasks out of order. A leave must follow an in-flight
+    // restore and precede the next join: it has no call ID on the wire.
+    fn seat_request<T: Send + 'static, F: Future<Output = T> + Send + 'static>(
+        &mut self,
+        cx: &Context<Self>,
+        request: F,
+    ) -> impl Future<Output = T> + Send + use<T, F> {
+        let (done, next) = tokio::sync::oneshot::channel();
+        let previous = self.seat_request_done.replace(next);
+        net::spawn(cx, async move {
+            if let Some(previous) = previous {
+                previous.await.ok();
+            }
+            let result = request.await;
+            done.send(()).ok();
+            result
+        })
+    }
+
     pub fn join(&mut self, channel_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         if self.joining || (self.channel_id == Some(channel_id) && self.session.is_some()) {
             return;
@@ -346,7 +367,8 @@ impl Voice {
         let client = self.client.clone();
         let action = client.action("voice.join", Some(channel_id));
         let request = action.clone();
-        let joined = net::spawn(cx, async move {
+        self.generation = client.generation();
+        let joined = self.seat_request(cx, async move {
             client
                 .request_with::<VoiceJoin>(params, &request)
                 .await
@@ -374,7 +396,7 @@ impl Voice {
         cx.notify();
     }
 
-    /// Connects LiveKit with a `voice.join` or `voice.restoreOrJoin` result.
+    /// Connects LiveKit with the first `voice.join` result.
     fn connect_media(
         &mut self,
         output: VoiceJoinOutput,
@@ -383,7 +405,6 @@ impl Voice {
         cx: &mut Context<Self>,
     ) {
         let call_id = self.call_id;
-        let generation = self.client.generation();
         let client = Arc::downgrade(&self.client);
         let channel_id = output.channel_id;
         let join = Join {
@@ -424,11 +445,11 @@ impl Voice {
                         this.problem(format!("Could not connect to voice: {message:#}"), cx);
                     }
                 }
-                if this.client.generation() != generation {
-                    this.reconnected(window, cx);
-                }
+                this.reconnected(window, cx);
                 let state = this.client.state();
                 this.state_changed(&state, cx);
+                // The room may have ended before attach subscribed.
+                this.session_changed(window, cx);
                 cx.notify();
             })
             .ok();
@@ -442,7 +463,6 @@ impl Voice {
         let mut previews = session.subscribe_preview();
         session.set_mirror_preview(self.prefs.mirror_camera_preview);
         self.mic_epoch = session.read(|s| s.mic_epoch);
-        self.generation = self.client.generation();
         self.session = Some(session);
         self.reset_push_keys(cx);
         self.apply_audio(cx);
@@ -491,7 +511,36 @@ impl Voice {
         cx.notify();
     }
 
+    fn end_if_removed(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(reason) = self.read(|s| s.ended).flatten() else {
+            return false;
+        };
+        let Some(message) = media::terminal_disconnect(reason) else {
+            return false;
+        };
+        // A restore can take a fresh seat before the old room's removal
+        // arrives. Never leave on behalf of another device or while offline.
+        if reason == livekit::DisconnectReason::ParticipantRemoved
+            && self.joining
+            && self.client.status() == Status::Connected
+        {
+            drop(self.leave(cx));
+        } else {
+            self.drop_session(false, cx);
+            self.channel_id = None;
+            self.joining = false;
+            cx.notify();
+        }
+        self.problem(message, cx);
+        true
+    }
+
     fn session_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // While connected, let the restore's reply distinguish a new seat
+        // from a conflict with another device before deciding whether to leave.
+        if (!self.joining || self.client.status() != Status::Connected) && self.end_if_removed(cx) {
+            return;
+        }
         let Some(session) = &self.session else {
             return;
         };
@@ -504,18 +553,14 @@ impl Voice {
             && self.client.status() == Status::Connected
             && self.client.generation() == self.generation
         {
-            // A revocation during a LiveKit outage can invalidate the SDK's
-            // reconnect token. Retry once with current grants for this seat.
-            // A failed replacement goes straight to leave in `reconnected`.
-            if reason == livekit::DisconnectReason::JoinFailure
-                && session.read(|s| s.reconnecting)
-                && self
-                    .client
-                    .state()
-                    .my_voice()
-                    .is_some_and(|seat| Some(seat.channel_id) == self.channel_id)
+            // A fresh token also recovers from a grant change during a LiveKit outage.
+            if self
+                .client
+                .state()
+                .my_voice()
+                .is_some_and(|seat| Some(seat.channel_id) == self.channel_id)
             {
-                self.reconnected(window, cx);
+                self.restore(window, cx);
             } else {
                 self.problem(format!("Voice disconnected ({reason:?})."), cx);
                 drop(self.leave(cx));
@@ -720,7 +765,7 @@ impl Voice {
             self.joining = false;
             cx.notify();
             let client = self.client.clone();
-            net::spawn(cx, async move {
+            self.seat_request(cx, async move {
                 client.request::<VoiceLeave>(Empty {}).await.ok();
             })
         });
@@ -777,14 +822,15 @@ impl Voice {
                 cx.notify();
             }
         }
-        if self.joining {
+        if self.joining
+            || self.client.status() != Status::Connected
+            || self.generation != self.client.generation()
+        {
             return;
         }
         if state.my_voice().map(|v| v.channel_id) == Some(channel_id) {
             self.seated = true;
-            if self.client.status() == Status::Connected {
-                self.sync_watches(state, cx);
-            }
+            self.sync_watches(state, cx);
         } else if self.seated {
             self.drop_session(false, cx);
             self.channel_id = None;
@@ -793,12 +839,21 @@ impl Voice {
         }
     }
 
-    /// Restore the seat after a Ripcord reconnect or renew a rejected
-    /// LiveKit token. Keep the media room only if it is still usable.
+    /// A join or restore may already have caught up before ChatView wakes.
     pub fn reconnected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.generation != self.client.generation() {
+            self.restore(window, cx);
+        }
+    }
+
+    /// Restore the seat or renew the token for a lost LiveKit room.
+    fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(channel_id), false) = (self.channel_id, self.joining) else {
             return;
         };
+        if self.end_if_removed(cx) || self.client.status() != Status::Connected {
+            return;
+        }
         let call_id = self.call_id;
         let generation = self.client.generation();
         self.joining = true;
@@ -813,7 +868,7 @@ impl Voice {
         let client = self.client.clone();
         let action = client.action("voice.restoreOrJoin", Some(channel_id));
         let request = action.clone();
-        let restored = net::spawn(cx, async move {
+        let restored = self.seat_request(cx, async move {
             client
                 .request_with::<VoiceRestoreOrJoin>(params, &request)
                 .await
@@ -824,13 +879,24 @@ impl Voice {
                 if this.call_id != call_id {
                     return None;
                 }
+                if let Err(Error::Api(body)) = &restored
+                    && body.code == ErrorCode::Conflict
+                {
+                    this.joining = false;
+                    this.drop_session(false, cx);
+                    this.channel_id = None;
+                    this.problem("Voice moved to another device.", cx);
+                    cx.notify();
+                    return None;
+                }
+                if this.end_if_removed(cx) {
+                    return None;
+                }
                 if generation != this.client.generation()
                     || this.client.status() != Status::Connected
                 {
                     this.joining = false;
-                    if generation != this.client.generation() {
-                        this.reconnected(window, cx);
-                    }
+                    this.reconnected(window, cx);
                     return None;
                 }
                 match restored {
@@ -852,16 +918,9 @@ impl Voice {
                             action,
                         ));
                     }
-                    Err(Error::Api(body)) if body.code == ErrorCode::Conflict => {
-                        this.joining = false;
-                        this.drop_session(false, cx);
-                        this.channel_id = None;
-                        this.problem("Voice moved to another device.", cx);
-                    }
                     Err(error) => {
-                        this.joining = false;
-                        this.drop_session(false, cx);
-                        this.channel_id = None;
+                        // A media-only restore can fail while we still hold the seat.
+                        drop(this.leave(cx));
                         this.problem(format!("Could not rejoin voice: {}", describe(&error)), cx);
                     }
                 }
@@ -872,7 +931,7 @@ impl Voice {
             };
             let result = media.await.unwrap_or_else(|e| Err(e.into()));
             this.update_in(cx, |this, window, cx| {
-                if this.call_id != call_id {
+                if this.call_id != call_id || this.end_if_removed(cx) {
                     return;
                 }
                 this.joining = false;
