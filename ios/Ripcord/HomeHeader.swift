@@ -14,19 +14,29 @@ struct HomeHeader: View {
     var body: some View {
         Group {
             if #available(iOS 26, *), !inline {
-                // A visible root bar lets UIKit transition the items in place as chat slides away.
                 GeometryReader { bounds in
                     let actionWidth = tab == .you ? 0 : RipcordTheme.Size.touch + RipcordTheme.Space.lg
                     // Wide phones need larger native margins or UIKit moves both items into More.
                     let available = bounds.size.width - 2 * RipcordTheme.Space.xl - actionWidth
-                    Color.clear.toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            title.lineLimit(1)
+                    if tab != .you {
+                        PageHeader { margin in
+                            title(.page).lineLimit(1)
                                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                                 .frame(maxWidth: max(0, available), alignment: .leading)
-                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.leading, margin)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .sharedBackgroundVisibility(.hidden)
+                    }
+                    Color.clear.toolbar {
+                        if tab != .messages {
+                            ToolbarItem(placement: .topBarLeading) {
+                                title(.bar).lineLimit(1)
+                                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                                    .frame(maxWidth: max(0, available), alignment: .leading)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .sharedBackgroundVisibility(.hidden)
+                        }
                         if tab != .you {
                             ToolbarItem(placement: .topBarTrailing) { actions }
                                 .sharedBackgroundVisibility(.hidden)
@@ -40,7 +50,7 @@ struct HomeHeader: View {
             } else {
                 // The component library embeds the same controls inside its scrollable sample.
                 HStack(spacing: RipcordTheme.Space.lg) {
-                    title.lineLimit(inline ? 1 : 2)
+                    title(.inline).lineLimit(inline ? 1 : 2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     actions
                 }
@@ -54,22 +64,34 @@ struct HomeHeader: View {
         }
     }
 
-    private var title: some View {
+    private enum Placement { case page, bar, inline }
+
+    // Reserve identical space in both layers so the entire name remains tappable.
+    private func serverLabel(_ placement: Placement) -> some View {
+        HStack(spacing: RipcordTheme.Space.sm) {
+            Text(server).minimumScaleFactor(0.6).multilineTextAlignment(.leading)
+                .opacity(placement == .bar ? 0 : 1)
+            Image(systemName: "chevron.right").font(RipcordTheme.Typography.title)
+                .foregroundStyle(RipcordTheme.palette.body).accessibilityHidden(true)
+                .opacity(placement == .page ? 0 : 1)
+        }
+        .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
+        .contentShape(Rectangle())
+    }
+
+    private func title(_ placement: Placement) -> some View {
         let p = RipcordTheme.palette
         return HStack(spacing: RipcordTheme.Space.md) {
             switch tab {
             case .channels:
-                Button(action: serverMenu) {
-                    HStack(spacing: RipcordTheme.Space.sm) {
-                        Text(server).minimumScaleFactor(0.6).multilineTextAlignment(.leading)
-                        Image(systemName: "chevron.right").font(RipcordTheme.Typography.title)
-                            .foregroundStyle(p.body).accessibilityHidden(true)
-                    }
-                    .frame(minWidth: RipcordTheme.Size.touch, minHeight: RipcordTheme.Size.touch)
-                    .contentShape(Rectangle())
+                if placement == .page {
+                    serverLabel(.page).accessibilityElement(children: .ignore).accessibilityHidden(true)
+                } else {
+                    Button(action: serverMenu) { serverLabel(placement) }
+                        .accessibilityLabel(server)
+                        .accessibilityShowsLargeContentViewer { Text(server) }
+                        .accessibilityHint("Opens server menu").accessibilityIdentifier("serverMenu")
                 }
-                .accessibilityShowsLargeContentViewer { Text(server) }
-                .accessibilityHint("Opens server menu").accessibilityIdentifier("serverMenu")
             case .messages:
                 Text("Messages").accessibilityAddTraits(.isHeader)
             case .you:

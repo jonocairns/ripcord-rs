@@ -50,6 +50,35 @@ final class DirectFlowTests: RipcordUITestCase {
     }
 
     @MainActor
+    func testSwipeBackRestoresDetailsOrInboxForUnsentConversation() throws {
+        try launchFresh()
+        signInToMessages()
+        tap("newMessage")
+        let search = app.textFields["memberSearch"]
+        search.tap()
+        search.typeText("Sam")
+        tap("recipient-Sam")
+        tap("confirmRecipients")
+        let title = app.buttons["chatTitle"]
+        XCTAssertTrue(title.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        XCTAssertTrue(title.label.contains("Sam"))
+
+        // Pause before lifting so distance, not a flick, decides the native pop.
+        let edge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.005, dy: 0.4))
+        edge.press(forDuration: 0.1, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.4)),
+                   withVelocity: .slow, thenHoldForDuration: 0.4)
+        title.tap()
+        XCTAssertTrue(app.navigationBars["Conversation details"].waitForExistence(timeout: 5))
+        tap("closeMembers")
+
+        edge.press(forDuration: 0.1, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.4)),
+                   withVelocity: .slow, thenHoldForDuration: 0.4)
+        XCTAssertTrue(app.buttons["newMessage"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(app.buttons["tabMessages"].isSelected)
+        XCTAssertFalse(title.exists)
+    }
+
+    @MainActor
     func testFirstSendFromMemberKeepsRefusedDraftUntilDeliberateSend() async throws {
         let otherDevice = try await Peer.connect(identity: identity).client
         let me = otherDevice.state().me.id
