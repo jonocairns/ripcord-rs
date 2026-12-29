@@ -644,6 +644,16 @@ async fn removal_during_restore(queued: bool) {
             ripcord_client::diagnostics::Action::local("voice.restoreOrJoin"),
         )
     };
+    let events = if queued {
+        Some(
+            tokio::time::timeout(WAIT, session.subscribe_room())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+    } else {
+        None
+    };
     let changes = session.subscribe();
     // Block the worker at its snapshot notification, after it has chosen
     // to replace the room but before it can close it or read more events.
@@ -664,7 +674,25 @@ async fn removal_during_restore(queued: bool) {
     .await;
     let removed =
         || session.read(|s| s.ended == Some(livekit::DisconnectReason::ParticipantRemoved));
-    if !queued {
+    if let Some(mut events) = events {
+        // The viewer can lose the mic before the desktop even gets the kick.
+        // LiveKit dispatches to the worker's queue before this later subscriber.
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if let RoomEvent::Disconnected { reason } = events
+                    .recv()
+                    .await
+                    .expect("room closed without a disconnect")
+                {
+                    assert_eq!(reason, livekit::DisconnectReason::ParticipantRemoved);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("desktop SDK did not queue removal");
+        assert!(!removed(), "worker already recorded removal");
+    } else {
         wait_until("worker recorded removal", removed).await;
     }
     drop(stall);

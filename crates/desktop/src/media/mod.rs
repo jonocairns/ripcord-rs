@@ -535,6 +535,7 @@ pub enum Cmd {
 
 enum Request {
     Control(Cmd, Option<watch::Receiver<()>>),
+    SubscribeRoom(oneshot::Sender<mpsc::UnboundedReceiver<RoomEvent>>),
     SignallingLost,
     Restore {
         url: String,
@@ -802,6 +803,13 @@ impl Session {
         self.shared.changed.subscribe()
     }
 
+    /// Observe SDK events independently of the worker, for this room only.
+    pub fn subscribe_room(&self) -> oneshot::Receiver<mpsc::UnboundedReceiver<RoomEvent>> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.cmds.send(Request::SubscribeRoom(tx));
+        rx
+    }
+
     /// Wakes on every new frame of any watched video.
     pub fn subscribe_frames(&self) -> watch::Receiver<()> {
         self.shared.frames.subscribe()
@@ -999,6 +1007,9 @@ impl Worker {
                 cmd = cmds.recv() => match cmd {
                     _ if cmds.is_closed() => break,
                     Some(Request::Control(cmd, stop)) => self.command(cmd, stop).await,
+                    Some(Request::SubscribeRoom(tx)) => {
+                        let _ = tx.send(self.room.subscribe());
+                    }
                     Some(Request::SignallingLost) => self.signalling_lost = true,
                     Some(Request::Restore { url, token, allowed, restored, action, done }) => {
                         let ended = self.shared.snapshot.lock().unwrap().ended;
