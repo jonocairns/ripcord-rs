@@ -445,26 +445,35 @@ pub(super) fn add_publication(
     let mut tracks = inner.track_publications.write();
     tracks.insert(publication.sid(), publication.clone());
 
+    // Ripcord patch: independent tasks can deliver a late mute after unmute.
+    // Queue synchronously in callback order. Removing the publication drops
+    // both senders; a republished track has its own SID and queue.
+    let mute_tx = (!publication.is_remote()).then(|| {
+        let sid = publication.sid().to_string();
+        let rtc_engine = inner.rtc_engine.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(muted) = rx.recv().await {
+                if rx.is_closed() {
+                    break;
+                }
+                let request = proto::MuteTrackRequest { sid: sid.clone(), muted };
+                if let Err(e) = rtc_engine.mute_track(request).await {
+                    log::error!("could not update track mute: {e:?}");
+                }
+            }
+        });
+        tx
+    });
+
     publication.on_muted({
         let events = inner.events.clone();
         let participant = participant.clone();
-        let rtc_engine = inner.rtc_engine.clone();
+        let mute_tx = mute_tx.clone();
         move |publication| {
             if let Some(cb) = events.track_muted.lock().as_ref() {
-                if !publication.is_remote() {
-                    let rtc_engine = rtc_engine.clone();
-                    let publication_cloned = publication.clone();
-                    tokio::spawn(async move {
-                        let engine_request = rtc_engine
-                            .mute_track(proto::MuteTrackRequest {
-                                sid: publication_cloned.sid().to_string(),
-                                muted: true,
-                            })
-                            .await;
-                        if let Err(e) = engine_request {
-                            log::error!("could not mute track: {e:?}");
-                        }
-                    });
+                if let Some(tx) = &mute_tx {
+                    let _ = tx.send(true);
                 }
                 cb(participant.clone(), publication);
             }
@@ -474,23 +483,10 @@ pub(super) fn add_publication(
     publication.on_unmuted({
         let events = inner.events.clone();
         let participant = participant.clone();
-        let rtc_engine = inner.rtc_engine.clone();
         move |publication| {
             if let Some(cb) = events.track_unmuted.lock().as_ref() {
-                if !publication.is_remote() {
-                    let rtc_engine = rtc_engine.clone();
-                    let publication_cloned = publication.clone();
-                    tokio::spawn(async move {
-                        let engine_request = rtc_engine
-                            .mute_track(proto::MuteTrackRequest {
-                                sid: publication_cloned.sid().to_string(),
-                                muted: false,
-                            })
-                            .await;
-                        if let Err(e) = engine_request {
-                            log::error!("could not unmute track: {e:?}");
-                        }
-                    });
+                if let Some(tx) = &mute_tx {
+                    let _ = tx.send(false);
                 }
                 cb(participant.clone(), publication);
             }

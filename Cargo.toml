@@ -2,6 +2,11 @@
 resolver = "3"
 members = ["crates/protocol", "crates/server", "crates/client", "crates/e2e", "crates/ffi", "crates/desktop"]
 
+# Remove once upstream sends mute changes in publication order. The library
+# is the crates.io 0.13.0 source with only room/participant/mod.rs patched.
+[patch.crates-io]
+livekit = { path = "crates/desktop/vendor/livekit" }
+
 [workspace.package]
 edition = "2024"
 license = "MIT"
