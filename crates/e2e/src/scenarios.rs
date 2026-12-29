@@ -67,9 +67,25 @@ pub async fn register_and_login(env: &Env) -> Result<()> {
     )?;
 
     login(&auth, "ann", "ann-password").await?;
-    login(&auth, "ann", "ann-password").await?;
+    let (_, _, ready, _) = connect(&auth, "ANN", "ann-password").await?;
+    ensure(
+        ready.me.identity == "ann"
+            && ready
+                .members
+                .iter()
+                .any(|m| m.id == ready.me.id && m.name == "ann"),
+        "legacy combined login preserved username and profile",
+    )?;
+    let (_, _, ready, _) = connect(&auth, "021-555-0199", "phone-password").await?;
+    ensure(
+        ready
+            .members
+            .iter()
+            .any(|m| m.id == ready.me.id && m.name == "RipcordUser"),
+        "registration without a display name exposed a phone number",
+    )?;
     let wrong = expect_err(
-        auth.login(&login_request("ann", "not-her-password")).await,
+        auth.login(&login_request("Ann", "not-her-password")).await,
         ErrorCode::Unauthorized,
     )?;
     ensure(
@@ -480,16 +496,42 @@ pub async fn separate_sign_in_and_registration(env: &Env) -> Result<()> {
         unknown.field.as_deref() == Some("identity"),
         "an unknown username names the identity field",
     )?;
-    auth.login(&request("sid", LoginMode::Register)).await?;
+    let mut signup = request("sid", LoginMode::Register);
+    signup.display_name = Some("sid@example.org".into());
+    expect_err(auth.login(&signup).await, ErrorCode::BadRequest)?;
+    signup.display_name = Some("Sid the Kid".into());
+    auth.login(&signup).await?;
     let taken = expect_err(
-        auth.login(&request("sid", LoginMode::Register)).await,
+        auth.login(&request("SID", LoginMode::Register)).await,
         ErrorCode::Conflict,
     )?;
     ensure(
         taken.field.as_deref() == Some("identity"),
         "a taken username names the identity field",
     )?;
-    auth.login(&request("sid", LoginMode::SignIn)).await?;
+    let mut signin = request("sid", LoginMode::SignIn);
+    signin.identity = "SiD".into();
+    signin.display_name = Some("Do not overwrite".into());
+    let LoginResponse::Ok(tokens) = auth.login(&signin).await? else {
+        bail!("unexpected 2FA")
+    };
+    let (_, ready, _) = auth.connect(&tokens.token).await?;
+    ensure(
+        ready.me.identity == "sid"
+            && ready
+                .members
+                .iter()
+                .any(|m| m.id == ready.me.id && m.name == "Sid the Kid"),
+        "sign-in overwrote the original profile",
+    )?;
+
+    let first = request("Zoë", LoginMode::Register);
+    let second = request("ZOË", LoginMode::Register);
+    let loser = match tokio::join!(auth.login(&first), auth.login(&second)) {
+        (Ok(LoginResponse::Ok(_)), other) | (other, Ok(LoginResponse::Ok(_))) => other,
+        _ => bail!("neither concurrent registration succeeded"),
+    };
+    expect_err(loser, ErrorCode::Conflict)?;
     Ok(())
 }
 
@@ -932,7 +974,7 @@ pub async fn two_factor(env: &Env) -> Result<()> {
 
     let challenge = || async {
         match auth
-            .login(&login_request("frank", "frank-password"))
+            .login(&login_request("FrAnK", "frank-password"))
             .await?
         {
             LoginResponse::TwoFactorRequired { challenge_token } => Ok(challenge_token),

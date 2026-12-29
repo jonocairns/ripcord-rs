@@ -19,16 +19,23 @@ struct ErrorBanner: View {
 struct SignInView: View {
     @Bindable var session: SessionModel
     @FocusState private var focus: Field?
+    @State private var registering = false
+    @State private var editedName: String?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     #if DEBUG
         @State private var showLibrary = false
     #endif
 
     private enum Field: Hashable {
-        case server, identity, password, invite, joinPassword, code
+        case server, identity, displayName, password, invite, joinPassword, code
     }
 
     private var verifying: Bool { session.challengeToken != nil }
+    private var server: ServerInfo? {
+        session.infoURL == SessionModel.normalized(session.serverURL) ? session.serverInfo : nil
+    }
+    private var showsName: Bool { registering && server?.registrationName == true }
+    private var displayName: String { editedName ?? suggestedDisplayName(identity: session.identity) }
 
     private var canSubmit: Bool {
         guard !session.busy else { return false }
@@ -47,6 +54,7 @@ struct SignInView: View {
                         codeStep
                     } else {
                         credentials
+                            .disabled(session.busy)
                         Text(trustNotice())
                             .font(RipcordTheme.Typography.caption)
                             .foregroundStyle(RipcordTheme.palette.secondary)
@@ -57,7 +65,7 @@ struct SignInView: View {
                     }
                     Button(action: submit) {
                         HStack {
-                            Text(verifying ? "Verify" : "Sign in")
+                            Text(verifying ? "Verify" : registering ? "Create account" : "Sign in")
                             if session.busy { ProgressView() }
                         }
                     }
@@ -83,6 +91,10 @@ struct SignInView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .background(RipcordTheme.palette.navigation)
+        .onChange(of: session.serverURL) {
+            registering = false
+            editedName = nil
+        }
         // Fetches the server's details once the address has settled, to learn
         // whether it has a join password.
         .task(id: session.serverURL) {
@@ -104,7 +116,7 @@ struct SignInView: View {
                     .foregroundStyle(RipcordTheme.palette.heading)
             }
             if !dynamicTypeSize.isAccessibilitySize {
-                Text("Sign in to catch up with your server.")
+                Text(registering ? "Create an account on this server." : "Sign in to catch up with your server.")
                     .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.secondary)
             }
         }
@@ -117,17 +129,36 @@ struct SignInView: View {
                 .textContentType(.URL).keyboardType(.URL)
                 .autocorrectionDisabled().textInputAutocapitalization(.never)
                 .focused($focus, equals: .server).submitLabel(.next)
-                .disabled(session.busy)
                 .onSubmit { focus = .identity }
                 .accessibilityIdentifier("serverURL")
+        }
+        if server?.separateRegistration == true {
+            Picker("Account", selection: $registering) {
+                Text("Sign in").tag(false)
+                Text("Create account").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: registering) { session.errorMessage = nil }
+        } else if server != nil {
+            Text("This older server creates an account if it doesn’t recognise your username. Check the spelling before you continue.")
+                .font(RipcordTheme.Typography.caption).foregroundStyle(RipcordTheme.palette.secondary)
         }
         CredentialField(title: "Username or email") {
             TextField("Username or email", text: $session.identity, prompt: prompt("Username or email"))
                 .textContentType(.username)
                 .autocorrectionDisabled().textInputAutocapitalization(.never)
                 .focused($focus, equals: .identity).submitLabel(.next)
-                .onSubmit { focus = .password }
+                .onSubmit { focus = showsName ? .displayName : .password }
                 .accessibilityIdentifier("identity")
+        }
+        if showsName {
+            CredentialField(title: "Public display name") {
+                TextField("Public display name", text: Binding(get: { displayName }, set: { editedName = $0 }))
+                    .autocorrectionDisabled().textInputAutocapitalization(.never)
+                    .focused($focus, equals: .displayName).submitLabel(.next)
+                    .onSubmit { focus = .password }
+                    .accessibilityIdentifier("displayName")
+            }
         }
         CredentialField(title: "Password") {
             SecureField("Password", text: $session.password, prompt: prompt("Password"))
@@ -147,11 +178,14 @@ struct SignInView: View {
                     .accessibilityIdentifier("joinPassword")
             }
         }
-        CredentialField(title: "Invite code (optional)") {
-            TextField("Invite code", text: $session.invite, prompt: prompt("Only for invite-only servers"))
-                .autocorrectionDisabled().textInputAutocapitalization(.never)
-                .focused($focus, equals: .invite)
-                .accessibilityIdentifier("invite")
+        if registering || server?.separateRegistration == false {
+            let required = registering && server?.allowNewUsers == false
+            CredentialField(title: required ? "Invite code (required)" : "Invite code (optional)") {
+                TextField("Invite code", text: $session.invite, prompt: prompt("Only for invite-only servers"))
+                    .autocorrectionDisabled().textInputAutocapitalization(.never)
+                    .focused($focus, equals: .invite)
+                    .accessibilityIdentifier("invite")
+            }
         }
     }
 
@@ -180,7 +214,11 @@ struct SignInView: View {
     private func submit() {
         guard canSubmit else { return }
         focus = nil
-        Task { await session.signIn() }
+        Task {
+            await session.signIn(
+                mode: registering ? .register : .signIn,
+                displayName: showsName ? displayName : nil)
+        }
     }
 
     private func prompt(_ text: String) -> Text {

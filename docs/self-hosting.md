@@ -220,6 +220,10 @@ Owner codes work only in the desktop app's **Create account** form. The iOS invi
 
 In **Settings → Invites**, create a code and share it privately with one person. By default it works once and expires after seven days. Set the maximum uses to 0 for unlimited uses until expiry. **Revoke** stops further use without removing existing members. **Overview → Access → Registration without an invite** lets anyone with the address and any required server password join. Turn it off to require invites again.
 
+In **Create account**, check the public display name before joining. Ripcord suggests your username if it fits, or `RipcordUser` for email addresses, phone numbers and other unsuitable logins. You can edit the suggestion. Existing profiles stay as they are.
+
+You can sign in with different capitalisation unless older accounts share the same spelling. For example, if both `Alex` and `alex` exist, each member must enter their original spelling. `ALEX` won’t sign in to either account or create another one.
+
 ### Recover a locked-out sole Owner
 
 1. Verify the Owner's identity outside Ripcord. Run the same command and create a temporary Owner under a different username. Give it a distinct display name under **My account**. Keep registration closed.
@@ -228,7 +232,7 @@ In **Settings → Invites**, create a code and share it privately with one perso
 
 ### Lost devices
 
-Use **Sign out everywhere** from a device you control to end all sessions and calls on this server, including the current one. Change your password if someone may know it. Ordinary **Sign out** only clears the current device and revokes its refresh session when online. If you cannot sign in, contact an Owner outside Ripcord. After a reset, check the Owner’s display name, member ID and time in the notice. Report any reset you did not request.
+Use **Sign out everywhere** from a device you control to end all sessions and calls on this server, including the current one. On desktop, find it under **My account → Security**. Change your password if someone may know it. Ordinary **Sign out** under **My account → Profile** only clears the current device and revokes its refresh session when online. If you cannot sign in, contact an Owner outside Ripcord. After a reset, check the Owner’s display name, member ID and time in the notice. Report any reset you did not request.
 
 ### Abuse reports and account removal
 

@@ -189,6 +189,7 @@ done
 grep -q '^RIPCORD_PROXY_URL=' "$work/fixture.out" || { echo "the fixture did not finish seeding" >&2; exit 1; }
 fixture_env=()
 while IFS= read -r line; do fixture_env+=("TEST_RUNNER_$line"); done <"$work/fixture.out"
+python3 scripts/seed-legacy-logins.py "$work/data/db.sqlite"
 
 # The voice peer sits in General Voice for the voice tests, publishing a
 # 440 Hz tone, generated screen and camera. Open its command pipe read/write

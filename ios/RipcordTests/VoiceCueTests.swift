@@ -12,7 +12,7 @@ final class VoiceCueTests: XCTestCase {
         session.serverURL = try XCTUnwrap(environment["RIPCORD_SERVER_URL"])
         session.identity = "ios-cue-\(UUID().uuidString.prefix(8).lowercased())"
         session.password = "\(session.identity)-password"
-        await session.signIn()
+        await session.signIn(mode: .register)
         let voice = try XCTUnwrap(session.voice, session.errorMessage ?? "sign-in failed")
         var cues: [(sound: Sound, joining: Int64?, channel: Int64?)] = []
         var finished: [Sound: Int] = [:]

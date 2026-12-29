@@ -145,7 +145,7 @@ final class SessionModel {
 
     /// Logs in, or verifies the 2FA code once the server asked for one, then
     /// connects.
-    func signIn() async {
+    func signIn(mode: LoginMode, displayName: String? = nil) async {
         guard !busy else { return }
         guard let url = Self.normalized(serverURL) else {
             errorMessage = Self.addressError
@@ -166,15 +166,27 @@ final class SessionModel {
             } else {
                 await loadServerInfo()
                 guard Self.normalized(serverURL) == url else { return }
+                guard infoURL == url, let serverInfo else {
+                    errorMessage = "Couldn’t load the server details. Check the address and try again."
+                    return
+                }
                 if needsJoinPassword && joinPassword.isEmpty {
                     errorMessage = "This server needs its join password."
                     return
                 }
+                let choice = serverInfo.separateRegistration ? mode : nil
+                let invitation = invite.trimmingCharacters(in: .whitespacesAndNewlines)
+                if choice == .register && invitation.hasPrefix("rc-owner-") {
+                    errorMessage = "Use the desktop app to create an Owner account."
+                    return
+                }
                 let request = LoginRequest(
-                    identity: identity.trimmingCharacters(in: .whitespaces),
+                    identity: identity.trimmingCharacters(in: .whitespacesAndNewlines),
                     password: password,
-                    invite: invite.isEmpty ? nil : invite,
-                    serverPassword: needsJoinPassword ? joinPassword : nil)
+                    invite: choice == .signIn || invitation.isEmpty ? nil : invitation,
+                    serverPassword: needsJoinPassword ? joinPassword : nil,
+                    mode: choice,
+                    displayName: choice == .register && serverInfo.registrationName ? displayName : nil)
                 switch try await auth.login(request: request) {
                 case .twoFactorRequired(let challengeToken):
                     self.challengeToken = challengeToken
@@ -191,6 +203,7 @@ final class SessionModel {
         password = ""
         code = ""
         joinPassword = ""
+        invite = ""
         challengeToken = nil
         UserDefaults.standard.set(url, forKey: "serverURL")
         save(SavedSession(serverURL: url, tokens: tokens))

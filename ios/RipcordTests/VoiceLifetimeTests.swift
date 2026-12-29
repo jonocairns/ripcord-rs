@@ -11,7 +11,7 @@ final class VoiceLifetimeTests: XCTestCase {
         session.serverURL = try XCTUnwrap(ProcessInfo.processInfo.environment[key])
         session.identity = "ios-race-\(UUID().uuidString.prefix(8).lowercased())"
         session.password = "\(session.identity)-password"
-        await session.signIn()
+        await session.signIn(mode: .register)
         let voice = try XCTUnwrap(session.voice)
         let channel = try XCTUnwrap(session.state?.channels.first { $0.name == "General Voice" })
         return (session, voice, channel.id)

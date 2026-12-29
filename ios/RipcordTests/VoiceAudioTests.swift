@@ -21,7 +21,7 @@ final class VoiceAudioTests: XCTestCase {
         session.serverURL = try XCTUnwrap(env[proxy ? "RIPCORD_PROXY_URL" : "RIPCORD_SERVER_URL"])
         session.identity = "ios-audio-\(UUID().uuidString.prefix(8).lowercased())"
         session.password = "\(session.identity)-password"
-        await session.signIn()
+        await session.signIn(mode: .register)
         addTeardownBlock { @MainActor in await session.signOut() }
         return session
     }

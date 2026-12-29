@@ -68,6 +68,9 @@ pub struct ServerInfo {
     /// register unknown identities at any login.
     #[serde(default)]
     pub separate_registration: bool,
+    /// Create account accepts a public display name.
+    #[serde(default)]
+    pub registration_name: bool,
 }
 
 /// The caller's private account details.

@@ -154,6 +154,7 @@ RIPCORD_E2E_URL="$fresh_url" \
 # tone for the mic, and its media session against a bare livekit-server.
 # RIPCORD_SKIP_DESKTOP=1 skips them (see check.sh).
 if [ "${RIPCORD_SKIP_DESKTOP:-}" != 1 ]; then
+  python3 scripts/seed-legacy-logins.py "$work/fresh/db.sqlite"
   RIPCORD_E2E_URL="$fresh_url" \
     RIPCORD_E2E_SERVER_LOG="$work/fresh.log" \
     RIPCORD_E2E_SERVER_BIN="$bin/ripcord-server" \

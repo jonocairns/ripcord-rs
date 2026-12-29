@@ -19,7 +19,7 @@ final class ReconnectTests: XCTestCase {
         session.serverURL = try XCTUnwrap(environment["RIPCORD_PROXY_URL"])
         session.identity = "ios-resume-\(UUID().uuidString.prefix(8).lowercased())"
         session.password = "\(session.identity)-password"
-        await session.signIn()
+        await session.signIn(mode: .register)
         let client = try XCTUnwrap(session.client, session.errorMessage ?? "sign-in failed")
         return (session, client, down)
     }

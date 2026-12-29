@@ -20,7 +20,7 @@ final class DirectFlowTests: RipcordUITestCase {
 
     @MainActor
     private func signInToMessages() {
-        signIn(identity)
+        signIn(identity, password: "\(identity)-password")
         tap("tabMessages")
     }
 
@@ -298,10 +298,10 @@ final class DirectFlowTests: RipcordUITestCase {
 
     @MainActor
     func testDuplicateNamesIdentifyTheRightBlockedPeer() async throws {
-        // The server gives newly registered accounts the same display name.
+        // Private logins share the fallback display name.
         let device = try await Peer.connect(identity: identity).client
-        let first = try await Peer.connect(identity: "x-\(identity)").client
-        let second = try await Peer.connect(identity: "y-\(identity)").client
+        let first = try await Peer.connect(identity: "x-\(identity)@example.org").client
+        let second = try await Peer.connect(identity: "y-\(identity)@example.org").client
         defer {
             device.close()
             first.close()

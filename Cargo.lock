@@ -7733,6 +7733,7 @@ dependencies = [
  "totp-rs",
  "tracing",
  "tracing-subscriber",
+ "unicase",
  "unicode-normalization",
  "url",
  "uuid",

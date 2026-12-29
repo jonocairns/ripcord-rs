@@ -24,6 +24,11 @@ impl Db {
     pub async fn open(path: &Path) -> Result<Db> {
         let options = SqliteConnectOptions::from_str("sqlite://")?
             .filename(path)
+            // SQLite NOCASE only folds ASCII. Keep the stored identity and its
+            // unique index binary so legacy case collisions stay distinct.
+            .collation("username", |a, b| {
+                unicase::UniCase::new(a).cmp(&unicase::UniCase::new(b))
+            })
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true)

@@ -365,7 +365,7 @@ fn an_old_http_session_returns_to_sign_in_without_retargeting_the_tokens() {
 fn sign_in_and_create_account_are_separate_choices() {
     let mut h = open_app();
     h.cx.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(760.)));
-    let identity = unique("tess");
+    let identity = unique("Tess");
     let click = |h: &mut Harness, selector: &'static str| {
         let at = h.cx.debug_bounds(selector).unwrap().center();
         h.cx.simulate_click(at, Default::default());
@@ -400,16 +400,85 @@ fn sign_in_and_create_account_are_separate_choices() {
 
     // The error offers Create account, which then creates it.
     click(&mut h, "switch-mode");
+    let display = h.cx.update(|_, cx| view.read(cx).display_name.clone());
+    let name = |h: &mut Harness| h.cx.update(|_, cx| display.read(cx).value().to_string());
+    assert_eq!(name(&mut h), identity);
+    h.type_into(|v| &v.identity, &view, "021-555-0199");
+    assert_eq!(name(&mut h), "RipcordUser");
+    h.type_into(|v| &v.identity, &view, "River01");
+    assert_eq!(name(&mut h), "River01");
+    // Use real input: set_value deliberately doesn't emit an edit event.
+    h.cx.update(|window, cx| display.update(cx, |i, cx| i.focus(window, cx)));
+    h.cx.run_until_parked();
+    h.cx.dispatch_action(gpui_component::input::SelectAll);
+    h.cx.simulate_input("River");
+    h.cx.run_until_parked();
+    // A temporary match with the edited name must not restart suggestions.
+    h.type_into(|v| &v.identity, &view, "River");
+    h.type_into(|v| &v.identity, &view, "River02");
+    assert_eq!(name(&mut h), "River");
+    h.type_into(|v| &v.identity, &view, &identity);
     h.submit(&view);
     let chat = h.chat_view();
-    h.cx.update(|_, cx| chat.update(cx, |chat, cx| chat.sign_out(cx)));
+    let id = h.cx.update(|_, cx| chat.read(cx).state.me.id);
+    h.click("open-settings");
+    assert!(h.cx.debug_bounds("sign-out-everywhere").is_none());
+    h.click("sign-out");
+    h.connect_view();
+    assert!(h.store().restore().unwrap().is_none());
 
     // Create account with a taken username is refused; Sign in then works.
-    let view = h.sign_in(&identity);
+    let view = h.sign_in(&identity.to_uppercase());
     failed(&mut h, &view, "the taken-username error");
     click(&mut h, "mode-sign-in");
     h.submit(&view);
-    h.chat_view();
+    let chat = h.chat_view();
+    h.cx.update(|_, cx| {
+        let state = &chat.read(cx).state;
+        assert_eq!(state.me.id, id);
+        assert_eq!(state.me.identity, identity);
+        assert_eq!(state.members[&id].name, "River");
+    });
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn private_signup_and_legacy_case_collisions() {
+    let mut h = open_app();
+    let address = format!("{}@example.org", unique("tess"));
+    let view = h.credentials(&url(), &address, true);
+    assert_eq!(
+        h.cx.update(|_, cx| view.read(cx).display_name.read(cx).value().to_string()),
+        "RipcordUser"
+    );
+    h.submit(&view);
+    let chat = h.chat_view();
+    h.cx.update(|_, cx| assert_eq!(chat.read(cx).state.my_member().unwrap().name, "RipcordUser"));
+
+    // Try the other account's valid password as well as an ambiguous spelling.
+    for (identity, password, expected) in [
+        ("ALEX", "Alex-password", None),
+        ("Alex", "alex-password", None),
+        ("Alex", "Alex-password", Some("River")),
+        ("alex", "alex-password", Some("Brook")),
+    ] {
+        let mut h = open_app();
+        let view = h.credentials(&url(), identity, false);
+        h.type_into(|v| &v.password, &view, password);
+        h.submit(&view);
+        if let Some(name) = expected {
+            let chat = h.chat_view();
+            h.cx.update(|_, cx| {
+                let state = &chat.read(cx).state;
+                assert_eq!(state.me.identity, identity);
+                assert_eq!(state.my_member().unwrap().name, name);
+            });
+        } else {
+            h.wait_until("refused login", |cx| {
+                cx.update(|_, cx| view.read(cx).error().is_some())
+            });
+        }
+    }
 }
 
 #[test]
@@ -1542,7 +1611,7 @@ fn two_factor_sign_in_with_a_code_and_a_recovery_code() {
 
     // With an authenticator code.
     let mut h = open_app();
-    let view = h.sign_in_again(&carol);
+    let view = h.sign_in_again(&carol.to_uppercase());
     let v = view.clone();
     h.wait_until("the 2FA step", |cx| {
         cx.update(|_, cx| v.read(cx).step() == "2fa")
@@ -6910,12 +6979,13 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     let server = OwnServer::start();
     let rt = tokio();
     let auth = Auth::new(&server.url());
-    let mut tokens = register(&auth, &rt, &unique("bob"));
+    // Two private identities share the fallback name, requiring ID suffixes.
+    let mut tokens = register(&auth, &rt, "bob@example.org");
     let bob = rt
         .block_on(Client::connect(auth.clone(), &mut tokens))
         .unwrap();
     let peer = bob.state().me.id;
-    let mut tokens = register(&auth, &rt, &unique("carol"));
+    let mut tokens = register(&auth, &rt, "carol@example.org");
     let carol = rt
         .block_on(Client::connect(auth, &mut tokens))
         .unwrap()
@@ -7269,12 +7339,12 @@ fn direct_inbox_keeps_older_unread_and_explains_read_only_history() {
             .unwrap()
     };
     let owner = connect("owner");
-    let peer = connect("olive");
+    let peer = connect("olive@example.org");
     let other = peer.state().me.id;
     let mut h = open_app();
     h.cx.simulate_accessibility_activation();
     h.cx.simulate_resize(gpui::size(gpui::px(820.), gpui::px(860.)));
-    h.sign_in_at(&server.url(), "sam");
+    h.sign_in_at(&server.url(), "sam@example.org");
     let chat = h.chat_view();
     let (me, composer) = h.cx.update(|_, cx| {
         let c = chat.read(cx);
@@ -7430,9 +7500,9 @@ fn direct_search_keyboard_limit_and_members_without_channels() {
             .unwrap();
     }
     for i in 0..8 {
-        register(&auth, &rt, &format!("friend{i}"));
+        register(&auth, &rt, &format!("friend{i}@example.org"));
     }
-    let mut last = register(&auth, &rt, "friend8");
+    let mut last = register(&auth, &rt, "friend8@example.org");
     let mut h = open_app();
     h.cx.simulate_accessibility_activation();
     h.cx.simulate_resize(gpui::size(gpui::px(820.), gpui::px(560.)));

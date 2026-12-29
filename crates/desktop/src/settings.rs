@@ -2407,7 +2407,23 @@ impl SettingsView {
         if !self.account_security {
             return v_flex()
                 .gap(space::LG)
-                .child(tabs)
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .justify_between()
+                        .gap(space::SM)
+                        .child(tabs)
+                        .child(
+                            Button::new("sign-out")
+                                .outline()
+                                .label("Sign out")
+                                .tooltip("Sign out on this device")
+                                .debug_selector(|| "sign-out".into())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.chat.update(cx, |chat, cx| chat.sign_out(cx)).ok();
+                                })),
+                        ),
+                )
                 .child(if stacked {
                     v_flex().gap(space::MD).children(preview).child(editor)
                 } else {
@@ -2419,7 +2435,6 @@ impl SettingsView {
                 })
                 .into_any_element();
         }
-        let server = &self.state.server.name;
         let row = |title: &'static str, detail: String, action: Button| {
             setting_row(title, detail, cx).child(action)
         };
@@ -2463,7 +2478,6 @@ impl SettingsView {
                     .label("Change password")
                     .on_click(cx.listener(|this, _, window, cx| this.change_password(window, cx))),
             );
-        let name = me.map_or(String::new(), |m| m.name.clone());
         v_flex()
             .max_w(ui(680.))
             .child(tabs)
@@ -2523,17 +2537,6 @@ impl SettingsView {
                 v_flex()
                     .gap(space::MD)
                     .child(heading("Sessions"))
-                    .child(row(
-                        "This device",
-                        format!("Signed in as {name} on {server}."),
-                        Button::new("sign-out")
-                            .outline()
-                            .text_color(colors.danger)
-                            .label("Sign out")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.chat.update(cx, |chat, cx| chat.sign_out(cx)).ok();
-                            })),
-                    ))
                     .child(row(
                         "All devices",
                         "Lost a device? End all sessions on this server.".into(),

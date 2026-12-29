@@ -33,6 +33,7 @@ pub async fn server_info(pool: &SqlitePool) -> sqlx::Result<ServerInfo> {
         allow_new_users,
         logo: files::file_ref(pool, logo_id).await?,
         separate_registration: true,
+        registration_name: true,
     })
 }
 
