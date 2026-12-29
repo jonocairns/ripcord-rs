@@ -1,4 +1,7 @@
 import SwiftUI
+#if DEBUG
+    import notify
+#endif
 
 /// The title belongs to the page, under the transparent navigation bar. Only the
 /// controls belong to UIKit, so an interactive pop moves each title with its page.
@@ -66,6 +69,13 @@ private struct BarObserver: UIViewControllerRepresentable {
             chatSwipe.wrappedValue = true
             maskedBar = navigationController.navigationBar
             maskedBar?.mask = cover
+            #if DEBUG
+                if let name = ProcessInfo.processInfo.environment["RIPCORD_TEST_POP_CANCELLED"] {
+                    transition.notifyWhenInteractionChanges { context in
+                        if context.isCancelled { notify_post(name) }
+                    }
+                }
+            #endif
         }
 
         // Cancellation returns to this page; completion leaves it. Dismantling

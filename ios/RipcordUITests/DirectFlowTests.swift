@@ -51,7 +51,8 @@ final class DirectFlowTests: RipcordUITestCase {
 
     @MainActor
     func testSwipeBackRestoresDetailsOrInboxForUnsentConversation() throws {
-        try launchFresh()
+        let cancellation = "nz.ripcord.Ripcord.popCancelled.\(UUID().uuidString)"
+        try launchFresh(environment: ["RIPCORD_TEST_POP_CANCELLED": cancellation])
         signInToMessages()
         tap("newMessage")
         let search = app.textFields["memberSearch"]
@@ -65,8 +66,11 @@ final class DirectFlowTests: RipcordUITestCase {
 
         // Pause before lifting so distance, not a flick, decides the native pop.
         let edge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.005, dy: 0.4))
+        let cancelled = XCTDarwinNotificationExpectation(notificationName: cancellation)
         edge.press(forDuration: 0.1, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.4)),
                    withVelocity: .slow, thenHoldForDuration: 0.4)
+        // A missed drag leaves the title tappable too. Require UIKit's cancellation first.
+        if #available(iOS 26, *) { wait(for: [cancelled], timeout: 5) }
         title.tap()
         XCTAssertTrue(app.navigationBars["Conversation details"].waitForExistence(timeout: 5))
         tap("closeMembers")
