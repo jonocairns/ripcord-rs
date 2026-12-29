@@ -12,7 +12,7 @@ import os
 /// to every microphone and one camera or screen share with its audio.
 /// After the Ripcord connection comes back (its
 /// generation changes), it takes back its seat with `voice.restoreOrJoin`
-/// and keeps the room, whose media never stopped.
+/// and keeps the room if LiveKit can still recover it.
 @MainActor
 @Observable
 final class VoiceModel {
@@ -468,7 +468,7 @@ final class VoiceModel {
                 sync()
                 await applyMicrophone()
             } else {
-                try await replaceRoom(joined, retry: revoked, trace: trace, freshSeat: &freshSeat)
+                try await replaceRoom(joined, trace: trace, freshSeat: &freshSeat)
             }
             if id == callID { restoreTrace = nil }
         } catch RipcordError.Network, RipcordError.Closed {
@@ -499,35 +499,35 @@ final class VoiceModel {
         return joined
     }
 
-    // Replacing a room with a rejected token cancels LiveKit's retry loop.
-    // Give signalling the same grace if it is still unreachable.
-    private func replaceRoom(_ joined: VoiceJoinOutput, retry: Bool, trace: VoiceTrace?, freshSeat: inout Bool) async throws {
+    // Ripcord can grant a seat before /rtc is reachable. A replacement
+    // has no SDK reconnect loop, so retry its initial connection here.
+    private func replaceRoom(_ joined: VoiceJoinOutput, trace: VoiceTrace?, freshSeat: inout Bool) async throws {
         let id = callID
         let deadline = ContinuousClock.now + .seconds(45)
         var delay = 1
         var grant = joined
         await dropMedia()?.disconnect()
-        while id == callID {
+        while id == callID, client.status() == .connected, client.generation() == generation {
             do {
                 try await connect(grant, trace: trace)
                 return
             } catch {
                 guard id == callID else { return }
-                if let room, let reason = (error as? LiveKitError)?.type,
-                    reason == .participantRemoved || reason == .duplicateIdentity {
+                let reason = (error as? LiveKitError)?.type
+                if let room, reason == .participantRemoved || reason == .duplicateIdentity {
                     roomDisconnected(room, reason: reason)
                     return
                 }
-                // Keep the grace period for revoked grants. For an ordinary
-                // replacement lost to a shared outage, wait for Ripcord.
-                if !retry, client.status() != .connected || client.generation() != generation {
-                    await dropMedia()?.disconnect()
-                    return
-                }
-                guard retry, ContinuousClock.now < deadline else { throw error }
                 await dropMedia()?.disconnect()
-                try await Task.sleep(for: .seconds(delay))
-                guard id == callID, client.status() == .connected, checkSeat(joined.channelId, client.state()) else { return }
+                guard id == callID, client.status() == .connected, client.generation() == generation else { return }
+                switch reason {
+                case .network, .timedOut, .serverPingTimedOut, .serverShutdown: break
+                default: throw error
+                }
+                try await Task.sleep(until: min(deadline, .now + .seconds(delay)), clock: .continuous)
+                guard id == callID, client.status() == .connected, client.generation() == generation,
+                    checkSeat(joined.channelId, client.state()) else { return }
+                guard ContinuousClock.now < deadline else { throw error }
                 delay = min(delay * 2, 7)
                 grant = try await restoreSeat(joined.channelId, trace: trace)
                 // Removal can end the loop while this retry admits a new seat.

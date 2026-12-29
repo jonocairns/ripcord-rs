@@ -341,6 +341,88 @@ final class VoiceLifetimeTests: XCTestCase {
             await session.signOut()
         }
 
+        func testReplacementRetryRespectsChangesWhileRenewingTheSeat() async throws {
+            let (observer, _, _) = try await signedIn()
+            let peer = try XCTUnwrap(observer.client)
+            let control = try XCTUnwrap(ProcessInfo.processInfo.environment["RIPCORD_CONTROL_DIR"])
+            let down = URL(fileURLWithPath: control).appendingPathComponent("rtc-down")
+            enum Action { case leave, signOut, rejoin, silence }
+            for action in [Action.leave, .signOut, .rejoin, .silence] {
+                let (session, voice, channel) = try await signedIn(proxy: true)
+                defer {
+                    try? FileManager.default.removeItem(at: down)
+                    voice.beforeMicEnable = nil
+                    voice.beforeResumingJoin = nil
+                    voice.close()
+                }
+                var opened: [Room] = []
+                voice.beforeMicEnable = { opened.append($0) }
+                await voice.join(channel)
+                let original = try XCTUnwrap(opened.first)
+                if action == .silence {
+                    voice.shareCamera(.front)
+                    try await waitFor { voice.camera.preview != nil }
+                }
+                try Data().write(to: down)
+                try await waitFor { original.connectionState == .reconnecting }
+                var grants = 0
+                voice.beforeResumingJoin = { step in
+                    guard step == .restored else { return }
+                    grants += 1
+                    if grants == 1 {
+                        // Force the lost-room path without another full SDK timeout.
+                        original.removeAllDelegates()
+                        await original.disconnect()
+                        voice.roomDisconnected(original, reason: .timedOut)
+                        return
+                    }
+                    // The retry already has a grant with the old mic state.
+                    voice.beforeResumingJoin = nil
+                    try FileManager.default.removeItem(at: down)
+                    switch action {
+                    case .leave: await voice.leave()
+                    case .signOut: await session.signOut()
+                    case .rejoin:
+                        await voice.leave()
+                        try await Task.sleep(for: .milliseconds(150)) // proxy polls every 50ms
+                        await voice.join(channel)
+                    case .silence:
+                        voice.toggleMute()
+                        voice.toggleDeafen()
+                    }
+                }
+                await voice.recover()
+                XCTAssertEqual(grants, 2)
+                XCTAssertNil(voice.errorMessage)
+                XCTAssertEqual(opened.count, action == .rejoin ? 2 : 1)
+                if action == .leave || action == .signOut {
+                    XCTAssertNil(voice.channelId)
+                    XCTAssertFalse(SyntheticAudio.recording.withLock { $0 })
+                    try await waitFor { !peer.state().voice.contains { $0.userId == voice.myId } }
+                } else {
+                    XCTAssertEqual(voice.channelId, channel)
+                    try await waitFor { peer.state().voice.contains { $0.userId == voice.myId && $0.channelId == channel } }
+                    if action == .silence {
+                        try await waitFor {
+                            peer.state().voice.contains { $0.userId == voice.myId && $0.state.micMuted && $0.state.soundMuted }
+                        }
+                        XCTAssertEqual(AudioManager.shared.mixer.outputVolume, 0)
+                        XCTAssertFalse(SyntheticAudio.recording.withLock { $0 })
+                        XCTAssertTrue(voice.camera.interrupted)
+                        XCTAssertNil(voice.camera.preview)
+                        voice.toggleDeafen()
+                        XCTAssertTrue(voice.micMuted)
+                        voice.toggleMute()
+                        try await waitFor { opened.last?.localParticipant.isMicrophoneEnabled() == true }
+                    }
+                    XCTAssertTrue(opened.last?.localParticipant.isMicrophoneEnabled() == true)
+                    XCTAssertEqual(opened.last?.localParticipant.trackPublications.count, 1)
+                }
+                if action != .signOut { await session.signOut() }
+            }
+            await observer.signOut()
+        }
+
         func testRestoreDoesNotLoopWhileLiveKitReconnects() async throws {
             let (session, voice, channel) = try await signedIn(proxy: true)
             let control = try XCTUnwrap(ProcessInfo.processInfo.environment["RIPCORD_CONTROL_DIR"])
