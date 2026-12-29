@@ -1810,6 +1810,112 @@ fn storage_follows_either_permission_and_closes_on_revocation() {
 
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
+fn channel_headings_follow_access_but_settings_keeps_empty_categories() {
+    use ripcord_client::protocol::{
+        ChannelPermission::{Join, ViewChannel},
+        methods::{
+            ChannelOverrideSubject, CreateCategory, CreateCategoryParams, SetChannelOverride,
+            SetChannelOverrideParams, UpdateChannel, UpdateChannelParams,
+        },
+    };
+    let host = OwnServer::start();
+    let rt = tokio();
+    let auth = Auth::new(&host.url());
+    let mut tokens = register(&auth, &rt, "owner");
+    let owner = rt.block_on(Client::connect(auth, &mut tokens)).unwrap();
+    let state = owner.state();
+    let role = state.roles.values().find(|r| r.is_default).unwrap();
+    let grant = |permissions| {
+        rt.block_on(owner.request::<UpdateRole>(UpdateRoleParams {
+            role_id: role.id,
+            name: role.name.clone(),
+            color: role.color.clone(),
+            permissions,
+        }))
+        .unwrap();
+    };
+    let access = |channel_id, permissions| {
+        rt.block_on(
+            owner.request::<SetChannelOverride>(SetChannelOverrideParams {
+                subject: ChannelOverrideSubject {
+                    channel_id,
+                    role_id: Some(role.id),
+                    user_id: None,
+                },
+                permissions,
+            }),
+        )
+        .unwrap();
+    };
+    rt.block_on(owner.request::<CreateCategory>(CreateCategoryParams {
+        name: "Unused".into(),
+    }))
+    .unwrap();
+    for &channel_id in state.channels.keys() {
+        rt.block_on(owner.request::<UpdateChannel>(UpdateChannelParams {
+            channel_id,
+            private: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+    }
+    // One read-only text channel, one hidden, and two visible voices without Join.
+    for id in [1, 3, 4] {
+        access(id, vec![ViewChannel]);
+    }
+    let (proxy, online) = rt.block_on(signalling_proxy(host.port));
+    let mut h = open_app();
+    h.cx.simulate_accessibility_activation();
+    h.sign_in_at(&proxy, "reader");
+    let chat = h.chat_view();
+    h.accessible("Heading", "Text Channels");
+    assert!(h.cx.debug_bounds("channel-1").is_some());
+    for hidden in [
+        "channel-2",
+        "channel-3",
+        "channel-4",
+        "category-2",
+        "category-3",
+    ] {
+        assert!(h.cx.debug_bounds(hidden).is_none(), "{hidden}");
+    }
+    access(1, vec![]);
+    h.wait_until("last readable channel hidden", |cx| {
+        cx.debug_bounds("category-1").is_none()
+    });
+    h.accessible("Label", "No channels available");
+    access(3, vec![ViewChannel, Join]);
+    h.wait_until("listen-only channel", |cx| {
+        cx.debug_bounds("channel-3").is_some()
+    });
+    h.accessible("Heading", "Voice Channels");
+    assert!(h.cx.debug_bounds("channel-4").is_none());
+    grant(vec![Permission::ManageCategories]);
+    h.wait_until("global join revoked", |cx| {
+        cx.debug_bounds("category-2").is_none()
+    });
+
+    online.send_replace(false);
+    h.wait_until("offline", |cx| {
+        cx.update(|_, cx| chat.read(cx).client.status() == Status::Reconnecting)
+    });
+    grant(vec![
+        Permission::ManageCategories,
+        Permission::JoinVoiceChannels,
+    ]);
+    online.send_replace(true);
+    h.wait_until("join restored on reconnect", |cx| {
+        cx.debug_bounds("channel-3").is_some()
+    });
+    assert!(h.cx.debug_bounds("channel-4").is_none());
+    h.click("open-settings");
+    h.click("page-Channels");
+    assert_eq!(h.accessible("Button", "Category actions"), 3);
+    assert!(h.cx.debug_bounds("admin-channel-4").is_some());
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
 fn an_owner_opens_every_admin_page() {
     let host = OwnServer::start();
     let mut h = open_app();
