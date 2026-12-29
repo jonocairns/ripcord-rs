@@ -28,6 +28,7 @@ pub mod capture;
 mod diagnostics;
 pub mod ptt;
 
+pub(crate) use diagnostics::RetryableConnect;
 use diagnostics::{Probe, result};
 use ripcord_client::diagnostics::{Action, Reason, Stage};
 
@@ -640,9 +641,10 @@ impl Session {
         check_signalling(url)
             .inspect_err(|_| action.stage(Stage::MediaConnect, Reason::Protocol))?;
         ripcord_client::init_tls();
-        let (room, events) = diagnostics::connect(url, token, &action)
-            .await
-            .context("connecting to the voice server")?;
+        let (room, events) =
+            diagnostics::connect(url, token, &action, RoomOptions::default().join_retries)
+                .await
+                .context("connecting to the voice server")?;
         let room = Arc::new(room);
         let identity = room.local_participant().identity().to_string();
         let shared = Arc::new(Shared {
@@ -1038,7 +1040,9 @@ impl Worker {
                                         }
                                     }
                                 }
-                                let connected = diagnostics::connect(&url, &token, &action).await.map_err(Into::into);
+                                // Voice checks seat ownership again before each retry.
+                                let connected = diagnostics::connect(&url, &token, &action, 0)
+                                    .await.map_err(diagnostics::replacement_error);
                                 (connected, done)
                             });
                         }
