@@ -89,14 +89,16 @@ final class VoiceModel {
     @ObservationIgnored private var reportingState = false
     @ObservationIgnored private var latestChange: VoiceTrace?
     #if DEBUG
-        enum JoinStep { case admitted, connected }
+        enum JoinStep { case admitted, restoring, restored, readmitted, connected }
         @ObservationIgnored var beforeResumingJoin: ((JoinStep) async throws -> Void)?
         @ObservationIgnored var beforeMicEnable: ((Room) async throws -> Void)?
     #endif
-    /// The client generation the seat was last taken at.
+    /// The connection on which we last requested the seat. Connecting
+    /// LiveKit doesn't take the seat back on a newer connection.
     @ObservationIgnored private var generation: UInt64 = 0
     @ObservationIgnored private var seatedGeneration: UInt64?
     @ObservationIgnored private var restoring = false
+    @ObservationIgnored private var removedDuringRestore: UUID?
     @ObservationIgnored private var restoreTrace: VoiceTrace?
     @ObservationIgnored private var reconnectTrace: VoiceTrace?
     @ObservationIgnored private var audioProbe: PlaybackProbe?
@@ -141,6 +143,7 @@ final class VoiceModel {
         InteractionSounds.play(.join)
         let trace = client.beginVoice(operation: .join, channelId: channelId)
         do {
+            generation = client.generation()
             let joined = try await client.voiceJoin(
                 channelId: channelId, micMuted: muteIntent || deafened, soundMuted: deafened, trace: trace)
             #if DEBUG
@@ -341,33 +344,47 @@ final class VoiceModel {
             || !client.hasChannelPermission(channelId: channelId, permission: .shareScreen) {
             screen.stop(interrupted: true)
         }
-        guard status == .connected else { return }
-        let current = client.generation()
-        // A fresh snapshot may be empty until restoreOrJoin takes the seat
-        // back. Once observed, its removal is final even if /rtc is down.
-        if state.voice.contains(where: { $0.userId == myId && $0.channelId == channelId }) {
-            seatedGeneration = current
-        } else if seatedGeneration == current {
-            close()
-            InteractionSounds.play(.leave)
-            errorMessage = "You were removed from voice."
-            return
-        }
+        guard status == .connected, checkSeat(channelId, state) else { return }
         confirmWatch()
         if watching != nil,
             !client.hasChannelPermission(channelId: channelId, permission: .joinVoiceChannels)
         {
             stopWatching()
         }
-        guard !restoring else { return }
-        guard current != generation || room == nil || reconnectingWithRevokedSource(channelId, state) else { return }
-        generation = current
-        scheduleRecovery()
+        if !restoring, needsRecovery(channelId, state) { scheduleRecovery() }
+    }
+
+    // A fresh snapshot may be empty until restoreOrJoin takes the seat
+    // back. Once observed, its removal is final even if /rtc is down.
+    private func checkSeat(_ channelId: Int64, _ state: ClientState) -> Bool {
+        let current = client.generation()
+        if state.voice.contains(where: { $0.userId == myId && $0.channelId == channelId }) {
+            seatedGeneration = current
+        } else if seatedGeneration == current {
+            removedFromVoice()
+            return false
+        }
+        return true
+    }
+
+    private func removedFromVoice() {
+        let removed = restoring ? callID : nil
+        close()
+        removedDuringRestore = removed
+        InteractionSounds.play(.leave)
+        errorMessage = "You were removed from voice."
+    }
+
+    private func needsRecovery(_ channelId: Int64, _ state: ClientState) -> Bool {
+        client.generation() != generation || room == nil || reconnectingWithRevokedSource(channelId, state)
     }
 
     private func scheduleRecovery() {
         let id = callID
-        Task { if id == callID { await recover() } }
+        Task {
+            guard id == callID, let channelId, !restoring, needsRecovery(channelId, client.state()) else { return }
+            await recover()
+        }
     }
 
     // A full SDK reconnect reuses its token on every attempt. The proxy
@@ -395,15 +412,34 @@ final class VoiceModel {
     /// its room unless its microphone failed to republish or its old token
     /// grants a revoked source. Mute, deafen and watching carry over.
     func recover() async {
-        guard let channelId, !restoring else { return }
+        // A disconnected room still owns its pending delegate callback.
+        // Wait for it: removal and transfer must win over a listed seat.
+        guard let channelId, !restoring, client.status() == .connected,
+            room?.connectionState != .disconnected, checkSeat(channelId, client.state()) else { return }
         screen.stop(interrupted: true)
         let id = callID
+        var connectionLost = false
+        var freshSeat = false
         restoring = true
         updateActivity()
         defer {
             if id == callID {
+                let active = client.status() == .connected && checkSeat(channelId, client.state())
                 restoring = false
                 updateActivity()
+                // A reconnect or a lost room can arrive during any await.
+                // LiveKit's own reconnect, by itself, needs no further request.
+                if active, generation != client.generation() || (room == nil && !connectionLost) {
+                    scheduleRecovery()
+                }
+            }
+            // The old seat expired but restoreOrJoin created another. Only
+            // release that grant if no transfer or new call took its place.
+            if freshSeat, removedDuringRestore == id {
+                Task {
+                    guard removedDuringRestore == id, client.generation() == generation else { return }
+                    try? await client.voiceLeave()
+                }
             }
         }
         if restoreTrace == nil {
@@ -411,13 +447,18 @@ final class VoiceModel {
             restoreTrace?.record(step: .disconnected)
         }
         let trace = restoreTrace
-        trace?.retry()
         do {
-            let joined = try await client.voiceRestoreOrJoin(
-                channelId: channelId, micMuted: micMuted, soundMuted: deafened, trace: trace)
-            guard id == callID else { return }
+            let joined = try await restoreSeat(channelId, trace: trace)
+            freshSeat = !joined.restored
+            // Grace can expire between checking the seat and taking it back.
+            // LiveKit stores the removal reason before dispatching its delegate.
+            if id == callID, let room, room.connectionState == .disconnected,
+                room.disconnectError?.type == .participantRemoved {
+                roomDisconnected(room, reason: .participantRemoved)
+            }
+            guard id == callID, room?.connectionState != .disconnected else { return }
             let revoked = !Set(sources).isSubset(of: joined.sources)
-            if joined.restored, !revoked, let room, room.connectionState != .disconnected, !republishExpired {
+            if joined.restored, !revoked, let room, !republishExpired {
                 sources = joined.sources
                 if room.connectionState == .connected {
                     mediaRestored(trace)
@@ -427,13 +468,12 @@ final class VoiceModel {
                 sync()
                 await applyMicrophone()
             } else {
-                try await replaceRoom(joined, retry: revoked, trace: trace)
+                try await replaceRoom(joined, retry: revoked, trace: trace, freshSeat: &freshSeat)
             }
             if id == callID { restoreTrace = nil }
         } catch RipcordError.Network, RipcordError.Closed {
-            // The connection dropped again; try after the next reconnect.
-            guard id == callID else { return }
-            generation = 0
+            // Don't retry a missing room on the same broken connection.
+            connectionLost = true
         } catch {
             guard id == callID else { return }
             log.error("restoring the voice seat failed: \((error as NSError).code)")
@@ -443,9 +483,25 @@ final class VoiceModel {
         }
     }
 
+    private func restoreSeat(_ channelId: Int64, trace: VoiceTrace?) async throws -> VoiceJoinOutput {
+        #if DEBUG
+            let id = callID
+            try await beforeResumingJoin?(.restoring)
+            guard id == callID else { throw CancellationError() }
+        #endif
+        trace?.retry()
+        generation = client.generation()
+        let joined = try await client.voiceRestoreOrJoin(
+            channelId: channelId, micMuted: micMuted, soundMuted: deafened, trace: trace)
+        #if DEBUG
+            try await beforeResumingJoin?(joined.restored ? .restored : .readmitted)
+        #endif
+        return joined
+    }
+
     // Replacing a room with a rejected token cancels LiveKit's retry loop.
     // Give signalling the same grace if it is still unreachable.
-    private func replaceRoom(_ joined: VoiceJoinOutput, retry: Bool, trace: VoiceTrace?) async throws {
+    private func replaceRoom(_ joined: VoiceJoinOutput, retry: Bool, trace: VoiceTrace?, freshSeat: inout Bool) async throws {
         let id = callID
         let deadline = ContinuousClock.now + .seconds(45)
         var delay = 1
@@ -456,14 +512,26 @@ final class VoiceModel {
                 try await connect(grant, trace: trace)
                 return
             } catch {
-                guard retry, ContinuousClock.now < deadline, id == callID else { throw error }
+                guard id == callID else { return }
+                if let room, let reason = (error as? LiveKitError)?.type,
+                    reason == .participantRemoved || reason == .duplicateIdentity {
+                    roomDisconnected(room, reason: reason)
+                    return
+                }
+                // Keep the grace period for revoked grants. For an ordinary
+                // replacement lost to a shared outage, wait for Ripcord.
+                if !retry, client.status() != .connected || client.generation() != generation {
+                    await dropMedia()?.disconnect()
+                    return
+                }
+                guard retry, ContinuousClock.now < deadline else { throw error }
                 await dropMedia()?.disconnect()
                 try await Task.sleep(for: .seconds(delay))
-                guard id == callID else { return }
+                guard id == callID, client.status() == .connected, checkSeat(joined.channelId, client.state()) else { return }
                 delay = min(delay * 2, 7)
-                trace?.retry()
-                grant = try await client.voiceRestoreOrJoin(
-                    channelId: joined.channelId, micMuted: micMuted, soundMuted: deafened, trace: trace)
+                grant = try await restoreSeat(joined.channelId, trace: trace)
+                // Removal can end the loop while this retry admits a new seat.
+                freshSeat = !grant.restored
             }
         }
     }
@@ -516,9 +584,8 @@ final class VoiceModel {
         // The preference is process-wide. Reset for a new call, never a replacement room.
         if channelId == nil { AudioManager.shared.isSpeakerOutputPreferred = true }
         gateAudio()
-        generation = client.generation()
         if client.state().voice.contains(where: { $0.userId == myId && $0.channelId == joined.channelId }) {
-            seatedGeneration = generation
+            seatedGeneration = client.generation()
         }
         do {
             try await room.connect(url: url, token: joined.token)
@@ -562,6 +629,7 @@ final class VoiceModel {
         screen.stop()
         callID = UUID()
         seatedGeneration = nil
+        removedDuringRestore = nil
         joiningChannel = nil
         restoring = false
         restoreTrace = nil
@@ -1032,8 +1100,8 @@ final class VoiceModel {
     /// LiveKit's session ended without the app leaving. A removal or a
     /// seat taken by another device ends the call here. Otherwise, while the
     /// server still holds the seat, the media reconnects.
-    fileprivate func roomDisconnected(_ room: Room, reason: LiveKitErrorType?) {
-        guard room === self.room, let channelId else { return }
+    func roomDisconnected(_ room: Room, reason: LiveKitErrorType?) {
+        guard room === self.room, channelId != nil else { return }
         let trace = reconnectTrace ?? client.beginVoice(operation: .reconnect, channelId: channelId)
         switch reason {
         case .participantRemoved?: trace?.record(step: .removed)
@@ -1041,28 +1109,17 @@ final class VoiceModel {
         case .serverPingTimedOut?, .timedOut?: trace?.record(step: .disconnectTimeout)
         default: trace?.record(step: .disconnected)
         }
-        _ = dropMedia()
         switch reason {
-        case .participantRemoved?, .duplicateIdentity?:
-            // The server ended the seat, or another device holds it now.
+        case .participantRemoved?:
+            removedFromVoice()
+        case .duplicateIdentity?:
+            close()
             InteractionSounds.play(.leave)
-            clearCall()
-            errorMessage =
-                reason == .duplicateIdentity
-                ? "Voice moved to another device." : "You were removed from voice."
+            errorMessage = "Voice moved to another device."
         default:
-            // A restore under way reconnects the media itself.
-            if restoring { return }
-            let seatHeld = client.state().voice.contains {
-                $0.userId == myId && $0.channelId == channelId
-            }
-            if seatHeld {
-                scheduleRecovery()
-            } else {
-                InteractionSounds.play(.leave)
-                clearCall()
-                errorMessage = "Voice disconnected."
-            }
+            _ = dropMedia()
+            // An in-flight restore rechecks the seat and room on exit.
+            if !restoring { scheduleRecovery() }
         }
     }
 
