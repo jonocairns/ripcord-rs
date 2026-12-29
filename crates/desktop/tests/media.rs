@@ -468,6 +468,10 @@ async fn mic_stops_while_the_media_worker_is_stalled() {
         drop(stall);
         session.send(resume);
         assert!(loud_in_a_second(&viewer).await > 50, "silent after {name}");
+        assert!(matches!(
+            viewer.publication(TrackSource::Microphone),
+            Some((_, false))
+        ));
     }
     let stall = changes.borrow();
     session.send(Cmd::Share(None));
@@ -479,6 +483,59 @@ async fn mic_stops_while_the_media_worker_is_stalled() {
     left.await.unwrap();
     eprintln!("Loud mic chunks per second during stall: {results:?}");
     assert!(results.iter().all(|(_, loud)| *loud == 0));
+    viewer.room.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "needs livekit-server; run by scripts/e2e.sh"]
+async fn a_quick_mic_toggle_keeps_the_last_state() {
+    let (livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
+    let rooms = RoomClient::with_api_key(
+        &format!("http://127.0.0.1:{}", livekit.port),
+        "devkey",
+        SECRET,
+    );
+    wait_until("audible remote tone", || session.fake_playback().loud > 50).await;
+    let mic = viewer
+        .room
+        .local_participant()
+        .track_publications()
+        .into_values()
+        .find(|p| p.source() == TrackSource::Microphone)
+        .unwrap()
+        .track()
+        .unwrap();
+    for muted in [false, true] {
+        // Toggle without yielding. A single Tokio worker can run the last
+        // spawned send first, with no other worker to steal it.
+        let track = mic.clone();
+        tokio::spawn(async move {
+            track.mute();
+            track.unmute();
+            if muted {
+                track.mute();
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let before = session.fake_playback().loud;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let loud = session.fake_playback().loud - before;
+        let viewer = rooms.get_participant(ROOM, "viewer").await.unwrap();
+        let published = viewer
+            .tracks
+            .iter()
+            .find(|t| t.sid == mic.sid().as_str())
+            .unwrap();
+        assert_eq!(published.muted, muted);
+        if muted {
+            assert_eq!(loud, 0);
+        } else {
+            assert!(loud > 50, "stale mute");
+        }
+    }
+    session.leave().await;
     viewer.room.close().await.unwrap();
 }
 
