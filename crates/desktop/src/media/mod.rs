@@ -28,6 +28,7 @@ pub mod capture;
 mod diagnostics;
 pub mod ptt;
 
+pub(crate) use diagnostics::RetryableConnect;
 use diagnostics::{Probe, result};
 use ripcord_client::diagnostics::{Action, Reason, Stage};
 
@@ -534,6 +535,7 @@ pub enum Cmd {
 
 enum Request {
     Control(Cmd, Option<watch::Receiver<()>>),
+    SubscribeRoom(oneshot::Sender<mpsc::UnboundedReceiver<RoomEvent>>),
     SignallingLost,
     Restore {
         url: String,
@@ -640,9 +642,10 @@ impl Session {
         check_signalling(url)
             .inspect_err(|_| action.stage(Stage::MediaConnect, Reason::Protocol))?;
         ripcord_client::init_tls();
-        let (room, events) = diagnostics::connect(url, token, &action)
-            .await
-            .context("connecting to the voice server")?;
+        let (room, events) =
+            diagnostics::connect(url, token, &action, RoomOptions::default().join_retries)
+                .await
+                .context("connecting to the voice server")?;
         let room = Arc::new(room);
         let identity = room.local_participant().identity().to_string();
         let shared = Arc::new(Shared {
@@ -798,6 +801,13 @@ impl Session {
     /// Wakes on every change to the snapshot.
     pub fn subscribe(&self) -> watch::Receiver<()> {
         self.shared.changed.subscribe()
+    }
+
+    /// Observe SDK events independently of the worker, for this room only.
+    pub fn subscribe_room(&self) -> oneshot::Receiver<mpsc::UnboundedReceiver<RoomEvent>> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.cmds.send(Request::SubscribeRoom(tx));
+        rx
     }
 
     /// Wakes on every new frame of any watched video.
@@ -997,6 +1007,9 @@ impl Worker {
                 cmd = cmds.recv() => match cmd {
                     _ if cmds.is_closed() => break,
                     Some(Request::Control(cmd, stop)) => self.command(cmd, stop).await,
+                    Some(Request::SubscribeRoom(tx)) => {
+                        let _ = tx.send(self.room.subscribe());
+                    }
                     Some(Request::SignallingLost) => self.signalling_lost = true,
                     Some(Request::Restore { url, token, allowed, restored, action, done }) => {
                         let ended = self.shared.snapshot.lock().unwrap().ended;
@@ -1038,7 +1051,9 @@ impl Worker {
                                         }
                                     }
                                 }
-                                let connected = diagnostics::connect(&url, &token, &action).await.map_err(Into::into);
+                                // Voice checks seat ownership again before each retry.
+                                let connected = diagnostics::connect(&url, &token, &action, 0)
+                                    .await.map_err(diagnostics::replacement_error);
                                 (connected, done)
                             });
                         }

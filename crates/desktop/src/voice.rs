@@ -7,7 +7,13 @@
 
 mod zoom;
 
-use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::Cell,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
@@ -848,6 +854,18 @@ impl Voice {
 
     /// Restore the seat or renew the token for a lost LiveKit room.
     fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Allow for LiveKit's 30 s install retry and 10 s startup wait.
+        let deadline = Instant::now() + Duration::from_secs(45);
+        self.restore_until(deadline, Duration::from_secs(1), window, cx);
+    }
+
+    fn restore_until(
+        &mut self,
+        deadline: Instant,
+        delay: Duration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(channel_id), false) = (self.channel_id, self.joining) else {
             return;
         };
@@ -930,6 +948,23 @@ impl Voice {
                 return;
             };
             let result = media.await.unwrap_or_else(|e| Err(e.into()));
+            // Chat can return several seconds before LiveKit. Keep joining
+            // true so another wake cannot start a parallel restore.
+            let retry = result
+                .as_ref()
+                .is_err_and(|e| e.is::<media::RetryableConnect>());
+            if retry {
+                let wake = deadline.min(Instant::now() + delay);
+                let Ok(wait) = cx.update(|_, cx| {
+                    net::spawn(
+                        cx,
+                        async move { tokio::time::sleep_until(wake.into()).await },
+                    )
+                }) else {
+                    return;
+                };
+                wait.await;
+            }
             this.update_in(cx, |this, window, cx| {
                 if this.call_id != call_id || this.end_if_removed(cx) {
                     return;
@@ -940,6 +975,21 @@ impl Voice {
                     return;
                 }
                 if this.client.status() != Status::Connected {
+                    return;
+                }
+                if retry && Instant::now() < deadline {
+                    // The previous grant confirmed a seat. Its disappearance
+                    // now means removal. A same-channel transfer looks identical
+                    // locally, so request a fresh grant rather than reuse a token.
+                    this.generation = generation;
+                    this.seated = true;
+                    this.state_changed(&this.client.state(), cx);
+                    this.restore_until(
+                        deadline,
+                        (delay * 2).min(Duration::from_secs(7)),
+                        window,
+                        cx,
+                    );
                     return;
                 }
                 if let Err(error) = result {

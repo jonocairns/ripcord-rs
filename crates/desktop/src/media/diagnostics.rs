@@ -14,10 +14,10 @@ pub(super) async fn connect(
     url: &str,
     token: &str,
     action: &Action,
+    retries: u32,
 ) -> Result<(Room, tokio::sync::mpsc::UnboundedReceiver<RoomEvent>), RoomError> {
     // Surface the same initial attempts the SDK would otherwise hide. Never
     // retry a validated 401/403, even if the network is also unreliable.
-    let retries = RoomOptions::default().join_retries;
     for attempt in 0..=retries {
         match Room::connect(url, token, super::room_options()).await {
             Ok(room) => {
@@ -36,6 +36,39 @@ pub(super) async fn connect(
         }
     }
     unreachable!()
+}
+
+// Mark only failures from connecting the replacement. Publishing a track
+// or opening a device can fail after the room is already connected.
+#[derive(Debug)]
+pub(crate) struct RetryableConnect;
+
+impl std::fmt::Display for RetryableConnect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("connecting to the voice server")
+    }
+}
+
+pub(super) fn replacement_error(error: RoomError) -> anyhow::Error {
+    let transient = match &error {
+        RoomError::Engine(EngineError::Connection(_)) => true,
+        RoomError::Engine(EngineError::Signal(signal)) => match signal {
+            SignalError::Client(status, _) => matches!(status.as_u16(), 408 | 429),
+            SignalError::Server(..)
+            | SignalError::Handshake { .. }
+            | SignalError::Timeout(_)
+            | SignalError::Connection(_)
+            | SignalError::Closed
+            | SignalError::SendError => true,
+            _ => false,
+        },
+        _ => false,
+    };
+    if transient {
+        anyhow::Error::new(error).context(RetryableConnect)
+    } else {
+        error.into()
+    }
 }
 
 fn connection_error(error: &RoomError) -> Reason {
@@ -292,6 +325,26 @@ mod tests {
         assert!(probe.late && !probe.done);
         probe.check((true, true));
         assert!(probe.done);
+    }
+
+    #[test]
+    fn an_unready_media_proxy_can_recover_but_a_rejected_grant_is_final() {
+        use reqwest::StatusCode;
+
+        let retry = |signal| {
+            replacement_error(RoomError::Engine(EngineError::Signal(signal)))
+                .is::<RetryableConnect>()
+        };
+        assert!(retry(SignalError::Server(
+            StatusCode::BAD_GATEWAY,
+            String::new()
+        )));
+        // An intermediary can reject the upgrade. Only /rtc/validate
+        // authoritatively rejects the token.
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            assert!(retry(SignalError::Handshake { status }));
+            assert!(!retry(SignalError::Client(status, String::new())));
+        }
     }
 
     #[test]
