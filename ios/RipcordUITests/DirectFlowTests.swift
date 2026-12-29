@@ -150,6 +150,9 @@ final class DirectFlowTests: RipcordUITestCase {
         XCTAssertTrue(app.buttons["dismissKeyboard"].wait(for: \.isHittable, toEqual: true, timeout: 5))
         XCTAssertTrue(app.buttons["showMembers"].isHittable)
         XCTAssertTrue(app.buttons["unreadDirects"].isHittable)
+        // A truncated title still needs a long-press target for the Large Content Viewer.
+        XCTAssertTrue(title.isHittable)
+        XCTAssertEqual(title.value as? String, "Home networking")
         tap("dismissKeyboard")
         tap("unreadDirects")
         let row = "direct-\(pair.id)"

@@ -33,6 +33,7 @@ struct ChatView: View {
     @State private var userScrolling = false
     @State private var bottomVisible = true
     @State private var detailsFrame = CGRect.zero
+    @State private var channelTitleWidth: CGFloat = 0
     @State private var swiping = false
     @FocusState private var composing: Bool
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -110,7 +111,9 @@ struct ChatView: View {
                         let inset = margin + RipcordTheme.Space.md
                         let buttons = CGFloat(actionCount) * RipcordTheme.Size.touch
                         channelTitle(channel)
+                            .accessibilityElement(children: .ignore).accessibilityHidden(true)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { channelTitleWidth = $0 }
                             .padding(.leading, inset + RipcordTheme.Size.touch)
                             .padding(.trailing, inset + buttons)
                             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
@@ -144,8 +147,8 @@ struct ChatView: View {
                     .accessibilityLabel("\(channel.name), \(channel.topic ?? ""), Conversation details")
                     .accessibilityIdentifier("chatTitle")
                 }
-            } else if let channel, #unavailable(iOS 26) {
-                ToolbarItem(placement: .principal) { channelTitle(channel) }
+            } else if let channel {
+                ToolbarItem(placement: .principal) { channelHeading(channel) }
             }
             if actionCount > 0 {
                 ToolbarItem(placement: .topBarTrailing) { chatActions }
@@ -312,7 +315,20 @@ struct ChatView: View {
             Text(channel.name).foregroundStyle(RipcordTheme.palette.heading).lineLimit(1)
         }
         .font(RipcordTheme.Typography.title)
-        .accessibilityElement(children: .combine)
+    }
+
+    private func channelHeading(_ channel: ChatRoom) -> some View {
+        Group {
+            if #available(iOS 26, *) {
+                // The bar receives long presses even though the page draws the title.
+                Color.clear.frame(width: channelTitleWidth, height: RipcordTheme.Size.touch)
+                    .contentShape(Rectangle())
+            } else {
+                channelTitle(channel)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(channel.name)
         .accessibilityShowsLargeContentViewer { Text(channel.title) }
         .accessibilityValue(channel.welcomeTopic ?? "")
         .accessibilityAddTraits(.isHeader)
