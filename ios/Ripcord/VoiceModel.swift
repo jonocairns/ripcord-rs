@@ -448,10 +448,6 @@ final class VoiceModel {
         }
         let trace = restoreTrace
         do {
-            #if DEBUG
-                try await beforeResumingJoin?(.restoring)
-                guard id == callID else { return }
-            #endif
             let joined = try await restoreSeat(channelId, trace: trace)
             freshSeat = !joined.restored
             // Grace can expire between checking the seat and taking it back.
@@ -472,7 +468,7 @@ final class VoiceModel {
                 sync()
                 await applyMicrophone()
             } else {
-                try await replaceRoom(joined, retry: revoked, trace: trace)
+                try await replaceRoom(joined, retry: revoked, trace: trace, freshSeat: &freshSeat)
             }
             if id == callID { restoreTrace = nil }
         } catch RipcordError.Network, RipcordError.Closed {
@@ -488,6 +484,11 @@ final class VoiceModel {
     }
 
     private func restoreSeat(_ channelId: Int64, trace: VoiceTrace?) async throws -> VoiceJoinOutput {
+        #if DEBUG
+            let id = callID
+            try await beforeResumingJoin?(.restoring)
+            guard id == callID else { throw CancellationError() }
+        #endif
         trace?.retry()
         generation = client.generation()
         let joined = try await client.voiceRestoreOrJoin(
@@ -500,7 +501,7 @@ final class VoiceModel {
 
     // Replacing a room with a rejected token cancels LiveKit's retry loop.
     // Give signalling the same grace if it is still unreachable.
-    private func replaceRoom(_ joined: VoiceJoinOutput, retry: Bool, trace: VoiceTrace?) async throws {
+    private func replaceRoom(_ joined: VoiceJoinOutput, retry: Bool, trace: VoiceTrace?, freshSeat: inout Bool) async throws {
         let id = callID
         let deadline = ContinuousClock.now + .seconds(45)
         var delay = 1
@@ -529,6 +530,8 @@ final class VoiceModel {
                 guard id == callID, client.status() == .connected, checkSeat(joined.channelId, client.state()) else { return }
                 delay = min(delay * 2, 7)
                 grant = try await restoreSeat(joined.channelId, trace: trace)
+                // Removal can end the loop while this retry admits a new seat.
+                freshSeat = !grant.restored
             }
         }
     }

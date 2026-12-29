@@ -77,11 +77,11 @@ final class VoiceLifetimeTests: XCTestCase {
 
         // Only deliver the connection changes under test. SessionModel's
         // normal refresh on an unrelated event could rescue a stalled call.
-        // Keep LiveKit off the proxy so cutting Ripcord doesn't cut both.
-        private func isolatedCall() async throws -> (Client, VoiceModel, Int64) {
+        // By default keep LiveKit off the proxy so cutting Ripcord doesn't cut both.
+        private func isolatedCall(proxyMedia: Bool = false) async throws -> (Client, VoiceModel, Int64) {
             let (session, _, channel) = try await signedIn(proxy: true)
             let client = try XCTUnwrap(session.client)
-            let url = try XCTUnwrap(ProcessInfo.processInfo.environment["RIPCORD_SERVER_URL"])
+            let url = try XCTUnwrap(ProcessInfo.processInfo.environment[proxyMedia ? "RIPCORD_PROXY_URL" : "RIPCORD_SERVER_URL"])
             let voice = VoiceModel(client: client, serverURL: url, myId: client.state().me.id)
             addTeardownBlock { @MainActor in
                 voice.beforeResumingJoin = nil
@@ -253,6 +253,59 @@ final class VoiceLifetimeTests: XCTestCase {
                 XCTAssertEqual(client.status(), .connected)
             }
             await observer.signOut()
+        }
+
+        func testRemovalDuringRevokedSourceRetryReleasesFreshSeat() async throws {
+            let (client, voice, _) = try await isolatedCall(proxyMedia: true)
+            let channel = try XCTUnwrap(client.state().channels.first { $0.name == "stage" }).id
+            let control = URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["RIPCORD_CONTROL_DIR"]))
+            let flag = control.appendingPathComponent("stage-speaker")
+            let down = control.appendingPathComponent("rtc-down")
+            defer {
+                try? FileManager.default.removeItem(at: down)
+                try? FileManager.default.removeItem(at: flag)
+            }
+            func hasSeat() -> Bool { client.state().voice.contains { $0.userId == voice.myId } }
+            func hasVideo() -> Bool {
+                client.state().channelPermissions.contains { $0.channelId == channel && $0.permissions.contains(.webcam) }
+            }
+            try Data("\(voice.myId) video".utf8).write(to: flag, options: .atomic)
+            try await waitFor { hasVideo() }
+            var room: Room?
+            voice.beforeMicEnable = { room = $0 }
+            await voice.join(channel)
+            // Keep LiveKit from updating the old permissions or accepting
+            // the replacement connection until the retry has started.
+            try Data().write(to: down)
+            try await waitFor { room?.connectionState == .reconnecting }
+            XCTAssertTrue(voice.sources.contains(.camera))
+            try Data(String(voice.myId).utf8).write(to: flag, options: .atomic)
+            try await waitFor { !hasVideo() && hasSeat() }
+
+            var grants: [VoiceModel.JoinStep] = []
+            var removal: ClientState?
+            voice.beforeResumingJoin = { step in
+                if step == .restored {
+                    grants.append(step)
+                } else if step == .restoring, !grants.isEmpty {
+                    try FileManager.default.removeItem(at: down)
+                    // Remove the seat after the retry checked it. Deliver the
+                    // removal snapshot while the fresh reply is in flight.
+                    try await client.voiceLeave()
+                    try await self.waitFor { !hasSeat() }
+                    removal = client.state()
+                } else if step == .readmitted {
+                    grants.append(step)
+                    try await self.waitFor { hasSeat() }
+                    voice.connectionChanged(.connected, state: try XCTUnwrap(removal))
+                }
+            }
+            await voice.recover()
+            XCTAssertEqual(grants, [.restored, .readmitted])
+            XCTAssertNil(voice.channelId)
+            XCTAssertEqual(voice.errorMessage, "You were removed from voice.")
+            try await waitFor { !hasSeat() }
+            XCTAssertEqual(client.status(), .connected)
         }
 
         func testReplacementFailureWhileRipcordIsDownWaitsForReconnect() async throws {
