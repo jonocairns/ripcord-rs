@@ -25,7 +25,7 @@ use serde_json::json;
 use crate::{
     auth::{password, tokens, totp},
     client_ip::ClientIp,
-    db::{activity, now_ms},
+    db::{activity, fold_identity, now_ms},
     error::{ApiError, ApiResult},
     gateway,
     state::{AppState, SharedState},
@@ -152,25 +152,25 @@ struct UserRow {
 }
 
 async fn user_by_identity(state: &AppState, req: &LoginRequest) -> ApiResult<Option<UserRow>> {
-    // Use the original binary index first. An exact match always owns this
+    // Check both spellings in one snapshot. An exact match always owns this
     // attempt, even if another spelling would accept the supplied password.
-    let mut conn = state.db.write.acquire().await?;
+    let mut tx = state.db.read.begin().await?;
     let exact = sqlx::query_as(
         "SELECT id, password, banned, ban_reason, token_version, totp_secret IS NOT NULL AS totp_enabled
          FROM users WHERE identity = ?",
     )
     .bind(&req.identity)
-    .fetch_optional(&mut *conn)
+    .fetch_optional(&mut *tx)
     .await?;
     if exact.is_some() {
         return Ok(exact);
     }
     let mut matches = sqlx::query_as(
         "SELECT id, password, banned, ban_reason, token_version, totp_secret IS NOT NULL AS totp_enabled
-         FROM users WHERE identity = ? COLLATE username LIMIT 2",
+         FROM users WHERE identity_folded = ? LIMIT 2",
     )
-    .bind(&req.identity)
-    .fetch_all(&mut *conn)
+    .bind(fold_identity(&req.identity))
+    .fetch_all(&mut *tx)
     .await?;
     if matches.len() > 1 {
         return Err(if req.mode == Some(LoginMode::Register) {
@@ -295,12 +295,13 @@ async fn register(state: &AppState, req: &LoginRequest, owner_code: Option<&str>
     // Repeat the folded check under BEGIN IMMEDIATE. A competing registration
     // may have committed while we hashed the password. Roll back the invite too.
     let user_id: Option<i64> = sqlx::query_scalar(
-        "INSERT INTO users (identity, name, password, last_login_at, created_at)
-         SELECT ?1, ?2, ?3, ?4, ?4
-         WHERE NOT EXISTS (SELECT 1 FROM users WHERE identity = ?1 COLLATE username)
+        "INSERT INTO users (identity, identity_folded, name, password, last_login_at, created_at)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?5
+         WHERE NOT EXISTS (SELECT 1 FROM users WHERE identity_folded = ?2)
          RETURNING id",
     )
     .bind(&req.identity)
+    .bind(fold_identity(&req.identity))
     .bind(name)
     .bind(hash)
     .bind(now)

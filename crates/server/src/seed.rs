@@ -8,7 +8,7 @@ use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 
 use crate::{
     auth::password,
-    db::{Db, now_ms, sha256_hex},
+    db::{Db, fold_identity, now_ms, sha256_hex},
 };
 
 /// Seeds a new database: settings, the default categories and channels, the
@@ -94,12 +94,14 @@ pub async fn seed_if_empty(db: &Db) -> Result<()> {
 
     // User 1 authors the welcome message. The operator creates a separate account.
     let password_hash = password::hash(random_secret()).await?;
+    let identity = sha256_hex(&uuid::Uuid::now_v7().to_string());
     sqlx::query(
-        "INSERT INTO users (identity, name, password, bio, banner_color, last_login_at, created_at)
-         VALUES (?, 'Ripcord', ?, 'Hey, I am Ripcord!',
+        "INSERT INTO users (identity, identity_folded, name, password, bio, banner_color, last_login_at, created_at)
+         VALUES (?, ?, 'Ripcord', ?, 'Hey, I am Ripcord!',
             'linear-gradient(90deg, rgba(67,49,215,1) 30%, rgba(182,1,116,1) 100%)', ?, ?)",
     )
-    .bind(sha256_hex(&uuid::Uuid::now_v7().to_string()))
+    .bind(&identity)
+    .bind(fold_identity(&identity))
     .bind(password_hash)
     .bind(now)
     .bind(now)
