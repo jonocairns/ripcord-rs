@@ -32,7 +32,9 @@ struct ChatView: View {
     @State private var jumpHeight: CGFloat = 0
     @State private var userScrolling = false
     @State private var bottomVisible = true
-    @State private var barWidth: CGFloat = 0
+    @State private var detailsFrame = CGRect.zero
+    @State private var channelTitleWidth: CGFloat = 0
+    @State private var swiping = false
     @FocusState private var composing: Bool
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -92,33 +94,63 @@ struct ChatView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background { RipcordTheme.palette.chat.ignoresSafeArea() }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { barWidth = $0 }
+        .overlay(alignment: .top) {
+            if #available(iOS 26, *), let channel {
+                PageHeader(chatSwipe: $swiping) { margin in
+                    if let ids = channel.memberIds {
+                        GeometryReader { bounds in
+                            conversationLabel(channel, memberIds: ids, placement: .page)
+                                .dynamicTypeSize(...DynamicTypeSize.xLarge)
+                                .frame(width: detailsFrame.width)
+                                .position(x: detailsFrame.midX, y: bounds.size.height / 2)
+                        }
+                        .ignoresSafeArea(edges: .horizontal)
+                        .opacity(detailsFrame.isEmpty ? 0 : 1)
+                        .accessibilityElement(children: .ignore).accessibilityHidden(true)
+                    } else {
+                        let inset = margin + RipcordTheme.Space.md
+                        let buttons = CGFloat(actionCount) * RipcordTheme.Size.touch
+                        channelTitle(channel)
+                            .accessibilityElement(children: .ignore).accessibilityHidden(true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { channelTitleWidth = $0 }
+                            .padding(.leading, inset + RipcordTheme.Size.touch)
+                            .padding(.trailing, inset + buttons)
+                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    }
+                }
+            }
+        }
         .navigationTitle(destination.isDirect ? channel?.title ?? "" : "")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(RipcordTheme.palette.navigation, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
+        .toolbarBackground(barVisibility, for: .navigationBar)
         .toolbar {
-            let actions = (destination.isDirect ? 0 : 1) + (otherUnread > 0 ? 1 : 0) + (composing ? 1 : 0)
             if let channel, let ids = channel.memberIds {
                 ToolbarItem(placement: .principal) {
-                    conversationTitle(channel, memberIds: ids)
+                    Button { showingMembers = true } label: {
+                        if #available(iOS 26, *) {
+                            // UIKit shifts the title to make room for the trailing actions.
+                            // Freeze its resting frame while the page itself is moving.
+                            conversationLabel(channel, memberIds: ids, placement: .bar)
+                                .dynamicTypeSize(...DynamicTypeSize.xLarge)
+                                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                                    if !swiping { detailsFrame = frame }
+                                }
+                                .padding(.horizontal, RipcordTheme.Space.md)
+                                .contentShape(Rectangle())
+                        } else {
+                            conversationLabel(channel, memberIds: ids)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(channel.name), \(channel.topic ?? ""), Conversation details")
+                    .accessibilityIdentifier("chatTitle")
                 }
             } else if let channel {
-                if #available(iOS 26, *) {
-                    ToolbarItem(placement: .topBarLeading) {
-                        // Allow for the wider native margins on large phones and a gap on each side of the title.
-                        let buttons = CGFloat(1 + actions) * RipcordTheme.Size.touch
-                        let available = barWidth - buttons - 2 * (RipcordTheme.Space.xl + RipcordTheme.Space.lg)
-                        channelTitle(channel)
-                            .frame(maxWidth: max(0, available), alignment: .leading)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    .sharedBackgroundVisibility(.hidden)
-                } else {
-                    ToolbarItem(placement: .principal) { channelTitle(channel) }
-                }
+                ToolbarItem(placement: .principal) { channelHeading(channel) }
             }
-            if actions > 0 {
+            if actionCount > 0 {
                 ToolbarItem(placement: .topBarTrailing) { chatActions }
             }
         }
@@ -225,6 +257,15 @@ struct ChatView: View {
         }
     }
 
+    private var barVisibility: Visibility {
+        if #available(iOS 26, *) { return .hidden }
+        return .visible
+    }
+
+    private var actionCount: Int {
+        (destination.isDirect ? 0 : 1) + (otherUnread > 0 ? 1 : 0) + (composing ? 1 : 0)
+    }
+
     // Individual toolbar items add spacing that can push keyboard dismissal into More.
     private var chatActions: some View {
         HStack(spacing: 0) {
@@ -274,36 +315,47 @@ struct ChatView: View {
             Text(channel.name).foregroundStyle(RipcordTheme.palette.heading).lineLimit(1)
         }
         .font(RipcordTheme.Typography.title)
-        .accessibilityElement(children: .combine)
+    }
+
+    private func channelHeading(_ channel: ChatRoom) -> some View {
+        Group {
+            if #available(iOS 26, *) {
+                // The bar receives long presses even though the page draws the title.
+                Color.clear.frame(width: channelTitleWidth, height: RipcordTheme.Size.touch)
+                    .contentShape(Rectangle())
+            } else {
+                channelTitle(channel)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(channel.name)
         .accessibilityShowsLargeContentViewer { Text(channel.title) }
         .accessibilityValue(channel.welcomeTopic ?? "")
         .accessibilityAddTraits(.isHeader)
         .accessibilityIdentifier("chatTitle")
     }
 
-    private func conversationTitle(_ room: ChatRoom, memberIds: [Int64]) -> some View {
-        Button {
-            showingMembers = true
-        } label: {
-            HStack(spacing: RipcordTheme.Space.sm) {
-                DirectAvatar(session: session, memberIds: memberIds, group: destination.isGroup)
-                    .scaleEffect(0.8).frame(width: 36, height: 36)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(room.name).font(RipcordTheme.Typography.title).foregroundStyle(RipcordTheme.palette.heading)
-                        .truncationMode(.middle)
-                    if let topic = room.topic {
-                        Text(topic).font(RipcordTheme.Typography.timestamp).foregroundStyle(RipcordTheme.palette.secondary)
-                    }
+    private enum Placement { case page, bar, inline }
+
+    private func conversationLabel(_ room: ChatRoom, memberIds: [Int64], placement: Placement = .inline) -> some View {
+        HStack(spacing: RipcordTheme.Space.sm) {
+            DirectAvatar(session: session, memberIds: memberIds, group: destination.isGroup)
+                .scaleEffect(0.8).frame(width: 36, height: 36)
+                .opacity(placement == .bar ? 0 : 1)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(room.name).font(RipcordTheme.Typography.title).foregroundStyle(RipcordTheme.palette.heading)
+                    .truncationMode(.middle)
+                if let topic = room.topic {
+                    Text(topic).font(RipcordTheme.Typography.timestamp).foregroundStyle(RipcordTheme.palette.secondary)
                 }
-                .lineLimit(1)
-                Image(systemName: "chevron.right").font(RipcordTheme.Typography.section)
-                    .foregroundStyle(RipcordTheme.palette.secondary)
             }
-            .frame(minHeight: RipcordTheme.Size.touch).contentShape(Rectangle())
+            .lineLimit(1)
+            .opacity(placement == .bar ? 0 : 1)
+            Image(systemName: "chevron.right").font(RipcordTheme.Typography.section)
+                .foregroundStyle(RipcordTheme.palette.secondary)
+                .opacity(placement == .page ? 0 : 1)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(room.name), \(room.topic ?? ""), Conversation details")
-        .accessibilityIdentifier("chatTitle")
+        .frame(minHeight: RipcordTheme.Size.touch).contentShape(Rectangle())
     }
 
     // MARK: History
