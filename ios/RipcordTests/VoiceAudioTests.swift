@@ -34,8 +34,12 @@ final class VoiceAudioTests: XCTestCase {
         defer { try? file.close() }
         try file.seekToEnd()
         let deadline = ContinuousClock.now + .seconds(14)
+        var pending = Data()
         while .now < deadline {
-            for line in try file.readToEnd()?.split(separator: 10) ?? [] {
+            if let chunk = try file.readToEnd() { pending.append(chunk) }
+            while let newline = pending.firstIndex(of: 10) {
+                let line = pending[..<newline]
+                pending.removeSubrange(...newline)
                 guard let stats = try? JSONDecoder().decode(Stats.self, from: line),
                     let mic = stats.received.first(where: { $0.from == voice.myId && $0.source == "Microphone" }),
                     mic.live, mic.loud > limit else { continue }
