@@ -24,6 +24,10 @@ use crate::{
 
 const OWNER: &str = "olive";
 
+fn test_password() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
 /// A 307 preserves POST bodies and custom headers in a redirect-following client.
 pub async fn reject_redirects() -> Result<()> {
     use axum::{Router, response::Redirect};
@@ -66,8 +70,9 @@ pub async fn register_and_login(env: &Env) -> Result<()> {
         format!("unexpected fresh server info: {info:?}"),
     )?;
 
-    login(&auth, "ann", "ann-password").await?;
-    let (_, _, ready, _) = connect(&auth, "ANN", "ann-password").await?;
+    let password = test_password();
+    login(&auth, "ann", &password).await?;
+    let (_, _, ready, _) = connect(&auth, "ANN", &password).await?;
     ensure(
         ready.me.identity == "ann"
             && ready
@@ -76,7 +81,7 @@ pub async fn register_and_login(env: &Env) -> Result<()> {
                 .any(|m| m.id == ready.me.id && m.name == "ann"),
         "legacy combined login preserved username and profile",
     )?;
-    let (_, _, ready, _) = connect(&auth, "021-555-0199", "phone-password").await?;
+    let (_, _, ready, _) = connect(&auth, "021-555-0199", &test_password()).await?;
     ensure(
         ready
             .members
@@ -85,7 +90,7 @@ pub async fn register_and_login(env: &Env) -> Result<()> {
         "registration without a display name exposed a phone number",
     )?;
     let wrong = expect_err(
-        auth.login(&login_request("Ann", "not-her-password")).await,
+        auth.login(&login_request("Ann", &test_password())).await,
         ErrorCode::Unauthorized,
     )?;
     ensure(
@@ -483,7 +488,7 @@ pub async fn separate_sign_in_and_registration(env: &Env) -> Result<()> {
         "the server advertises separate registration",
     )?;
     let request = |identity: &str, mode: LoginMode| {
-        let mut request = login_request(identity, &format!("{identity}-password"));
+        let mut request = login_request(identity, &test_password());
         request.mode = Some(mode);
         request
     };
@@ -509,7 +514,8 @@ pub async fn separate_sign_in_and_registration(env: &Env) -> Result<()> {
         taken.field.as_deref() == Some("identity"),
         "a taken username names the identity field",
     )?;
-    let mut signin = request("sid", LoginMode::SignIn);
+    let mut signin = signup;
+    signin.mode = Some(LoginMode::SignIn);
     signin.identity = "SiD".into();
     signin.display_name = Some("Do not overwrite".into());
     let LoginResponse::Ok(tokens) = auth.login(&signin).await? else {
@@ -910,8 +916,8 @@ async fn reject_batches(env: &Env, token: &str) -> Result<()> {
 
 pub async fn two_factor(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
-    let (old_tokens, frank, ready, _frank_events) =
-        connect(&auth, "frank", "frank-password").await?;
+    let password = test_password();
+    let (old_tokens, frank, ready, _frank_events) = connect(&auth, "frank", &password).await?;
     let (_other, _, mut other_events) = auth.connect(&old_tokens.token).await?;
 
     let wrong = PasswordParams {
@@ -923,7 +929,7 @@ pub async fn two_factor(env: &Env) -> Result<()> {
     )?;
     let setup = frank
         .request::<TotpSetup>(PasswordParams {
-            password: "frank-password".into(),
+            password: password.clone(),
         })
         .await?;
     ensure(
@@ -973,10 +979,7 @@ pub async fn two_factor(env: &Env) -> Result<()> {
     auth.connect(&renewed.token).await?;
 
     let challenge = || async {
-        match auth
-            .login(&login_request("FrAnK", "frank-password"))
-            .await?
-        {
+        match auth.login(&login_request("FrAnK", &password)).await? {
             LoginResponse::TwoFactorRequired { challenge_token } => Ok(challenge_token),
             other => bail!("expected a 2FA challenge, got {other:?}"),
         }
@@ -1015,7 +1018,7 @@ pub async fn two_factor(env: &Env) -> Result<()> {
 
     // Regenerating replaces every unused recovery code.
     let password_and_code = |code: String| PasswordAndCodeParams {
-        password: "frank-password".into(),
+        password: password.clone(),
         code,
     };
     let regenerated = frank
@@ -1074,7 +1077,7 @@ pub async fn two_factor(env: &Env) -> Result<()> {
     )?;
     let status = frank.request::<TotpStatus>(Empty {}).await?;
     ensure(!status.enabled, "2FA is off")?;
-    login(&auth, "frank", "frank-password").await?;
+    login(&auth, "frank", &password).await?;
     auth.connect(&disabled.token).await?;
     Ok(())
 }

@@ -7660,6 +7660,7 @@ dependencies = [
  "futures-util",
  "livekit",
  "objc2 0.6.5",
+ "rand 0.10.5",
  "reqwest 0.13.5",
  "ripcord-client",
  "ripcord-protocol",
