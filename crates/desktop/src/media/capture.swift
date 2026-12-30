@@ -21,7 +21,7 @@ import ScreenCaptureKit
 public typealias RcVideoCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer) -> Void
 public typealias RcAudioCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<Float>, Int) -> Void
 public typealias RcEndedCallback = @convention(c) (UnsafeMutableRawPointer?) -> Void
-public typealias RcSourceCallback = @convention(c) (UnsafeMutableRawPointer?, Int32, UInt32, UnsafePointer<CChar>) -> Void
+public typealias RcSourceCallback = @convention(c) (UnsafeMutableRawPointer?, Int32, UInt32, UnsafePointer<CChar>, UInt32) -> Void
 public typealias RcCameraCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>, UnsafePointer<CChar>) -> Void
 
 private let pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
@@ -30,11 +30,29 @@ private let kindWindow: Int32 = 1
 private let kindSynthetic: Int32 = 2
 private let kindAudioApp: Int32 = 3
 
-// NSRunningApplication identifies one launch, even if the PID is reused.
-// As on Windows, refreshing the picker invalidates the previous tokens.
+// A CGWindowID identifies a window in this login session. Pin its owner's
+// launch too: neither a PID nor a bundle identifier identifies a launch.
+private enum Picture {
+    case window(CGWindowID, NSRunningApplication)
+    case display(CGDirectDisplayID, CFUUID)
+}
+
+// Refreshing the picker invalidates all tokens. Never recycle one, even
+// across kinds: zero means there is no eligible audio owner.
 private let pickerLock = NSLock()
 private var lastToken: UInt32 = 0
+private var pictures: [UInt32: Picture] = [:]
 private var audioApps: [UInt32: NSRunningApplication] = [:]
+
+private func nextToken() -> UInt32? {
+    guard lastToken < UInt32.max else { return nil }
+    lastToken += 1
+    return lastToken
+}
+
+private func displayUUID(_ id: CGDirectDisplayID) -> CFUUID? {
+    CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue()
+}
 
 // A minimized, hidden or off-Space app can still play sound. Keep these
 // results separate from the on-screen windows eligible for the picture.
@@ -119,18 +137,28 @@ private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
     }
 
     func start(kind: Int32, id: UInt32, width: Int, height: Int, audio: Int32, appToken: UInt32) async throws {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        // Preview and confirmation each check a fresh snapshot. Never interpret
+        // an expired picker token as a native window or display ID.
+        let applications = audio == 2 ? try await audioApplications() : []
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        let (picture, selected) = pickerLock.withLock { (pictures[id], audioApps[appToken]) }
         let filter: SCContentFilter
-        if kind == kindWindow {
-            guard let window = content.windows.first(where: { $0.windowID == id }) else {
+        switch (kind, picture) {
+        case (kindWindow, .window(let windowID, let owner)):
+            guard let window = content.windows.first(where: { $0.windowID == windowID }),
+                  let app = window.owningApplication, app.processID == owner.processIdentifier,
+                  !owner.isTerminated, NSRunningApplication(processIdentifier: app.processID) == owner else {
                 throw fail("That window is no longer open.")
             }
             filter = SCContentFilter(desktopIndependentWindow: window)
-        } else {
-            guard let display = content.displays.first(where: { $0.displayID == id }) else {
+        case (kindDisplay, .display(let displayID, let uuid)):
+            guard let display = content.displays.first(where: { $0.displayID == displayID }),
+                  displayUUID(displayID) == uuid else {
                 throw fail("That display is no longer available.")
             }
             filter = SCContentFilter(display: display, excludingWindows: [])
+        default:
+            throw fail("That source is no longer available. Choose it again.")
         }
         let configuration = SCStreamConfiguration()
         configuration.width = width
@@ -159,11 +187,11 @@ private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
             case 1:
                 audioFilter = SCContentFilter(display: display, excludingWindows: [])
             case 2:
-                let applications = try await audioApplications()
-                guard let selected = pickerLock.withLock({ audioApps[appToken] }),
+                guard let selected, !selected.isTerminated,
                       let app = applications.first(where: { $0.processID == selected.processIdentifier }),
                       app.processID != ProcessInfo.processInfo.processIdentifier,
-                      !selected.isTerminated else { throw fail("That audio app is no longer available.") }
+                      app.bundleIdentifier == selected.bundleIdentifier
+                else { throw fail("That audio app is no longer available.") }
                 let exit = DispatchSource.makeProcessSource(identifier: app.processID, eventMask: .exit, queue: audioQueue)
                 exit.setEventHandler { [weak self] in
                     self?.audioStopped = true
@@ -439,45 +467,72 @@ private final class CameraCapture: Capture, AVCaptureVideoDataOutputSampleBuffer
 }
 
 /// Lists displays (kind 0), windows (kind 1) and audio apps (kind 3) by
-/// calling `onSource` for each. Returns false when ScreenCaptureKit refuses,
+/// calling `onSource` for each. The last argument is the matching audio app
+/// token for a window, or zero. Returns false when ScreenCaptureKit refuses,
 /// as it does without Screen Recording permission.
 @_cdecl("rc_list_sources")
 public func rcListSources(_ ctx: UnsafeMutableRawPointer?, _ onSource: RcSourceCallback) -> Bool {
     let ownPID = ProcessInfo.processInfo.processIdentifier
-    let result = blocking { try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true) }
-    guard case .success(let content) = result else {
-        return false
+    // Pin launches before either ScreenCaptureKit query. A PID recycled
+    // between the on-screen and all-app snapshots cannot link two apps.
+    var launches: [pid_t: NSRunningApplication] = [:]
+    for app in NSWorkspace.shared.runningApplications {
+        let pid = app.processIdentifier
+        if pid > 0 && pid != ownPID { launches[pid] = app }
     }
-    for (index, display) in content.displays.enumerated() {
-        let name = "Screen \(index + 1) (\(display.width)×\(display.height))"
-        name.withCString { onSource(ctx, kindDisplay, display.displayID, $0) }
+    func launch(_ app: SCRunningApplication) -> NSRunningApplication? {
+        guard !app.applicationName.isEmpty, let running = launches[app.processID], !running.isTerminated,
+              NSRunningApplication(processIdentifier: app.processID) == running else { return nil }
+        return running
     }
-    for window in content.windows {
-        guard window.windowLayer == 0, window.frame.width >= 64, window.frame.height >= 64,
-              let app = window.owningApplication, app.processID != ownPID,
-              !app.applicationName.isEmpty
-        else { continue }
-        let title = window.title.map { $0.isEmpty ? app.applicationName : "\(app.applicationName): \($0)" }
-            ?? app.applicationName
-        title.withCString { onSource(ctx, kindWindow, window.windowID, $0) }
+    let result = blocking {
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        // A failed audio query should still leave the pictures available.
+        return (content, (try? await audioApplications()) ?? [])
     }
-    let applications = blocking { try await audioApplications() }
-    pickerLock.withLock {
+    return pickerLock.withLock {
+        pictures.removeAll()
         audioApps.removeAll()
-        guard case .success(let apps) = applications else { return }
+        guard case .success(let (content, apps)) = result else { return false }
+        var owners: [pid_t: UInt32] = [:]
         for app in apps {
-            guard app.processID > 0, app.processID != ownPID, !app.applicationName.isEmpty,
-                  let running = NSRunningApplication(processIdentifier: app.processID),
-                  running.activationPolicy == .regular, !running.isTerminated,
-                  running.bundleIdentifier == app.bundleIdentifier, lastToken < UInt32.max
+            guard let running = launch(app), running.activationPolicy == .regular,
+                  running.bundleIdentifier == app.bundleIdentifier, let token = nextToken()
             else { continue }
-            lastToken += 1
-            audioApps[lastToken] = running
+            audioApps[token] = running
+            owners[app.processID] = token
             let name = "\(app.applicationName) (\(app.processID))"
-            name.withCString { onSource(ctx, kindAudioApp, lastToken, $0) }
+            name.withCString { onSource(ctx, kindAudioApp, token, $0, 0) }
         }
+        for (index, display) in content.displays.enumerated() {
+            guard let uuid = displayUUID(display.displayID), let token = nextToken() else { continue }
+            pictures[token] = .display(display.displayID, uuid)
+            let name = "Screen \(index + 1) (\(display.width)×\(display.height))"
+            name.withCString { onSource(ctx, kindDisplay, token, $0, 0) }
+        }
+        for window in content.windows {
+            guard window.windowLayer == 0, window.frame.width >= 64, window.frame.height >= 64,
+                  let app = window.owningApplication, let running = launch(app), let token = nextToken()
+            else { continue }
+            pictures[token] = .window(window.windowID, running)
+            let title = window.title.map { $0.isEmpty ? app.applicationName : "\(app.applicationName): \($0)" }
+                ?? app.applicationName
+            let owner = running.bundleIdentifier == app.bundleIdentifier ? owners[app.processID] : nil
+            title.withCString { onSource(ctx, kindWindow, token, $0, owner ?? 0) }
+        }
+        return true
     }
-    return true
+}
+
+/// Resolve voice_bench's --share-window against the same listing as its audio.
+@_cdecl("rc_window_token")
+public func rcWindowToken(_ windowID: CGWindowID) -> UInt32 {
+    pickerLock.withLock {
+        pictures.first { _, picture in
+            guard case .window(let id, _) = picture else { return false }
+            return id == windowID
+        }?.key ?? 0
+    }
 }
 
 /// Lists cameras by unique id and name.

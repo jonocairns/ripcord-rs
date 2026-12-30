@@ -39,7 +39,7 @@ pub const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
 unsafe extern "C" {
     fn rc_list_sources(
         ctx: *mut c_void,
-        on_source: extern "C" fn(*mut c_void, i32, u32, *const c_char),
+        on_source: extern "C" fn(*mut c_void, i32, u32, *const c_char, u32),
     ) -> bool;
     fn rc_list_cameras(
         ctx: *mut c_void,
@@ -81,6 +81,8 @@ unsafe extern "C" {
 pub struct Source {
     pub source: ShareSource,
     pub name: String,
+    /// Eligible audio app token from this listing, never a name or a PID.
+    pub owner: Option<u32>,
 }
 
 #[derive(Default)]
@@ -101,7 +103,7 @@ pub struct Camera {
 /// Blocks, so call it off the main thread.
 #[cfg(target_os = "macos")]
 pub fn list_sources() -> Option<Sources> {
-    extern "C" fn on_source(ctx: *mut c_void, kind: i32, id: u32, name: *const c_char) {
+    extern "C" fn on_source(ctx: *mut c_void, kind: i32, id: u32, name: *const c_char, owner: u32) {
         // SAFETY: ctx is the listing below, alive for the call; name is a C string.
         let sources = unsafe { &mut *(ctx as *mut Sources) };
         let name = unsafe { CStr::from_ptr(name) }
@@ -112,7 +114,11 @@ pub fn list_sources() -> Option<Sources> {
             1 => ShareSource::Window(id),
             _ => return sources.apps.push((id, name)),
         };
-        sources.pictures.push(Source { source, name });
+        sources.pictures.push(Source {
+            source,
+            name,
+            owner: (owner != 0).then_some(owner),
+        });
     }
     let mut sources = Sources::default();
     // SAFETY: the callback only runs during the call.
@@ -178,8 +184,7 @@ pub struct Sink {
     pub frames: AtomicU64,
     /// Frames libwebrtc's adapter refused.
     pub dropped: AtomicU64,
-    /// Only camera sinks notify the local preview. A late driver can only
-    /// write to its own slot, never to the replacement camera's.
+    /// A late driver can only write to its own local preview slot.
     pub(super) preview: Option<Arc<super::CameraPreview>>,
     latest: Mutex<Option<Frame>>,
     /// Called once if capture stops on its own: a closed window, an unplugged
@@ -330,6 +335,49 @@ pub struct Capture {
     pub sink: Arc<Sink>,
 }
 
+/// The picker owns the receiver. Closing it or choosing another source stops
+/// this capture, including while waiting for the first frame. No track is
+/// created and the session's camera mirror setting never enters this path.
+pub(crate) async fn preview(source: ShareSource, frames: tokio::sync::mpsc::Sender<Frame>) {
+    let preset = Preset {
+        name: "preview",
+        width: 320,
+        height: 180,
+        fps: 10,
+    };
+    let (stop, stopped) = watch::channel(());
+    let mut sink = Sink::new(NativeVideoSource::default(), None, stopped, || {});
+    let preview = Arc::new(super::CameraPreview::default());
+    let mut changes = preview.frames.subscribe();
+    sink.preview = Some(preview);
+    let capture = tokio::select! {
+        biased;
+        _ = frames.closed() => return,
+        result = Capture::screen(source, preset, ShareSound::Off, sink) => match result {
+            Ok(capture) => capture,
+            Err(_) => return,
+        },
+    };
+    let mut check = tokio::time::interval(Duration::from_secs(5));
+    check.tick().await;
+    loop {
+        tokio::select! {
+            _ = frames.closed() => break,
+            _ = changes.changed() => {
+                let Some(frame) = capture.sink.preview() else { break };
+                if frames.send(frame).await.is_err() { break; }
+            }
+            // A static screen can go indefinitely without a second frame.
+            _ = check.tick() => {
+                if !capture.sink.current(true) || capture.sink.preview().is_none() { break; }
+            }
+        }
+    }
+    drop(frames);
+    drop(stop);
+    capture.stop().await;
+}
+
 // SAFETY: the Swift capture object may be stopped from any thread, and the
 // handle is only used by Drop, which has the capture to itself. The sink is
 // made of atomics, locks, and thread-safe libwebrtc handles.
@@ -351,6 +399,7 @@ impl Capture {
         sink: Sink,
     ) -> Result<Capture> {
         let (kind, id) = match source {
+            ShareSource::Display(0) => return Err(anyhow!("Invalid display id")),
             ShareSource::Window(0) => return Err(anyhow!("Invalid window id")),
             ShareSource::Display(id) => (0, id),
             ShareSource::Window(id) => (1, id),

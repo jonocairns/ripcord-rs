@@ -481,6 +481,7 @@ pub struct Snapshot {
     pub(crate) muted_videos: HashSet<TrackSid>,
     pub watching: HashMap<TrackSid, WatchedVideo>,
     pub sharing: Option<(ShareSource, Preset)>,
+    pending_shares: usize,
     /// The camera's device id while on (empty for the default camera).
     pub camera: Option<String>,
     camera_sink: std::sync::Weak<Sink>,
@@ -495,6 +496,12 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Offer Stop instead of a private picker as soon as the user confirms,
+    /// even while the worker is still opening a device or publishing.
+    pub(crate) fn sharing_or_starting(&self) -> bool {
+        self.pending_shares != 0 || self.sharing.is_some()
+    }
+
     /// Latest local camera frame, independent of any remote subscription.
     pub fn preview(&self) -> Option<Frame> {
         self.camera_sink.upgrade()?.preview()
@@ -725,7 +732,10 @@ impl Session {
                 Some(self.stop_mic.subscribe())
             }
             Cmd::Camera(Some(_)) | Cmd::SwitchCamera(_) => Some(self.stop_camera.subscribe()),
-            Cmd::Share(Some(_)) => Some(self.stop_share.subscribe()),
+            Cmd::Share(Some(_)) => {
+                self.shared.snapshot.lock().unwrap().pending_shares += 1;
+                Some(self.stop_share.subscribe())
+            }
             Cmd::Camera(None) => {
                 self.stop_camera.send_replace(());
                 self.shared.preview.frames.send_replace(());
@@ -1006,7 +1016,13 @@ impl Worker {
             tokio::select! {
                 cmd = cmds.recv() => match cmd {
                     _ if cmds.is_closed() => break,
-                    Some(Request::Control(cmd, stop)) => self.command(cmd, stop).await,
+                    Some(Request::Control(cmd, stop)) => {
+                        let starting = matches!(cmd, Cmd::Share(Some(_)));
+                        self.command(cmd, stop).await;
+                        if starting {
+                            self.shared.update(|s| s.pending_shares -= 1);
+                        }
+                    }
                     Some(Request::SubscribeRoom(tx)) => {
                         let _ = tx.send(self.room.subscribe());
                     }

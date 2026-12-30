@@ -4408,17 +4408,18 @@ fn voice_stage_keeps_chat_and_watched_media() {
     h.click("stage-voice-mute");
     assert!(h.cx.update(|_, cx| voice.read(cx).mic_muted));
 
-    // Switching from a whole display to a window and choosing quality must
-    // never start capture until the user confirms the selected source.
+    // Expired picker tokens must not select a different source or publish.
     h.cx.simulate_accessibility_activation();
     let sources = vec![
         Source {
-            source: ShareSource::Display(1),
+            source: ShareSource::Display(0),
             name: "Main display".into(),
+            owner: None,
         },
         Source {
-            source: ShareSource::Window(2),
+            source: ShareSource::Window(0),
             name: "Notes".into(),
+            owner: None,
         },
     ];
     let sources = Sources {
@@ -4435,6 +4436,12 @@ fn voice_stage_keeps_chat_and_watched_media() {
     h.cx.simulate_keystrokes("tab");
     h.press_enter();
     h.accessible("Button", "Share window");
+    h.wait_until("unavailable window", |cx| {
+        cx.debug_bounds("share-unavailable").is_some()
+    });
+    h.click("share-start");
+    assert!(h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(h.cx.debug_bounds("share-preview").is_none());
     h.accessible("Button", "Resolution: 1080p");
     h.accessible("Button", "FPS: 60");
     h.cx.simulate_keystrokes("tab tab");
@@ -4926,24 +4933,35 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     };
     for round in 0..2 {
         if round == 0 {
-            // Picking a source only selects it; the button names what it
-            // will share and starts it.
+            // The preview and the matching app are both local until confirmation.
             let sources = vec![
                 Source {
                     source: ShareSource::Synthetic,
                     name: "Test pattern".into(),
+                    owner: Some(17),
                 },
                 Source {
-                    source: ShareSource::Window(u32::MAX),
-                    name: "Notes".into(),
+                    source: ShareSource::Window(0),
+                    name: "Test pattern".into(),
+                    owner: None,
                 },
             ];
-            let weak = voice.downgrade();
-            let sources = Sources {
-                pictures: sources,
-                apps: vec![(17, "Music".into())],
+            let listing = || Sources {
+                pictures: sources.clone(),
+                apps: vec![(24, "Another app".into()), (17, "Music".into())],
             };
-            h.cx.update(|window, cx| open_picker(weak, sources, window, cx));
+            h.cx.update(|window, cx| open_picker(voice.downgrade(), listing(), window, cx));
+            click(h.cx, "share-source-0");
+            h.wait_until("local preview", |cx| {
+                cx.debug_bounds("share-preview").is_some()
+            });
+            h.accessible("Button", "Share audio: No audio");
+            click(h.cx, "share-suggested");
+            h.accessible("Button", "Share audio: App: Music");
+            click(h.cx, "share-cancel");
+            assert!(!sharing(h.cx));
+            assert!(h.cx.update(|_, cx| voice.read(cx).share_name.is_none()));
+            h.cx.update(|window, cx| open_picker(voice.downgrade(), listing(), window, cx));
             click(h.cx, "share-resolution");
             h.cx.simulate_keystrokes("down enter");
             h.accessible("Button", "Resolution: 720p");
@@ -4953,17 +4971,35 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
             h.accessible("Button", "FPS: 120");
             h.accessible("Button", "Share audio: No audio");
             click(h.cx, "share-audio");
-            h.cx.simulate_keystrokes("down down down enter");
+            h.cx.simulate_keystrokes("down down down down enter");
+            click(h.cx, "share-source-0");
+            h.wait_until("preview before switching", |cx| {
+                cx.debug_bounds("share-preview").is_some()
+            });
             click(h.cx, "share-source-1");
             h.accessible("Button", "Share window");
+            h.wait_until("closed window", |cx| {
+                cx.debug_bounds("share-unavailable").is_some()
+            });
+            assert!(h.cx.debug_bounds("share-preview").is_none());
             click(h.cx, "share-source-0");
+            h.wait_until("preview after switching", |cx| {
+                cx.debug_bounds("share-preview").is_some()
+            });
             h.accessible("Button", "Share test pattern");
             h.accessible("Button", "Share audio: App: Music");
             assert!(!sharing(h.cx), "selecting a source does not share it");
             // The other source, resolution, FPS, audio, Cancel, then Share.
             h.cx.simulate_keystrokes("tab tab tab tab tab tab");
+            // Hold the worker before it can publish. A late source listing
+            // must not show a private preview on the outgoing display.
+            let changes =
+                h.cx.update(|_, cx| voice.read(cx).session.as_ref().unwrap().subscribe());
+            let stall = changes.borrow();
             h.press_enter();
+            h.cx.update(|window, cx| open_picker(voice.downgrade(), listing(), window, cx));
             assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
+            drop(stall);
             rt.block_on(walt.wait_received(
                 me,
                 TrackSource::ScreenshareAudio,
@@ -4980,6 +5016,7 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
                         pictures: vec![Source {
                             source: ShareSource::Synthetic,
                             name: "Test pattern".into(),
+                            owner: None,
                         }],
                         apps: vec![],
                     },
@@ -4990,6 +5027,10 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
             h.accessible("Button", "Share audio: No audio");
             h.accessible("Button", "Resolution: 720p");
             h.accessible("Button", "FPS: 120");
+            click(h.cx, "share-source-0");
+            h.wait_until("silent preview", |cx| {
+                cx.debug_bounds("share-preview").is_some()
+            });
             click(h.cx, "share-start");
         }
         let frame = rt
@@ -5097,11 +5138,26 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     rt.block_on(watcher(&mut events, true));
     rt.block_on(watcher(&mut events, false));
 
-    // Leaving frees the seat.
+    // Leaving frees the seat and cancels even a local-only preview.
+    let sources = Sources {
+        pictures: vec![Source {
+            source: ShareSource::Synthetic,
+            name: "Test pattern".into(),
+            owner: None,
+        }],
+        apps: vec![],
+    };
+    h.cx.update(|window, cx| open_picker(voice.downgrade(), sources, window, cx));
+    click(h.cx, "share-source-0");
+    h.wait_until("local preview before leaving", |cx| {
+        cx.debug_bounds("share-preview").is_some()
+    });
     h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
     h.wait_until("the desktop out of voice", |cx| {
         cx.update(|_, cx| c.read(cx).state.my_voice().is_none())
     });
+    assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(h.cx.debug_bounds("share-preview").is_none());
     assert_eq!(cues.try_iter().collect::<Vec<_>>(), [Sound::Leave]);
 
     // Signing out and quitting free the seat too, rather than leaving a

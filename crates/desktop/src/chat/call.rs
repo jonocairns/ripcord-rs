@@ -448,7 +448,7 @@ impl ChatView {
         let colors = palette(cx);
         let voice = self.voice.read(cx);
         let (allowed, sharing, camera) = voice
-            .read(|s| (s.allowed, s.sharing.is_some(), s.camera.is_some()))
+            .read(|s| (s.allowed, s.sharing_or_starting(), s.camera.is_some()))
             .unwrap_or_default();
         let can_start = capture::SUPPORTED && !self.reconnecting_voice(cx);
         let deafened = voice.deafened;
