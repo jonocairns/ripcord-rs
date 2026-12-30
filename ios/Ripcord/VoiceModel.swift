@@ -209,15 +209,16 @@ final class VoiceModel {
             muteIntent.toggle()
         }
         changedAudio(.mute, silenced: micMuted)
-        InteractionSounds.play(muteIntent ? .mute : .unmute)
+        InteractionSounds.play(muteIntent ? .mute : .unmute, changingMicrophone: true)
     }
 
     /// Deafening stops all incoming audio and the microphone.
     func toggleDeafen() {
         guard channelId != nil else { return }
+        let wasMuted = micMuted
         deafened.toggle()
         changedAudio(.deafen, silenced: deafened)
-        InteractionSounds.play(deafened ? .deafen : .undeafen)
+        InteractionSounds.play(deafened ? .deafen : .undeafen, changingMicrophone: wasMuted != micMuted)
     }
 
     func refreshAudioRoute() {
