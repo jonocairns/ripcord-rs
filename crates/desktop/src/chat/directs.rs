@@ -42,27 +42,33 @@ impl DirectNames {
     // Resolve before filtering so search, blocking and group membership never
     // change which suffix identifies a person.
     pub(crate) fn new(state: &ripcord_client::State) -> Self {
+        Self::from_names(state.members.values().map(|m| (m.id, m.name.as_str())))
+    }
+
+    pub(crate) fn from_names<'a>(names: impl Iterator<Item = (i64, &'a str)>) -> Self {
         let mut seen = HashMap::new();
         let mut labels = HashMap::new();
-        for member in state.members.values() {
-            if let Some(other) = seen.insert(member.name.to_lowercase(), member) {
-                for m in [other, member] {
-                    labels
-                        .entry(m.id)
-                        .or_insert_with(|| format!("{} #{}", m.name, m.id));
+        for (id, name) in names {
+            if let Some(other) = seen.insert(name.to_lowercase(), (id, name)) {
+                for (id, name) in [other, (id, name)] {
+                    labels.entry(id).or_insert_with(|| format!("{name} #{id}"));
                 }
             }
         }
         Self(Arc::new(labels))
     }
 
+    pub(crate) fn resolve<'a>(&'a self, id: i64, name: &'a str) -> &'a str {
+        self.0.get(&id).map_or(name, String::as_str)
+    }
+
     pub(crate) fn label<'a>(&'a self, member: &'a Member) -> &'a str {
-        self.0.get(&member.id).map_or(&member.name, String::as_str)
+        self.resolve(member.id, &member.name)
     }
 }
 
 impl ChatView {
-    pub(super) fn direct_member_name(&self, id: i64) -> String {
+    pub(crate) fn direct_member_name(&self, id: i64) -> String {
         self.state.members.get(&id).map_or_else(
             || format!("User {id}"),
             |m| self.direct_names.label(m).to_owned(),

@@ -195,45 +195,15 @@ impl SettingsView {
             changes.quota.unwrap_or(editor.saved.quota),
             editor.saved.used_bytes,
         );
-        let view = cx.weak_entity();
-        let confirm = cx.focus_handle();
-        window.open_alert_dialog(cx, move |dialog, window, cx| {
-            let save = view.clone();
-            let view = view.clone();
-            let confirm = confirm.clone();
-            let available = window.viewport_size().width - crate::ui_px(24., cx);
-            let cancel = Button::new("cancel-deletion")
-                .label("Cancel")
-                .on_click(|_, window, cx| window.close_dialog(cx));
-            let allow = Button::new("allow-deletion")
-                .danger()
-                .label("Allow deletion")
-                .debug_selector(|| "allow-deletion".into())
-                .track_focus(&confirm)
-                .on_click(move |_, window, cx| {
-                    window.close_dialog(cx);
-                    save.update(cx, |this, cx| {
-                        this.request_storage(Some(changes), window, cx)
-                    })
-                    .ok();
-                });
-            dialog
-                .centered()
-                .width(crate::ui_px(420., cx).min(available))
-                .title("Allow automatic deletion?")
-                .description(warning.clone())
-                .footer(DialogFooter::new().child(cancel).child(allow))
-                // Enter defaults to OK in stock alerts, even with Cancel focused.
-                .on_ok(move |_, window, cx| {
-                    if confirm.is_focused(window) {
-                        view.update(cx, |this, cx| {
-                            this.request_storage(Some(changes), window, cx)
-                        })
-                        .ok();
-                    }
-                    true
-                })
-        });
+        admin::confirm(
+            &cx.weak_entity(),
+            "Allow automatic deletion?".into(),
+            warning,
+            "Allow deletion",
+            window,
+            cx,
+            move |this, window, cx| this.request_storage(Some(changes), window, cx),
+        );
     }
 
     pub(super) fn render_storage(&self, stacked: bool, cx: &Context<Self>) -> gpui::AnyElement {
@@ -382,7 +352,7 @@ impl SettingsView {
                 .mt(space::MD).type_role(Type::Title).text_color(if full { colors.danger } else { colors.heading }).child(usage))
             .children(meter)
             .child(section_break(cx))
-            .child(setting_row("Allow uploads", "Applies to attachments, profile images, emoji and the server logo.", cx)
+            .child(setting_row("Allow uploads", "Save storage to apply changes to attachments, profile images, emoji and the server logo.", cx)
                 .child(div().debug_selector(|| "allow-uploads".into()).child(uploads)))
             .child(section_title("Limits", "Enter whole sizes in B, KiB, MiB, GiB or TiB. Set a quota to 0 for unlimited storage.", cx).mt(space::LG))
             .child(h_flex().items_start().gap(space::MD).when(stacked, |row| row.flex_col().items_stretch()).children(fields))

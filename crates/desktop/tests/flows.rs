@@ -815,6 +815,9 @@ fn sign_in_pick_a_channel_and_see_presence() {
     h.cx.simulate_click(overview, Default::default());
     h.cx.run_until_parked();
     assert_eq!(h.cx.update(|_, cx| settings.read(cx).page), Page::Server);
+    for action in ["manage-access", "open-invites", "save-server"] {
+        assert!(h.cx.debug_bounds(action).is_none(), "{action}");
+    }
     h.cx.simulate_keystrokes("escape");
     h.cx.run_until_parked();
     assert!(h.cx.update(|_, cx| chat.read(cx).settings.is_none()));
@@ -1660,8 +1663,11 @@ fn an_owner_sets_the_server_password_and_registration_from_access() {
     let open =
         h.cx.update(|_, cx| chat.read(cx).state.server.allow_new_users);
 
-    // Details and access share a page, but the password is not part of Save.
+    // Overview links to live access controls, separate from saving details.
     assert!(h.cx.debug_bounds("save-server").is_some());
+    assert!(h.cx.debug_bounds("change-server-password").is_none());
+    click(h.cx, "manage-access");
+    assert!(h.cx.debug_bounds("save-server").is_none());
     assert!(h.cx.debug_bounds("change-server-password").is_some());
     assert!(!server(&mut h).has_password);
 
@@ -1671,21 +1677,33 @@ fn an_owner_sets_the_server_password_and_registration_from_access() {
     let input =
         h.cx.update(|_, cx| settings.read(cx).inputs.server_password.clone());
     h.cx.update(|w, cx| input.update(cx, |i, cx| i.set_value("shared-secret", w, cx)));
-    // Cancelling a Details draft keeps the pending password.
+    // Cancelling a Details draft keeps the pending password and the live change.
+    click(h.cx, "allow-new-users");
+    h.wait_until("registration changed", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.server.allow_new_users != open)
+    });
+    click(h.cx, "page-Overview");
     let server_name =
         h.cx.update(|_, cx| settings.read(cx).inputs.server_name.clone());
     h.cx.update(|w, cx| server_name.update(cx, |i, cx| i.set_value("Draft name", w, cx)));
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("draft-Access").is_some());
+    assert!(h.cx.debug_bounds("draft-Overview").is_some());
     click(h.cx, "cancel-server");
     assert_eq!(
         h.cx.update(|_, cx| server_name.read(cx).value().to_string()),
         server(&mut h).name
     );
     assert_eq!(h.cx.update(|_, cx| input.read(cx).value()), "shared-secret");
+    assert_ne!(server(&mut h).allow_new_users, open);
+    assert!(h.cx.debug_bounds("draft-Overview").is_none());
+    click(h.cx, "page-Access");
     click(h.cx, "set-server-password");
+    assert!(h.cx.debug_bounds("draft-Access").is_none());
     h.wait_until("the server password", |cx| {
         cx.update(|_, cx| chat.read(cx).state.server.has_password)
+            && cx.debug_bounds("set-server-password").is_none()
     });
-    assert!(h.cx.debug_bounds("set-server-password").is_none());
     let rt = tokio();
     let login = |server_password: Option<&str>| {
         rt.block_on(Auth::new(&host.url()).login(&LoginRequest {
@@ -1714,13 +1732,13 @@ fn an_owner_sets_the_server_password_and_registration_from_access() {
     });
     assert!(matches!(login(None), Ok(LoginResponse::Ok(_))));
 
-    // Registration switches immediately, both ways.
-    for want in [!open, open] {
-        click(h.cx, "allow-new-users");
-        h.wait_until("the registration setting", |cx| {
-            cx.update(|_, cx| chat.read(cx).state.server.allow_new_users == want)
-        });
-    }
+    click(h.cx, "allow-new-users");
+    h.wait_until("the original registration setting", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.server.allow_new_users == open)
+    });
+    assert!(h.cx.debug_bounds("draft-Access").is_none());
+    click(h.cx, "open-invites");
+    assert_eq!(h.cx.update(|_, cx| settings.read(cx).page), Page::Invites);
 }
 
 #[test]
@@ -1774,7 +1792,7 @@ fn storage_counts_stored_files_and_confirms_automatic_deletion() {
     h.press_enter();
     assert_eq!(read().overflow_action, StorageOverflowAction::Prevent);
     h.click("save-storage");
-    h.click("allow-deletion");
+    h.click("confirm-admin");
     h.wait_until("unlimited quota", |cx| {
         cx.debug_bounds("draft-Storage").is_none()
     });
@@ -1796,7 +1814,7 @@ fn storage_counts_stored_files_and_confirms_automatic_deletion() {
     assert_eq!(read().quota, 0);
     edit(&mut h, "server-quota", "1 KiB");
     h.click("save-storage");
-    h.click("allow-deletion");
+    h.click("confirm-admin");
     h.wait_until("finite quota", |cx| {
         cx.debug_bounds("draft-Storage").is_none()
     });
@@ -2002,11 +2020,12 @@ fn an_owner_opens_every_admin_page() {
             Page::Appearance,
             Page::Voice,
             Page::Server,
-            Page::Storage,
+            Page::Access,
+            Page::Invites,
             Page::Channels,
             Page::Roles,
-            Page::Invites,
-            Page::Emoji
+            Page::Emoji,
+            Page::Storage,
         ]
     );
     // In a short window the wheel must reach the sidebar over unselected rows.
@@ -2032,6 +2051,7 @@ fn an_owner_opens_every_admin_page() {
     for (selector, page) in [
         ("page-Voice & video", Page::Voice),
         ("page-Overview", Page::Server),
+        ("page-Access", Page::Access),
         ("page-Storage", Page::Storage),
         ("page-Channels", Page::Channels),
         ("page-Roles", Page::Roles),
@@ -3691,7 +3711,7 @@ fn an_owner_confirms_channel_privacy_and_keeps_its_overrides() {
     let client: Arc<Client> = h.cx.update(|_, cx| chat.read(cx).client.clone());
     let rt = tokio();
 
-    // A channel of its own, with a View-only override for this owner.
+    // A legacy text override also grants a voice permission the editor doesn't show.
     let (category_id, me) = h.cx.update(|_, cx| {
         let state = &chat.read(cx).state;
         (*state.categories.keys().min().unwrap(), state.me.id)
@@ -3712,7 +3732,7 @@ fn an_owner_confirms_channel_privacy_and_keeps_its_overrides() {
     rt.block_on(
         client.request::<SetChannelOverride>(SetChannelOverrideParams {
             subject,
-            permissions: vec![ChannelPermission::ViewChannel],
+            permissions: vec![ChannelPermission::ViewChannel, ChannelPermission::Join],
         }),
     )
     .unwrap();
@@ -3796,6 +3816,46 @@ fn an_owner_confirms_channel_privacy_and_keeps_its_overrides() {
         });
         assert_eq!(overrides(), before);
     }
+    // Enter on the initially focused Cancel must not remove the override.
+    let remove = format!("override-delete-{}", me * 2).leak();
+    h.wait_until("override loaded", |cx| cx.debug_bounds(remove).is_some());
+    click(h.cx, remove);
+    assert!(h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert_eq!(overrides(), before);
+    // Clearing the only visible grant must leave no hidden voice grants.
+    click(h.cx, format!("override-{}-ViewChannel", me * 2).leak());
+    h.wait_until("text permissions saved", |cx| {
+        cx.debug_bounds("add-override").is_some()
+    });
+    assert!(overrides()[0].permissions.is_empty());
+    click(h.cx, remove);
+    h.cx.simulate_keystrokes("tab enter");
+    h.wait_until("override removed", |cx| cx.debug_bounds(remove).is_none());
+    assert!(overrides().is_empty());
+    click(h.cx, "add-override");
+    h.cx.simulate_keystrokes("down enter");
+    h.cx.run_until_parked();
+    assert!(h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    h.cx.simulate_keystrokes("tab enter");
+    h.wait_until("role override added", |cx| {
+        cx.debug_bounds("add-override").is_some()
+    });
+    let grants = overrides();
+    assert!(grants[0].role_id.is_some());
+    assert_eq!(grants[0].permissions.len(), 2);
+    assert!(
+        grants[0]
+            .permissions
+            .contains(&ChannelPermission::ViewChannel)
+    );
+    assert!(
+        grants[0]
+            .permissions
+            .contains(&ChannelPermission::SendMessages)
+    );
     rt.block_on(client.request::<DeleteChannel>(ChannelIdParams { channel_id: id }))
         .unwrap();
 }
