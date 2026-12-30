@@ -4621,6 +4621,109 @@ fn voice_stage_keeps_chat_and_watched_media() {
     // The sidebar badge can be below the fold at 150% in a populated server.
     h.click(format!("stop-watching-screen-{}", share.user_id).leak());
     assert!(h.cx.debug_bounds(last).is_none());
+
+    // With a pin, a second watch and both outgoing sources at 150%, the
+    // previews must still leave room for the call controls.
+    h.cx.update(|_, cx| {
+        voice.update(cx, |v, _| {
+            use ripcord_desktop::media::{Cmd, P720_30};
+            let session = v.session.as_ref().unwrap();
+            session.send(Cmd::Camera(Some("ripcord:synthetic".into())));
+            session.send(Cmd::Share(Some((
+                ShareSource::Synthetic,
+                ShareSound::Off,
+                P720_30,
+            ))));
+        })
+    });
+    h.wait_until("both local previews on stage", |cx| {
+        cx.debug_bounds("camera-preview").is_some() && cx.debug_bounds("screen-preview").is_some()
+    });
+    for id in ["stop-camera", "stop-sharing", "stage-voice-leave"] {
+        let bounds = h.cx.debug_bounds(id).unwrap();
+        assert!(
+            bounds.right() <= gpui::px(640.) && bounds.bottom() <= gpui::px(480.),
+            "{id}: {bounds:?}"
+        );
+    }
+    h.click("toggle-previews");
+    h.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(820.)));
+    h.cx.run_until_parked();
+    assert!(unread(h.cx) > 0);
+    h.click("back-to-chat");
+    h.wait_until("visible chat marked read", |cx| unread(cx) == 0);
+    assert_eq!(h.cx.update(|_, cx| input.read(cx).value()), "Unsent");
+    assert!(h.cx.debug_bounds("watched-video").is_some());
+    assert!(h.cx.debug_bounds("chat-pane").is_some());
+    h.accessible("Button", "Show your previews");
+    h.accessible("Button", "Stop camera");
+    h.accessible("Button", "Stop sharing");
+    assert!(h.cx.debug_bounds("camera-preview").is_none());
+    assert!(h.cx.debug_bounds("screen-preview").is_none());
+
+    // At 150%, scroll the attachments rather than push Send below the window.
+    h.click("toggle-previews");
+    h.cx.simulate_resize(gpui::size(gpui::px(960.), gpui::px(480.)));
+    let paths = (1..=3)
+        .map(|i| {
+            let path = h._dir.0.join(format!("notes-{i}.txt"));
+            std::fs::write(&path, format!("Note {i}")).unwrap();
+            path
+        })
+        .collect();
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.attach_paths(paths, window, cx)));
+    h.wait_until("three attachments alongside both previews", |cx| {
+        cx.debug_bounds("camera-preview").is_some()
+            && cx.debug_bounds("screen-preview").is_some()
+            && cx.update(|_, cx| chat.read(cx).draft.pending.len() == 3)
+    });
+    for id in [
+        "stop-camera",
+        "stop-sharing",
+        "send-message",
+        "composer-bar",
+    ] {
+        let bounds = h.cx.debug_bounds(id).unwrap();
+        assert!(
+            bounds.right() <= gpui::px(960.) && bounds.bottom() <= gpui::px(480.),
+            "{id}: {bounds:?}"
+        );
+    }
+    // A full-length draft must still leave room to remove a file and send.
+    let draft = "One\nTwo\nThree\nFour\nFive\nSix\nSeven\nEight";
+    h.cx.update(|window, cx| input.update(cx, |i, cx| i.set_value(draft, window, cx)));
+    h.cx.run_until_parked();
+    let bar = h.cx.debug_bounds("composer-bar").unwrap();
+    let first_file = h.cx.debug_bounds("remove-pending-0").unwrap();
+    assert!(bar.bottom() <= gpui::px(480.) && first_file.bottom() <= bar.top());
+    h.cx.simulate_event(gpui::ScrollEvent {
+        position: first_file.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-500.))),
+        ..Default::default()
+    });
+    h.cx.run_until_parked();
+    for id in ["remove-pending-2", "remove-pending-1"] {
+        assert!(
+            h.cx.debug_bounds(id).unwrap().bottom()
+                <= h.cx.debug_bounds("composer-bar").unwrap().top()
+        );
+        h.click(id);
+    }
+    h.click("send-message");
+    h.wait_until("all eight lines and the remaining file sent", |cx| {
+        cx.update(|_, cx| {
+            let chat = chat.read(cx);
+            chat.draft.pending.is_empty()
+                && chat
+                    .messages
+                    .read(cx)
+                    .messages
+                    .iter()
+                    .any(|m| m.content == draft && m.files.len() == 1)
+        })
+    });
+    h.cx.update(|window, cx| input.update(cx, |i, cx| i.set_value("Unsent", window, cx)));
+    h.click("toggle-previews");
     h.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(820.)));
     h.cx.run_until_parked();
     h.click("open-settings");
@@ -4628,12 +4731,18 @@ fn voice_stage_keeps_chat_and_watched_media() {
     h.click("restore-defaults");
     h.click("apply-preview");
     h.click("back-to-chat");
-    assert!(unread(h.cx) > 0);
-    h.click("back-to-chat");
-    h.wait_until("visible chat marked read", |cx| unread(cx) == 0);
-    assert_eq!(h.cx.update(|_, cx| input.read(cx).value()), "Unsent");
-    assert!(h.cx.debug_bounds("watched-video").is_some());
-    assert!(h.cx.debug_bounds("chat-pane").is_some());
+    h.click("stop-camera");
+    h.wait_until("only the share is live", |cx| {
+        cx.debug_bounds("stop-camera").is_none() && cx.debug_bounds("stop-sharing").is_some()
+    });
+    h.click("toggle-previews");
+    h.wait_until("screen preview in chat", |cx| {
+        cx.debug_bounds("screen-preview").is_some()
+    });
+    h.click("stop-sharing");
+    h.wait_until("both local sources stopped", |cx| {
+        cx.debug_bounds("self-view").is_none()
+    });
     h.cx.simulate_resize(gpui::size(gpui::px(680.), gpui::px(760.)));
     h.cx.run_until_parked();
     let large = h.cx.debug_bounds(camera).unwrap();
@@ -6177,8 +6286,9 @@ fn recovery_call(outage_secs: u64, rtc_delay: Duration) {
             })
         });
         grid_frames(h, &voice, &[(peer.user_id, TrackSource::Screenshare, 320)]);
-        h.wait_until("local camera alongside the watched share", |cx| {
+        h.wait_until("both local previews alongside the watched share", |cx| {
             cx.debug_bounds("camera-preview").is_some()
+                && cx.debug_bounds("screen-preview").is_some()
                 && cx.debug_bounds("watched-video").is_some()
         });
     };
@@ -6257,7 +6367,11 @@ fn recovery_call(outage_secs: u64, rtc_delay: Duration) {
         h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
         h.wait_until("seat released", |_| client.state().my_voice().is_none());
         assert!(h.cx.debug_bounds("camera-preview").is_none());
-        assert!(h.cx.update(|_, cx| voice.read(cx).preview.read(cx).frame.is_none()));
+        assert!(h.cx.debug_bounds("screen-preview").is_none());
+        assert!(h.cx.update(|_, cx| {
+            let v = voice.read(cx);
+            v.preview.read(cx).frame.is_none() && v.screen_preview.read(cx).frame.is_none()
+        }));
         rt.block_on(walt.close());
         return;
     }
@@ -6380,11 +6494,13 @@ fn recovery_call(outage_secs: u64, rtc_delay: Duration) {
                 s.camera.is_none()
                     && s.preview().is_none()
                     && s.sharing.is_none()
+                    && s.screen_preview().is_none()
                     && s.watching.is_empty()
             })
             .unwrap()
     }));
     assert!(h.cx.debug_bounds("camera-preview").is_none());
+    assert!(h.cx.debug_bounds("screen-preview").is_none());
     assert!(
         !walt
             .log()

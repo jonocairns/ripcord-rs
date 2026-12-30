@@ -210,6 +210,7 @@ pub struct Voice {
     pub share_name: Option<String>,
     pub watches: Vec<Watch>,
     pub preview: Entity<Stage>,
+    pub screen_preview: Entity<Stage>,
     recording_key: bool,
     push_keys: Option<(Task<()>, tokio::sync::watch::Sender<ptt::Controls>)>,
     _session_events: Option<Task<()>>,
@@ -246,6 +247,7 @@ impl Voice {
             share_name: None,
             watches: Vec::new(),
             preview: cx.new(|_| Stage::default()),
+            screen_preview: cx.new(|_| Stage::default()),
             recording_key: false,
             push_keys: None,
             _session_events: None,
@@ -502,12 +504,20 @@ impl Voice {
                     Event::Session => this.session_changed(window, cx),
                     Event::Watched => this.update_videos(cx),
                     Event::Preview => {
-                        let frame = this.read(media::Snapshot::preview).flatten();
-                        if frame.is_some() != this.preview.read(cx).frame.is_some() {
-                            cx.notify();
+                        let (camera, screen) = this
+                            .read(|s| (s.preview(), s.screen_preview()))
+                            .unwrap_or_default();
+                        for (stage, frame) in
+                            [(&this.preview, camera), (&this.screen_preview, screen)]
+                        {
+                            let current = stage.read(cx);
+                            if !current.same_frame(&frame) {
+                                if frame.is_some() != current.frame.is_some() {
+                                    cx.notify();
+                                }
+                                stage.update(cx, |stage, cx| stage.set_frame(frame, cx));
+                            }
                         }
-                        this.preview
-                            .update(cx, |stage, cx| stage.set_frame(frame, cx));
                     }
                 });
                 if alive.is_err() {
@@ -793,8 +803,10 @@ impl Voice {
         self._session_events = None;
         self.seated = false;
         self.sent = None;
-        self.preview
-            .update(cx, |stage, cx| stage.set_frame(None, cx));
+        self.share_name = None;
+        for stage in [&self.preview, &self.screen_preview] {
+            stage.update(cx, |stage, cx| stage.set_frame(None, cx));
+        }
         for watch in self.watches.drain(..) {
             watch
                 .stage
@@ -1051,13 +1063,7 @@ impl Voice {
             });
             let stage = watch.stage.read(cx);
             // One decoder waking the UI shouldn't repaint all the other tiles.
-            if stage.fps == fps
-                && match (&stage.frame, &frame) {
-                    (Some(old), Some(new)) => std::ptr::eq(&*old.0, &*new.0),
-                    (None, None) => true,
-                    _ => false,
-                }
-            {
+            if stage.fps == fps && stage.same_frame(&frame) {
                 continue;
             }
             watch.stage.update(cx, |stage, cx| {
@@ -1957,7 +1963,7 @@ pub fn open_picker(
     });
 }
 
-/// The watched video or local camera, drawn at its own aspect ratio.
+/// A watched video or local preview, drawn at its own aspect ratio.
 #[derive(Default)]
 pub struct Stage {
     pub frame: Option<Frame>,
@@ -1974,6 +1980,14 @@ pub struct Stage {
 }
 
 impl Stage {
+    fn same_frame(&self, frame: &Option<Frame>) -> bool {
+        match (&self.frame, frame) {
+            (Some(old), Some(new)) => std::ptr::eq(&*old.0, &*new.0),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     fn set_frame(&mut self, frame: Option<Frame>, cx: &mut Context<Self>) {
         // The last image won't get another render when the panel disappears.
         #[cfg(not(target_os = "macos"))]

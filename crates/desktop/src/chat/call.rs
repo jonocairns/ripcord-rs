@@ -8,7 +8,9 @@ use gpui::{
 use gpui_component::{
     Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
-    h_flex, v_flex,
+    h_flex,
+    tooltip::Tooltip,
+    v_flex,
 };
 use gpui_kit_assets::IconName;
 use livekit::prelude::TrackSource;
@@ -173,6 +175,168 @@ pub(crate) fn voice_tile(
 }
 
 impl ChatView {
+    /// Local video belongs to the call, independent of the grid of people
+    /// being watched. Keep the controls even before the first frame arrives.
+    pub(super) fn self_view(
+        &self,
+        width: Pixels,
+        call: &str,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let voice = self.voice.read(cx);
+        let session = voice.session.as_ref()?;
+        let (camera, share) = session.read(|s| (s.camera.is_some(), s.sharing));
+        if !camera && share.is_none() {
+            return None;
+        }
+        let colors = palette(cx);
+        let collapsed = session.previews_collapsed();
+        let toggle = if collapsed {
+            "Show your previews"
+        } else {
+            "Hide your previews"
+        };
+        let dual = camera && share.is_some();
+        let compact = width < logical(ui(if dual { 640. } else { 360. }));
+        let tiny = width < logical(ui(360.));
+        let mut strip = h_flex()
+            .id("self-view")
+            .debug_selector(|| "self-view".into())
+            .role(gpui::Role::Group)
+            .aria_label(format!("Live in {call}"))
+            .flex_none()
+            .p(if tiny { space::XS } else { space::SM })
+            .gap(if tiny { space::XS } else { space::MD })
+            .border_b_1()
+            .border_color(colors.rule)
+            .bg(colors.raised)
+            .child(
+                h_flex()
+                    .flex_none()
+                    .when(tiny, |el| el.flex_col_reverse())
+                    .child(
+                        Button::new("toggle-previews")
+                            .debug_selector(|| "toggle-previews".into())
+                            .ghost()
+                            .small()
+                            .cursor_pointer()
+                            .icon(if collapsed {
+                                IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
+                            })
+                            .accessibility_label(toggle)
+                            .tooltip(toggle)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(session) = &this.voice.read(cx).session {
+                                    session.set_previews_collapsed(!collapsed);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .type_role(Role::Section)
+                            .text_color(colors.silenced)
+                            .child("LIVE"),
+                    ),
+            );
+        let screen = share.map(|(source, preset)| {
+            let name = voice
+                .share_name
+                .as_deref()
+                .unwrap_or_else(|| crate::voice::source_kind(source));
+            format!("{name} · {}", preset.name)
+        });
+        for (is_camera, detail) in [(true, camera.then_some(call)), (false, screen.as_deref())] {
+            let Some(detail) = detail else { continue };
+            let (label, stage, id) = if is_camera {
+                ("Camera", &voice.preview, "camera-preview")
+            } else {
+                ("Screen", &voice.screen_preview, "screen-preview")
+            };
+            let (stop_id, stop_label, icon) = if is_camera {
+                ("stop-camera", "Stop camera", IconName::VideoOff)
+            } else {
+                ("stop-sharing", "Stop sharing", IconName::MonitorStop)
+            };
+            let title = format!("{label} live: {detail}");
+            let controls = h_flex()
+                .min_w_0()
+                .when(compact, |el| el.w_full())
+                .when(!compact, |el| el.flex_1().gap(space::SM))
+                .child(
+                    v_flex()
+                        .id(("live-source", is_camera as usize))
+                        .role(gpui::Role::Status)
+                        .aria_label(title.clone())
+                        .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .type_role(Role::Section)
+                                .text_color(colors.heading)
+                                .child(label),
+                        )
+                        .when(!tiny, |el| {
+                            el.child(
+                                div()
+                                    .truncate()
+                                    .type_role(Role::Timestamp)
+                                    .text_color(colors.secondary)
+                                    .child(detail.to_owned()),
+                            )
+                        }),
+                )
+                .child(
+                    Button::new(stop_id)
+                        .debug_selector(move || stop_id.into())
+                        .danger()
+                        .small()
+                        .cursor_pointer()
+                        .icon(icon)
+                        .when(!tiny, |b| b.label("Stop"))
+                        .accessibility_label(stop_label)
+                        .tooltip(stop_label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.voice.update(cx, |voice, cx| {
+                                if is_camera {
+                                    voice.set_camera(false, cx)
+                                } else {
+                                    voice.stop_sharing(cx)
+                                }
+                            });
+                        })),
+                );
+            strip = strip.child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(if compact { space::XS } else { space::SM })
+                    .when(compact, |el| el.flex_col())
+                    .when(!collapsed && stage.read(cx).frame.is_some(), |el| {
+                        el.child(
+                            div()
+                                .id(id)
+                                .debug_selector(move || id.into())
+                                .role(gpui::Role::Image)
+                                .aria_label(format!("Your {} preview", label.to_lowercase()))
+                                .flex_none()
+                                .rounded(radius::SM)
+                                .overflow_hidden()
+                                .w(ui(128.))
+                                .max_w_full()
+                                .h(if tiny { ui(40.) } else { ui(72.) })
+                                .child(stage.clone()),
+                        )
+                    })
+                    .child(controls),
+            );
+        }
+        Some(strip.into_any_element())
+    }
+
     pub(super) fn render_call(
         &self,
         id: i64,
