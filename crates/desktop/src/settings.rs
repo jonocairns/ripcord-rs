@@ -195,6 +195,7 @@ pub struct SettingsView {
     editing_banner: bool,
     adding_emoji: bool,
     emoji_request: Option<gpui::Task<()>>,
+    cancel_emoji_upload: Option<tokio::sync::oneshot::Sender<()>>,
     adding_invite: bool,
     /// The emoji whose row shows the rename field.
     pub renaming_emoji: Option<i64>,
@@ -567,6 +568,7 @@ impl SettingsView {
             renaming_emoji: None,
             adding_emoji: false,
             emoji_request: None,
+            cancel_emoji_upload: None,
             adding_invite: false,
             totp_enabled: state.me.totp_enabled,
             client,
@@ -653,6 +655,9 @@ impl SettingsView {
             self.request_overrides(OverrideRequest::Load, window, cx);
         }
         let pages = self.pages();
+        if !pages.contains(&Page::Emoji) || !self.state.has_permission(Permission::UploadFiles) {
+            self.cancel_emoji_upload(window, cx);
+        }
         if !pages.contains(&Page::Storage) {
             self.storage = storage::Storage::default();
         }
@@ -1247,8 +1252,10 @@ impl SettingsView {
     ) {
         let pending = if self.saving_override() {
             Some("Wait for the permission change to finish.")
+        } else if self.cancel_emoji_upload.is_some() {
+            Some("Wait for the upload or cancel it in Emoji.")
         } else if self.emoji_request.is_some() {
-            Some("Wait for the emoji upload to finish.")
+            Some("Wait for the emoji to finish saving.")
         } else {
             self.password_request
                 .is_some()
@@ -1931,6 +1938,17 @@ impl SettingsView {
 
     // Emoji.
 
+    fn cancel_emoji_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.cancel_emoji_upload.take() {
+            // Stop both the network transfer and its GPUI continuation. A file
+            // that finished just before Cancel must not start CreateEmoji.
+            let _ = cancel.send(());
+            self.emoji_request = None;
+            window.push_notification(Notification::info("Emoji upload cancelled."), cx);
+            cx.notify();
+        }
+    }
+
     fn create_emoji(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = value(&self.inputs.emoji_name, cx);
         if name.is_empty() {
@@ -1940,25 +1958,55 @@ impl SettingsView {
         self.pick_image(window, cx, move |this, path, window, cx| {
             if !this.adding_emoji
                 || this.emoji_request.is_some()
+                || !this.state.has_permission(Permission::ManageEmojis)
+                || !this.state.has_permission(Permission::UploadFiles)
                 || value(&this.inputs.emoji_name, cx) != name
             {
                 return;
             }
             this.focus.focus(window, cx);
             let client = this.client.clone();
-            let response = net::spawn(cx, async move {
-                let file = upload_file(&client, path).await?;
-                client
-                    .request::<CreateEmoji>(CreateEmojiParams {
-                        file_id: file.id,
-                        name,
-                    })
-                    .await
-                    .map_err(|error| crate::connect::describe(&error))
+            let (cancel, cancelled) = tokio::sync::oneshot::channel();
+            this.cancel_emoji_upload = Some(cancel);
+            let upload = net::spawn(cx, async move {
+                tokio::select! {
+                    _ = cancelled => None,
+                    result = upload_file(&client, path) => Some(result),
+                }
             });
             this.emoji_request = Some(cx.spawn_in(window, async move |this, cx| {
-                let result = response.await;
+                let Some(uploaded) = upload.await else { return };
+                let result = match uploaded {
+                    Ok(file) => {
+                        // Once sent, the server may commit the change even if we stop waiting.
+                        let Ok(create) = this.update(cx, |this, cx| {
+                            this.cancel_emoji_upload = None;
+                            cx.notify();
+                            let client = this.client.clone();
+                            let params = CreateEmojiParams {
+                                file_id: file.id,
+                                name,
+                            };
+                            net::spawn(cx, async move {
+                                tokio::time::timeout(
+                                    std::time::Duration::from_secs(30),
+                                    client.request::<CreateEmoji>(params),
+                                )
+                                .await
+                                .map_err(
+                                    |_| "Saving timed out. Check the emoji list before retrying.",
+                                )?
+                                .map_err(|error| crate::connect::describe(&error))
+                            })
+                        }) else {
+                            return;
+                        };
+                        create.await
+                    }
+                    Err(message) => Err(message),
+                };
                 this.update_in(cx, |this, window, cx| {
+                    this.cancel_emoji_upload = None;
                     this.emoji_request = None;
                     match result {
                         Ok(_) => {
@@ -3493,8 +3541,23 @@ impl SettingsView {
                 )
             })
             .when(can_upload && self.adding_emoji, |el| {
-                if self.emoji_request.is_some() {
-                    el.child(controls::rail(cx).child(format!("Uploading :{new_name}:…")))
+                if self.cancel_emoji_upload.is_some() {
+                    el.child(
+                        controls::rail(cx)
+                            .child(format!("Uploading :{new_name}:…"))
+                            .child(
+                                Button::new("cancel-emoji-upload")
+                                    .debug_selector(|| "cancel-emoji-upload".into())
+                                    .ghost()
+                                    .self_start()
+                                    .label("Cancel upload")
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.cancel_emoji_upload(w, cx)
+                                    })),
+                            ),
+                    )
+                } else if self.emoji_request.is_some() {
+                    el.child(controls::rail(cx).child(format!("Saving :{new_name}:…")))
                 } else {
                     el.child(create)
                 }

@@ -38,10 +38,33 @@ pub(super) fn confirm(
     cx: &mut gpui::App,
     apply: impl Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + Copy + 'static,
 ) {
-    let view = view.clone();
     let detail = detail.into();
+    confirm_with_detail(
+        view,
+        title,
+        move |_, _| detail.clone(),
+        action,
+        window,
+        cx,
+        apply,
+    );
+}
+
+pub(super) fn confirm_with_detail(
+    view: &WeakEntity<SettingsView>,
+    title: String,
+    detail: impl Fn(&SettingsView, &gpui::App) -> SharedString + 'static,
+    action: &'static str,
+    window: &mut Window,
+    cx: &mut gpui::App,
+    apply: impl Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + Copy + 'static,
+) {
+    let view = view.clone();
     let approval = cx.focus_handle();
     window.open_alert_dialog(cx, move |dialog, window, cx| {
+        let Some(settings) = view.upgrade() else {
+            return dialog;
+        };
         let approval = approval.clone();
         let click = view.clone();
         let key = view.clone();
@@ -49,7 +72,7 @@ pub(super) fn confirm(
             .centered()
             .width(crate::ui_px(420., cx).min(window.viewport_size().width - crate::ui_px(24., cx)))
             .title(title.clone())
-            .description(detail.clone())
+            .description(detail(settings.read(cx), cx))
             .footer(
                 DialogFooter::new()
                     .child(

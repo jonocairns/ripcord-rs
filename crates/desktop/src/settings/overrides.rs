@@ -816,6 +816,17 @@ impl SettingsView {
         )
     }
 
+    /// Current access and the access a removal would restore. Both the
+    /// editor and its confirmation read the latest server role permissions.
+    fn removal_access(&self, c: &Channel, t: &Target) -> (Vec<Grant>, Vec<Grant>) {
+        let inherited = t.inherited(c, &self.overrides);
+        let current = self.override_view.saved.as_deref().unwrap_or(&inherited);
+        (
+            t.effective(c, true, current),
+            t.effective(c, true, &inherited),
+        )
+    }
+
     fn override_editor(
         &self,
         c: &Channel,
@@ -844,9 +855,7 @@ impl SettingsView {
                 .child(cancel);
         };
         let key = t.key();
-        let inherited = t.inherited(c, &self.overrides);
-        let without = t.effective(c, true, &inherited);
-        let before = t.effective(c, true, saved.unwrap_or(&inherited));
+        let (before, without) = self.removal_access(c, &t);
         let after = t.effective(c, true, &draft.permissions);
         let person = t.member.is_some();
         let why = if let Some(member) = &t.member {
@@ -864,25 +873,34 @@ impl SettingsView {
         } else {
             "These grants combine with other roles. Personal overrides take precedence.".into()
         };
-        let consequence = if !c.private {
-            format!(
-                "{} is public. The rule will be gone if you make it private.",
-                c.name
-            )
-        } else if person {
-            format!(
-                "{} will use their roles again in {}.\nNow: {}.\nAfter removal: {}. {}",
-                t.name,
-                c.name,
-                outcome(&before),
-                outcome(&without),
-                explain(c, &without)
-            )
-        } else {
-            format!(
-                "This role will stop granting access to {}. Other roles and personal overrides still apply.",
-                c.name
-            )
+        let consequence = move |this: &Self, cx: &gpui::App| {
+            let (Some(c), Some(t)) = (
+                this.override_channel(subject.channel_id),
+                this.target(subject, &this.role_names(), cx),
+            ) else {
+                return SharedString::from("Access information is no longer available.");
+            };
+            if !c.private {
+                format!(
+                    "{} is public. The rule will be gone if you make it private.",
+                    c.name
+                )
+            } else if t.member.is_some() {
+                let (before, without) = this.removal_access(c, &t);
+                format!(
+                    "{} will use their roles again in {}.\nNow: {}.\nAfter removal: {}. {}",
+                    t.name,
+                    c.name,
+                    outcome(&before),
+                    outcome(&without),
+                    explain(c, &without)
+                )
+            } else {
+                format!(
+                    "This role will stop granting access to {}. Other roles and personal overrides still apply.",
+                    c.name
+                )
+            }.into()
         };
         let title = format!("Remove {}’s override?", t.name);
         let c_kind = c.kind;
@@ -985,7 +1003,7 @@ impl SettingsView {
                 .when(saved.is_some(), |el| el.child(Button::new(("override-delete", key)).ghost().label("Remove override")
                     .debug_selector(move || format!("override-delete-{key}")).text_color(colors.danger).disabled(busy).mr_auto()
                     .on_click(cx.listener(move |_, _, w, cx| {
-                        admin::confirm(&cx.weak_entity(), title.clone(), consequence.clone(), "Remove override", w, cx,
+                        admin::confirm_with_detail(&cx.weak_entity(), title.clone(), consequence, "Remove override", w, cx,
                             move |this, w, cx| this.request_overrides(OverrideRequest::Remove(subject), w, cx));
                     }))))
                 .child(cancel)

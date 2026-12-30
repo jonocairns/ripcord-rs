@@ -2737,9 +2737,44 @@ impl Drop for OwnServer {
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn an_owner_renames_an_emoji_in_its_row_and_deletes_it() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
     let host = OwnServer::start();
+    // Hold the first upload open without replying. Cancel must close its
+    // connection, not just hide the progress indicator.
+    let rt = tokio();
+    let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (started, upload_started) = std::sync::mpsc::channel();
+    let (closed, upload_closed) = std::sync::mpsc::channel();
+    let port = host.port;
+    rt.spawn(async move {
+        let mut stall = Some((started, closed));
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut prefix = [0; 12];
+            if socket.read_exact(&mut prefix).await.is_err() {
+                continue;
+            }
+            if &prefix == b"POST /upload"
+                && let Some((started, closed)) = stall.take()
+            {
+                tokio::spawn(async move {
+                    started.send(()).unwrap();
+                    let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+                    closed.send(()).unwrap();
+                });
+                continue;
+            }
+            tokio::spawn(async move {
+                let mut server = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                server.write_all(&prefix).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut socket, &mut server).await;
+            });
+        }
+    });
     let mut h = open_app();
-    h.enter(&host.url(), "owner", false);
+    h.enter(&url, "owner", false);
     let chat = h.chat_view();
     let c = chat.clone();
     h.wait_until("the owner role", |cx| {
@@ -2770,6 +2805,15 @@ fn an_owner_renames_an_emoji_in_its_row_and_deletes_it() {
     click(h.cx, "new-emoji");
     h.cx.update(|w, cx| upload.update(cx, |i, cx| i.set_value(name.clone(), w, cx)));
     h.cx.run_until_parked();
+    click(h.cx, "create-emoji");
+    h.cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+    h.wait_until("stalled upload", |_| upload_started.try_recv().is_ok());
+    click(h.cx, "cancel-emoji-upload");
+    h.wait_until("aborted upload", |_| upload_closed.try_recv().is_ok());
+    assert_eq!(
+        h.cx.update(|_, cx| upload.read(cx).value().to_string()),
+        name
+    );
     click(h.cx, "create-emoji");
     h.cx.simulate_path_prompt_response(|_| Some(vec![path]));
     let uploaded = |cx: &mut VisualTestContext| {
@@ -3735,11 +3779,11 @@ fn attach_edit_react_delete_page_back_and_read() {
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn an_owner_confirms_channel_privacy_and_keeps_its_overrides() {
     use ripcord_client::protocol::{
-        ChannelPermission,
+        ChannelPermission, Permission,
         methods::{
             ChannelIdParams, ChannelOverrideSubject, CreateChannel, CreateChannelParams,
             DeleteChannel, GetChannelOverrides, ReorderChannels, ReorderChannelsParams,
-            SetChannelOverride, SetChannelOverrideParams,
+            SetChannelOverride, SetChannelOverrideParams, UpdateRole, UpdateRoleParams,
         },
     };
     let host = OwnServer::start();
@@ -3941,6 +3985,43 @@ fn an_owner_confirms_channel_privacy_and_keeps_its_overrides() {
             .permissions
             .contains(&ChannelPermission::SendMessages)
     );
+    // A server role change can alter the result without changing any channel rules.
+    rt.block_on(
+        client.request::<SetChannelOverride>(SetChannelOverrideParams {
+            subject,
+            permissions: vec![],
+        }),
+    )
+    .unwrap();
+    click(h.cx, "check-access");
+    h.wait_until("member picker", |cx| cx.debug_bounds(check).is_some());
+    click(h.cx, check);
+    click(h.cx, "edit-override");
+    click(h.cx, remove);
+    h.cx.simulate_accessibility_activation();
+    h.cx.run_until_parked();
+    let dialog = |cx: &mut VisualTestContext| cx.update(|w, _| w.debug_a11y_tree_json().unwrap());
+    assert!(dialog(h.cx).contains("After removal: Read & send"));
+    let mut default_role =
+        h.cx.update(|_, cx| chat.read(cx).state.roles[&role_id].clone());
+    default_role
+        .permissions
+        .retain(|p| *p != Permission::SendMessages);
+    rt.block_on(client.request::<UpdateRole>(UpdateRoleParams {
+        role_id,
+        name: default_role.name,
+        color: default_role.color,
+        permissions: default_role.permissions,
+    }))
+    .unwrap();
+    h.wait_until("updated removal summary", |cx| {
+        dialog(cx).contains("After removal: Read only")
+    });
+    click(h.cx, "confirm-admin");
+    h.wait_until("personal override removed", |cx| {
+        cx.debug_bounds("add-override").is_some()
+    });
+    assert_eq!(overrides(), grants);
     // Another admin revokes Send while the editor still has the previous grant.
     // Applying a different change must not restore Send, even on a retry.
     click(h.cx, format!("override-{role}").leak());
