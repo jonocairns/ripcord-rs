@@ -3092,15 +3092,21 @@ fn attachment_removal_keeps_the_rest_of_the_message_for_everyone() {
     assert!(!author.cx.did_prompt_for_new_path());
     author.accessible("AlertDialog", "Remove attachment?");
     author.cx.simulate_keystrokes("escape");
+    let thumbnail = format!("thumbnail-{}", post.files[0].id).leak();
+    reader.click(thumbnail);
+    reader.wait_until("reader viewing the original", |cx| {
+        cx.debug_bounds("original-image").is_some()
+    });
     author.click(image);
     author.cx.simulate_keystrokes("tab enter");
     reader.wait_until("only the selected image disappears", |cx| {
-        cx.update(|_, cx| {
-            list.read(cx)
-                .messages
-                .iter()
-                .any(|m| m.id == post.id && m.content == post.content && m.files == post.files[1..])
-        })
+        cx.debug_bounds("original-image").is_none()
+            && cx.update(|window, cx| {
+                !window.has_active_dialog(cx)
+                    && list.read(cx).messages.iter().any(|m| {
+                        m.id == post.id && m.content == post.content && m.files == post.files[1..]
+                    })
+            })
     });
     author.wait_until("image control gone", |cx| cx.debug_bounds(image).is_none());
     author.click(note);
@@ -3129,6 +3135,165 @@ fn attachment_removal_keeps_the_rest_of_the_message_for_everyone() {
     author.cx.simulate_keystrokes("tab enter");
     owner.wait_until("file-only message deleted", |cx| {
         cx.debug_bounds(delete).is_none()
+    });
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn channel_image_retries_saves_the_original_and_closes_on_access_loss() {
+    use ripcord_client::protocol::methods::{UpdateChannel, UpdateChannelParams};
+    let server = OwnServer::start();
+    let rt = tokio();
+    let auth = Auth::new(&server.url());
+    let mut tokens = register(&auth, &rt, "owner");
+    let owner = rt.block_on(Client::connect(auth, &mut tokens)).unwrap();
+    let mut reader = open_app();
+    reader
+        .cx
+        .simulate_resize(gpui::size(gpui::px(1120.), gpui::px(760.)));
+    reader.sign_in_at(&server.url(), "reader");
+    let chat = reader.chat_view();
+    let channel_id = reader.cx.update(|_, cx| chat.read(cx).selected.unwrap());
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(1613, 971, image::Rgba([6, 82, 137, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let bytes = png.into_inner();
+    let upload = rt.block_on(owner.upload("map.png", bytes.clone())).unwrap();
+    let post = rt
+        .block_on(owner.request::<SendMessage>(SendMessageParams {
+            channel_id,
+            content: "Route".into(),
+            files: vec![upload.id],
+        }))
+        .unwrap();
+    let file = &post.files[0];
+    let thumb: &'static str = format!("thumbnail-{}", file.id).leak();
+    reader.wait_until("thumbnail", |cx| {
+        cx.debug_bounds(thumb)
+            .is_some_and(|b| b.size.height < gpui::px(230.))
+    });
+    let before = reader.cx.debug_bounds(thumb).unwrap();
+    // An unavailable original must not silently fall back to the cached thumbnail.
+    let stored = server.data.0.join("public").join(&file.name);
+    std::fs::remove_file(&stored).unwrap();
+    reader.click(thumb);
+    reader.wait_until("retry after missing file", |cx| {
+        cx.debug_bounds("retry-image").is_some()
+    });
+    std::fs::write(stored, &bytes).unwrap();
+    reader.click("retry-image");
+    reader.wait_until("fitted original", |cx| {
+        cx.debug_bounds("original-image").is_some()
+    });
+    let fit = reader.cx.debug_bounds("original-image").unwrap().size;
+    assert!(
+        fit.width > before.size.width && fit.width <= gpui::px(1120.),
+        "fit: {fit:?}"
+    );
+    reader.click("image-zoom");
+    let scale = reader.cx.update(|window, _| window.scale_factor());
+    assert_eq!(
+        reader
+            .cx
+            .debug_bounds("original-image")
+            .unwrap()
+            .size
+            .map(|n| n * scale),
+        gpui::size(gpui::px(1613.), gpui::px(971.))
+    );
+    reader.cx.simulate_keystrokes("escape");
+    reader.wait_until("return to chat", |cx| {
+        cx.debug_bounds("original-image").is_none()
+    });
+    // Returning keyboard focus adds an inset border around the thumbnail.
+    assert_eq!(
+        reader.cx.debug_bounds(thumb).unwrap().center(),
+        before.center()
+    );
+
+    let start_save = |reader: &mut Harness| {
+        let at = before.center();
+        reader
+            .cx
+            .simulate_mouse_down(at, gpui::MouseButton::Right, Default::default());
+        reader
+            .cx
+            .simulate_mouse_up(at, gpui::MouseButton::Right, Default::default());
+        reader.cx.run_until_parked();
+        reader.cx.simulate_keystrokes("down enter");
+        reader.cx.run_until_parked();
+        assert!(reader.cx.did_prompt_for_new_path());
+    };
+    // Change channels with the picker outstanding so cancellation wins deterministically.
+    start_save(&mut reader);
+    reader.cx.update(|window, cx| {
+        chat.update(cx, |c, cx| {
+            let other = c
+                .ordered_channels()
+                .into_iter()
+                .find(|c| c.kind == ChannelKind::Text && c.id != channel_id)
+                .unwrap()
+                .id;
+            c.select(Some(other), window, cx);
+        });
+    });
+    assert!(
+        reader
+            .cx
+            .update(|window, cx| window.notifications(cx).is_empty())
+    );
+    let interrupted = reader._dir.0.join("interrupted.png");
+    reader
+        .cx
+        .simulate_new_path_selection(|_| Some(interrupted.clone()));
+    reader.wait_until("interrupted save notification", |cx| {
+        cx.update(|window, cx| !window.notifications(cx).is_empty())
+    });
+    assert!(!interrupted.exists());
+    reader
+        .cx
+        .update(|window, cx| chat.update(cx, |c, cx| c.select(Some(channel_id), window, cx)));
+    reader.wait_until("thumbnail after returning", |cx| {
+        cx.debug_bounds(thumb).is_some()
+    });
+    let notices = reader.cx.update(|window, cx| window.notifications(cx));
+    start_save(&mut reader);
+    reader
+        .cx
+        .simulate_new_path_selection(|_| Some(server.data.0.join("missing/map.png")));
+    reader.wait_until("failed save notification", |cx| {
+        cx.update(|window, cx| {
+            window
+                .notifications(cx)
+                .iter()
+                .any(|n| !notices.contains(n))
+        })
+    });
+    let saved = reader._dir.0.join("saved.png");
+    start_save(&mut reader);
+    reader
+        .cx
+        .simulate_new_path_selection(|_| Some(saved.clone()));
+    reader.wait_until("file saved", |_| saved.exists());
+    assert_eq!(std::fs::read(saved).unwrap(), bytes);
+
+    reader.click(thumb);
+    reader.wait_until("viewer reopened", |cx| {
+        cx.debug_bounds("original-image").is_some()
+    });
+    rt.block_on(owner.request::<UpdateChannel>(UpdateChannelParams {
+        channel_id,
+        private: Some(true),
+        ..Default::default()
+    }))
+    .unwrap();
+    reader.wait_until("channel and viewer hidden together", |cx| {
+        cx.debug_bounds(thumb).is_none()
+            && cx.debug_bounds("original-image").is_none()
+            && cx.update(|window, cx| {
+                !window.has_active_dialog(cx) && chat.read(cx).selected != Some(channel_id)
+            })
     });
 }
 

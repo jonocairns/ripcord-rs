@@ -4,9 +4,10 @@
 //!
 //! Message content is Markdown with `<@id>` and `<:name:id>` tokens.
 //! [`to_markdown`] turns the tokens into link and image syntax that the
-//! plugins here render. Raw HTML is off, and the only images that load are
-//! custom emoji, attachments and preview images from the server, all through
-//! [`Thumbnails`].
+//! plugins here render. Raw HTML is off. Inline images from the server use
+//! [`Thumbnails`]; the image viewer fetches its own authenticated original.
+
+mod images;
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -1019,6 +1020,7 @@ impl MessageList {
         let attachments = message.files.iter().filter(|_| !direct).map(|file| {
             let url = self.url(file);
             let file_id = file.id;
+            let attachment = images::Attachment::new(file, self.generation, cx.weak_entity());
             // Keep the control clear of the message toolbar on narrow rows.
             let remove = mine.then(|| {
                 let name = file.original_name.clone();
@@ -1048,24 +1050,10 @@ impl MessageList {
                     .mt(space::SM)
                     .w_full()
                     .max_w(ui((240. * ratio).min(360.)))
-                    .child(
-                        div().relative().w_full().aspect_ratio(ratio).child(
-                            img(format!("attachment:{url}"))
-                                .id(SharedString::from(format!("file-{file_id}")))
-                                .role(gpui::Role::Image)
-                                .aria_label(SharedString::from(file.original_name.clone()))
-                                .absolute()
-                                .inset_0()
-                                .size_full()
-                                .debug_selector(move || format!("thumbnail-{file_id}"))
-                                .rounded(radius::CONTROL)
-                                .object_fit(ObjectFit::Contain),
-                        ),
-                    )
+                    .child(attachment.thumbnail(url, ratio, colors))
                     .children(remove)
                     .into_any_element()
             } else {
-                let client = self.client.clone();
                 let name = file.original_name.replace(['/', '\\', ':'], "_");
                 let open = media_extension(&name, &file.mime_type).map(|extension| {
                     let url = url.clone();
@@ -1100,37 +1088,7 @@ impl MessageList {
                     .focus_visible(|el| el.border_color(colors.focus))
                     .hover(|el| el.bg(colors.selected))
                     .cursor_pointer()
-                    .on_click(move |_, window, cx| {
-                        let path = cx.prompt_for_new_path(
-                            &std::env::home_dir().unwrap_or_default(),
-                            Some(&name),
-                        );
-                        let (client, url) = (client.clone(), url.clone());
-                        window
-                            .spawn(cx, async move |cx| {
-                                use gpui_component::notification::Notification;
-                                let saved = match path.await {
-                                    Ok(Ok(None)) => return,
-                                    Ok(Ok(Some(path))) => {
-                                        let Ok(task) = cx.update(|_, cx| {
-                                            net::spawn(cx, save_file(client, url, path))
-                                        }) else {
-                                            return;
-                                        };
-                                        task.await.is_ok()
-                                    }
-                                    _ => false,
-                                };
-                                let notice = if saved {
-                                    Notification::success("File saved")
-                                } else {
-                                    Notification::error("Could not download the file.")
-                                };
-                                let _ =
-                                    cx.update(|window, cx| window.push_notification(notice, cx));
-                            })
-                            .detach();
-                    })
+                    .on_click(move |_, window, cx| attachment.save_as(window, cx))
                     .child(gpui_kit_assets::IconName::FileText)
                     .child(
                         div()
