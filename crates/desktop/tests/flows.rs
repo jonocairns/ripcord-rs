@@ -2748,15 +2748,18 @@ fn an_owner_renames_an_emoji_in_its_row_and_deletes_it() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (started, upload_started) = std::sync::mpsc::channel();
     let (closed, upload_closed) = std::sync::mpsc::channel();
+    let (rotated, refresh_started) = std::sync::mpsc::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
     let port = host.port;
     rt.spawn(async move {
         let mut stall = Some((started, closed));
+        let mut refresh = Some((rotated, resume));
         while let Ok((mut socket, _)) = listener.accept().await {
-            let mut prefix = [0; 12];
+            let mut prefix = [0; 13];
             if socket.read_exact(&mut prefix).await.is_err() {
                 continue;
             }
-            if &prefix == b"POST /upload"
+            if &prefix == b"POST /upload "
                 && let Some((started, closed)) = stall.take()
             {
                 tokio::spawn(async move {
@@ -2766,9 +2769,27 @@ fn an_owner_renames_an_emoji_in_its_row_and_deletes_it() {
                 });
                 continue;
             }
+            let hold = if &prefix == b"POST /refresh" {
+                refresh.take()
+            } else {
+                None
+            };
             tokio::spawn(async move {
                 let mut server = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
                 server.write_all(&prefix).await.unwrap();
+                if let Some((rotated, resume)) = hold {
+                    // Delay the reply after the server has spent the old refresh token.
+                    let (mut read, mut write) = server.split();
+                    tokio::select! {
+                        _ = tokio::io::copy(&mut socket, &mut write) => return,
+                        first = read.read_u8() => {
+                            let first = first.unwrap();
+                            rotated.send(()).unwrap();
+                            resume.await.unwrap();
+                            if socket.write_u8(first).await.is_err() { return; }
+                        }
+                    }
+                }
                 let _ = tokio::io::copy_bidirectional(&mut socket, &mut server).await;
             });
         }
@@ -2810,6 +2831,20 @@ fn an_owner_renames_an_emoji_in_its_row_and_deletes_it() {
     h.wait_until("stalled upload", |_| upload_started.try_recv().is_ok());
     click(h.cx, "cancel-emoji-upload");
     h.wait_until("aborted upload", |_| upload_closed.try_recv().is_ok());
+    let client = h.cx.update(|_, cx| chat.read(cx).client.clone());
+    let before = client.tokens();
+    client.set_tokens(Tokens {
+        token: "expired-for-testing".into(),
+        ..before.clone()
+    });
+    click(h.cx, "create-emoji");
+    h.cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+    h.wait_until("refresh response", |_| refresh_started.try_recv().is_ok());
+    click(h.cx, "cancel-emoji-upload");
+    release.send(()).unwrap();
+    h.wait_until("rotated session after cancellation", |_| {
+        client.tokens().refresh_token != before.refresh_token
+    });
     assert_eq!(
         h.cx.update(|_, cx| upload.read(cx).value().to_string()),
         name
