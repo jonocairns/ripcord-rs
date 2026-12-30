@@ -12,8 +12,10 @@ mod appearance;
 pub(crate) mod avatar;
 pub(crate) mod controls;
 mod delay;
+mod overrides;
 mod storage;
 pub(crate) use delay::ReleaseDelay;
+use overrides::OverrideRequest;
 
 use gpui::{
     AppContext as _, ClipboardItem, Context, Entity, Focusable as _, InteractiveElement as _,
@@ -36,8 +38,8 @@ use gpui_kit_assets::IconName;
 use ripcord_client::{
     Client, State,
     protocol::{
-        ChannelKind, ChannelOverride, ChannelPermission, Empty, FileRef, Invite, OWNER_ROLE_ID,
-        Permission, PresenceStatus, TempFile,
+        ChannelKind, ChannelOverride, Empty, FileRef, Invite, OWNER_ROLE_ID, Permission,
+        PresenceStatus, TempFile,
         methods::{
             CategoryIdParams, ChangePassword, ChangePasswordParams, ChannelIdParams,
             ChannelOverrideSubject, CreateCategory, CreateCategoryParams, CreateChannel,
@@ -191,6 +193,9 @@ pub struct SettingsView {
     password_request: Option<gpui::Task<()>>,
     focus: gpui::FocusHandle,
     editing_banner: bool,
+    adding_emoji: bool,
+    emoji_request: Option<gpui::Task<()>>,
+    adding_invite: bool,
     /// The emoji whose row shows the rename field.
     pub renaming_emoji: Option<i64>,
     pub page: Page,
@@ -210,6 +215,7 @@ pub struct SettingsView {
     /// The open security form, `"password"` or `"two-factor"`.
     security_form: Option<&'static str>,
     pub channel: Option<i64>,
+    override_view: overrides::OverrideView,
     overrides: Vec<ChannelOverride>,
     override_request: Option<gpui::Task<()>>,
     override_error: Option<String>,
@@ -246,18 +252,6 @@ fn permission_label(name: &str) -> String {
         .unwrap_or_default()
 }
 
-fn channel_permission_label(permission: ChannelPermission) -> &'static str {
-    match permission {
-        ChannelPermission::ViewChannel => "View",
-        ChannelPermission::SendMessages => "Send messages",
-        ChannelPermission::Join => "Join",
-        ChannelPermission::Speak => "Speak",
-        ChannelPermission::ShareScreen => "Share screen",
-        ChannelPermission::Webcam => "Webcam",
-        ChannelPermission::Unknown => "Unknown",
-    }
-}
-
 fn value(input: &Entity<InputState>, cx: &gpui::App) -> String {
     input.read(cx).value().trim().to_string()
 }
@@ -272,6 +266,25 @@ fn invite_limit(uses: &str) -> Option<i64> {
 
 fn heading(text: impl Into<SharedString>) -> impl IntoElement {
     div().type_role(Type::Title).child(text.into())
+}
+
+fn page_title(page: Page, detail: &'static str, cx: &gpui::App) -> gpui::Div {
+    v_flex()
+        .flex_1()
+        .min_w(ui(168.))
+        .gap(space::XS)
+        .child(
+            div()
+                .type_role(Type::Heading)
+                .text_color(palette(cx).heading)
+                .child(page.label()),
+        )
+        .child(
+            div()
+                .type_role(Type::Caption)
+                .text_color(palette(cx).secondary)
+                .child(detail),
+        )
 }
 
 fn settings_alert(dialog: AlertDialog, cx: &gpui::App) -> AlertDialog {
@@ -552,6 +565,9 @@ impl SettingsView {
             focus,
             editing_banner: false,
             renaming_emoji: None,
+            adding_emoji: false,
+            emoji_request: None,
+            adding_invite: false,
             totp_enabled: state.me.totp_enabled,
             client,
             origin,
@@ -569,6 +585,7 @@ impl SettingsView {
             account_security: false,
             security_form: None,
             channel: None,
+            override_view: Default::default(),
             overrides: Vec::new(),
             override_request: None,
             override_error: None,
@@ -626,12 +643,14 @@ impl SettingsView {
         if !self
             .state
             .has_permission(Permission::ManageChannelPermissions)
+            || self.channel.is_none()
         {
+            self.override_view = Default::default();
             self.overrides.clear();
             self.override_request = None;
             self.override_error = None;
-        } else if !had_overrides && self.channel.is_some() {
-            self.request_overrides(admin::OverrideRequest::Load, window, cx);
+        } else if !had_overrides {
+            self.request_overrides(OverrideRequest::Load, window, cx);
         }
         let pages = self.pages();
         if !pages.contains(&Page::Storage) {
@@ -1186,7 +1205,8 @@ impl SettingsView {
             }
             Page::Storage => self.storage.dirty(cx),
             Page::Channels => {
-                !self.channel_drafts.is_empty()
+                self.override_view.dirty()
+                    || !self.channel_drafts.is_empty()
                     || self
                         .channel
                         .and_then(|id| self.state.channels.get(&id))
@@ -1225,11 +1245,17 @@ impl SettingsView {
         cx: &mut Context<Self>,
         leave: impl Fn(&mut Window, &mut gpui::App) + Clone + 'static,
     ) {
-        if self.password_request.is_some() {
-            window.push_notification(
-                Notification::info("Wait for the server password change to finish."),
-                cx,
-            );
+        let pending = if self.saving_override() {
+            Some("Wait for the permission change to finish.")
+        } else if self.emoji_request.is_some() {
+            Some("Wait for the emoji upload to finish.")
+        } else {
+            self.password_request
+                .is_some()
+                .then_some("Wait for the server password change to finish.")
+        };
+        if let Some(message) = pending {
+            window.push_notification(Notification::info(message), cx);
             return;
         }
         self.stop_recording(cx);
@@ -1776,8 +1802,9 @@ impl SettingsView {
             .update(cx, |i, cx| i.set_value(topic, window, cx));
         self.channel = Some(channel_id);
         self.channel_access = false;
+        self.override_view = Default::default();
         self.overrides.clear();
-        self.request_overrides(admin::OverrideRequest::Load, window, cx);
+        self.request_overrides(OverrideRequest::Load, window, cx);
         cx.notify();
     }
 
@@ -1910,16 +1937,43 @@ impl SettingsView {
             window.push_notification(Notification::error("Name the emoji first"), cx);
             return;
         }
-        self.pick_and_upload(window, cx, move |this, file, window, cx| {
-            let params = CreateEmojiParams {
-                file_id: file.id,
-                name,
-            };
-            call::<CreateEmoji, _>(&this.client, params, window, cx, |this, _, window, cx| {
-                this.inputs
-                    .emoji_name
-                    .update(cx, |i, cx| i.set_value("", window, cx));
+        self.pick_image(window, cx, move |this, path, window, cx| {
+            if !this.adding_emoji
+                || this.emoji_request.is_some()
+                || value(&this.inputs.emoji_name, cx) != name
+            {
+                return;
+            }
+            this.focus.focus(window, cx);
+            let client = this.client.clone();
+            let response = net::spawn(cx, async move {
+                let file = upload_file(&client, path).await?;
+                client
+                    .request::<CreateEmoji>(CreateEmojiParams {
+                        file_id: file.id,
+                        name,
+                    })
+                    .await
+                    .map_err(|error| crate::connect::describe(&error))
             });
+            this.emoji_request = Some(cx.spawn_in(window, async move |this, cx| {
+                let result = response.await;
+                this.update_in(cx, |this, window, cx| {
+                    this.emoji_request = None;
+                    match result {
+                        Ok(_) => {
+                            this.adding_emoji = false;
+                            this.inputs
+                                .emoji_name
+                                .update(cx, |i, cx| i.set_value("", window, cx));
+                        }
+                        Err(message) => window.push_notification(Notification::error(message), cx),
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }));
+            cx.notify();
         });
     }
 
@@ -2011,6 +2065,7 @@ impl SettingsView {
             cx,
             move |this, invite, window, cx| {
                 if value(&this.inputs.invite_uses, cx) == uses {
+                    this.adding_invite = false;
                     this.inputs
                         .invite_uses
                         .update(cx, |i, cx| i.set_value("", window, cx));
@@ -2568,14 +2623,27 @@ impl SettingsView {
                 "Anyone with the server address and server password can join without an invite.",
             ),
         };
-        setting_row(title, detail, cx)
+        h_flex()
+            .gap(space::MD)
+            .flex_wrap()
+            .child(
+                div()
+                    .text_color(palette(cx).secondary)
+                    .child(if server.allow_new_users {
+                        IconName::Users
+                    } else {
+                        IconName::Lock
+                    }),
+            )
+            .child(setting_row(title, detail, cx).flex_1().min_w(ui(160.)))
             .when(
                 self.page != Page::Access && self.state.has_permission(Permission::ManageSettings),
                 |el| {
                     el.child(
                         Button::new("manage-access")
-                            .outline()
+                            .ghost()
                             .label("Manage access")
+                            .text_color(palette(cx).secondary)
                             .debug_selector(|| "manage-access".into())
                             .on_click(cx.listener(|this, _, w, cx| this.open(Page::Access, w, cx))),
                     )
@@ -2586,7 +2654,8 @@ impl SettingsView {
                 |el| {
                     el.child(
                         Button::new("open-invites")
-                            .outline()
+                            .primary()
+                            .icon(IconName::Link2)
                             .label("Invites")
                             .debug_selector(|| "open-invites".into())
                             .on_click(
@@ -2597,21 +2666,19 @@ impl SettingsView {
             )
     }
 
-    fn render_server(&self, cx: &Context<Self>) -> gpui::AnyElement {
+    fn server_logo(&self, side: f32, cx: &gpui::App) -> gpui::AnyElement {
         let colors = palette(cx);
-        let can_manage = self.state.has_permission(Permission::ManageSettings);
-        let can_upload = self.state.has_permission(Permission::UploadFiles);
         let server = &self.state.server;
-        let logo = match &server.logo {
+        match &server.logo {
             Some(file) => img(self.file_url(file))
-                .size(ui(48.))
+                .size(ui(side))
                 .rounded(radius::PANEL)
                 .object_fit(gpui::ObjectFit::Cover)
                 .into_any_element(),
             None => div()
-                .size(ui(48.))
+                .size(ui(side))
                 .rounded(radius::PANEL)
-                .bg(colors.navigation)
+                .bg(colors.selected)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2627,14 +2694,75 @@ impl SettingsView {
                         .to_string(),
                 )
                 .into_any_element(),
-        };
+        }
+    }
+
+    fn server_errors(&self, cx: &gpui::App) -> (bool, bool) {
+        (
+            !(2..=24).contains(&value(&self.inputs.server_name, cx).chars().count()),
+            self.inputs
+                .server_description
+                .read(cx)
+                .value()
+                .trim()
+                .chars()
+                .count()
+                > 128,
+        )
+    }
+
+    fn server_actions(&self, cx: &Context<Self>) -> gpui::Div {
+        let (bad_name, long_description) = self.server_errors(cx);
+        controls::save_bar(
+            Button::new("cancel-server")
+                .label("Cancel")
+                .debug_selector(|| "cancel-server".into())
+                .on_click(
+                    cx.listener(|this, _, w, cx| this.inputs.reset_server(&this.state, w, cx)),
+                ),
+            Button::new("save-server")
+                .label("Save details")
+                .debug_selector(|| "save-server".into())
+                .disabled(bad_name || long_description)
+                .on_click(cx.listener(|this, _, w, cx| this.save_server(w, cx))),
+            cx,
+        )
+    }
+
+    fn render_server(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let colors = palette(cx);
+        let can_manage = self.state.has_permission(Permission::ManageSettings);
+        let can_upload = self.state.has_permission(Permission::UploadFiles);
+        let server = &self.state.server;
+        let members = self.state.members.values().filter(|m| !m.banned);
+        let count = members.clone().count();
+        let online = members
+            .filter(|m| !matches!(m.status, PresenceStatus::Offline | PresenceStatus::Unknown))
+            .count();
         let identity = v_flex()
-            .gap(space::MD)
+            .child(
+                img(crate::chat::DUSK.clone())
+                    .w_full()
+                    .h(ui(140.))
+                    .flex_none()
+                    .rounded(radius::PANEL)
+                    .object_fit(gpui::ObjectFit::Cover),
+            )
             .child(
                 h_flex()
                     .flex_wrap()
                     .gap(space::MD)
-                    .child(div().flex_none().child(logo))
+                    .pt(space::MD)
+                    .child(
+                        div()
+                            .flex_none()
+                            .ml(space::LG)
+                            .mt(ui(-38.))
+                            .rounded(radius::PANEL)
+                            .bg(colors.chat)
+                            .p(space::XS)
+                            .child(self.server_logo(74., cx)),
+                    )
                     .child(
                         v_flex()
                             .flex_1()
@@ -2650,14 +2778,19 @@ impl SettingsView {
                                 div()
                                     .type_role(Type::Caption)
                                     .text_color(colors.secondary)
-                                    .child(format!("Version {}", server.version)),
+                                    .child(format!(
+                                        "{count} member{} · {online} online · v{}",
+                                        if count == 1 { "" } else { "s" },
+                                        server.version
+                                    )),
                             ),
                     )
                     .when(can_manage && can_upload, |el| {
                         el.child(
                             Button::new("upload-logo")
                                 .outline()
-                                .small()
+                                .icon(IconName::Image)
+                                .tooltip("Logo changes apply immediately")
                                 .label(if server.logo.is_some() {
                                     "Change logo"
                                 } else {
@@ -2690,40 +2823,21 @@ impl SettingsView {
                         )
                     }),
             )
-            .when(can_manage && (can_upload || server.logo.is_some()), |el| {
-                el.child(
-                    div()
-                        .type_role(Type::Caption)
-                        .text_color(colors.secondary)
-                        .child("Logo changes apply immediately."),
-                )
-            })
             .when_some(
                 server
                     .description
                     .clone()
                     .filter(|d| !can_manage && !d.is_empty()),
-                |el, d| el.child(div().type_role(Type::Label).child(d)),
+                |el, d| el.child(div().mt(space::MD).type_role(Type::Label).child(d)),
             )
             .child(section_break(cx))
-            .child(heading("Who can join"))
             .child(self.join_rules(cx));
         if !can_manage {
             return identity.into_any_element();
         }
 
         let details = {
-            let dirty = self.server_dirty(cx);
-            let bad_name = !(2..=24).contains(&value(&self.inputs.server_name, cx).chars().count());
-            let long_description = self
-                .inputs
-                .server_description
-                .read(cx)
-                .value()
-                .trim()
-                .chars()
-                .count()
-                > 128;
+            let (bad_name, long_description) = self.server_errors(cx);
             v_flex()
                 .gap(space::MD)
                 .child(heading("Server details"))
@@ -2744,33 +2858,6 @@ impl SettingsView {
                         cx,
                     ))
                 })
-                .child(
-                    h_flex()
-                        .justify_end()
-                        .flex_wrap()
-                        .gap(space::SM)
-                        .child(
-                            Button::new("cancel-server")
-                                .debug_selector(|| "cancel-server".into())
-                                .ghost()
-                                .min_w(ui(84.))
-                                .label("Cancel")
-                                .disabled(!dirty)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.inputs.reset_server(&this.state, window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("save-server")
-                                .primary()
-                                .label("Save details")
-                                .debug_selector(|| "save-server".into())
-                                .disabled(!dirty || bad_name || long_description)
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.save_server(window, cx)),
-                                ),
-                        ),
-                )
         };
         v_flex()
             .child(identity)
@@ -2794,8 +2881,8 @@ impl SettingsView {
                     .debug_selector(|| "change-server-password".into())
                     .label(match (self.password_form, has_password) {
                         (true, _) => "Cancel",
-                        (false, true) => "Change",
-                        (false, false) => "Set",
+                        (false, true) => "Change password",
+                        (false, false) => "Set password",
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.password_form = !this.password_form;
@@ -2825,12 +2912,11 @@ impl SettingsView {
                         })),
                 )
             });
-        let password_row = setting_row(
-            format!("Server password · {}", if has_password { "On" } else { "Off" }),
-            "A shared password for registration and every sign-in, including existing members. It’s separate from account passwords and invite codes.",
-            cx,
-        )
-        .when(stacked, |row| row.flex_col().items_stretch().flex_nowrap())
+        let password_row = v_flex().gap(space::MD)
+        .child(h_flex().justify_between().child(heading("Server password"))
+            .child(div().rounded(radius::SM).bg(colors.hover).px(space::SM).py(space::XS).type_role(Type::Caption).child(if has_password {"On"} else {"Off"})))
+        .child(div().type_role(Type::Caption).text_color(colors.secondary)
+            .child("A shared password for registration and every sign-in, including existing members. It’s separate from account passwords and invite codes."))
         .child(password_actions);
         let new_password = self.inputs.server_password.read(cx).value().to_string();
         let too_long = new_password.chars().count() > 32;
@@ -2870,26 +2956,53 @@ impl SettingsView {
                 )
         });
         let open = server.allow_new_users;
-        let registration = setting_row(
-            "Allow registration without an invite",
-            "Applies immediately to new accounts. Existing members can still sign in.",
-            cx,
-        )
-        .child(
-            div().debug_selector(|| "allow-new-users".into()).child(
-                gpui_component::switch::Switch::new("allow-new-users")
-                    .checked(open)
-                    .color(colors.accent)
-                    .accessibility_label("Allow registration without an invite")
-                    .on_change(cx.listener(|this, checked: &bool, window, cx| {
-                        this.set_registration(*checked, window, cx)
-                    })),
-            ),
-        );
+        let policy = |id, icon, title, detail, allow| {
+            controls::choice(id, Some(icon), title, detail, open == allow, cx).on_click(
+                cx.listener(move |this, _, w, cx| {
+                    if this.state.server.allow_new_users != allow {
+                        this.set_registration(allow, w, cx);
+                    }
+                }),
+            )
+        };
         v_flex()
             .child(heading("Who can join"))
-            .child(self.join_rules(cx).mt(space::MD))
-            .child(registration.mt(space::LG))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_stretch()
+                    .gap(space::MD)
+                    .mt(space::LG)
+                    .child(policy(
+                        "invite-only",
+                        IconName::Link2,
+                        "Invite only",
+                        "New members need a valid invite code.",
+                        false,
+                    ))
+                    .child(policy(
+                        "allow-new-users",
+                        IconName::Users,
+                        "Open registration",
+                        "New members can register without a code.",
+                        true,
+                    )),
+            )
+            .when(self.state.has_permission(Permission::ManageInvites), |el| {
+                el.child(
+                    setting_row("Invite codes", "Create, copy or revoke a code.", cx)
+                        .mt(space::MD)
+                        .child(
+                            Button::new("open-invites")
+                                .ghost()
+                                .label("Manage invites")
+                                .debug_selector(|| "open-invites".into())
+                                .on_click(
+                                    cx.listener(|this, _, w, cx| this.open(Page::Invites, w, cx)),
+                                ),
+                        ),
+                )
+            })
             .child(section_break(cx))
             .child(password_row)
             .children(password_form.map(|form| form.mt(space::MD)))
@@ -2932,8 +3045,11 @@ impl SettingsView {
                 .role(gpui::Role::ListItem)
                 .aria_label(SharedString::from(invite.code.clone()))
                 .flex_wrap()
-                .gap(space::SM)
-                .py(space::SM)
+                .gap(space::MD)
+                .border_t_1()
+                .border_color(colors.rule)
+                .py(space::LG)
+                .child(div().text_color(colors.secondary).child(IconName::Link2))
                 .child(
                     v_flex()
                         .flex_1()
@@ -2942,7 +3058,8 @@ impl SettingsView {
                         .child(
                             div()
                                 .truncate()
-                                .font_family(cx.theme().mono_font_family.clone())
+                                .type_role(Type::Navigation)
+                                .text_color(colors.heading)
                                 .child(invite.code.clone()),
                         )
                         .child(
@@ -3005,14 +3122,13 @@ impl SettingsView {
                     self.state.server.name
                 )))
         });
-        v_flex()
-            .child(self.join_rules(cx))
-            .child(section_break(cx))
-            .child(section_title(
-                "Create an invite",
-                "Codes copy automatically and expire in 7 days. Leave uses blank for a single use.",
-                cx,
-            ))
+        let form = controls::rail(cx)
+            .child(
+                div()
+                    .type_role(Type::Caption)
+                    .text_color(colors.secondary)
+                    .child("Codes copy automatically. Leave uses blank for a single use."),
+            )
             .child(labelled_input(
                 "Maximum uses (0 for unlimited)",
                 h_flex()
@@ -3027,7 +3143,7 @@ impl SettingsView {
                     .child(
                         Button::new("create-invite")
                             .primary()
-                            .label("Create invite")
+                            .label("Create and copy")
                             .disabled(invalid)
                             .debug_selector(|| "create-invite".into())
                             .on_click(
@@ -3039,15 +3155,49 @@ impl SettingsView {
                 el.child(
                     admin::validation_hint("Enter a whole number from 0 to 100.", cx).mt(space::XS),
                 )
-            })
-            .child(section_break(cx))
-            .child(heading("Invite codes"))
+            });
+        v_flex()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap(space::MD)
+                    .mb(space::XL)
+                    .child(page_title(
+                        Page::Invites,
+                        "Invite new members with a code that expires in 7 days.",
+                        cx,
+                    ))
+                    .child(
+                        Button::new("new-invite")
+                            .debug_selector(|| "new-invite".into())
+                            .when(!self.adding_invite, |b| b.primary().icon(IconName::Plus))
+                            .label(if self.adding_invite {
+                                "Cancel"
+                            } else {
+                                "Create invite"
+                            })
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.adding_invite = !this.adding_invite;
+                                this.inputs.invite_uses.update(cx, |i, cx| {
+                                    if this.adding_invite {
+                                        i.focus(w, cx)
+                                    } else {
+                                        i.set_value("", w, cx)
+                                    }
+                                });
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(self.adding_invite, |el| el.child(form))
+            .child(self.join_rules(cx).mb(space::XL))
+            .child(heading(format!("Invite codes  {}", self.invites.len())))
             .child(
                 v_flex()
                     .id("invite-list")
                     .role(gpui::Role::List)
                     .aria_label("Invites")
-                    .mt(space::XS)
+                    .mt(space::MD)
                     .children(rows)
                     .children(empty),
             )
@@ -3138,14 +3288,17 @@ impl SettingsView {
                 .flex_wrap()
                 .gap(space::SM)
                 .py(space::SM)
-                .child(img(self.file_url(&emoji.file)).flex_none().size(ui(32.)));
+                .border_1()
+                .border_color(colors.rule)
+                .rounded(radius::CONTROL);
             if self.renaming_emoji == Some(id) {
                 let name = value(&self.inputs.emoji_rename, cx);
                 let error = name_error(&name, Some(id));
                 return row
+                    .w_full()
                     .p(space::MD)
-                    .rounded(radius::PANEL)
-                    .bg(colors.raised)
+                    .border_color(colors.accent)
+                    .child(img(self.file_url(&emoji.file)).size(ui(32.)))
                     .child(
                         v_flex()
                             .flex_1()
@@ -3154,6 +3307,17 @@ impl SettingsView {
                             .when_some(error, |el, message| {
                                 el.child(admin::validation_hint(message, cx))
                             }),
+                    )
+                    .child(
+                        Button::new(("emoji-delete", id as u64))
+                            .ghost()
+                            .small()
+                            .label("Delete")
+                            .text_color(colors.danger)
+                            .debug_selector(move || format!("emoji-delete-{id}"))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.confirm_delete_emoji(id, w, cx)
+                            })),
                     )
                     .child(
                         h_flex()
@@ -3182,55 +3346,54 @@ impl SettingsView {
                             ),
                     );
             }
-            let creator = self.state.members.get(&emoji.user_id);
-            row.child(
-                v_flex()
-                    .flex_1()
-                    .min_w(ui(124.))
-                    .gap(ui(2.))
+            let creator = self
+                .state
+                .members
+                .get(&emoji.user_id)
+                .map(|m| format!(" by {}", m.name))
+                .unwrap_or_default();
+            row.w(ui(112.)).p_0().child(
+                Button::new(("emoji-rename", id as u64))
+                    .ghost()
+                    .cursor_pointer()
+                    .w_full()
+                    .h(ui(106.))
+                    .px(space::XS)
+                    .accessibility_label(format!("Edit :{}:", emoji.name))
+                    .tooltip(format!(
+                        ":{}: · Added{creator} on {}",
+                        emoji.name,
+                        local_date(emoji.created_at)
+                    ))
                     .child(
-                        div()
-                            .truncate()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .child(format!(":{}:", emoji.name)),
-                    )
-                    .child(
-                        list_metadata(cx)
-                            .when_some(creator, |row, member| {
-                                row.child(div().truncate().child(format!("By {}", member.name)))
-                            })
+                        v_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(space::MD)
+                            .child(
+                                img(self.file_url(&emoji.file))
+                                    .size(ui(34.))
+                                    .object_fit(gpui::ObjectFit::Contain),
+                            )
                             .child(
                                 div()
-                                    .whitespace_nowrap()
-                                    .child(local_date(emoji.created_at)),
+                                    .max_w_full()
+                                    .truncate()
+                                    .type_role(Type::Caption)
+                                    .text_color(colors.secondary)
+                                    .child(format!(":{}:", emoji.name)),
                             ),
-                    ),
-            )
-            .child(
-                Button::new(("emoji-rename", id as u64))
-                    .outline()
-                    .small()
-                    .label("Rename")
+                    )
                     .disabled(self.renaming_emoji.is_some())
                     .debug_selector(move || format!("emoji-rename-{id}"))
                     .on_click(
                         cx.listener(move |this, _, w, cx| this.start_rename_emoji(id, w, cx)),
                     ),
             )
-            .child(
-                Button::new(("emoji-delete", id as u64))
-                    .ghost()
-                    .small()
-                    .label("Delete")
-                    .text_color(colors.danger)
-                    .debug_selector(move || format!("emoji-delete-{id}"))
-                    .on_click(
-                        cx.listener(move |this, _, w, cx| this.confirm_delete_emoji(id, w, cx)),
-                    ),
-            )
         });
         let empty = empty.then(|| {
             v_flex()
+                .w_full()
                 .items_center()
                 .gap(space::XS)
                 .py(space::XL)
@@ -3244,17 +3407,12 @@ impl SettingsView {
                         .child("No custom emoji"),
                 )
                 .child(div().type_role(Type::Label).child(if can_upload {
-                    "Name one, then choose an image to upload."
+                    "Uploaded emoji appear here for you to rename or delete."
                 } else {
                     "Adding emoji requires permission to upload files."
                 }))
         });
-        let create = v_flex()
-            .child(section_title(
-                "Add an emoji",
-                "Uploading adds the emoji to the server immediately.",
-                cx,
-            ))
+        let create = controls::rail(cx)
             .child(
                 h_flex()
                     .gap(space::MD)
@@ -3268,8 +3426,9 @@ impl SettingsView {
                     )
                     .child(
                         Button::new("create-emoji")
+                            .debug_selector(|| "create-emoji".into())
                             .primary()
-                            .label("Upload emoji")
+                            .label("Choose and upload")
                             .disabled(error.is_some())
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.create_emoji(window, cx)),
@@ -3285,16 +3444,73 @@ impl SettingsView {
                         }),
                 )
             })
-            .child(section_break(cx));
-        v_flex()
-            .when(can_upload, |el| el.child(create))
-            .child(heading("Custom emoji"))
             .child(
-                v_flex()
+                Button::new("cancel-emoji")
+                    .ghost()
+                    .self_start()
+                    .label("Cancel")
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.adding_emoji = false;
+                        this.inputs
+                            .emoji_name
+                            .update(cx, |i, cx| i.set_value("", w, cx));
+                        cx.notify();
+                    })),
+            );
+        v_flex()
+            .when(can_upload && !self.adding_emoji, |el| {
+                el.child(
+                    Button::new("new-emoji")
+                        .debug_selector(|| "new-emoji".into())
+                        .ghost()
+                        .w_full()
+                        .h(ui(112.))
+                        .mb(space::XL)
+                        .border_1()
+                        .border_color(colors.control_border)
+                        .bg(colors.accent.opacity(0.03))
+                        .cursor_pointer()
+                        .accessibility_label("Upload an emoji")
+                        .child(
+                            v_flex()
+                                .items_center()
+                                .text_color(colors.accent)
+                                .gap(space::SM)
+                                .child(IconName::Image)
+                                .child("Upload an emoji")
+                                .child(
+                                    div()
+                                        .type_role(Type::Caption)
+                                        .text_color(colors.secondary)
+                                        .child("Name it, then choose an image to upload."),
+                                ),
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.adding_emoji = true;
+                            this.inputs.emoji_name.update(cx, |i, cx| i.focus(w, cx));
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(can_upload && self.adding_emoji, |el| {
+                if self.emoji_request.is_some() {
+                    el.child(controls::rail(cx).child(format!("Uploading :{new_name}:…")))
+                } else {
+                    el.child(create)
+                }
+            })
+            .child(heading(format!(
+                "Custom emoji  {}",
+                self.state.emojis.len()
+            )))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap(ui(12.))
                     .id("emoji-list")
                     .role(gpui::Role::List)
                     .aria_label("Custom emoji")
-                    .mt(space::XS)
+                    .mt(space::LG)
                     .children(rows)
                     .children(empty),
             )
@@ -3425,30 +3641,57 @@ impl SettingsView {
                 ));
             }
             let draft = self.has_draft(page, cx);
-            if icons_only && page == Page::Server {
+            if page == Page::Server {
                 nav = nav.child(div().my(space::SM).h(px(1.)).flex_none().bg(colors.rule));
+                if !icons_only {
+                    nav = nav.child(
+                        h_flex()
+                            .px(space::SM)
+                            .py(space::SM)
+                            .gap(space::MD)
+                            .flex_none()
+                            .child(self.server_logo(38., cx))
+                            .child(
+                                v_flex()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .type_role(Type::Navigation)
+                                            .text_color(colors.heading)
+                                            .child(self.state.server.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .type_role(Type::Caption)
+                                            .text_color(colors.secondary)
+                                            .child("Server settings"),
+                                    ),
+                            ),
+                    );
+                }
             }
-            if !icons_only && matches!(page, Page::Account | Page::Server) {
+            if !icons_only && page == Page::Account {
                 nav = nav.child(
                     div()
                         .px(space::SM)
                         .pt(space::SM)
-                        .when(page == Page::Server, |el| el.mt(space::SM))
                         .pb(space::XS)
                         .type_role(Type::Section)
                         .text_color(colors.secondary)
-                        .child(if page == Page::Account {
-                            "User settings"
-                        } else {
-                            "Server settings"
-                        }),
+                        .child("User settings"),
                 );
             }
             let selected = self.page == page;
             let button = Button::new(SharedString::from(format!("page-{}", page.label())))
                 .cursor_pointer()
                 .px(if icons_only { space::XS } else { space::SM })
-                .h(size::CHANNEL_ROW)
+                .h(if icons_only {
+                    size::CHANNEL_ROW
+                } else {
+                    ui(38.)
+                })
                 .debug_selector(move || format!("page-{}", page.label()))
                 .accessibility_label(if draft {
                     format!("{}, unsaved changes", page.label())
@@ -3590,12 +3833,28 @@ impl Render for SettingsView {
             Page::Access => self.render_access(stacked, cx),
             Page::Storage => self.render_storage(stacked, cx),
             Page::Channels => self.render_channels(content_width < px(592.), cx),
-            Page::Roles => self.render_roles(cx),
+            Page::Roles => self.render_roles(compact, cx),
             Page::Invites => self.render_invites(cx),
             Page::Emoji => self.render_emoji(cx),
         };
         self.reveal_editor = false;
         let scrolls_rows = matches!(page, Page::Channels | Page::Roles);
+        let server_page = !matches!(page, Page::Account | Page::Voice | Page::Appearance);
+        let subtitle = match page {
+            Page::Server => Some("How your server looks to members."),
+            Page::Access => Some("Registration changes take effect immediately for new sign-ups."),
+            Page::Emoji => Some("Custom reactions for everyone on the server."),
+            Page::Storage => {
+                Some("Control uploads and decide what happens when the server fills up.")
+            }
+            _ => None,
+        };
+        let actions = match page {
+            Page::Server if self.has_draft(page, cx) => Some(self.server_actions(cx)),
+            Page::Storage => self.storage_actions(cx),
+            Page::Roles | Page::Channels => self.admin_actions(cx),
+            _ => None,
+        };
         let main = v_flex()
             .flex_1()
             .h_full()
@@ -3606,11 +3865,18 @@ impl Render for SettingsView {
             .overflow_hidden()
             .child(
                 crate::app::main_header(window, cx)
+                    .when(server_page, |el| el.border_b_0().h(ui(36.)))
                     .pl(inset)
                     .type_role(Type::Title)
                     .text_color(colors.heading)
                     .gap(space::SM)
-                    .child(div().flex_1().min_w_0().truncate().child(page.label()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .when(!server_page, |el| el.child(page.label())),
+                    )
                     .when(!windows_frame, |el| {
                         el.pr(space::SM).child(
                             Button::new("dismiss-settings")
@@ -3636,17 +3902,31 @@ impl Render for SettingsView {
                     .min_h_0()
                     .when(!scrolls_rows, |el| el.overflow_y_scroll())
                     .p(inset)
+                    .when(server_page, |el| el.pt_0())
                     .child(
                         div()
                             .when(scrolls_rows, |el| el.h_full())
+                            .when(server_page, |el| el.mx_auto())
                             .max_w(ui(match page {
                                 Page::Account => 800.,
-                                Page::Channels | Page::Roles | Page::Invites | Page::Emoji => 900.,
+                                _ if server_page => 736.,
                                 _ => 680.,
                             }))
+                            .when_some(subtitle, |el, detail| {
+                                el.child(page_title(page, detail, cx).mb(space::XL))
+                            })
                             .child(content),
                     ),
             )
+            .when_some(actions, |el, bar| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .px(inset)
+                        .pb(space::LG)
+                        .child(bar.max_w(ui(736.)).mx_auto()),
+                )
+            })
             .when(icons_only && in_voice, |el| {
                 el.child(chat.render_voice_panel(window, cx))
             });
