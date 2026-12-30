@@ -32,7 +32,8 @@ use ripcord_e2e::peer::{Media, Peer};
 use crate::{
     Env,
     support::{
-        connect, ensure, expect_err, login, start_server, stop_server, wait_closed, wait_for,
+        connect, ensure, expect_err, login, start_server, stop_server, test_password, wait_closed,
+        wait_for,
     },
 };
 
@@ -274,18 +275,38 @@ pub async fn mute_and_deafen(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
     let (_, owner, owner_ready, _) = owner(env).await?;
     let channel = voice_channel(&owner, &owner_ready, "e2e-voice-mute", None).await?;
-    let (alice, alice_ready, _) = user(&auth, "vmute-alice").await?;
-    let (bob, _, mut bob_events) = user(&auth, "vmute-bob").await?;
-    let alice_id = alice_ready.me.id;
+    let alice_password = test_password();
+    let (_, desktop, _, _) = connect(&auth, "vmute-alice", &alice_password).await?;
     expect_err(
-        alice
+        desktop
             .request::<VoiceUpdateState>(VoiceUpdateStateParams::default())
             .await,
         ErrorCode::BadRequest,
     )?;
-    join(&alice, channel.id).await?;
-    join(&bob, channel.id).await?;
+    join(&desktop, channel.id).await?;
 
+    // The old desktop can still send Deafen while its media reconnects.
+    let (_, alice, _, _) = connect(&auth, "vmute-alice", &alice_password).await?;
+    let alice_id = join(&alice, channel.id).await?.user_id;
+    expect_err(
+        desktop
+            .request::<VoiceUpdateState>(VoiceUpdateStateParams {
+                mic_muted: Some(true),
+                sound_muted: Some(true),
+            })
+            .await,
+        ErrorCode::BadRequest,
+    )?;
+
+    let (_, bob, ready, mut bob_events) = connect(&auth, "vmute-bob", &test_password()).await?;
+    ensure(
+        ready
+            .voice
+            .iter()
+            .any(|m| m.user_id == alice_id && !m.state.mic_muted && !m.state.sound_muted),
+        "the old connection cannot change the new device's mute state",
+    )?;
+    join(&bob, channel.id).await?;
     let muted = alice
         .request::<VoiceUpdateState>(VoiceUpdateStateParams {
             mic_muted: Some(true),

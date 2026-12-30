@@ -18,15 +18,11 @@ use crate::{
     Env,
     support::{
         connect, ensure, expect_err, fresh_totp_code, login, login_request, start_server,
-        totp_code, wait_closed, wait_for, wait_until,
+        test_password, totp_code, wait_closed, wait_for, wait_until,
     },
 };
 
 const OWNER: &str = "olive";
-
-fn test_password() -> String {
-    format!("{:032x}", rand::random::<u128>())
-}
 
 /// A 307 preserves POST bodies and custom headers in a redirect-following client.
 pub async fn reject_redirects() -> Result<()> {

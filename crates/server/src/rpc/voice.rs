@@ -130,9 +130,15 @@ pub async fn update_state(
     (state, session): Ctx<'_>,
     p: VoiceUpdateStateParams,
 ) -> ApiResult<VoiceState> {
-    voice::update_state(state, session.user_id, p.mic_muted, p.sound_muted)
-        .await
-        .ok_or_else(not_in_voice)
+    voice::update_state(
+        state,
+        session.user_id,
+        session.conn_id,
+        p.mic_muted,
+        p.sound_muted,
+    )
+    .await
+    .ok_or_else(not_in_voice)
 }
 
 fn not_in_voice() -> ApiError {
