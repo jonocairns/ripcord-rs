@@ -64,8 +64,10 @@ fn main() {
     let preset = get("preset").map_or(media::P1080_60, |name| {
         media::Preset::screen(&name).unwrap_or_else(|| panic!("unsupported --preset: {name}"))
     });
-    let listing = (args.contains_key("share-source") || args.contains_key("share-audio"))
-        .then(|| media::capture::list_sources().expect("could not open the capture picker"));
+    let listing = (args.contains_key("share-source")
+        || args.contains_key("share-audio")
+        || (cfg!(target_os = "macos") && args.contains_key("share-window")))
+    .then(|| media::capture::list_sources().expect("could not open the capture picker"));
     let sound = match get("share-audio").as_deref() {
         None => ShareSound::Off,
         Some("system") => ShareSound::System,
@@ -83,8 +85,7 @@ fn main() {
     };
     let share = match (get("share-source"), get("share-window")) {
         (Some(label), None) => {
-            // Windows tokens belong to the enumerating process. Keep the selected
-            // item, so a later window with the same title can't replace it.
+            // Keep the token so a later window with the same title can't replace it.
             let mut matches = listing
                 .unwrap()
                 .pictures
@@ -95,7 +96,18 @@ fn main() {
             Some(item.source)
         }
         (None, Some(id)) if !cfg!(windows) => {
-            Some(ShareSource::Window(id.parse().expect("a window id")))
+            let id = id.parse().expect("a window id");
+            #[cfg(target_os = "macos")]
+            let id = {
+                unsafe extern "C" {
+                    fn rc_window_token(window_id: u32) -> u32;
+                }
+                // SAFETY: the lookup takes a CGWindowID by value and returns zero on a miss.
+                let token = unsafe { rc_window_token(id) };
+                assert_ne!(token, 0, "no matching window in the capture picker");
+                token
+            };
+            Some(ShareSource::Window(id))
         }
         (None, None) => None,
         _ => panic!("use --share-source with one exact picker label"),

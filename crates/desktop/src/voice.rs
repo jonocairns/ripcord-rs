@@ -25,7 +25,6 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
-    notification::Notification,
     tooltip::Tooltip,
     v_flex,
 };
@@ -206,10 +205,12 @@ pub struct Voice {
     /// A leave and rejoin of the same channel is a different call.
     call_id: u64,
     seat_request_done: Option<tokio::sync::oneshot::Receiver<()>>,
+    listing_sources: bool,
     /// The picker's name for what is shared, while the share lasts.
     pub share_name: Option<String>,
     pub watches: Vec<Watch>,
     pub preview: Entity<Stage>,
+    pub screen_preview: Entity<Stage>,
     recording_key: bool,
     push_keys: Option<(Task<()>, tokio::sync::watch::Sender<ptt::Controls>)>,
     _session_events: Option<Task<()>>,
@@ -242,9 +243,11 @@ impl Voice {
             generation: 0,
             call_id: 0,
             seat_request_done: None,
+            listing_sources: false,
             share_name: None,
             watches: Vec::new(),
             preview: cx.new(|_| Stage::default()),
+            screen_preview: cx.new(|_| Stage::default()),
             recording_key: false,
             push_keys: None,
             _session_events: None,
@@ -501,12 +504,20 @@ impl Voice {
                     Event::Session => this.session_changed(window, cx),
                     Event::Watched => this.update_videos(cx),
                     Event::Preview => {
-                        let frame = this.read(media::Snapshot::preview).flatten();
-                        if frame.is_some() != this.preview.read(cx).frame.is_some() {
-                            cx.notify();
+                        let (camera, screen) = this
+                            .read(|s| (s.preview(), s.screen_preview()))
+                            .unwrap_or_default();
+                        for (stage, frame) in
+                            [(&this.preview, camera), (&this.screen_preview, screen)]
+                        {
+                            let current = stage.read(cx);
+                            if !current.same_frame(&frame) {
+                                if frame.is_some() != current.frame.is_some() {
+                                    cx.notify();
+                                }
+                                stage.update(cx, |stage, cx| stage.set_frame(frame, cx));
+                            }
                         }
-                        this.preview
-                            .update(cx, |stage, cx| stage.set_frame(frame, cx));
                     }
                 });
                 if alive.is_err() {
@@ -792,8 +803,10 @@ impl Voice {
         self._session_events = None;
         self.seated = false;
         self.sent = None;
-        self.preview
-            .update(cx, |stage, cx| stage.set_frame(None, cx));
+        self.share_name = None;
+        for stage in [&self.preview, &self.screen_preview] {
+            stage.update(cx, |stage, cx| stage.set_frame(None, cx));
+        }
         for watch in self.watches.drain(..) {
             watch
                 .stage
@@ -1050,13 +1063,7 @@ impl Voice {
             });
             let stage = watch.stage.read(cx);
             // One decoder waking the UI shouldn't repaint all the other tiles.
-            if stage.fps == fps
-                && match (&stage.frame, &frame) {
-                    (Some(old), Some(new)) => std::ptr::eq(&*old.0, &*new.0),
-                    (None, None) => true,
-                    _ => false,
-                }
-            {
+            if stage.fps == fps && stage.same_frame(&frame) {
                 continue;
             }
             watch.stage.update(cx, |stage, cx| {
@@ -1293,8 +1300,24 @@ impl Voice {
         cx.notify();
     }
 
+    fn picker_call(&self) -> Option<u64> {
+        (!self.joining
+            && self.client.status() == Status::Connected
+            && self.read(|s| {
+                s.allowed.screen && !s.sharing_or_starting() && !s.reconnecting && s.ended.is_none()
+            }) == Some(true))
+        .then_some(self.call_id)
+    }
+
     /// Lists what can be shared and opens the picker.
     pub fn open_share_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(call) = self.picker_call() else {
+            return;
+        };
+        if self.listing_sources || window.has_active_dialog(cx) {
+            return;
+        }
+        self.listing_sources = true;
         let sources = net::spawn(cx, async {
             tokio::task::spawn_blocking(capture::list_sources)
                 .await
@@ -1304,19 +1327,45 @@ impl Voice {
         let voice = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let sources = sources.await;
-            cx.update(|window, cx| match sources {
-                None => window.push_notification(
-                    Notification::error(if cfg!(windows) {
-                        "Windows could not list capture sources. Check screen capture access in Windows Settings."
-                    } else {
-                        "Ripcord needs Screen Recording permission: System Settings, Privacy & Security, Screen & System Audio Recording."
-                    }),
-                    cx,
-                ),
-                Some(sources) if sources.pictures.is_empty() => window.push_notification(
-                    Notification::error("No screens or windows are available to share."), cx,
-                ),
-                Some(sources) => open_picker(voice, sources, window, cx),
+            cx.update(|window, cx| {
+                let current = voice.update(cx, |v, _| {
+                    v.listing_sources = false;
+                    v.picker_call()
+                });
+                if current.ok().flatten() != Some(call) || window.has_active_dialog(cx) {
+                    return;
+                }
+                let message = match sources {
+                    None if cfg!(target_os = "macos") => {
+                        "Allow Ripcord in System Settings → Privacy & Security → Screen & System Audio Recording, then try again."
+                    }
+                    None if cfg!(windows) => {
+                        "Check screen capture access in Windows Settings, then try again."
+                    }
+                    None => "Check that Ripcord has permission to capture your screen, then try again.",
+                    Some(sources) if sources.pictures.is_empty() => {
+                        "No screens or windows are available. Open a window and try again."
+                    }
+                    Some(sources) => return open_picker(voice, sources, window, cx),
+                };
+                crate::app::open_dialog(window, cx, move |dialog, _, cx| {
+                    dialog
+                        .centered()
+                        .title("Screen sharing unavailable")
+                        .child(
+                            div()
+                                .type_role(Role::Label)
+                                .text_color(palette(cx).body)
+                                .child(message),
+                        )
+                        .footer(
+                            h_flex().justify_end().child(
+                                Button::new("share-close")
+                                    .label("Close")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            ),
+                        )
+                });
             })
             .ok();
         })
@@ -1333,16 +1382,97 @@ pub(crate) fn source_kind(source: ShareSource) -> &'static str {
     }
 }
 
-/// The share picker. A click only selects a source; the button under the
-/// list starts sharing it, so a wrong pick can be caught first. `pictures` is
-/// not empty.
+struct SharePicker {
+    selected: Option<usize>,
+    stage: Entity<Stage>,
+    preview: Option<Task<()>>,
+    unavailable: bool,
+}
+
+impl SharePicker {
+    fn clear(&mut self, cx: &mut gpui::App) {
+        self.preview = None;
+        self.stage.update(cx, |stage, cx| stage.set_frame(None, cx));
+    }
+
+    fn select(
+        &mut self,
+        ix: usize,
+        source: ShareSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected = Some(ix);
+        self.unavailable = false;
+        self.stage.update(cx, |stage, cx| stage.set_frame(None, cx));
+        let (tx, mut frames) = tokio::sync::mpsc::channel(1);
+        let running = net::spawn(cx, capture::preview(source, tx));
+        // Replacing the task drops the old receiver. A late frame cannot
+        // update the next selection, even if both windows have the same name.
+        self.preview = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let frame = frames.recv().await;
+                let ended = frame.is_none();
+                let Ok(refresh) = this.update(cx, |picker, cx| {
+                    picker.unavailable = ended;
+                    let refresh = ended || picker.stage.read(cx).frame.is_none();
+                    picker
+                        .stage
+                        .update(cx, |stage, cx| stage.set_frame(frame, cx));
+                    refresh
+                }) else {
+                    return;
+                };
+                if refresh {
+                    cx.update(|window, _| window.refresh()).ok();
+                }
+                if ended {
+                    break;
+                }
+            }
+            running.await;
+        }));
+        window.refresh();
+    }
+}
+
+/// Opening the picker doesn't capture anything. Select a picture for local
+/// preview, then confirm to start a separate share with the chosen audio.
 pub fn open_picker(
     voice: gpui::WeakEntity<Voice>,
-    Sources { pictures, mut apps }: Sources,
+    Sources {
+        mut pictures,
+        mut apps,
+    }: Sources,
     window: &mut Window,
     cx: &mut gpui::App,
 ) {
-    let picked = Rc::new(Cell::new(0));
+    let Some(owner) = voice.upgrade() else { return };
+    let Some(call_id) = owner.read(cx).picker_call() else {
+        return;
+    };
+    if window.has_active_dialog(cx) {
+        return;
+    }
+    let picker = cx.new(|cx: &mut Context<SharePicker>| {
+        cx.on_release(SharePicker::clear).detach();
+        SharePicker {
+            selected: None,
+            stage: cx.new(|_| Stage::default()),
+            preview: None,
+            unavailable: false,
+        }
+    });
+    // Put a distinguishing number first, where truncation can't hide it.
+    let mut counts = std::collections::HashMap::new();
+    for picture in &pictures {
+        *counts.entry(picture.name.clone()).or_insert(0) += 1;
+    }
+    for (ix, picture) in pictures.iter_mut().enumerate() {
+        if counts[&picture.name] > 1 {
+            picture.name = format!("#{} · {}", ix + 1, picture.name);
+        }
+    }
     // Never carry consent for audio over from a previous share.
     let heard = Rc::new(Cell::new(0));
     apps.sort_by_cached_key(|(_, name)| name.to_lowercase());
@@ -1355,7 +1485,8 @@ pub fn open_picker(
             .map(|(token, name)| (ShareSound::App(token), format!("App: {name}"))),
     );
     let choices = Rc::new(choices);
-    crate::app::open_dialog(window, cx, move |dialog, window, cx| {
+    let observer = picker.clone();
+    let dialog = crate::app::open_dialog(window, cx, move |dialog, window, cx| {
         let colors = palette(cx);
         let current = voice.upgrade();
         let call = current.as_ref().map(|v| v.read(cx));
@@ -1364,12 +1495,28 @@ pub fn open_picker(
             .filter(|v| !v.joining && v.client.status() == Status::Connected)
             .and_then(|v| v.read(|s| s.allowed))
             .unwrap_or_default();
-        let selected = picked.get();
+        let state = picker.read(cx);
+        let selected = state.selected;
+        let source = selected.map(|ix| &pictures[ix]);
+        let ready = state.stage.read(cx).frame.is_some();
+        let viewport = window.viewport_size();
+        let narrow = viewport.width < crate::ui_px(540., cx);
+        let compact = viewport.height < crate::ui_px(500., cx);
+        let tooltip_width = viewport.width * 0.8;
         if !allowed.screen_audio {
             heard.set(0);
         }
         let audio_index = heard.get();
         let (sound, label) = choices[audio_index].clone();
+        let suggested = source
+            .filter(|_| ready)
+            .and_then(|s| s.owner)
+            .and_then(|token| {
+                choices
+                    .iter()
+                    .position(|(choice, _)| *choice == ShareSound::App(token))
+            });
+        let summary = format!("{}p · {} fps · {label}", preset.height, preset.fps);
         let audio = Button::new("share-audio")
             .debug_selector(|| "share-audio".into())
             .outline()
@@ -1378,8 +1525,8 @@ pub fn open_picker(
             .accessibility_label(format!("Share audio: {label}"))
             .tooltip(label.clone())
             .child(div().flex_1().min_w_0().truncate().child(label));
-        let choices = choices.clone();
-        let heard = heard.clone();
+        let menu_choices = choices.clone();
+        let menu_heard = heard.clone();
         let audio = audio.dropdown_menu(move |mut menu, window, cx| {
             let viewport = window.viewport_size();
             let available = viewport.width - crate::ui_px(24., cx);
@@ -1388,13 +1535,18 @@ pub fn open_picker(
                 .max_w(crate::ui_px(440., cx).min(available))
                 .max_h(crate::ui_px(320., cx).min(viewport.height * 0.7))
                 .scrollable(true);
-            for (ix, (_, name)) in choices.iter().enumerate() {
+            for (ix, (_, name)) in menu_choices.iter().enumerate() {
                 if ix == 2 {
                     menu = menu.item(PopupMenuItem::separator());
                 }
-                let heard = heard.clone();
+                let heard = menu_heard.clone();
+                let name = if Some(ix) == suggested {
+                    format!("Suggested: {name}")
+                } else {
+                    name.clone()
+                };
                 menu = menu.item(
-                    PopupMenuItem::new(name.clone())
+                    PopupMenuItem::new(name)
                         .checked(ix == audio_index)
                         .on_click(move |_, window, _| {
                             heard.set(ix);
@@ -1402,19 +1554,22 @@ pub fn open_picker(
                         }),
                 );
             }
-            if choices.len() == 2 {
+            if menu_choices.len() == 2 {
                 menu = menu.item(PopupMenuItem::label("No apps available"));
             }
             menu
         });
         let detail = match sound {
             _ if !allowed.screen_audio => "You can’t share audio in this call.",
+            ShareSound::Off if suggested.is_some() => {
+                "App audio may include other windows and tabs."
+            }
             ShareSound::Off => "Only the picture is shared. Your mic stays as it is.",
             ShareSound::System => {
                 "All sounds except Ripcord, including notifications and other calls."
             }
             ShareSound::App(_) if cfg!(windows) => {
-                "Includes other windows and child processes. Quitting the audio app ends the share."
+                "Includes other windows, tabs and child processes. Quitting the audio app ends the share."
             }
             ShareSound::App(_) => {
                 "Includes other windows and tabs. Quitting the audio app ends the share."
@@ -1479,6 +1634,7 @@ pub fn open_picker(
             .collect();
         let presets = h_flex()
             .justify_between()
+            .flex_wrap()
             .gap(space::MD)
             .child(selector(
                 "share-resolution",
@@ -1488,8 +1644,9 @@ pub fn open_picker(
             ))
             .child(selector("share-fps", "FPS", |p| p.fps.to_string(), rates));
         let rows = pictures.iter().enumerate().map(|(ix, source)| {
-            let chosen = ix == selected;
-            let picked = picked.clone();
+            let chosen = Some(ix) == selected;
+            let picker = picker.clone();
+            let target = source.source;
             let kind = source_kind(source.source);
             let label = format!("{}, {kind}", source.name);
             h_flex()
@@ -1498,12 +1655,16 @@ pub fn open_picker(
                 .role(gpui::Role::ListBoxOption)
                 .aria_label(label.clone())
                 .aria_selected(chosen)
-                .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+                .tooltip(move |window, cx| {
+                    Tooltip::new(label.clone())
+                        .max_w(tooltip_width)
+                        .build(window, cx)
+                })
                 .tab_index(0)
                 .flex_none()
-                .px(space::MD)
-                .py(space::SM)
-                .gap(space::MD)
+                .px(if narrow { space::SM } else { space::MD })
+                .py(if compact { space::XS } else { space::SM })
+                .gap(if narrow { space::XS } else { space::MD })
                 .rounded(radius::CONTROL)
                 .border_1()
                 .border_color(colors.rule)
@@ -1550,25 +1711,37 @@ pub fn open_picker(
                             .text_color(colors.accent),
                     )
                 })
-                .on_click(move |_, window, _| {
-                    picked.set(ix);
-                    window.refresh();
+                .on_click(move |_, window, cx| {
+                    if allowed.screen {
+                        picker.update(cx, |picker, cx| picker.select(ix, target, window, cx));
+                    }
                 })
         });
         let start = {
             let voice = voice.clone();
-            let source = pictures[selected].clone();
+            let source = source.cloned();
+            let picker = picker.clone();
             Button::new("share-start")
                 .debug_selector(|| "share-start".into())
                 .primary()
-                .disabled(!allowed.screen)
+                .disabled(!allowed.screen || !ready)
                 .icon(IconName::ScreenShare)
-                .label(match source.source {
-                    ShareSource::Window(_) => "Share window",
-                    ShareSource::Display(_) => "Share entire screen",
-                    ShareSource::Synthetic => "Share test pattern",
+                .label(match source.as_ref().map(|s| s.source) {
+                    Some(ShareSource::Window(_)) => "Share window",
+                    Some(ShareSource::Display(_)) => "Share entire screen",
+                    Some(ShareSource::Synthetic) => "Share test pattern",
+                    None => "Start sharing",
                 })
                 .on_click(move |_, window, cx| {
+                    let Some(source) = &source else { return };
+                    let state = picker.read(cx);
+                    if state.selected != selected || state.stage.read(cx).frame.is_none() {
+                        return;
+                    }
+                    if voice.upgrade().and_then(|v| v.read(cx).picker_call()) != Some(call_id) {
+                        return;
+                    }
+                    picker.update(cx, |picker, cx| picker.clear(cx));
                     window.close_dialog(cx);
                     voice
                         .update(cx, |voice, cx| {
@@ -1578,15 +1751,153 @@ pub fn open_picker(
                         .ok();
                 })
         };
+        let height = (viewport.height - crate::ui_px(316., cx))
+            .clamp(crate::ui_px(96., cx), crate::ui_px(180., cx));
+        let preview = div()
+            .id("share-local-preview")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(radius::CONTROL)
+            .overflow_hidden()
+            .bg(colors.stage)
+            .when(ready, |el| {
+                el.debug_selector(|| "share-preview".into())
+                    .child(state.stage.clone())
+            })
+            .when(!ready, |el| {
+                let unavailable = state.unavailable;
+                let message = if unavailable {
+                    "Source unavailable. Check capture access or choose another source."
+                } else if selected.is_some() {
+                    "Starting preview…"
+                } else {
+                    "Choose a screen or window to preview it here."
+                };
+                el.role(gpui::Role::Status)
+                    .aria_label(message)
+                    .when(unavailable, |el| {
+                        el.debug_selector(|| "share-unavailable".into())
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .px(space::SM)
+                            .text_center()
+                            .type_role(Role::Caption)
+                            .text_color(if unavailable {
+                                colors.danger
+                            } else {
+                                colors.secondary
+                            })
+                            .child(message),
+                    )
+            });
+        let suggestion = suggested.filter(|_| allowed.screen_audio && sound == ShareSound::Off);
+        let audio_row = h_flex()
+            .gap(space::SM)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when(allowed.screen_audio, |row| row.child(audio))
+                    .when(!allowed.screen_audio, |row| {
+                        row.child(
+                            Button::new("share-audio-off")
+                                .outline()
+                                .w_full()
+                                .label("No audio")
+                                .disabled(true),
+                        )
+                    }),
+            )
+            .when_some(suggestion, |row, ix| {
+                let heard = heard.clone();
+                let app = choices[ix].1.trim_start_matches("App: ");
+                let action = format!("Include {app} audio");
+                row.child(
+                    Button::new("share-suggested")
+                        .debug_selector(|| "share-suggested".into())
+                        .outline()
+                        .max_w(gpui::relative(0.63))
+                        .icon(IconName::Volume2)
+                        .accessibility_label(action.clone())
+                        .tooltip(action.clone())
+                        .child(div().min_w_0().truncate().child(action))
+                        .on_click(move |_, window, _| {
+                            heard.set(ix);
+                            window.refresh();
+                        }),
+                )
+            });
+        let actions = h_flex()
+            .justify_end()
+            .gap(space::SM)
+            .flex_wrap()
+            .child(
+                Button::new("share-cancel")
+                    .debug_selector(|| "share-cancel".into())
+                    .ghost()
+                    .label("Cancel")
+                    .on_click(|_, window, cx| window.close_dialog(cx)),
+            )
+            .child(start);
+        let footer = div()
+            .flex()
+            .key_context("SharePicker")
+            .gap(space::SM)
+            .when(narrow, |el| el.flex_col())
+            .when(!narrow, |el| el.items_center())
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .when(!narrow, |el| el.flex_1())
+                    .when_some(source, |row, s| {
+                        let name = format!("{}: {}", source_kind(s.source), s.name);
+                        row.child(
+                            div()
+                                .id("share-selection")
+                                .type_role(Role::Navigation)
+                                .text_color(colors.heading)
+                                .line_clamp(if compact { 1 } else { 2 })
+                                .text_ellipsis()
+                                .child(name.clone())
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(name.clone())
+                                        .max_w(tooltip_width)
+                                        .build(window, cx)
+                                }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("share-summary")
+                            .type_role(Role::Caption)
+                            .text_color(colors.secondary)
+                            .truncate()
+                            .child(summary.clone())
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(summary.clone())
+                                    .max_w(tooltip_width)
+                                    .build(window, cx)
+                            }),
+                    ),
+            )
+            .child(actions);
         dialog
             .centered()
             .title("Share your screen")
             .on_ok(|_, _, _| false)
-            .w(crate::ui_px(520., cx))
+            .w(crate::ui_px(684., cx))
+            .footer(footer)
             .child(
                 v_flex()
                     .key_context("SharePicker")
-                    .gap(space::MD)
+                    .flex_none()
+                    .gap(if compact { space::SM } else { space::MD })
                     .child(
                         div()
                             .type_role(Role::Section)
@@ -1596,69 +1907,63 @@ pub fn open_picker(
                                 colors.danger
                             })
                             .child(if allowed.screen {
-                                "What people see"
+                                "Choose a source · Only you can see the preview"
                             } else {
                                 "Screen sharing is unavailable in this call."
                             }),
                     )
                     .child(
-                        v_flex()
-                            .id("share-sources")
-                            .role(gpui::Role::ListBox)
-                            .aria_label("Screens and windows")
-                            .gap(space::XS)
-                            .max_h(
-                                (window.viewport_size().height - crate::ui_px(336., cx))
-                                    .clamp(crate::ui_px(70., cx), crate::ui_px(280., cx)),
+                        h_flex()
+                            .h(height)
+                            .gap(space::MD)
+                            .child(
+                                v_flex()
+                                    .id("share-sources")
+                                    .role(gpui::Role::ListBox)
+                                    .aria_label("Screens and windows")
+                                    .gap(space::XS)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .overflow_y_scroll()
+                                    .children(rows),
                             )
-                            .overflow_y_scroll()
-                            .children(rows),
+                            .child(preview),
                     )
                     .child(presets)
                     .child(
                         v_flex()
                             .gap(space::XS)
-                            .child(
-                                div()
-                                    .type_role(Role::Section)
-                                    .text_color(colors.heading)
-                                    .child("What people hear"),
-                            )
-                            .when(allowed.screen_audio, |row| row.child(audio))
-                            .when(!allowed.screen_audio, |row| {
+                            .when(!compact, |row| {
                                 row.child(
-                                    Button::new("share-audio-off")
-                                        .outline()
-                                        .w_full()
-                                        .label("No audio")
-                                        .disabled(true),
+                                    div()
+                                        .type_role(Role::Section)
+                                        .text_color(colors.heading)
+                                        .child("What people hear"),
                                 )
                             })
+                            .child(audio_row)
                             .child(
                                 div()
-                                    .type_role(Role::Label)
+                                    .type_role(Role::Caption)
                                     .text_color(colors.secondary)
                                     .child(detail),
                             ),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_end()
-                            .gap(space::SM)
-                            .child(
-                                Button::new("share-cancel")
-                                    .debug_selector(|| "share-cancel".into())
-                                    .ghost()
-                                    .label("Cancel")
-                                    .on_click(|_, window, cx| window.close_dialog(cx)),
-                            )
-                            .child(start),
                     ),
             )
     });
+    observer.update(cx, |_, cx| {
+        cx.observe_in(&owner, window, move |picker, voice, window, cx| {
+            if voice.read(cx).picker_call() != Some(call_id) {
+                picker.clear(cx);
+                window.close_dialog_by_id(dialog, cx);
+            }
+        })
+        .detach();
+    });
 }
 
-/// The watched video or local camera, drawn at its own aspect ratio.
+/// A watched video or local preview, drawn at its own aspect ratio.
 #[derive(Default)]
 pub struct Stage {
     pub frame: Option<Frame>,
@@ -1675,6 +1980,14 @@ pub struct Stage {
 }
 
 impl Stage {
+    fn same_frame(&self, frame: &Option<Frame>) -> bool {
+        match (&self.frame, frame) {
+            (Some(old), Some(new)) => std::ptr::eq(&*old.0, &*new.0),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     fn set_frame(&mut self, frame: Option<Frame>, cx: &mut Context<Self>) {
         // The last image won't get another render when the panel disappears.
         #[cfg(not(target_os = "macos"))]

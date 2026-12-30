@@ -19,12 +19,14 @@ use std::{
 #[cfg(not(windows))]
 use anyhow::{Result, anyhow};
 use futures_util::FutureExt;
+#[cfg(not(target_os = "macos"))]
+use livekit::webrtc::video_frame::I420Buffer as CaptureBuffer;
 #[cfg(target_os = "macos")]
-use livekit::webrtc::video_frame::native::NativeBuffer;
+use livekit::webrtc::video_frame::native::NativeBuffer as CaptureBuffer;
 use livekit::webrtc::{
     audio_frame::AudioFrame,
     audio_source::native::NativeAudioSource,
-    video_frame::{VideoBuffer, VideoFrame, VideoRotation},
+    video_frame::{VideoFrame, VideoRotation},
     video_source::native::NativeVideoSource,
 };
 use tokio::sync::watch;
@@ -39,7 +41,7 @@ pub const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
 unsafe extern "C" {
     fn rc_list_sources(
         ctx: *mut c_void,
-        on_source: extern "C" fn(*mut c_void, i32, u32, *const c_char),
+        on_source: extern "C" fn(*mut c_void, i32, u32, *const c_char, u32),
     ) -> bool;
     fn rc_list_cameras(
         ctx: *mut c_void,
@@ -81,6 +83,8 @@ unsafe extern "C" {
 pub struct Source {
     pub source: ShareSource,
     pub name: String,
+    /// Eligible audio app token from this listing, never a name or a PID.
+    pub owner: Option<u32>,
 }
 
 #[derive(Default)]
@@ -101,7 +105,7 @@ pub struct Camera {
 /// Blocks, so call it off the main thread.
 #[cfg(target_os = "macos")]
 pub fn list_sources() -> Option<Sources> {
-    extern "C" fn on_source(ctx: *mut c_void, kind: i32, id: u32, name: *const c_char) {
+    extern "C" fn on_source(ctx: *mut c_void, kind: i32, id: u32, name: *const c_char, owner: u32) {
         // SAFETY: ctx is the listing below, alive for the call; name is a C string.
         let sources = unsafe { &mut *(ctx as *mut Sources) };
         let name = unsafe { CStr::from_ptr(name) }
@@ -112,7 +116,11 @@ pub fn list_sources() -> Option<Sources> {
             1 => ShareSource::Window(id),
             _ => return sources.apps.push((id, name)),
         };
-        sources.pictures.push(Source { source, name });
+        sources.pictures.push(Source {
+            source,
+            name,
+            owner: (owner != 0).then_some(owner),
+        });
     }
     let mut sources = Sources::default();
     // SAFETY: the callback only runs during the call.
@@ -178,10 +186,12 @@ pub struct Sink {
     pub frames: AtomicU64,
     /// Frames libwebrtc's adapter refused.
     pub dropped: AtomicU64,
-    /// Only camera sinks notify the local preview. A late driver can only
-    /// write to its own slot, never to the replacement camera's.
-    pub(super) preview: Option<Arc<super::CameraPreview>>,
+    /// A late driver can only write to its own slot, never to its replacement.
+    pub(super) preview: Option<Arc<super::LocalPreview>>,
     latest: Mutex<Option<Frame>>,
+    /// Screens can run at 120 fps or stop updating entirely. Move just
+    /// the newest buffer to the sampler, including the last change before idle.
+    pub(super) pending_screen: Option<Mutex<Option<CaptureBuffer>>>,
     /// Called once if capture stops on its own: a closed window, an unplugged
     /// camera, or revoked permission. Runs on a capture thread.
     on_end: Box<dyn Fn() + Send + Sync>,
@@ -207,6 +217,7 @@ impl Sink {
             dropped: AtomicU64::new(0),
             preview: None,
             latest: Mutex::default(),
+            pending_screen: None,
             on_end: Box::new(ended),
             ended: AtomicBool::new(false),
             stop,
@@ -239,13 +250,41 @@ impl Sink {
     }
 
     pub(super) fn preview(&self) -> Option<Frame> {
-        if !self.active() {
+        if !self.active() || self.preview.as_ref()?.collapsed.load(Ordering::Relaxed) {
             return None;
         }
         self.latest.lock().unwrap().clone()
     }
 
-    fn video(&self, buffer: impl AsRef<dyn VideoBuffer>) {
+    /// A camera permission prompt can block the session worker while the
+    /// screen is still live. Sample independently, without keeping it alive.
+    pub(super) fn sample_screen(self: &Arc<Self>, period: Duration) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut sample = tokio::time::interval(period);
+            sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                sample.tick().await;
+                let Some(sink) = weak.upgrade().filter(|s| s.active()) else {
+                    break;
+                };
+                let (Some(preview), Some(pending)) = (&sink.preview, &sink.pending_screen) else {
+                    break;
+                };
+                if preview.collapsed.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let Some(buffer) = pending.lock().unwrap().take() else {
+                    continue;
+                };
+                let thumbnail = Frame::thumbnail(buffer.as_ref(), false);
+                *sink.latest.lock().unwrap() = thumbnail;
+                preview.frames.send_replace(());
+            }
+        });
+    }
+
+    fn video(&self, buffer: CaptureBuffer) {
         if !self.active() {
             return;
         }
@@ -254,9 +293,11 @@ impl Sink {
         if !self.video.capture_frame(&frame) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
-        // The small preview needs only every other frame of the 30 fps camera.
-        if let Some(preview) = &self.preview
+        if let Some(pending) = &self.pending_screen {
+            *pending.lock().unwrap() = Some(frame.buffer);
+        } else if let Some(preview) = &self.preview
             && index.is_multiple_of(2)
+            && !preview.collapsed.load(Ordering::Relaxed)
             && self.active()
         {
             let mirror = preview.mirror.load(Ordering::Relaxed);
@@ -289,7 +330,7 @@ extern "C" fn on_video(ctx: *mut c_void, pixel_buffer: *mut c_void) {
     // Swift passed a +1 retained CVPixelBuffer, which from_cv_pixel_buffer
     // takes over. Swift wraps this call in an autorelease pool.
     let sink = unsafe { &*(ctx as *const Sink) };
-    let buffer = unsafe { NativeBuffer::from_cv_pixel_buffer(pixel_buffer) };
+    let buffer = unsafe { CaptureBuffer::from_cv_pixel_buffer(pixel_buffer) };
     sink.video(buffer);
 }
 
@@ -330,6 +371,51 @@ pub struct Capture {
     pub sink: Arc<Sink>,
 }
 
+/// The picker owns the receiver. Closing it or choosing another source stops
+/// this capture, including while waiting for the first frame. No track is
+/// created and the session's camera mirror setting never enters this path.
+pub(crate) async fn preview(source: ShareSource, frames: tokio::sync::mpsc::Sender<Frame>) {
+    let preset = Preset {
+        name: "preview",
+        width: 320,
+        height: 180,
+        fps: 10,
+    };
+    let (stop, stopped) = watch::channel(());
+    let mut sink = Sink::new(NativeVideoSource::default(), None, stopped, || {});
+    let preview = Arc::new(super::LocalPreview::default());
+    let mut changes = preview.frames.subscribe();
+    sink.preview = Some(preview);
+    sink.pending_screen = Some(Mutex::default());
+    let capture = tokio::select! {
+        biased;
+        _ = frames.closed() => return,
+        result = Capture::screen(source, preset, ShareSound::Off, sink) => match result {
+            Ok(capture) => capture,
+            Err(_) => return,
+        },
+    };
+    capture.sink.sample_screen(Duration::from_millis(100));
+    let mut check = tokio::time::interval(Duration::from_secs(5));
+    check.tick().await;
+    loop {
+        tokio::select! {
+            _ = frames.closed() => break,
+            _ = changes.changed() => {
+                let Some(frame) = capture.sink.preview() else { break };
+                if frames.send(frame).await.is_err() { break; }
+            }
+            // A static screen can go indefinitely without a second frame.
+            _ = check.tick() => {
+                if !capture.sink.current(true) || capture.sink.preview().is_none() { break; }
+            }
+        }
+    }
+    drop(frames);
+    drop(stop);
+    capture.stop().await;
+}
+
 // SAFETY: the Swift capture object may be stopped from any thread, and the
 // handle is only used by Drop, which has the capture to itself. The sink is
 // made of atomics, locks, and thread-safe libwebrtc handles.
@@ -351,6 +437,7 @@ impl Capture {
         sink: Sink,
     ) -> Result<Capture> {
         let (kind, id) = match source {
+            ShareSource::Display(0) => return Err(anyhow!("Invalid display id")),
             ShareSource::Window(0) => return Err(anyhow!("Invalid window id")),
             ShareSource::Display(id) => (0, id),
             ShareSource::Window(id) => (1, id),
@@ -484,7 +571,7 @@ fn synthetic(sink: &Sink, preset: Preset) {
             row = (row + 3) % preset.height as usize;
             u.fill(128);
             v.fill(128);
-            // An orange top-left corner makes camera orientation visible.
+            // An orange top-left corner makes preview orientation visible.
             if sink.preview.is_some() {
                 for (plane, width, value) in
                     [(y, stride, 170), (u, stride / 2, 48), (v, stride / 2, 178)]

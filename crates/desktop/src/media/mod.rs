@@ -481,9 +481,11 @@ pub struct Snapshot {
     pub(crate) muted_videos: HashSet<TrackSid>,
     pub watching: HashMap<TrackSid, WatchedVideo>,
     pub sharing: Option<(ShareSource, Preset)>,
+    pending_shares: usize,
     /// The camera's device id while on (empty for the default camera).
     pub camera: Option<String>,
     camera_sink: std::sync::Weak<Sink>,
+    screen_sink: std::sync::Weak<Sink>,
     pub allowed: Allowed,
     /// A voice key held before an interruption cannot open a new mic.
     pub(crate) mic_epoch: u64,
@@ -495,9 +497,19 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Offer Stop instead of a private picker as soon as the user confirms,
+    /// even while the worker is still opening a device or publishing.
+    pub(crate) fn sharing_or_starting(&self) -> bool {
+        self.pending_shares != 0 || self.sharing.is_some()
+    }
+
     /// Latest local camera frame, independent of any remote subscription.
     pub fn preview(&self) -> Option<Frame> {
         self.camera_sink.upgrade()?.preview()
+    }
+
+    pub fn screen_preview(&self) -> Option<Frame> {
+        self.screen_sink.upgrade()?.preview()
     }
 }
 
@@ -549,9 +561,10 @@ enum Request {
 }
 
 #[derive(Default)]
-struct CameraPreview {
+struct LocalPreview {
     frames: watch::Sender<()>,
     mirror: AtomicBool,
+    collapsed: AtomicBool,
 }
 
 struct Shared {
@@ -565,7 +578,7 @@ struct Shared {
     /// Wakes on each new frame of any watched video, apart from `changed`,
     /// so the UI redraws only the video.
     frames: watch::Sender<()>,
-    preview: Arc<CameraPreview>,
+    preview: Arc<LocalPreview>,
 }
 
 impl Shared {
@@ -725,7 +738,10 @@ impl Session {
                 Some(self.stop_mic.subscribe())
             }
             Cmd::Camera(Some(_)) | Cmd::SwitchCamera(_) => Some(self.stop_camera.subscribe()),
-            Cmd::Share(Some(_)) => Some(self.stop_share.subscribe()),
+            Cmd::Share(Some(_)) => {
+                self.shared.snapshot.lock().unwrap().pending_shares += 1;
+                Some(self.stop_share.subscribe())
+            }
             Cmd::Camera(None) => {
                 self.stop_camera.send_replace(());
                 self.shared.preview.frames.send_replace(());
@@ -733,6 +749,7 @@ impl Session {
             }
             Cmd::Share(None) => {
                 self.stop_share.send_replace(());
+                self.shared.preview.frames.send_replace(());
                 None
             }
             _ => None,
@@ -815,9 +832,21 @@ impl Session {
         self.shared.frames.subscribe()
     }
 
-    /// Wakes when a camera preview frame arrives or is cleared.
+    /// Wakes when either local preview arrives or is cleared.
     pub fn subscribe_preview(&self) -> watch::Receiver<()> {
         self.shared.preview.frames.subscribe()
+    }
+
+    pub fn previews_collapsed(&self) -> bool {
+        self.shared.preview.collapsed.load(Ordering::Relaxed)
+    }
+
+    pub fn set_previews_collapsed(&self, collapsed: bool) {
+        self.shared
+            .preview
+            .collapsed
+            .store(collapsed, Ordering::Relaxed);
+        self.shared.preview.frames.send_replace(());
     }
 
     pub fn set_mirror_preview(&self, mirror: bool) {
@@ -858,6 +887,10 @@ struct Video {
 }
 
 impl Video {
+    fn active(&self) -> bool {
+        self.capture.as_ref().is_some_and(|c| c.sink.active())
+    }
+
     fn mute(&self) {
         // The SDK may have detached the publication to republish it.
         self.track.mute();
@@ -1006,7 +1039,13 @@ impl Worker {
             tokio::select! {
                 cmd = cmds.recv() => match cmd {
                     _ if cmds.is_closed() => break,
-                    Some(Request::Control(cmd, stop)) => self.command(cmd, stop).await,
+                    Some(Request::Control(cmd, stop)) => {
+                        let starting = matches!(cmd, Cmd::Share(Some(_)));
+                        self.command(cmd, stop).await;
+                        if starting {
+                            self.shared.update(|s| s.pending_shares -= 1);
+                        }
+                    }
                     Some(Request::SubscribeRoom(tx)) => {
                         let _ = tx.send(self.room.subscribe());
                     }
@@ -1227,7 +1266,8 @@ impl Worker {
             let Some(video) = self.slot(kind) else {
                 continue;
             };
-            if video.capture.is_none() {
+            if !video.active() {
+                self.stop_video(kind).await;
                 *self.slot(kind) = None;
             } else if let Err(error) = video.republish(&participant).await {
                 self.unpublish(kind).await;
@@ -1495,12 +1535,7 @@ impl Worker {
                 }
             }
             Cmd::Share(None) => self.stop_video(Kind::Screen).await,
-            Cmd::SwitchCamera(_)
-                if !self
-                    .camera
-                    .as_ref()
-                    .and_then(|v| v.capture.as_ref())
-                    .is_some_and(|c| c.sink.active()) => {}
+            Cmd::SwitchCamera(_) if !self.camera.as_ref().is_some_and(Video::active) => {}
             Cmd::Camera(Some(id)) | Cmd::SwitchCamera(id) => {
                 let stop = stop.unwrap();
                 if let Err(error) = self.start_camera(id, stop.clone()).await
@@ -1643,7 +1678,7 @@ impl Worker {
         stop: watch::Receiver<()>,
     ) -> Sink {
         let ended_tx = self.ended_tx.clone();
-        Sink::new(
+        let mut sink = Sink::new(
             video.source.clone(),
             video
                 .audio
@@ -1654,7 +1689,12 @@ impl Worker {
             move || {
                 let _ = ended_tx.send((kind, sound));
             },
-        )
+        );
+        sink.preview = Some(self.shared.preview.clone());
+        if kind == Kind::Screen {
+            sink.pending_screen = Some(Mutex::default());
+        }
+        sink
     }
 
     async fn start_share(
@@ -1702,10 +1742,20 @@ impl Worker {
             Reason::CaptureFailed,
             Capture::screen(source, preset, sound, sink).await,
         )?;
+        if !capture.sink.active() {
+            capture.stop().await;
+            anyhow::bail!("The share stopped during startup.");
+        }
+        capture.sink.sample_screen(Duration::from_millis(200));
+        let screen_sink = Arc::downgrade(&capture.sink);
         let video = self.screen.as_mut().expect("published above");
         video.capture = Some(capture);
         video.resume();
-        self.shared.update(|s| s.sharing = Some((source, preset)));
+        self.shared.update(|s| {
+            s.sharing = Some((source, preset));
+            s.screen_sink = screen_sink;
+        });
+        self.shared.preview.frames.send_replace(());
         Ok(())
     }
 
@@ -1732,8 +1782,7 @@ impl Worker {
             self.ensure_video(Kind::Camera, CAMERA).await,
         )?;
         let video = self.camera.as_ref().expect("published above");
-        let mut sink = self.sink(Kind::Camera, ShareSound::Off, video, stop);
-        sink.preview = Some(self.shared.preview.clone());
+        let sink = self.sink(Kind::Camera, ShareSound::Off, video, stop);
         if !sink.active() {
             action.stage(Stage::Capture, Reason::Cancelled);
             return Ok(());
@@ -1761,20 +1810,23 @@ impl Worker {
     }
 
     async fn stop_video(&mut self, kind: Kind) {
-        if kind == Kind::Camera {
-            self.shared.snapshot.lock().unwrap().camera_sink = Default::default();
-            self.shared.preview.frames.send_replace(());
-        }
+        self.shared.update(|s| match kind {
+            Kind::Screen => {
+                s.screen_sink = Default::default();
+                s.sharing = None;
+            }
+            Kind::Camera => {
+                s.camera_sink = Default::default();
+                s.camera = None;
+            }
+        });
+        self.shared.preview.frames.send_replace(());
         if let Some(video) = self.slot(kind) {
             video.mute();
             if let Some(capture) = video.capture.take() {
                 capture.stop().await;
             }
         }
-        self.shared.update(|s| match kind {
-            Kind::Screen => s.sharing = None,
-            Kind::Camera => s.camera = None,
-        });
     }
 
     /// Stops capture and unpublishes, for a revoke or a preset change.
@@ -1827,14 +1879,17 @@ impl Worker {
                 let transmitting = self.transmitting();
                 let slot = match publication.source() {
                     TrackSource::Microphone => self.mic.as_mut().map(|(p, _)| (p, transmitting)),
-                    TrackSource::Camera => self
-                        .camera
-                        .as_mut()
-                        .map(|v| (&mut v.publication, v.capture.is_some())),
-                    TrackSource::Screenshare => self
-                        .screen
-                        .as_mut()
-                        .map(|v| (&mut v.publication, v.capture.is_some())),
+                    TrackSource::Camera | TrackSource::Screenshare => {
+                        let video = if publication.source() == TrackSource::Camera {
+                            &mut self.camera
+                        } else {
+                            &mut self.screen
+                        };
+                        video.as_mut().map(|v| {
+                            let active = v.active();
+                            (&mut v.publication, active)
+                        })
+                    }
                     TrackSource::ScreenshareAudio => self.screen.as_mut().and_then(|v| {
                         let active = v
                             .capture

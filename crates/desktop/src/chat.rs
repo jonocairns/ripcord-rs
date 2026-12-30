@@ -127,6 +127,7 @@ pub struct ChatView {
     navigation: u64,
     created_group: Option<i64>,
     pub composer: Entity<Composer>,
+    composer_rows: usize,
     pub messages: Entity<MessageList>,
     pub thumbnails: Entity<Thumbnails>,
     pub draft: Draft,
@@ -856,6 +857,7 @@ impl ChatView {
             navigation: 0,
             created_group: None,
             composer,
+            composer_rows: Composer::MAX_ROWS,
             messages,
             thumbnails,
             draft: Draft::default(),
@@ -2361,34 +2363,6 @@ impl ChatView {
                         .gap(space::XS)
                         .border_b_1()
                         .border_color(colors.rule)
-                        .when(voice.preview.read(cx).frame.is_some(), |panel| {
-                            panel.child(
-                                div()
-                                    .id("camera-preview")
-                                    .debug_selector(|| "camera-preview".into())
-                                    .role(gpui::Role::Image)
-                                    .aria_label("Your camera preview")
-                                    .relative()
-                                    .w_full()
-                                    .h(ui(108.))
-                                    .flex_none()
-                                    .rounded(radius::CONTROL)
-                                    .overflow_hidden()
-                                    .child(voice.preview.clone())
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .bottom(space::XS)
-                                            .left(space::XS)
-                                            .px(space::XS)
-                                            .rounded(radius::SM)
-                                            .bg(colors.media_backdrop.opacity(0.75))
-                                            .text_color(colors.media_ink)
-                                            .type_role(Role::Timestamp)
-                                            .child("You"),
-                                    ),
-                            )
-                        })
                         .child(
                             h_flex()
                                 .gap(space::SM)
@@ -2484,61 +2458,8 @@ impl ChatView {
             .and_then(|id| self.state.channels.get(&id))
             .map_or_else(|| "the call".to_owned(), |c| c.name.clone());
         let mut parts = Vec::new();
-        if let Some((source, preset)) = voice.read(|s| s.sharing).flatten() {
-            let name = voice
-                .share_name
-                .clone()
-                .unwrap_or_else(|| crate::voice::source_kind(source).to_owned());
-            parts.push(
-                h_flex()
-                    .id("sharing")
-                    .role(gpui::Role::Status)
-                    .aria_label(SharedString::from(format!("Sharing {name} live")))
-                    .flex_none()
-                    .px(space::LG)
-                    .py(space::SM)
-                    .gap(space::MD)
-                    .border_b_1()
-                    .border_color(colors.rule)
-                    .bg(colors.danger.opacity(0.08))
-                    .child(
-                        div()
-                            .type_role(Role::Section)
-                            .text_color(colors.silenced)
-                            .child("LIVE"),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .type_role(Role::Label)
-                                    .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(name),
-                            )
-                            .child(
-                                div()
-                                    .type_role(Role::Timestamp)
-                                    .truncate()
-                                    .text_color(colors.secondary)
-                                    .child(format!("Sharing in {call} · {}", preset.name)),
-                            ),
-                    )
-                    .child(
-                        Button::new("stop-sharing")
-                            .debug_selector(|| "stop-sharing".into())
-                            .danger()
-                            .small()
-                            .icon(IconName::MonitorStop)
-                            .label("Stop sharing")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.voice.update(cx, |voice, cx| voice.stop_sharing(cx))
-                            })),
-                    )
-                    .into_any_element(),
-            );
+        if let Some(view) = self.self_view(width, &call, cx) {
+            parts.push(view);
         }
         let mut watches: Vec<_> = self.inline_watches(cx).collect();
         if watches.is_empty() {
@@ -2552,7 +2473,8 @@ impl ChatView {
         // Stack the other videos when a side column would crowd the pin.
         let rail = pinned.is_some() && width >= logical(ui(768.));
         let stacked = pinned.is_some() && !rail;
-        let stacked_chat = stacked && !self.stage_open;
+        let has_self_view = !parts.is_empty();
+        let scroll_stack = stacked && (!self.stage_open || has_self_view);
         let tile_width = if stacked { ui(216.) } else { ui(264.) };
         let grid_width = if rail { logical(tile_width) } else { width };
         let columns = ((watches.len() as f32).sqrt().ceil() as usize)
@@ -2576,7 +2498,7 @@ impl ChatView {
                     .h(ui(144. * rows as f32))
                     .max_h(gpui::relative(if rows == 1 { 0.38 } else { 0.58 }))
             })
-            .when(stacked_chat, |el| el.min_h(ui(96.)))
+            .when(scroll_stack, |el| el.min_h(ui(96.)))
             .children(watches.chunks(columns).map(|row| {
                 h_flex()
                     .w_full()
@@ -2598,13 +2520,16 @@ impl ChatView {
                 .flex_1()
                 // In chat, make room for a second thumbnail row above the messages.
                 .flex_grow(if stacked && rows > 1 { 3.5 } else { 1.6 })
-                .min_h(if stacked && self.stage_open {
+                // A self-view and a pinned video must not push the call
+                // controls or chat composer out of a short, zoomed window.
+                .min_h(if has_self_view {
+                    ui(0.)
+                } else if stacked && self.stage_open {
                     ui(176.)
                 } else {
                     ui(120.)
                 })
-                // Scroll the stage rather than push a wrapped draft out of chat.
-                .when(stacked_chat, |el| el.overflow_y_scroll())
+                .when(scroll_stack, |el| el.overflow_y_scroll())
                 .bg(colors.stage)
                 .gap(space::XS)
                 .border_b_1()
@@ -3317,7 +3242,9 @@ impl ChatView {
                 )
         });
         v_flex()
-            .flex_none()
+            // With live previews above, let the upload list scroll sooner.
+            // The input bar itself stays at its full height.
+            .min_h_0()
             .mx(space::MD)
             .mb(space::MD)
             .gap(space::SM)
@@ -3623,7 +3550,21 @@ impl Render for ChatView {
         // Compare and save widths in 100% units, including while dragging.
         let zoom = theme.font_size / px(16.);
         let width = window.viewport_size().width / zoom;
-        let stage = self.voice.read(cx).channel_id.filter(|_| self.stage_open);
+        let voice = self.voice.read(cx);
+        let stage = voice.channel_id.filter(|_| self.stage_open);
+        // Reserve the header, stacked previews, one upload and the bar's
+        // padding. Scroll long drafts inside the field, not behind Send.
+        let rows = if voice.read(|s| s.camera.is_some() || s.sharing.is_some()) == Some(true) {
+            let available = window.viewport_size().height / zoom - px(260.);
+            ((available / px(22.)) as usize).clamp(1, Composer::MAX_ROWS)
+        } else {
+            Composer::MAX_ROWS
+        };
+        if self.composer_rows != rows {
+            self.composer_rows = rows;
+            let input = self.composer.read(cx).input.clone();
+            input.update(cx, |input, cx| input.set_auto_grow(1, rows, cx));
+        }
         let use_rail = stage.is_none()
             && self.pair_peer().is_none()
             && width >= Panel::Channels.min() + CHAT_WIDTH + Panel::Members.min();
