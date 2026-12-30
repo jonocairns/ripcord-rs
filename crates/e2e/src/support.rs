@@ -14,6 +14,10 @@ const WAIT: Duration = Duration::from_secs(5);
 /// Long enough for a client's reconnect backoff to reach a restarted server.
 const CLIENT_WAIT: Duration = Duration::from_secs(15);
 
+pub fn test_password() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
 pub fn login_request(identity: &str, password: &str) -> LoginRequest {
     LoginRequest {
         identity: identity.into(),

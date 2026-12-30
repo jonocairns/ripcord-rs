@@ -32,7 +32,8 @@ use ripcord_e2e::peer::{Media, Peer};
 use crate::{
     Env,
     support::{
-        connect, ensure, expect_err, login, start_server, stop_server, wait_closed, wait_for,
+        connect, ensure, expect_err, login, start_server, stop_server, test_password, wait_closed,
+        wait_for,
     },
 };
 
@@ -274,7 +275,8 @@ pub async fn mute_and_deafen(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
     let (_, owner, owner_ready, _) = owner(env).await?;
     let channel = voice_channel(&owner, &owner_ready, "e2e-voice-mute", None).await?;
-    let (desktop, _, _) = user(&auth, "vmute-alice").await?;
+    let alice_password = test_password();
+    let (_, desktop, _, _) = connect(&auth, "vmute-alice", &alice_password).await?;
     expect_err(
         desktop
             .request::<VoiceUpdateState>(VoiceUpdateStateParams::default())
@@ -284,7 +286,7 @@ pub async fn mute_and_deafen(env: &Env) -> Result<()> {
     join(&desktop, channel.id).await?;
 
     // The old desktop can still send Deafen while its media reconnects.
-    let (alice, _, _) = user(&auth, "vmute-alice").await?;
+    let (_, alice, _, _) = connect(&auth, "vmute-alice", &alice_password).await?;
     let alice_id = join(&alice, channel.id).await?.user_id;
     expect_err(
         desktop
@@ -296,7 +298,7 @@ pub async fn mute_and_deafen(env: &Env) -> Result<()> {
         ErrorCode::BadRequest,
     )?;
 
-    let (bob, ready, mut bob_events) = user(&auth, "vmute-bob").await?;
+    let (_, bob, ready, mut bob_events) = connect(&auth, "vmute-bob", &test_password()).await?;
     ensure(
         ready
             .voice
