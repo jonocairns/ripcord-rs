@@ -1025,8 +1025,8 @@ impl ChatView {
         }
     }
 
-    /// Visible channels in sidebar order: uncategorised ones first, then each
-    /// category by position.
+    /// Readable text and joinable voice channels, uncategorised first, then
+    /// each category by position. Settings still uses all visible channels.
     pub fn ordered_channels(&self) -> Vec<&ripcord_client::protocol::Channel> {
         let mut categories: Vec<_> = self.state.categories.values().collect();
         categories.sort_by_key(|c| (c.position, c.id));
@@ -1035,7 +1035,18 @@ impl ChatView {
                 .and_then(|id| categories.iter().position(|c| c.id == id))
                 .map_or(0, |ix| ix + 1)
         };
-        let mut channels = self.state.visible_channels();
+        let mut channels: Vec<_> = self
+            .state
+            .channels
+            .values()
+            .filter(|c| {
+                c.kind == ChannelKind::Text
+                    || (c.kind == ChannelKind::Voice
+                        && self
+                            .state
+                            .has_channel_permission(c.id, Permission::JoinVoiceChannels))
+            })
+            .collect();
         channels.sort_by_key(|c| (rank(c.category_id), c.position, c.id));
         channels
     }
@@ -2073,14 +2084,30 @@ impl ChatView {
                 );
             }
         }
+        if channels.is_empty() {
+            rows.push(
+                div()
+                    .flex_none()
+                    .px(space::SM)
+                    .py(space::MD)
+                    .type_role(Role::Caption)
+                    .text_color(colors.secondary)
+                    .child(gpui::text!(
+                        "No channels available. Ask a server admin for access."
+                    ))
+                    .into_any_element(),
+            );
+        }
         let mut category = None;
         for channel in channels {
             if channel.category_id != category {
                 category = channel.category_id;
                 if let Some(c) = category.and_then(|id| self.state.categories.get(&id)) {
+                    let id = c.id;
                     rows.push(
                         navigation_heading(cx)
-                            .id(("category", c.id as u64))
+                            .id(("category", id as u64))
+                            .debug_selector(move || format!("category-{id}"))
                             .flex_none()
                             .role(gpui::Role::Heading)
                             .aria_label(SharedString::from(c.name.clone()))

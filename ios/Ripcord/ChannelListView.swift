@@ -5,6 +5,30 @@ enum HomeRoute: Hashable {
     case password, twoFactor, alerts, about
 }
 
+extension ClientState {
+    /// The server already filters text channels by read access. Voice also needs Join.
+    func channelSections(canJoin: (Int64) -> Bool) -> [(category: Category?, channels: [Channel])] {
+        let available = channels.filter { $0.kind == .text || ($0.kind == .voice && canJoin($0.id)) }
+        let grouped = Dictionary(grouping: available, by: \.categoryId)
+        var sections: [(category: Category?, channels: [Channel])] = []
+        if let loose = grouped[nil] { sections.append((nil, loose)) }
+        for category in categories {
+            if let rows = grouped[category.id] { sections.append((category, rows)) }
+        }
+        return sections
+    }
+
+    func keepsChannelOpen(_ id: Int64, canJoinVoice: @autoclosure () -> Bool) -> Bool {
+        guard let channel = channels.first(where: { $0.id == id }) else { return false }
+        guard channel.kind == .voice else { return true }
+        guard canJoinVoice() else { return false }
+        // Making a room public removes its private grants before ChannelUpdated arrives.
+        // Keep an existing route through that gap, but never offer a new one on that basis.
+        guard channel.private, let access = channelPermissions.first(where: { $0.channelId == id }) else { return true }
+        return access.permissions.contains(.viewChannel) && access.permissions.contains(.join)
+    }
+}
+
 struct ChannelListView: View {
     private enum Sheet: Identifiable {
         case picker, members, blocked, server
@@ -83,6 +107,10 @@ struct ChannelListView: View {
             // Includes leaving a group on another device, even under a voice screen.
             path.removeAll { route in
                 guard case .room(let room) = route else { return false }
+                if case .channel(let id) = room {
+                    return !state.keepsChannelOpen(
+                        id, canJoinVoice: session.client?.hasPermission(permission: .joinVoiceChannels) == true)
+                }
                 return room.room(in: state, directory: session.directory) == nil
             }
             if !state.supportsDirects {
@@ -180,7 +208,7 @@ struct ChannelListView: View {
 
     @ViewBuilder private func content(_ state: ClientState) -> some View {
         switch tab {
-        case .channels: channelList
+        case .channels: channelList(state)
         case .messages:
             ScrollViewReader { proxy in
                 ScrollView { inbox(state).padding(RipcordTheme.Space.lg) }
@@ -226,35 +254,21 @@ struct ChannelListView: View {
         .scrollContentBackground(.hidden)
     }
 
-    /// Channels without a category first, then each category in order, each
-    /// with its channels in order. Empty categories stay, as on desktop.
-    private var sections: [(category: Category?, channels: [Channel])] {
-        guard let state = session.state else { return [] }
-        let byCategory = Dictionary(grouping: state.channels, by: \.categoryId)
-        var sections: [(category: Category?, channels: [Channel])] = []
-        if let loose = byCategory[nil], !loose.isEmpty {
-            sections.append((category: nil, channels: loose))
-        }
-        for category in state.categories {
-            sections.append((category: category, channels: byCategory[category.id] ?? []))
-        }
-        return sections
-    }
-
-    private var channelList: some View {
-        ScrollView {
+    private func channelList(_ state: ClientState) -> some View {
+        let sections = state.channelSections { session.can(.joinVoiceChannels, in: $0) }
+        return ScrollView {
             VStack(alignment: .leading, spacing: RipcordTheme.Space.lg) {
-                if !noticesDismissed, let notices = session.state?.me.resetNotices, !notices.isEmpty {
+                if !noticesDismissed, !state.me.resetNotices.isEmpty {
                     HStack(alignment: .top) {
-                        Text(notices.joined(separator: "\n"))
+                        Text(state.me.resetNotices.joined(separator: "\n"))
                             .foregroundStyle(RipcordTheme.palette.heading)
                         Spacer()
                         Button("Dismiss", systemImage: "xmark") { noticesDismissed = true }
                             .labelStyle(.iconOnly)
                     }
                 }
-                if session.state?.channels.isEmpty == true {
-                    Text("No channels available.")
+                if sections.isEmpty {
+                    Text("No channels available. Ask a server admin for access.")
                         .font(RipcordTheme.Typography.caption)
                         .foregroundStyle(RipcordTheme.palette.secondary)
                         .padding(.horizontal, RipcordTheme.Space.sm)

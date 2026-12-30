@@ -115,6 +115,49 @@ final class ChatExtrasTests: XCTestCase {
             channelPermissions: [], emojis: [], readStates: [], voice: [])
     }
 
+    func testChannelSectionsKeepOnlyReadableTextAndJoinableVoice() {
+        func channel(_ id: Int64, _ kind: ChannelKind, _ category: Int64?) -> Channel {
+            Channel(id: id, kind: kind, name: "Room \(id)", topic: nil, private: true, position: id,
+                    categoryId: category, voiceBitrate: 96000, voiceDtx: false)
+        }
+        var state = chatState()
+        state.categories = [
+            Category(id: 4, name: "Hidden", position: 1),
+            Category(id: 3, name: "Voice", position: 2),
+            Category(id: 2, name: "Mixed", position: 3),
+            Category(id: 1, name: "Empty", position: 4),
+        ]
+        // Hidden channels are absent from the server snapshot. Text needs no send grant.
+        state.channels = [channel(10, .voice, 3), channel(11, .text, 2), channel(12, .voice, 2),
+                          channel(13, .text, nil), channel(14, .voice, nil)]
+        let restricted = state.channelSections { _ in false }
+        XCTAssertEqual(restricted.map(\.category?.id), [nil, 2])
+        XCTAssertEqual(restricted.map { $0.channels.map(\.id) }, [[13], [11]])
+        let granted = state.channelSections { $0 != 12 }
+        XCTAssertEqual(granted.map(\.category?.id), [nil, 3, 2])
+        XCTAssertEqual(granted.map { $0.channels.map(\.id) }, [[13, 14], [10], [11]])
+        state.channels.removeAll { $0.kind == .text }
+        XCTAssertTrue(state.channelSections { _ in false }.isEmpty)
+    }
+
+    func testOpenVoiceRoomSurvivesBecomingPublicButNotJoinLoss() {
+        var state = chatState()
+        state.channels = [Channel(id: 7, kind: .voice, name: "Stage", topic: nil, private: true, position: 0,
+                                  categoryId: nil, voiceBitrate: 96000, voiceDtx: false)]
+        state.channelPermissions = [ChannelAccess(channelId: 7, permissions: [.viewChannel, .join])]
+        XCTAssertTrue(state.keepsChannelOpen(7, canJoinVoice: true))
+        state.channelPermissions[0].permissions = [.viewChannel]
+        XCTAssertFalse(state.keepsChannelOpen(7, canJoinVoice: true))
+
+        state.channelPermissions = []
+        XCTAssertTrue(state.keepsChannelOpen(7, canJoinVoice: true))
+        XCTAssertFalse(state.keepsChannelOpen(7, canJoinVoice: false))
+        state.channels[0].private = false
+        XCTAssertTrue(state.keepsChannelOpen(7, canJoinVoice: true))
+        state.channels = []
+        XCTAssertFalse(state.keepsChannelOpen(7, canJoinVoice: true))
+    }
+
     func testWelcomeOmitsRepeatedChannelNamesButKeepsDistinctTopics() {
         func welcome(_ topic: String?) -> String? {
             ChatRoom(id: 1, name: "General Text 2", topic: topic, memberIds: nil).welcomeTopic

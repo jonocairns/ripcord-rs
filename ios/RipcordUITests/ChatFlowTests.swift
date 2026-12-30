@@ -123,6 +123,45 @@ final class ChatFlowTests: RipcordUITestCase {
         XCTAssertTrue(app.staticTexts[topic].waitForExistence(timeout: 5))
     }
 
+    @MainActor
+    func testChannelListFollowsVoiceAccessAndReconnect() async throws {
+        try launchFresh(serverURL: fixture("RIPCORD_PROXY_URL"))
+        let identity = "ios-rooms-\(UUID().uuidString.prefix(8).lowercased())"
+        signIn(identity)
+        let observer = try await Peer.connect(identity: identity).client
+        let control = URL(fileURLWithPath: try fixture("RIPCORD_CONTROL_DIR"))
+        let flag = control.appendingPathComponent("stage-speaker")
+        let down = control.appendingPathComponent("proxy-down")
+        defer {
+            try? FileManager.default.removeItem(at: down)
+            try? FileManager.default.removeItem(at: flag)
+            observer.close()
+        }
+        let stage = app.buttons["channel-stage"]
+        stage.tap()
+        XCTAssertTrue(app.buttons["joinVoice"].waitForExistence(timeout: 5))
+        try Data("\(observer.state().me.id) no-join".utf8).write(to: flag, options: .atomic)
+        XCTAssertTrue(app.buttons["serverMenu"].waitForExistence(timeout: 10))
+        XCTAssertFalse(stage.exists)
+        XCTAssertTrue(app.staticTexts["Staff"].exists)
+        XCTAssertTrue(app.buttons["channel-announcements"].exists)
+        XCTAssertFalse(app.buttons["channel-moderators"].exists)
+        capture("channels-read-only")
+
+        // The direct connection sees Join restored while the app misses the event.
+        try Data().write(to: down)
+        XCTAssertTrue(app.descendants(matching: .any)["reconnecting"].waitForExistence(timeout: 10))
+        let id = try XCTUnwrap(observer.state().channels.first { $0.name == "stage" }?.id)
+        XCTAssertFalse(observer.hasChannelPermission(channelId: id, permission: .joinVoiceChannels))
+        try FileManager.default.removeItem(at: flag)
+        for _ in 0..<100 where !observer.hasChannelPermission(channelId: id, permission: .joinVoiceChannels) {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(observer.hasChannelPermission(channelId: id, permission: .joinVoiceChannels))
+        try FileManager.default.removeItem(at: down)
+        XCTAssertTrue(stage.waitForExistence(timeout: 30))
+    }
+
     /// The fixture's proxy cuts the app off while the peer, connected
     /// directly, posts. The server does not replay events, so the message
     /// shows only if the open chat reloads after reconnecting.
