@@ -53,7 +53,8 @@ final class DirectFlowTests: RipcordUITestCase {
     func testSwipeBackRestoresDetailsOrInboxForUnsentConversation() throws {
         let cancellation = "nz.ripcord.Ripcord.popCancelled.\(UUID().uuidString)"
         try launchFresh(environment: ["RIPCORD_TEST_POP_CANCELLED": cancellation])
-        signInToMessages()
+        signIn(identity)
+        tap("tabMessages")
         tap("newMessage")
         let search = app.textFields["memberSearch"]
         search.tap()

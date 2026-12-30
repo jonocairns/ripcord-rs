@@ -25,7 +25,7 @@ gpui-kit-assets = "=0.13.0"
 # runtime_shaders: the build-time Metal shader compile breaks under Nix's SDK.
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit", "runtime_shaders"] }
 jiff = "1"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 # Voice and video: the LiveKit SDK with its prebuilt libwebrtc, and cpal for
 # audio devices.
@@ -42,6 +42,9 @@ rodio = { version = "0.21.1", default-features = false, features = ["playback", 
 # gpui-pre-platform turns on no Linux window system by default.
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["wayland", "x11"] }
+# GPUI's Linux backends only write text. Publish already encoded image/png bytes.
+wl-clipboard-rs = "0.9"
+x11-clipboard = "0.9"
 oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
 async-io = "2"
 
@@ -66,6 +69,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_System_Com",
     "Win32_Security_Credentials", "Win32_Storage_FileSystem",
     "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole",
     "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Variant",
     "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",

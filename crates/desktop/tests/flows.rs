@@ -815,6 +815,9 @@ fn sign_in_pick_a_channel_and_see_presence() {
     h.cx.simulate_click(overview, Default::default());
     h.cx.run_until_parked();
     assert_eq!(h.cx.update(|_, cx| settings.read(cx).page), Page::Server);
+    for action in ["manage-access", "open-invites", "save-server"] {
+        assert!(h.cx.debug_bounds(action).is_none(), "{action}");
+    }
     h.cx.simulate_keystrokes("escape");
     h.cx.run_until_parked();
     assert!(h.cx.update(|_, cx| chat.read(cx).settings.is_none()));
@@ -1660,8 +1663,11 @@ fn an_owner_sets_the_server_password_and_registration_from_access() {
     let open =
         h.cx.update(|_, cx| chat.read(cx).state.server.allow_new_users);
 
-    // Details and access share a page, but the password is not part of Save.
+    // Overview links to live access controls, separate from saving details.
     assert!(h.cx.debug_bounds("save-server").is_some());
+    assert!(h.cx.debug_bounds("change-server-password").is_none());
+    click(h.cx, "manage-access");
+    assert!(h.cx.debug_bounds("save-server").is_none());
     assert!(h.cx.debug_bounds("change-server-password").is_some());
     assert!(!server(&mut h).has_password);
 
@@ -1671,21 +1677,33 @@ fn an_owner_sets_the_server_password_and_registration_from_access() {
     let input =
         h.cx.update(|_, cx| settings.read(cx).inputs.server_password.clone());
     h.cx.update(|w, cx| input.update(cx, |i, cx| i.set_value("shared-secret", w, cx)));
-    // Cancelling a Details draft keeps the pending password.
+    // Cancelling a Details draft keeps the pending password and the live change.
+    click(h.cx, "allow-new-users");
+    h.wait_until("registration changed", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.server.allow_new_users != open)
+    });
+    click(h.cx, "page-Overview");
     let server_name =
         h.cx.update(|_, cx| settings.read(cx).inputs.server_name.clone());
     h.cx.update(|w, cx| server_name.update(cx, |i, cx| i.set_value("Draft name", w, cx)));
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("draft-Access").is_some());
+    assert!(h.cx.debug_bounds("draft-Overview").is_some());
     click(h.cx, "cancel-server");
     assert_eq!(
         h.cx.update(|_, cx| server_name.read(cx).value().to_string()),
         server(&mut h).name
     );
     assert_eq!(h.cx.update(|_, cx| input.read(cx).value()), "shared-secret");
+    assert_ne!(server(&mut h).allow_new_users, open);
+    assert!(h.cx.debug_bounds("draft-Overview").is_none());
+    click(h.cx, "page-Access");
     click(h.cx, "set-server-password");
+    assert!(h.cx.debug_bounds("draft-Access").is_none());
     h.wait_until("the server password", |cx| {
         cx.update(|_, cx| chat.read(cx).state.server.has_password)
+            && cx.debug_bounds("set-server-password").is_none()
     });
-    assert!(h.cx.debug_bounds("set-server-password").is_none());
     let rt = tokio();
     let login = |server_password: Option<&str>| {
         rt.block_on(Auth::new(&host.url()).login(&LoginRequest {
@@ -1714,13 +1732,13 @@ fn an_owner_sets_the_server_password_and_registration_from_access() {
     });
     assert!(matches!(login(None), Ok(LoginResponse::Ok(_))));
 
-    // Registration switches immediately, both ways.
-    for want in [!open, open] {
-        click(h.cx, "allow-new-users");
-        h.wait_until("the registration setting", |cx| {
-            cx.update(|_, cx| chat.read(cx).state.server.allow_new_users == want)
-        });
-    }
+    click(h.cx, "allow-new-users");
+    h.wait_until("the original registration setting", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.server.allow_new_users == open)
+    });
+    assert!(h.cx.debug_bounds("draft-Access").is_none());
+    click(h.cx, "open-invites");
+    assert_eq!(h.cx.update(|_, cx| settings.read(cx).page), Page::Invites);
 }
 
 #[test]
@@ -1774,7 +1792,7 @@ fn storage_counts_stored_files_and_confirms_automatic_deletion() {
     h.press_enter();
     assert_eq!(read().overflow_action, StorageOverflowAction::Prevent);
     h.click("save-storage");
-    h.click("allow-deletion");
+    h.click("confirm-admin");
     h.wait_until("unlimited quota", |cx| {
         cx.debug_bounds("draft-Storage").is_none()
     });
@@ -1796,7 +1814,7 @@ fn storage_counts_stored_files_and_confirms_automatic_deletion() {
     assert_eq!(read().quota, 0);
     edit(&mut h, "server-quota", "1 KiB");
     h.click("save-storage");
-    h.click("allow-deletion");
+    h.click("confirm-admin");
     h.wait_until("finite quota", |cx| {
         cx.debug_bounds("draft-Storage").is_none()
     });
@@ -2002,11 +2020,12 @@ fn an_owner_opens_every_admin_page() {
             Page::Appearance,
             Page::Voice,
             Page::Server,
-            Page::Storage,
+            Page::Access,
+            Page::Invites,
             Page::Channels,
             Page::Roles,
-            Page::Invites,
-            Page::Emoji
+            Page::Emoji,
+            Page::Storage,
         ]
     );
     // In a short window the wheel must reach the sidebar over unselected rows.
@@ -2032,6 +2051,7 @@ fn an_owner_opens_every_admin_page() {
     for (selector, page) in [
         ("page-Voice & video", Page::Voice),
         ("page-Overview", Page::Server),
+        ("page-Access", Page::Access),
         ("page-Storage", Page::Storage),
         ("page-Channels", Page::Channels),
         ("page-Roles", Page::Roles),
@@ -3092,15 +3112,21 @@ fn attachment_removal_keeps_the_rest_of_the_message_for_everyone() {
     assert!(!author.cx.did_prompt_for_new_path());
     author.accessible("AlertDialog", "Remove attachment?");
     author.cx.simulate_keystrokes("escape");
+    let thumbnail = format!("thumbnail-{}", post.files[0].id).leak();
+    reader.click(thumbnail);
+    reader.wait_until("reader viewing the original", |cx| {
+        cx.debug_bounds("original-image").is_some()
+    });
     author.click(image);
     author.cx.simulate_keystrokes("tab enter");
     reader.wait_until("only the selected image disappears", |cx| {
-        cx.update(|_, cx| {
-            list.read(cx)
-                .messages
-                .iter()
-                .any(|m| m.id == post.id && m.content == post.content && m.files == post.files[1..])
-        })
+        cx.debug_bounds("original-image").is_none()
+            && cx.update(|window, cx| {
+                !window.has_active_dialog(cx)
+                    && list.read(cx).messages.iter().any(|m| {
+                        m.id == post.id && m.content == post.content && m.files == post.files[1..]
+                    })
+            })
     });
     author.wait_until("image control gone", |cx| cx.debug_bounds(image).is_none());
     author.click(note);
@@ -3129,6 +3155,165 @@ fn attachment_removal_keeps_the_rest_of_the_message_for_everyone() {
     author.cx.simulate_keystrokes("tab enter");
     owner.wait_until("file-only message deleted", |cx| {
         cx.debug_bounds(delete).is_none()
+    });
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn channel_image_retries_saves_the_original_and_closes_on_access_loss() {
+    use ripcord_client::protocol::methods::{UpdateChannel, UpdateChannelParams};
+    let server = OwnServer::start();
+    let rt = tokio();
+    let auth = Auth::new(&server.url());
+    let mut tokens = register(&auth, &rt, "owner");
+    let owner = rt.block_on(Client::connect(auth, &mut tokens)).unwrap();
+    let mut reader = open_app();
+    reader
+        .cx
+        .simulate_resize(gpui::size(gpui::px(1120.), gpui::px(760.)));
+    reader.sign_in_at(&server.url(), "reader");
+    let chat = reader.chat_view();
+    let channel_id = reader.cx.update(|_, cx| chat.read(cx).selected.unwrap());
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(1613, 971, image::Rgba([6, 82, 137, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let bytes = png.into_inner();
+    let upload = rt.block_on(owner.upload("map.png", bytes.clone())).unwrap();
+    let post = rt
+        .block_on(owner.request::<SendMessage>(SendMessageParams {
+            channel_id,
+            content: "Route".into(),
+            files: vec![upload.id],
+        }))
+        .unwrap();
+    let file = &post.files[0];
+    let thumb: &'static str = format!("thumbnail-{}", file.id).leak();
+    reader.wait_until("thumbnail", |cx| {
+        cx.debug_bounds(thumb)
+            .is_some_and(|b| b.size.height < gpui::px(230.))
+    });
+    let before = reader.cx.debug_bounds(thumb).unwrap();
+    // An unavailable original must not silently fall back to the cached thumbnail.
+    let stored = server.data.0.join("public").join(&file.name);
+    std::fs::remove_file(&stored).unwrap();
+    reader.click(thumb);
+    reader.wait_until("retry after missing file", |cx| {
+        cx.debug_bounds("retry-image").is_some()
+    });
+    std::fs::write(stored, &bytes).unwrap();
+    reader.click("retry-image");
+    reader.wait_until("fitted original", |cx| {
+        cx.debug_bounds("original-image").is_some()
+    });
+    let fit = reader.cx.debug_bounds("original-image").unwrap().size;
+    assert!(
+        fit.width > before.size.width && fit.width <= gpui::px(1120.),
+        "fit: {fit:?}"
+    );
+    reader.click("image-zoom");
+    let scale = reader.cx.update(|window, _| window.scale_factor());
+    assert_eq!(
+        reader
+            .cx
+            .debug_bounds("original-image")
+            .unwrap()
+            .size
+            .map(|n| n * scale),
+        gpui::size(gpui::px(1613.), gpui::px(971.))
+    );
+    reader.cx.simulate_keystrokes("escape");
+    reader.wait_until("return to chat", |cx| {
+        cx.debug_bounds("original-image").is_none()
+    });
+    // Returning keyboard focus adds an inset border around the thumbnail.
+    assert_eq!(
+        reader.cx.debug_bounds(thumb).unwrap().center(),
+        before.center()
+    );
+
+    let start_save = |reader: &mut Harness| {
+        let at = before.center();
+        reader
+            .cx
+            .simulate_mouse_down(at, gpui::MouseButton::Right, Default::default());
+        reader
+            .cx
+            .simulate_mouse_up(at, gpui::MouseButton::Right, Default::default());
+        reader.cx.run_until_parked();
+        reader.cx.simulate_keystrokes("down enter");
+        reader.cx.run_until_parked();
+        assert!(reader.cx.did_prompt_for_new_path());
+    };
+    // Change channels with the picker outstanding so cancellation wins deterministically.
+    start_save(&mut reader);
+    reader.cx.update(|window, cx| {
+        chat.update(cx, |c, cx| {
+            let other = c
+                .ordered_channels()
+                .into_iter()
+                .find(|c| c.kind == ChannelKind::Text && c.id != channel_id)
+                .unwrap()
+                .id;
+            c.select(Some(other), window, cx);
+        });
+    });
+    assert!(
+        reader
+            .cx
+            .update(|window, cx| window.notifications(cx).is_empty())
+    );
+    let interrupted = reader._dir.0.join("interrupted.png");
+    reader
+        .cx
+        .simulate_new_path_selection(|_| Some(interrupted.clone()));
+    reader.wait_until("interrupted save notification", |cx| {
+        cx.update(|window, cx| !window.notifications(cx).is_empty())
+    });
+    assert!(!interrupted.exists());
+    reader
+        .cx
+        .update(|window, cx| chat.update(cx, |c, cx| c.select(Some(channel_id), window, cx)));
+    reader.wait_until("thumbnail after returning", |cx| {
+        cx.debug_bounds(thumb).is_some()
+    });
+    let notices = reader.cx.update(|window, cx| window.notifications(cx));
+    start_save(&mut reader);
+    reader
+        .cx
+        .simulate_new_path_selection(|_| Some(server.data.0.join("missing/map.png")));
+    reader.wait_until("failed save notification", |cx| {
+        cx.update(|window, cx| {
+            window
+                .notifications(cx)
+                .iter()
+                .any(|n| !notices.contains(n))
+        })
+    });
+    let saved = reader._dir.0.join("saved.png");
+    start_save(&mut reader);
+    reader
+        .cx
+        .simulate_new_path_selection(|_| Some(saved.clone()));
+    reader.wait_until("file saved", |_| saved.exists());
+    assert_eq!(std::fs::read(saved).unwrap(), bytes);
+
+    reader.click(thumb);
+    reader.wait_until("viewer reopened", |cx| {
+        cx.debug_bounds("original-image").is_some()
+    });
+    rt.block_on(owner.request::<UpdateChannel>(UpdateChannelParams {
+        channel_id,
+        private: Some(true),
+        ..Default::default()
+    }))
+    .unwrap();
+    reader.wait_until("channel and viewer hidden together", |cx| {
+        cx.debug_bounds(thumb).is_none()
+            && cx.debug_bounds("original-image").is_none()
+            && cx.update(|window, cx| {
+                !window.has_active_dialog(cx) && chat.read(cx).selected != Some(channel_id)
+            })
     });
 }
 
@@ -3526,7 +3711,7 @@ fn an_owner_confirms_channel_privacy_and_keeps_its_overrides() {
     let client: Arc<Client> = h.cx.update(|_, cx| chat.read(cx).client.clone());
     let rt = tokio();
 
-    // A channel of its own, with a View-only override for this owner.
+    // A legacy text override also grants a voice permission the editor doesn't show.
     let (category_id, me) = h.cx.update(|_, cx| {
         let state = &chat.read(cx).state;
         (*state.categories.keys().min().unwrap(), state.me.id)
@@ -3547,7 +3732,7 @@ fn an_owner_confirms_channel_privacy_and_keeps_its_overrides() {
     rt.block_on(
         client.request::<SetChannelOverride>(SetChannelOverrideParams {
             subject,
-            permissions: vec![ChannelPermission::ViewChannel],
+            permissions: vec![ChannelPermission::ViewChannel, ChannelPermission::Join],
         }),
     )
     .unwrap();
@@ -3631,6 +3816,46 @@ fn an_owner_confirms_channel_privacy_and_keeps_its_overrides() {
         });
         assert_eq!(overrides(), before);
     }
+    // Enter on the initially focused Cancel must not remove the override.
+    let remove = format!("override-delete-{}", me * 2).leak();
+    h.wait_until("override loaded", |cx| cx.debug_bounds(remove).is_some());
+    click(h.cx, remove);
+    assert!(h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert_eq!(overrides(), before);
+    // Clearing the only visible grant must leave no hidden voice grants.
+    click(h.cx, format!("override-{}-ViewChannel", me * 2).leak());
+    h.wait_until("text permissions saved", |cx| {
+        cx.debug_bounds("add-override").is_some()
+    });
+    assert!(overrides()[0].permissions.is_empty());
+    click(h.cx, remove);
+    h.cx.simulate_keystrokes("tab enter");
+    h.wait_until("override removed", |cx| cx.debug_bounds(remove).is_none());
+    assert!(overrides().is_empty());
+    click(h.cx, "add-override");
+    h.cx.simulate_keystrokes("down enter");
+    h.cx.run_until_parked();
+    assert!(h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    h.cx.simulate_keystrokes("tab enter");
+    h.wait_until("role override added", |cx| {
+        cx.debug_bounds("add-override").is_some()
+    });
+    let grants = overrides();
+    assert!(grants[0].role_id.is_some());
+    assert_eq!(grants[0].permissions.len(), 2);
+    assert!(
+        grants[0]
+            .permissions
+            .contains(&ChannelPermission::ViewChannel)
+    );
+    assert!(
+        grants[0]
+            .permissions
+            .contains(&ChannelPermission::SendMessages)
+    );
     rt.block_on(client.request::<DeleteChannel>(ChannelIdParams { channel_id: id }))
         .unwrap();
 }
