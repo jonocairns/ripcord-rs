@@ -9,9 +9,13 @@ enum InteractionSounds {
 
     static func warmJoin() { players.warmJoin() }
 
-    static func play(_ sound: Sound) {
+    #if DEBUG
+        static func isPlaying(_ sound: Sound) -> Bool { players.isPlaying(sound) }
+    #endif
+
+    static func play(_ sound: Sound, changingMicrophone: Bool = false) {
         onPlay?(sound)
-        players.play(sound, completion: onFinish)
+        players.play(sound, changingMicrophone: changingMicrophone, completion: onFinish)
     }
 }
 
@@ -22,7 +26,8 @@ nonisolated private final class CuePlayers: NSObject, AVAudioPlayerDelegate, @un
     private let queue = DispatchQueue(label: "nz.ripcord.cues", qos: .userInitiated)
     private var idle: [Sound: AVAudioPlayer] = [:]
     private var active: [ObjectIdentifier: (Sound, AVAudioPlayer, Completion?)] = [:]
-    private var session: SessionRequirementHandle?
+    private var playbackSession: SessionRequirementHandle?
+    private var callSession: SessionRequirementHandle?
 
     override init() {
         super.init()
@@ -44,6 +49,12 @@ nonisolated private final class CuePlayers: NSObject, AVAudioPlayerDelegate, @un
         queue.async { [self] in idle[.join] = makePlayer(.join) }
     }
 
+    #if DEBUG
+        func isPlaying(_ sound: Sound) -> Bool {
+            queue.sync { active.values.contains { $0.0 == sound && $0.1.isPlaying } }
+        }
+    #endif
+
     private func makePlayer(_ sound: Sound) -> AVAudioPlayer? {
         let player = try? AVAudioPlayer(data: soundData(sound: sound))
         player?.volume = 0.8
@@ -51,13 +62,19 @@ nonisolated private final class CuePlayers: NSObject, AVAudioPlayerDelegate, @un
         return player
     }
 
-    func play(_ sound: Sound, completion: Completion?) {
+    func play(_ sound: Sound, changingMicrophone: Bool, completion: Completion?) {
         queue.async { [self] in
             guard let player = idle.removeValue(forKey: sound) ?? makePlayer(sound) else { return }
-            // A restart without microphone input must not deactivate the
-            // session under a clip. Never request recording for a cue.
-            if session == nil, [.join, .leave, .mute, .unmute, .deafen, .undeafen].contains(sound) {
-                session = try? AudioManager.shared.acquireSessionRequirement(.playbackOnly)
+            // Playback alone lets LiveKit switch categories mid-clip when the
+            // engine stops. Keep the call category even if Join is still playing.
+            // This configures the session without keeping the mic input open.
+            if changingMicrophone, callSession == nil {
+                callSession = try? AudioManager.shared.acquireSessionRequirement(.playbackAndRecording)
+            }
+            if callSession == nil, playbackSession == nil,
+                [.join, .leave, .mute, .unmute, .deafen, .undeafen].contains(sound)
+            {
+                playbackSession = try? AudioManager.shared.acquireSessionRequirement(.playbackOnly)
             }
             let id = ObjectIdentifier(player)
             active[id] = (sound, player, completion)
@@ -84,7 +101,10 @@ nonisolated private final class CuePlayers: NSObject, AVAudioPlayerDelegate, @un
     private func finish(_ id: ObjectIdentifier, _ success: Bool) {
         guard let (sound, player, completion) = active.removeValue(forKey: id) else { return }
         if success { idle[sound] = player }
-        if active.isEmpty { session = nil }
+        if active.isEmpty {
+            playbackSession = nil
+            callSession = nil
+        }
         if let completion {
             Task { @MainActor in completion(sound, success) }
         }
