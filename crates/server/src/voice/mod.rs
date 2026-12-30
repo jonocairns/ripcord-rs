@@ -567,18 +567,21 @@ pub async fn leave(state: &AppState, user_id: i64, conn: ConnId) -> bool {
     had_seat
 }
 
-/// `voice.updateState`. `None` when the user has no seat. Unmuting needs the
-/// microphone source.
+/// `voice.updateState`. Only the connection holding the seat can change it.
+/// Unmuting needs the microphone source.
 pub async fn update_state(
     state: &AppState,
     user_id: i64,
+    conn: ConnId,
     mic_muted: Option<bool>,
     sound_muted: Option<bool>,
 ) -> Option<VoiceState> {
     let _lock = state.visibility.read().await;
     let (event, result) = {
         let mut seats = state.voice.seats();
-        let seat = seats.get_mut(&user_id)?;
+        let seat = seats
+            .get_mut(&user_id)
+            .filter(|s| s.conn == Connection::Open(conn))?;
         let before = seat.state;
         if let Some(muted) = mic_muted
             && (muted || seat.sources.contains(&VoiceSource::Microphone))

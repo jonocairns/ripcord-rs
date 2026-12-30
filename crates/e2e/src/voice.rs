@@ -274,18 +274,37 @@ pub async fn mute_and_deafen(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
     let (_, owner, owner_ready, _) = owner(env).await?;
     let channel = voice_channel(&owner, &owner_ready, "e2e-voice-mute", None).await?;
-    let (alice, alice_ready, _) = user(&auth, "vmute-alice").await?;
-    let (bob, _, mut bob_events) = user(&auth, "vmute-bob").await?;
-    let alice_id = alice_ready.me.id;
+    let (desktop, _, _) = user(&auth, "vmute-alice").await?;
     expect_err(
-        alice
+        desktop
             .request::<VoiceUpdateState>(VoiceUpdateStateParams::default())
             .await,
         ErrorCode::BadRequest,
     )?;
-    join(&alice, channel.id).await?;
-    join(&bob, channel.id).await?;
+    join(&desktop, channel.id).await?;
 
+    // The old desktop can still send Deafen while its media reconnects.
+    let (alice, _, _) = user(&auth, "vmute-alice").await?;
+    let alice_id = join(&alice, channel.id).await?.user_id;
+    expect_err(
+        desktop
+            .request::<VoiceUpdateState>(VoiceUpdateStateParams {
+                mic_muted: Some(true),
+                sound_muted: Some(true),
+            })
+            .await,
+        ErrorCode::BadRequest,
+    )?;
+
+    let (bob, ready, mut bob_events) = user(&auth, "vmute-bob").await?;
+    ensure(
+        ready
+            .voice
+            .iter()
+            .any(|m| m.user_id == alice_id && !m.state.mic_muted && !m.state.sound_muted),
+        "the old connection cannot change the new device's mute state",
+    )?;
+    join(&bob, channel.id).await?;
     let muted = alice
         .request::<VoiceUpdateState>(VoiceUpdateStateParams {
             mic_muted: Some(true),
