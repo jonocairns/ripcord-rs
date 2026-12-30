@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.4.0](https://github.com/jonocairns/ripcord-rs/compare/v0.3.0...v0.4.0) (2026-12-30)
+
+
+### Features
+
+* **desktop:** expand, save and copy chat images and clarify server settings ([#123](https://github.com/jonocairns/ripcord-rs/issues/123)) ([93638d8](https://github.com/jonocairns/ripcord-rs/commit/93638d853c779da58eb07965a2b63c43d5e098a0))
+* **desktop:** preview screen shares and show live camera and screen self-view ([#122](https://github.com/jonocairns/ripcord-rs/issues/122)) ([716ad4e](https://github.com/jonocairns/ripcord-rs/commit/716ad4e7929711a23638c27fb86ebabbcc889226)), closes [#105](https://github.com/jonocairns/ripcord-rs/issues/105)
+* **desktop:** redesign server settings and preview channel permissions ([#124](https://github.com/jonocairns/ripcord-rs/issues/124)) ([75e113a](https://github.com/jonocairns/ripcord-rs/commit/75e113a0033a267a5ac6f3b74e5968bc6c902687))
+
+
+### Bug Fixes
+
+* **accounts:** suggest public names and resolve username casing safely ([#121](https://github.com/jonocairns/ripcord-rs/issues/121)) ([7523758](https://github.com/jonocairns/ripcord-rs/commit/7523758242ab4bd9f7abcecaedb006f1aa76eb0b))
+* **desktop:** keep microphone mute signals in publication order ([#97](https://github.com/jonocairns/ripcord-rs/issues/97)) ([51104a7](https://github.com/jonocairns/ripcord-rs/commit/51104a79bea19e3dd4d136e38aeaab61b5ee4da0))
+* **desktop:** recover voice when chat returns before LiveKit ([#100](https://github.com/jonocairns/ripcord-rs/issues/100)) ([696f3be](https://github.com/jonocairns/ripcord-rs/commit/696f3be6f2cd092bb382ab435adac5317fd3a864))
+* hide categories with no usable channels in member navigation ([#120](https://github.com/jonocairns/ripcord-rs/issues/120)) ([85c4207](https://github.com/jonocairns/ripcord-rs/commit/85c42074c4a56243557ee407dfed3c281ba939a9)), closes [#102](https://github.com/jonocairns/ripcord-rs/issues/102)
+* **ios:** keep mute and deafen sounds in the call audio session ([#125](https://github.com/jonocairns/ripcord-rs/issues/125)) ([8377736](https://github.com/jonocairns/ripcord-rs/commit/8377736c2d654384a148adeecd374c5aa6081bb2))
+* **ios:** move channel and conversation titles with their pages ([#119](https://github.com/jonocairns/ripcord-rs/issues/119)) ([1cd1626](https://github.com/jonocairns/ripcord-rs/commit/1cd1626e752de6b8d2f3acbb5a49945ba1ed50dd))
+* **ios:** recover missed voice disconnects and seat renewals ([#95](https://github.com/jonocairns/ripcord-rs/issues/95)) ([d704b60](https://github.com/jonocairns/ripcord-rs/commit/d704b60030403ce018a1cb749adadf320c88d4dc))
+* **ios:** recover voice when chat returns before LiveKit ([#99](https://github.com/jonocairns/ripcord-rs/issues/99)) ([9f63d6c](https://github.com/jonocairns/ripcord-rs/commit/9f63d6cdd48a7264cef2eeeb00c4d64de93c879d))
+* recover desktop voice after losing a media room ([#96](https://github.com/jonocairns/ripcord-rs/issues/96)) ([bdea040](https://github.com/jonocairns/ripcord-rs/commit/bdea040161d3fb9bc4fff37fdc7be8920fdab41f))
+* **voice:** restrict mute updates to the active connection ([#126](https://github.com/jonocairns/ripcord-rs/issues/126)) ([cad996c](https://github.com/jonocairns/ripcord-rs/commit/cad996c3d5446470f02d91c37559356b93732329))
+
 ## [0.3.0](https://github.com/jonocairns/ripcord-rs/compare/v0.2.0...v0.3.0) (2026-12-28)
 
 
