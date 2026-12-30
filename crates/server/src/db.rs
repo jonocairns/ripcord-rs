@@ -8,7 +8,7 @@ use std::{path::Path, str::FromStr, time::Duration};
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use sqlx::{
-    SqliteConnection, SqlitePool,
+    Connection, SqliteConnection, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 
@@ -240,9 +240,60 @@ async fn run_rust_migrations(conn: &mut SqliteConnection) -> Result<()> {
             .context("adding voice_alert_devices.message_alerts")?;
     }
     sqlx::raw_sql(include_str!("direct.sql"))
-        .execute(conn)
+        .execute(&mut *conn)
         .await
         .context("adding direct message tables")?;
+    reconcile_username_index(conn)
+        .await
+        .context("indexing usernames")
+}
+
+/// A private lookup key. SQLite NOCASE only handles ASCII, and v2.8 cannot
+/// write an index that depends on a Rust collation.
+pub fn fold_identity(identity: &str) -> String {
+    unicase::UniCase::new(identity).to_folded_case()
+}
+
+async fn reconcile_username_index(conn: &mut SqliteConnection) -> Result<()> {
+    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+    let has_folded: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('users') WHERE name = 'identity_folded')",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !has_folded {
+        sqlx::raw_sql("ALTER TABLE users ADD COLUMN identity_folded TEXT")
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    // A rollback can leave new rows without keys or old rows with stale keys.
+    // Check in bounded batches before serving, writing only changed rows.
+    let mut next = Some(i64::MIN);
+    while let Some(start) = next {
+        let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, identity, identity_folded FROM users WHERE id >= ? ORDER BY id LIMIT 512",
+        )
+        .bind(start)
+        .fetch_all(&mut *tx)
+        .await?;
+        next = rows.last().and_then(|row| row.0.checked_add(1));
+        for (id, identity, stored) in rows {
+            let folded = fold_identity(&identity);
+            if stored.as_ref() != Some(&folded) {
+                sqlx::query("UPDATE users SET identity_folded = ? WHERE id = ?")
+                    .bind(folded)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+    }
+    // Existing accounts may share a folded key. Only their exact spellings are unique.
+    sqlx::raw_sql("CREATE INDEX IF NOT EXISTS users_by_folded_identity ON users(identity_folded)")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -312,7 +363,7 @@ pub async fn expire_logs(pool: &SqlitePool, now: i64) -> sqlx::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::{ConnectOptions, Connection};
+    use sqlx::ConnectOptions;
 
     #[tokio::test]
     async fn diagnostics_expire_at_seven_days_and_security_at_thirty() -> Result<()> {
@@ -446,6 +497,55 @@ mod tests {
         .fetch_one(&db.read)
         .await?;
         assert!(gone);
+        db.close().await;
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn username_index_survives_legacy_writes_and_case_collisions() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("rc-users-{}.sqlite", uuid::Uuid::now_v7()));
+        std::fs::copy("../e2e/fixtures/v2.8/db.sqlite", &path)?;
+        let insert = "INSERT INTO users (identity, name, password, last_login_at, created_at)
+                      SELECT ?, 'River', password, 1, 1 FROM users WHERE id = 1";
+        let mut legacy = SqliteConnectOptions::new()
+            .filename(&path)
+            .connect()
+            .await?;
+        sqlx::query(insert)
+            .bind("Straße")
+            .execute(&mut legacy)
+            .await?;
+        legacy.close().await?;
+
+        let db = Db::open(&path).await?;
+        let lookup = "SELECT identity FROM users WHERE identity_folded = ? ORDER BY identity";
+        let first: String = sqlx::query_scalar(lookup)
+            .bind("strasse")
+            .fetch_one(&db.read)
+            .await?;
+        assert_eq!(first, "Straße");
+        db.close().await;
+
+        // Roll back without registering any Rust collation. One key becomes
+        // stale, and v2.8 leaves the other NULL when it creates a second account.
+        let mut legacy = SqliteConnectOptions::new()
+            .filename(&path)
+            .connect()
+            .await?;
+        run_drizzle_migrations(&mut legacy).await?;
+        sqlx::query("UPDATE users SET identity = 'Zoë' WHERE identity = 'Straße'")
+            .execute(&mut legacy)
+            .await?;
+        sqlx::query(insert).bind("ZOË").execute(&mut legacy).await?;
+        legacy.close().await?;
+
+        let db = Db::open(&path).await?;
+        let both: Vec<String> = sqlx::query_scalar(lookup)
+            .bind("zoë")
+            .fetch_all(&db.read)
+            .await?;
+        assert_eq!(both, ["ZOË", "Zoë"]);
         db.close().await;
         std::fs::remove_file(path)?;
         Ok(())

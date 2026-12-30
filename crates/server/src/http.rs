@@ -14,7 +14,10 @@ use axum::{
 };
 use ripcord_protocol::{
     Empty, ErrorCode, Event, OWNER_ROLE_ID, ServerInfo, Tokens,
-    http::{LoginMode, LoginRequest, LoginResponse, RefreshRequest, Verify2faRequest},
+    http::{
+        LoginMode, LoginRequest, LoginResponse, RefreshRequest, Verify2faRequest,
+        suggested_display_name,
+    },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
@@ -22,7 +25,7 @@ use serde_json::json;
 use crate::{
     auth::{password, tokens, totp},
     client_ip::ClientIp,
-    db::{activity, now_ms},
+    db::{activity, fold_identity, now_ms},
     error::{ApiError, ApiResult},
     gateway,
     state::{AppState, SharedState},
@@ -138,6 +141,7 @@ fn ip_key(ip: IpAddr) -> String {
     format!("ip:{ip}")
 }
 
+#[derive(sqlx::FromRow)]
 struct UserRow {
     id: i64,
     password: String,
@@ -147,24 +151,39 @@ struct UserRow {
     totp_enabled: bool,
 }
 
-async fn user_by_identity(state: &AppState, identity: &str) -> sqlx::Result<Option<UserRow>> {
-    let row: Option<(i64, String, bool, Option<String>, i64, bool)> = sqlx::query_as(
-        "SELECT id, password, banned, ban_reason, token_version, totp_secret IS NOT NULL
+async fn user_by_identity(state: &AppState, req: &LoginRequest) -> ApiResult<Option<UserRow>> {
+    // Check both spellings in one snapshot. An exact match always owns this
+    // attempt, even if another spelling would accept the supplied password.
+    let mut tx = state.db.read.begin().await?;
+    let exact = sqlx::query_as(
+        "SELECT id, password, banned, ban_reason, token_version, totp_secret IS NOT NULL AS totp_enabled
          FROM users WHERE identity = ?",
     )
-    .bind(identity)
-    .fetch_optional(&state.db.write)
+    .bind(&req.identity)
+    .fetch_optional(&mut *tx)
     .await?;
-    Ok(row.map(
-        |(id, password, banned, ban_reason, token_version, totp_enabled)| UserRow {
-            id,
-            password,
-            banned,
-            ban_reason,
-            token_version,
-            totp_enabled,
-        },
-    ))
+    if exact.is_some() {
+        return Ok(exact);
+    }
+    let mut matches = sqlx::query_as(
+        "SELECT id, password, banned, ban_reason, token_version, totp_secret IS NOT NULL AS totp_enabled
+         FROM users WHERE identity_folded = ? LIMIT 2",
+    )
+    .bind(fold_identity(&req.identity))
+    .fetch_all(&mut *tx)
+    .await?;
+    if matches.len() > 1 {
+        return Err(if req.mode == Some(LoginMode::Register) {
+            username_taken()
+        } else {
+            ApiError::field(
+                ErrorCode::BadRequest,
+                "identity",
+                "Enter your username with the exact capitalisation you used when you registered.",
+            )
+        });
+    }
+    Ok(matches.pop())
 }
 
 fn banned(reason: Option<String>) -> ApiError {
@@ -237,6 +256,21 @@ async fn consume_invite(conn: &mut sqlx::SqliteConnection, code: Option<&str>) -
 
 /// Consume the credential, create the account and grant roles in one transaction.
 async fn register(state: &AppState, req: &LoginRequest, owner_code: Option<&str>) -> ApiResult<()> {
+    let name = req
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_else(|| suggested_display_name(&req.identity));
+    if !(1..=24).contains(&name.chars().count())
+        || name.contains(['@', '＠', '﹫'])
+        || name.chars().any(char::is_control)
+    {
+        return Err(ApiError::field(
+            ErrorCode::BadRequest,
+            "displayName",
+            "Use a display name of 1 to 24 characters without an email address or line breaks.",
+        ));
+    }
     let hash = password::hash(req.password.clone()).await?;
     let mut tx = state.db.write.begin_with("BEGIN IMMEDIATE").await?;
     let now = now_ms();
@@ -258,13 +292,18 @@ async fn register(state: &AppState, req: &LoginRequest, owner_code: Option<&str>
         }
         !open
     };
+    // Repeat the folded check under BEGIN IMMEDIATE. A competing registration
+    // may have committed while we hashed the password. Roll back the invite too.
     let user_id: Option<i64> = sqlx::query_scalar(
-        "INSERT OR IGNORE INTO users (identity, name, password, last_login_at, created_at)
-         VALUES (?, 'RipcordUser', ?, ?, ?) RETURNING id",
+        "INSERT INTO users (identity, identity_folded, name, password, last_login_at, created_at)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?5
+         WHERE NOT EXISTS (SELECT 1 FROM users WHERE identity_folded = ?2)
+         RETURNING id",
     )
     .bind(&req.identity)
+    .bind(fold_identity(&req.identity))
+    .bind(name)
     .bind(hash)
-    .bind(now)
     .bind(now)
     .fetch_optional(&mut *tx)
     .await?;
@@ -348,7 +387,7 @@ async fn login(
         None
     } else {
         check_join_password(&state, req.server_password.as_deref()).await?;
-        user_by_identity(&state, &req.identity).await?
+        user_by_identity(&state, &req).await?
     };
 
     let user = match (existing, req.mode) {
@@ -363,7 +402,7 @@ async fn login(
         (Some(user), _) => user,
         (None, _) => {
             register(&state, &req, owner_code).await?;
-            user_by_identity(&state, &req.identity)
+            user_by_identity(&state, &req)
                 .await?
                 .ok_or_else(|| ApiError::internal("registered user vanished"))?
         }

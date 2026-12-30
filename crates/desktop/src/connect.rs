@@ -22,7 +22,7 @@ use ripcord_client::{
     Auth, Client, Error,
     protocol::{
         ErrorCode, ServerInfo, Tokens, close,
-        http::{LoginRequest, LoginResponse, Verify2faRequest},
+        http::{LoginRequest, LoginResponse, Verify2faRequest, suggested_display_name},
     },
 };
 
@@ -54,6 +54,8 @@ pub struct ConnectView {
     auth: Option<Auth>,
     pub url: Entity<InputState>,
     pub identity: Entity<InputState>,
+    pub display_name: Entity<InputState>,
+    display_name_edited: bool,
     pub password: Entity<InputState>,
     pub server_password: Entity<InputState>,
     pub invite: Entity<InputState>,
@@ -135,22 +137,53 @@ impl ConnectView {
             });
         }
         let identity = input("", false, window, cx);
+        let display_name = input("What others will see", false, window, cx);
         let password = input("", true, window, cx);
         let server_password = input("Shared by the server owner", true, window, cx);
         let invite = input("", true, window, cx);
         let code = input("", false, window, cx);
 
         // Enter submits whichever step is showing.
-        let _subscriptions = [&url, &identity, &password, &server_password, &invite, &code]
-            .into_iter()
-            .map(|input| {
-                cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
-                    if let InputEvent::PressEnter { .. } = event {
-                        this.submit(window, cx);
+        let mut subscriptions: Vec<_> = [
+            &url,
+            &identity,
+            &display_name,
+            &password,
+            &server_password,
+            &invite,
+            &code,
+        ]
+        .into_iter()
+        .map(|input| {
+            cx.subscribe_in(
+                input,
+                window,
+                |this, input, event: &InputEvent, window, cx| {
+                    match event {
+                        InputEvent::PressEnter { .. } => this.submit(window, cx),
+                        // Programmatic suggestions via set_value don't emit Change.
+                        InputEvent::Change if input == &this.display_name => {
+                            this.display_name_edited = true
+                        }
+                        _ => {}
                     }
-                })
-            })
-            .collect();
+                },
+            )
+        })
+        .collect();
+        subscriptions.push(
+            cx.observe_in(&identity, window, |this, identity, window, cx| {
+                if this.display_name_edited {
+                    return;
+                }
+                let value = identity.read(cx).value();
+                let name = suggested_display_name(value.trim());
+                if this.display_name.read(cx).value().as_ref() != name {
+                    this.display_name
+                        .update(cx, |input, cx| input.set_value(name.to_owned(), window, cx));
+                }
+            }),
+        );
         url.update(cx, |state, cx| state.focus(window, cx));
 
         Self {
@@ -158,6 +191,8 @@ impl ConnectView {
             auth: None,
             url,
             identity,
+            display_name,
+            display_name_edited: false,
             password,
             server_password,
             invite,
@@ -167,7 +202,7 @@ impl ConnectView {
             busy: false,
             error: error.map(Into::into),
             offer_switch: false,
-            _subscriptions,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -229,6 +264,8 @@ impl ConnectView {
                         .has_password
                         .then(|| self.server_password.read(cx).value().to_string()),
                     mode,
+                    display_name: (mode == Some(LoginMode::Register) && info.registration_name)
+                        .then(|| self.display_name.read(cx).value().trim().to_owned()),
                 };
                 self.login(request, window, cx);
             }
@@ -476,13 +513,17 @@ pub fn auth_screen(
                 .absolute()
                 .size_full()
                 .flex()
+                .flex_col()
                 .items_center()
-                .justify_center()
                 .p(space::LG)
                 .overflow_y_scroll()
                 .bg(palette(cx).navigation.opacity(0.4))
                 .child(
                     v_flex()
+                        // Centre short forms without scrolling the top of a tall
+                        // registration form out of reach at higher zoom.
+                        .my_auto()
+                        .flex_none()
                         .w(crate::ui(420.))
                         .max_w_full()
                         .p(space::XL)
@@ -534,6 +575,9 @@ impl ConnectView {
                 )
             })
             .child(field("Username", &self.identity))
+            .when(registering && info.registration_name, |form| {
+                form.child(field("Public display name", &self.display_name))
+            })
             .child(field("Password", &self.password))
             .when(info.has_password, |form| {
                 form.child(field("Server password", &self.server_password))

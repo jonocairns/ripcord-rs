@@ -14,7 +14,7 @@ final class VoiceFlowTests: RipcordUITestCase {
     @MainActor
     private var myFaces: XCUIElementQuery {
         app.descendants(matching: .any).matching(
-            NSPredicate(format: "identifier == 'voiceMember-RipcordUser' AND label BEGINSWITH 'RipcordUser (you)'"))
+            NSPredicate(format: "identifier BEGINSWITH 'voiceMember-' AND label CONTAINS ' (you)'"))
     }
 
     // CI keeps only the first 300 characters. Never include the view tree or
@@ -624,7 +624,7 @@ final class VoiceFlowTests: RipcordUITestCase {
         XCTAssertTrue(current.waitForExistence(timeout: 10))
         await waitForValue(current, "In call")
         XCTAssertNotEqual(app.buttons["channel-General Voice 2"].value as? String, "In call")
-        let mine = element("voiceSeat-RipcordUser")
+        let mine = element("voiceSeat-\(identity)")
         let peer = element("voiceSeat-Tone")
         await waitUntil(mine, NSPredicate(format: "label CONTAINS 'Muted'"))
         await waitForValue(peer, "Speaking", timeout: 20)
@@ -696,7 +696,8 @@ final class VoiceFlowTests: RipcordUITestCase {
     @MainActor
     func testListenOnlyHasNoMicrophoneControl() async throws {
         try launchFresh()
-        signIn()
+        let identity = "ios-listen-\(UUID().uuidString.prefix(8).lowercased())"
+        signIn(identity)
         app.buttons["channel-stage"].tap()
         tapJoin()
         let listenOnly = element("listenOnly")
@@ -714,7 +715,7 @@ final class VoiceFlowTests: RipcordUITestCase {
         try await Task.sleep(for: .seconds(2))
         XCTAssertEqual(listenOnly.value as? String, "Not publishing")
         app.navigationBars.buttons.firstMatch.tap()
-        let seat = element("voiceSeat-RipcordUser")
+        let seat = element("voiceSeat-\(identity)")
         XCTAssertTrue(seat.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(seat.label.contains("Muted"), seat.label)
         app.buttons["leaveVoice"].tap()

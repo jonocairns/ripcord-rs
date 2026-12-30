@@ -24,6 +24,10 @@ use crate::{
 
 const OWNER: &str = "olive";
 
+fn test_password() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
 /// A 307 preserves POST bodies and custom headers in a redirect-following client.
 pub async fn reject_redirects() -> Result<()> {
     use axum::{Router, response::Redirect};
@@ -66,10 +70,27 @@ pub async fn register_and_login(env: &Env) -> Result<()> {
         format!("unexpected fresh server info: {info:?}"),
     )?;
 
-    login(&auth, "ann", "ann-password").await?;
-    login(&auth, "ann", "ann-password").await?;
+    let password = test_password();
+    login(&auth, "ann", &password).await?;
+    let (_, _, ready, _) = connect(&auth, "ANN", &password).await?;
+    ensure(
+        ready.me.identity == "ann"
+            && ready
+                .members
+                .iter()
+                .any(|m| m.id == ready.me.id && m.name == "ann"),
+        "legacy combined login preserved username and profile",
+    )?;
+    let (_, _, ready, _) = connect(&auth, "021-555-0199", &test_password()).await?;
+    ensure(
+        ready
+            .members
+            .iter()
+            .any(|m| m.id == ready.me.id && m.name == "RipcordUser"),
+        "registration without a display name exposed a phone number",
+    )?;
     let wrong = expect_err(
-        auth.login(&login_request("ann", "not-her-password")).await,
+        auth.login(&login_request("Ann", &test_password())).await,
         ErrorCode::Unauthorized,
     )?;
     ensure(
@@ -467,7 +488,7 @@ pub async fn separate_sign_in_and_registration(env: &Env) -> Result<()> {
         "the server advertises separate registration",
     )?;
     let request = |identity: &str, mode: LoginMode| {
-        let mut request = login_request(identity, &format!("{identity}-password"));
+        let mut request = login_request(identity, &test_password());
         request.mode = Some(mode);
         request
     };
@@ -480,16 +501,43 @@ pub async fn separate_sign_in_and_registration(env: &Env) -> Result<()> {
         unknown.field.as_deref() == Some("identity"),
         "an unknown username names the identity field",
     )?;
-    auth.login(&request("sid", LoginMode::Register)).await?;
+    let mut signup = request("sid", LoginMode::Register);
+    signup.display_name = Some("sid@example.org".into());
+    expect_err(auth.login(&signup).await, ErrorCode::BadRequest)?;
+    signup.display_name = Some("Sid the Kid".into());
+    auth.login(&signup).await?;
     let taken = expect_err(
-        auth.login(&request("sid", LoginMode::Register)).await,
+        auth.login(&request("SID", LoginMode::Register)).await,
         ErrorCode::Conflict,
     )?;
     ensure(
         taken.field.as_deref() == Some("identity"),
         "a taken username names the identity field",
     )?;
-    auth.login(&request("sid", LoginMode::SignIn)).await?;
+    let mut signin = signup;
+    signin.mode = Some(LoginMode::SignIn);
+    signin.identity = "SiD".into();
+    signin.display_name = Some("Do not overwrite".into());
+    let LoginResponse::Ok(tokens) = auth.login(&signin).await? else {
+        bail!("unexpected 2FA")
+    };
+    let (_, ready, _) = auth.connect(&tokens.token).await?;
+    ensure(
+        ready.me.identity == "sid"
+            && ready
+                .members
+                .iter()
+                .any(|m| m.id == ready.me.id && m.name == "Sid the Kid"),
+        "sign-in overwrote the original profile",
+    )?;
+
+    let first = request("Zoë", LoginMode::Register);
+    let second = request("ZOË", LoginMode::Register);
+    let loser = match tokio::join!(auth.login(&first), auth.login(&second)) {
+        (Ok(LoginResponse::Ok(_)), other) | (other, Ok(LoginResponse::Ok(_))) => other,
+        _ => bail!("neither concurrent registration succeeded"),
+    };
+    expect_err(loser, ErrorCode::Conflict)?;
     Ok(())
 }
 
@@ -868,8 +916,8 @@ async fn reject_batches(env: &Env, token: &str) -> Result<()> {
 
 pub async fn two_factor(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
-    let (old_tokens, frank, ready, _frank_events) =
-        connect(&auth, "frank", "frank-password").await?;
+    let password = test_password();
+    let (old_tokens, frank, ready, _frank_events) = connect(&auth, "frank", &password).await?;
     let (_other, _, mut other_events) = auth.connect(&old_tokens.token).await?;
 
     let wrong = PasswordParams {
@@ -881,7 +929,7 @@ pub async fn two_factor(env: &Env) -> Result<()> {
     )?;
     let setup = frank
         .request::<TotpSetup>(PasswordParams {
-            password: "frank-password".into(),
+            password: password.clone(),
         })
         .await?;
     ensure(
@@ -931,10 +979,7 @@ pub async fn two_factor(env: &Env) -> Result<()> {
     auth.connect(&renewed.token).await?;
 
     let challenge = || async {
-        match auth
-            .login(&login_request("frank", "frank-password"))
-            .await?
-        {
+        match auth.login(&login_request("FrAnK", &password)).await? {
             LoginResponse::TwoFactorRequired { challenge_token } => Ok(challenge_token),
             other => bail!("expected a 2FA challenge, got {other:?}"),
         }
@@ -973,7 +1018,7 @@ pub async fn two_factor(env: &Env) -> Result<()> {
 
     // Regenerating replaces every unused recovery code.
     let password_and_code = |code: String| PasswordAndCodeParams {
-        password: "frank-password".into(),
+        password: password.clone(),
         code,
     };
     let regenerated = frank
@@ -1032,7 +1077,7 @@ pub async fn two_factor(env: &Env) -> Result<()> {
     )?;
     let status = frank.request::<TotpStatus>(Empty {}).await?;
     ensure(!status.enabled, "2FA is off")?;
-    login(&auth, "frank", "frank-password").await?;
+    login(&auth, "frank", &password).await?;
     auth.connect(&disabled.token).await?;
     Ok(())
 }

@@ -408,6 +408,7 @@ mod tests {
             allow_new_users: true,
             logo: None,
             separate_registration: true,
+            registration_name: true,
         }
     }
 

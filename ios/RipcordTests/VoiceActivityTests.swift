@@ -14,7 +14,7 @@ final class VoiceActivityTests: XCTestCase {
         session.serverURL = try XCTUnwrap(environment["RIPCORD_PROXY_URL"])
         session.identity = "ios-call-\(UUID().uuidString.prefix(8).lowercased())"
         session.password = "\(session.identity)-password"
-        await session.signIn()
+        await session.signIn(mode: .register)
         let voice = try XCTUnwrap(session.voice, session.errorMessage ?? "sign-in failed")
         var disconnects = 0
         InteractionSounds.onPlay = { if $0 == .disconnect { disconnects += 1 } }

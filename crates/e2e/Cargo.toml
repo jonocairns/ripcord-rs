@@ -23,6 +23,7 @@ futures-util.workspace = true
 # The LiveKit SDK, with a prebuilt libwebrtc. Only this crate links it, so
 # the server never does.
 livekit = "0.13.0"
+rand = "0.10"
 reqwest = { version = "0.13", default-features = false }
 serde.workspace = true
 serde_json.workspace = true

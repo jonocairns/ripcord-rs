@@ -25,6 +25,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::Tokens;
 
+/// Require a letter so numeric logins, including phone numbers, stay private.
+pub fn suggested_display_name(identity: &str) -> &str {
+    if identity.chars().count() <= 24
+        && identity.chars().any(char::is_alphabetic)
+        && identity
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        identity
+    } else {
+        "RipcordUser"
+    }
+}
+
 /// Signs in. Without `mode`, an unknown identity registers when the server
 /// allows new users or `invite` is valid.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +56,9 @@ pub struct LoginRequest {
     /// `ServerInfo::separate_registration`; older servers ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<LoginMode>,
+    /// Public name for a new account only, on servers advertising `registrationName`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +101,25 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn suggests_only_short_usernames_for_public_profiles() {
+        for name in ["Māia_9", "24-characters-exactly-xx"] {
+            assert_eq!(suggested_display_name(name), name);
+        }
+        for private in [
+            "me@example.org",
+            "me＠example.org",
+            "021-555-0199",
+            "0215550199",
+            "not a handle",
+            "site.org",
+            "---",
+            "24-characters-exactly-xxx",
+        ] {
+            assert_eq!(suggested_display_name(private), "RipcordUser");
+        }
+    }
 
     #[test]
     fn login_response_is_tagged_by_status() {

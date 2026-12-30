@@ -32,11 +32,13 @@ class RipcordUITestCase: XCTestCase {
         app.launch()
     }
 
-    /// Signs in through the form, registering a new user unless `identity`
-    /// names one, and waits for the channel list.
+    /// Create a disposable user, or supply the password of an existing one.
     @MainActor
     func signIn(_ identity: String? = nil, password: String? = nil) {
         let identity = identity ?? "ios-ui-\(UUID().uuidString.prefix(8).lowercased())"
+        let create = app.segmentedControls.buttons["Create account"]
+        XCTAssertTrue(create.waitForExistence(timeout: 15))
+        if password == nil { create.tap() }
         let identityField = app.textFields["identity"]
         XCTAssertTrue(
             identityField.wait(for: \.isHittable, toEqual: true, timeout: 15), app.debugDescription)

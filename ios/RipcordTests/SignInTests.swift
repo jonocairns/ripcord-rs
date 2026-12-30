@@ -6,6 +6,54 @@ import XCTest
 /// Signs in through the Rust core against the live server that
 /// rust/scripts/e2e-ios.sh starts and names in `RIPCORD_SERVER_URL`.
 final class SignInTests: XCTestCase {
+    @MainActor
+    func testRegistrationAndLegacyCaseCollisions() async throws {
+        let session = SessionModel(store: KeychainStore(service: UUID().uuidString))
+        session.serverURL = try XCTUnwrap(ProcessInfo.processInfo.environment["RIPCORD_SERVER_URL"])
+        let identity = "Tess\(UUID().uuidString.prefix(8))"
+        let password = "\(identity)-password"
+        session.identity = identity
+        session.password = password
+        await session.signIn(mode: .register, displayName: "River Song")
+        let id = try XCTUnwrap(session.state?.me.id, session.errorMessage ?? "Registration failed")
+        await session.signOut()
+
+        session.identity = identity.uppercased()
+        session.password = password
+        await session.signIn(mode: .register)
+        XCTAssertEqual(session.phase, .signedOut)
+        await session.signIn(mode: .signIn)
+        let state = try XCTUnwrap(session.state, session.errorMessage ?? "Sign-in failed")
+        XCTAssertEqual(state.me.id, id)
+        XCTAssertEqual(state.me.identity, identity)
+        XCTAssertEqual(state.members.first { $0.id == id }?.name, "River Song")
+        await session.signOut()
+
+        session.identity = "\(identity)@example.org"
+        session.password = password
+        await session.signIn(mode: .register)
+        let privateState = try XCTUnwrap(session.state)
+        XCTAssertEqual(privateState.members.first { $0.id == privateState.me.id }?.name, "RipcordUser")
+        await session.signOut()
+
+        for (login, password) in [("ALEX", "Alex-password"), ("Alex", "alex-password")] {
+            session.identity = login
+            session.password = password
+            await session.signIn(mode: .signIn)
+            XCTAssertEqual(session.phase, .signedOut)
+            XCTAssertNotNil(session.errorMessage)
+        }
+        for (login, name) in [("Alex", "River"), ("alex", "Brook")] {
+            session.identity = login
+            session.password = "\(login)-password"
+            await session.signIn(mode: .signIn)
+            let state = try XCTUnwrap(session.state, session.errorMessage ?? "Legacy sign-in failed")
+            XCTAssertEqual(state.me.identity, login)
+            XCTAssertEqual(state.members.first { $0.id == state.me.id }?.name, name)
+            await session.signOut()
+        }
+    }
+
     func testSignInConnectAndHearANewMember() async throws {
         let url = try XCTUnwrap(
             ProcessInfo.processInfo.environment["RIPCORD_SERVER_URL"],

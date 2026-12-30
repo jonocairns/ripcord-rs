@@ -4,6 +4,34 @@ import XCTest
 /// Sign-in, resuming, and signing out. Each test signs in a new user.
 final class SessionFlowTests: RipcordUITestCase {
     @MainActor
+    func testPublicNameFollowsUsernameUntilEdited() throws {
+        try launchFresh()
+        let create = app.segmentedControls.buttons["Create account"]
+        XCTAssertTrue(create.waitForExistence(timeout: 15))
+        XCTAssertFalse(app.textFields["displayName"].exists)
+        create.tap()
+        let username = app.textFields["identity"]
+        let display = app.textFields["displayName"]
+        username.tap()
+        if !app.keyboards.firstMatch.waitForExistence(timeout: 3) { username.tap() }
+        let phone = "021-555-0199"
+        username.typeText(phone)
+        XCTAssertEqual(display.value as? String, "RipcordUser")
+        username.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: phone.count))
+        username.typeText("Tess")
+        XCTAssertEqual(display.value as? String, "Tess")
+        capture("create-account")
+        username.typeText("@example.org")
+        XCTAssertEqual(display.value as? String, "RipcordUser")
+        capture("create-account-private")
+        display.tap()
+        display.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: "RipcordUser".count) + "River Song")
+        username.tap()
+        username.typeText("s")
+        XCTAssertEqual(display.value as? String, "River Song")
+    }
+
+    @MainActor
     func testSignInShowsTheServerAndItsChannels() throws {
         try launchFresh()
         XCTAssertTrue(app.textFields["identity"].waitForExistence(timeout: 15))

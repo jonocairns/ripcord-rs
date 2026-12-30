@@ -116,6 +116,11 @@ pub fn trust_notice() -> String {
     ripcord_client::TRUST_NOTICE.to_owned()
 }
 
+#[uniffi::export]
+pub fn suggested_display_name(identity: String) -> String {
+    ripcord_client::protocol::http::suggested_display_name(identity.trim()).to_owned()
+}
+
 /// The HTTP side of a server: server info, login, 2FA, and logout.
 #[derive(uniffi::Object)]
 pub struct Auth(ripcord_client::Auth);
@@ -971,6 +976,8 @@ pub struct ServerInfo {
     pub logo: Option<FileRef>,
     #[uniffi(default)]
     pub separate_registration: bool,
+    #[uniffi(default)]
+    pub registration_name: bool,
 }
 
 #[uniffi::remote(Record)]
@@ -1297,6 +1304,8 @@ pub struct LoginRequest {
     pub server_password: Option<String>,
     #[uniffi(default)]
     pub mode: Option<LoginMode>,
+    #[uniffi(default)]
+    pub display_name: Option<String>,
 }
 
 #[uniffi::remote(Enum)]
