@@ -1507,6 +1507,7 @@ fn zoom_scales_settings_and_chat_and_survives_relaunch() {
     let dpi = h.cx.update(|window, _| window.scale_factor());
     h.click("open-settings");
     h.click("page-Appearance");
+    let original_height = h.cx.debug_bounds("page-Appearance").unwrap().size.height;
     assert_eq!(
         h.cx.debug_bounds("preview-avatar").unwrap().size.width,
         px(40.)
@@ -1519,7 +1520,7 @@ fn zoom_scales_settings_and_chat_and_survives_relaunch() {
     );
     assert_eq!(
         h.cx.debug_bounds("page-Appearance").unwrap().size.height,
-        px(32.)
+        original_height
     );
     assert!(h.cx.debug_bounds("draft-Appearance").is_some());
     h.click("apply-preview");
@@ -1536,7 +1537,7 @@ fn zoom_scales_settings_and_chat_and_survives_relaunch() {
     });
     assert_eq!(code_size, px(16.25));
     let height = h.cx.debug_bounds("page-Appearance").unwrap().size.height;
-    assert!((f32::from(height) - 32. * 1.25).abs() < 1.);
+    assert!((height - original_height * 1.25).abs() < px(1.));
     h.click("back-to-chat");
     assert!(h.cx.debug_bounds(initial).is_some());
     assert!(h.cx.debug_bounds(photo).is_none());
@@ -1664,7 +1665,7 @@ fn an_owner_sets_the_server_password_and_registration_from_access() {
         h.cx.update(|_, cx| chat.read(cx).state.server.allow_new_users);
 
     // Overview links to live access controls, separate from saving details.
-    assert!(h.cx.debug_bounds("save-server").is_some());
+    assert!(h.cx.debug_bounds("save-server").is_none());
     assert!(h.cx.debug_bounds("change-server-password").is_none());
     click(h.cx, "manage-access");
     assert!(h.cx.debug_bounds("save-server").is_none());
@@ -1678,7 +1679,14 @@ fn an_owner_sets_the_server_password_and_registration_from_access() {
         h.cx.update(|_, cx| settings.read(cx).inputs.server_password.clone());
     h.cx.update(|w, cx| input.update(cx, |i, cx| i.set_value("shared-secret", w, cx)));
     // Cancelling a Details draft keeps the pending password and the live change.
-    click(h.cx, "allow-new-users");
+    click(
+        h.cx,
+        if open {
+            "invite-only"
+        } else {
+            "allow-new-users"
+        },
+    );
     h.wait_until("registration changed", |cx| {
         cx.update(|_, cx| chat.read(cx).state.server.allow_new_users != open)
     });
@@ -1689,6 +1697,7 @@ fn an_owner_sets_the_server_password_and_registration_from_access() {
     h.cx.run_until_parked();
     assert!(h.cx.debug_bounds("draft-Access").is_some());
     assert!(h.cx.debug_bounds("draft-Overview").is_some());
+    assert!(h.cx.debug_bounds("save-server").is_some());
     click(h.cx, "cancel-server");
     assert_eq!(
         h.cx.update(|_, cx| server_name.read(cx).value().to_string()),
@@ -1732,7 +1741,14 @@ fn an_owner_sets_the_server_password_and_registration_from_access() {
     });
     assert!(matches!(login(None), Ok(LoginResponse::Ok(_))));
 
-    click(h.cx, "allow-new-users");
+    click(
+        h.cx,
+        if open {
+            "allow-new-users"
+        } else {
+            "invite-only"
+        },
+    );
     h.wait_until("the original registration setting", |cx| {
         cx.update(|_, cx| chat.read(cx).state.server.allow_new_users == open)
     });
@@ -2105,6 +2121,15 @@ fn an_owner_opens_every_admin_page() {
     assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
     assert_eq!(h.cx.update(|_, cx| settings.read(cx).page), Page::Channels);
     click(h.cx, "page-Channels");
+    // The compact editor brought the second channel to the top of the list.
+    let second = h.cx.debug_bounds("admin-channel-2").unwrap().center();
+    h.cx.simulate_mouse_move(second, None, Default::default());
+    h.cx.simulate_event(gpui::ScrollEvent {
+        position: second,
+        delta: gpui::ScrollDelta::Lines(gpui::point(0., 10.)),
+        ..Default::default()
+    });
+    h.cx.run_until_parked();
     click(h.cx, "admin-channel-1");
     assert!(h.cx.debug_bounds("draft-channel-1").is_none());
     assert_eq!(h.cx.update(|_, cx| topic.read(cx).value()), "Plans");
@@ -2250,6 +2275,7 @@ fn an_owner_copies_and_revokes_an_invite() {
     };
 
     // Creating copies the new code.
+    click(h.cx, "new-invite");
     let uses =
         h.cx.update(|_, cx| settings.read(cx).inputs.invite_uses.clone());
     h.cx.update(|w, cx| uses.update(cx, |i, cx| i.set_value("2", w, cx)));
@@ -2711,30 +2737,69 @@ impl Drop for OwnServer {
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn an_owner_renames_an_emoji_in_its_row_and_deletes_it() {
-    use ripcord_client::protocol::methods::{CreateEmoji, CreateEmojiParams};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
     let host = OwnServer::start();
-    let mut h = open_app();
-    h.enter(&host.url(), "owner", false);
-    let chat = h.chat_view();
-    let client: Arc<Client> = h.cx.update(|_, cx| chat.read(cx).client.clone());
+    // Hold the first upload open without replying. Cancel must close its
+    // connection, not just hide the progress indicator.
     let rt = tokio();
-    let png = include_bytes!("../../../spikes/desktop-chat/assets/emoji/cat.png");
-    let file = rt
-        .block_on(Auth::new(&host.url()).upload(&client.tokens().token, "cat.png", png.to_vec()))
-        .unwrap();
-    let name = unique("cat");
-    let emoji = rt
-        .block_on(client.request::<CreateEmoji>(CreateEmojiParams {
-            file_id: file.id,
-            name: name.clone(),
-        }))
-        .unwrap();
+    let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (started, upload_started) = std::sync::mpsc::channel();
+    let (closed, upload_closed) = std::sync::mpsc::channel();
+    let (rotated, refresh_started) = std::sync::mpsc::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    let port = host.port;
+    rt.spawn(async move {
+        let mut stall = Some((started, closed));
+        let mut refresh = Some((rotated, resume));
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut prefix = [0; 13];
+            if socket.read_exact(&mut prefix).await.is_err() {
+                continue;
+            }
+            if &prefix == b"POST /upload "
+                && let Some((started, closed)) = stall.take()
+            {
+                tokio::spawn(async move {
+                    started.send(()).unwrap();
+                    let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+                    closed.send(()).unwrap();
+                });
+                continue;
+            }
+            let hold = if &prefix == b"POST /refresh" {
+                refresh.take()
+            } else {
+                None
+            };
+            tokio::spawn(async move {
+                let mut server = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                server.write_all(&prefix).await.unwrap();
+                if let Some((rotated, resume)) = hold {
+                    // Delay the reply after the server has spent the old refresh token.
+                    let (mut read, mut write) = server.split();
+                    tokio::select! {
+                        _ = tokio::io::copy(&mut socket, &mut write) => return,
+                        first = read.read_u8() => {
+                            let first = first.unwrap();
+                            rotated.send(()).unwrap();
+                            resume.await.unwrap();
+                            if socket.write_u8(first).await.is_err() { return; }
+                        }
+                    }
+                }
+                let _ = tokio::io::copy_bidirectional(&mut socket, &mut server).await;
+            });
+        }
+    });
+    let mut h = open_app();
+    h.enter(&url, "owner", false);
+    let chat = h.chat_view();
     let c = chat.clone();
-    h.wait_until("the owner role and the emoji", |cx| {
-        cx.update(|_, cx| {
-            let state = &c.read(cx).state;
-            state.is_owner() && state.emojis.contains_key(&emoji.id)
-        })
+    h.wait_until("the owner role", |cx| {
+        cx.update(|_, cx| c.read(cx).state.is_owner())
     });
     h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
     h.cx.run_until_parked();
@@ -2747,11 +2812,62 @@ fn an_owner_renames_an_emoji_in_its_row_and_deletes_it() {
         cx.run_until_parked();
     };
 
-    // A name typed for a new upload never renames an existing emoji.
     let (upload, rename) = h.cx.update(|_, cx| {
         let inputs = &settings.read(cx).inputs;
         (inputs.emoji_name.clone(), inputs.emoji_rename.clone())
     });
+    let name = unique("cat");
+    let path = h._dir.0.join("cat.png");
+    std::fs::write(
+        &path,
+        include_bytes!("../../../spikes/desktop-chat/assets/emoji/cat.png"),
+    )
+    .unwrap();
+    click(h.cx, "new-emoji");
+    h.cx.update(|w, cx| upload.update(cx, |i, cx| i.set_value(name.clone(), w, cx)));
+    h.cx.run_until_parked();
+    click(h.cx, "create-emoji");
+    h.cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+    h.wait_until("stalled upload", |_| upload_started.try_recv().is_ok());
+    click(h.cx, "cancel-emoji-upload");
+    h.wait_until("aborted upload", |_| upload_closed.try_recv().is_ok());
+    let client = h.cx.update(|_, cx| chat.read(cx).client.clone());
+    let before = client.tokens();
+    client.set_tokens(Tokens {
+        token: "expired-for-testing".into(),
+        ..before.clone()
+    });
+    click(h.cx, "create-emoji");
+    h.cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+    h.wait_until("refresh response", |_| refresh_started.try_recv().is_ok());
+    click(h.cx, "cancel-emoji-upload");
+    release.send(()).unwrap();
+    h.wait_until("rotated session after cancellation", |_| {
+        client.tokens().refresh_token != before.refresh_token
+    });
+    assert_eq!(
+        h.cx.update(|_, cx| upload.read(cx).value().to_string()),
+        name
+    );
+    click(h.cx, "create-emoji");
+    h.cx.simulate_path_prompt_response(|_| Some(vec![path]));
+    let uploaded = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            c.read(cx)
+                .state
+                .emojis
+                .values()
+                .find(|e| e.name == name)
+                .cloned()
+        })
+    };
+    h.wait_until("the uploaded emoji", |cx| {
+        uploaded(cx).is_some() && cx.debug_bounds("new-emoji").is_some()
+    });
+    let emoji = uploaded(h.cx).unwrap();
+
+    // A name typed for a new upload never renames an existing emoji.
+    click(h.cx, "new-emoji");
     h.cx.update(|w, cx| upload.update(cx, |i, cx| i.set_value("not_this", w, cx)));
     click(h.cx, format!("emoji-rename-{}", emoji.id).leak());
     assert_eq!(
@@ -2783,6 +2899,7 @@ fn an_owner_renames_an_emoji_in_its_row_and_deletes_it() {
     );
 
     // Delete asks first.
+    click(h.cx, format!("emoji-rename-{}", emoji.id).leak());
     let delete: &'static str = format!("emoji-delete-{}", emoji.id).leak();
     click(h.cx, delete);
     assert!(h.cx.update(|window, cx| window.has_active_dialog(cx)));
@@ -3697,24 +3814,32 @@ fn attach_edit_react_delete_page_back_and_read() {
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn an_owner_confirms_channel_privacy_and_keeps_its_overrides() {
     use ripcord_client::protocol::{
-        ChannelPermission,
+        ChannelPermission, Permission,
         methods::{
             ChannelIdParams, ChannelOverrideSubject, CreateChannel, CreateChannelParams,
             DeleteChannel, GetChannelOverrides, ReorderChannels, ReorderChannelsParams,
-            SetChannelOverride, SetChannelOverrideParams,
+            SetChannelOverride, SetChannelOverrideParams, UpdateRole, UpdateRoleParams,
         },
     };
     let host = OwnServer::start();
+    let mut member = open_app();
+    member.sign_in_at(&host.url(), "reader");
+    let reader = member.chat_view();
+    let user_id = member.cx.update(|_, cx| reader.read(cx).state.me.id);
     let mut h = open_app();
+    h.cx.simulate_resize(gpui::size(gpui::px(1080.), gpui::px(980.)));
     h.enter(&host.url(), "owner", false);
     let chat = h.chat_view();
     let client: Arc<Client> = h.cx.update(|_, cx| chat.read(cx).client.clone());
     let rt = tokio();
 
     // A legacy text override also grants a voice permission the editor doesn't show.
-    let (category_id, me) = h.cx.update(|_, cx| {
+    let (category_id, role_id) = h.cx.update(|_, cx| {
         let state = &chat.read(cx).state;
-        (*state.categories.keys().min().unwrap(), state.me.id)
+        (
+            *state.categories.keys().min().unwrap(),
+            state.roles.values().find(|r| r.is_default).unwrap().id,
+        )
     });
     let channel = rt
         .block_on(client.request::<CreateChannel>(CreateChannelParams {
@@ -3727,7 +3852,7 @@ fn an_owner_confirms_channel_privacy_and_keeps_its_overrides() {
     let subject = ChannelOverrideSubject {
         channel_id: id,
         role_id: None,
-        user_id: Some(me),
+        user_id: Some(user_id),
     };
     rt.block_on(
         client.request::<SetChannelOverride>(SetChannelOverrideParams {
@@ -3795,7 +3920,11 @@ fn an_owner_confirms_channel_privacy_and_keeps_its_overrides() {
         cx.run_until_parked();
     };
 
-    // Details hold the saved fields; Access holds the instant ones.
+    // A Details draft keeps its own Save action, separate from overrides.
+    let topic =
+        h.cx.update(|_, cx| settings.read(cx).inputs.channel_topic.clone());
+    h.cx.update(|w, cx| topic.update(cx, |i, cx| i.set_value("New description", w, cx)));
+    h.cx.run_until_parked();
     assert!(h.cx.debug_bounds("save-edit").is_some());
     assert!(h.cx.debug_bounds("channel-private").is_none());
     click(h.cx, "channel-access");
@@ -3816,9 +3945,17 @@ fn an_owner_confirms_channel_privacy_and_keeps_its_overrides() {
         });
         assert_eq!(overrides(), before);
     }
+    let key = user_id * 2;
+    let row = format!("override-{key}").leak();
+    let view = format!("override-{key}-ViewChannel").leak();
+    let remove = format!("override-delete-{key}").leak();
+    h.wait_until("override loaded", |cx| cx.debug_bounds(row).is_some());
+    click(h.cx, row);
+    click(h.cx, view);
+    click(h.cx, "override-cancel");
+    assert_eq!(overrides(), before);
+    click(h.cx, row);
     // Enter on the initially focused Cancel must not remove the override.
-    let remove = format!("override-delete-{}", me * 2).leak();
-    h.wait_until("override loaded", |cx| cx.debug_bounds(remove).is_some());
     click(h.cx, remove);
     assert!(h.cx.update(|window, cx| window.has_active_dialog(cx)));
     h.cx.simulate_keystrokes("enter");
@@ -3826,20 +3963,47 @@ fn an_owner_confirms_channel_privacy_and_keeps_its_overrides() {
     assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
     assert_eq!(overrides(), before);
     // Clearing the only visible grant must leave no hidden voice grants.
-    click(h.cx, format!("override-{}-ViewChannel", me * 2).leak());
+    click(h.cx, view);
+    assert_eq!(overrides(), before);
+    click(h.cx, "override-apply");
     h.wait_until("text permissions saved", |cx| {
         cx.debug_bounds("add-override").is_some()
     });
     assert!(overrides()[0].permissions.is_empty());
+    // Public channels ignore the empty grant, private channels enforce it.
+    let check = format!("check-member-{key}").leak();
+    for outcome in ["access-Read & send", "access-No access"] {
+        click(h.cx, "check-access");
+        h.wait_until("member picker", |cx| cx.debug_bounds(check).is_some());
+        click(h.cx, check);
+        assert!(h.cx.debug_bounds(outcome).is_some());
+        if private(&mut h) {
+            break;
+        }
+        h.cx.simulate_keystrokes("escape");
+        h.cx.run_until_parked();
+        click(h.cx, "channel-private");
+        h.cx.simulate_keystrokes("tab enter");
+        h.wait_until("private channel", |cx| {
+            cx.update(|_, cx| chat.read(cx).state.channels[&id].private)
+        });
+    }
+    click(h.cx, "edit-override");
     click(h.cx, remove);
     h.cx.simulate_keystrokes("tab enter");
-    h.wait_until("override removed", |cx| cx.debug_bounds(remove).is_none());
+    h.wait_until("override removed", |cx| {
+        cx.debug_bounds("add-override").is_some()
+    });
     assert!(overrides().is_empty());
     click(h.cx, "add-override");
-    h.cx.simulate_keystrokes("down enter");
-    h.cx.run_until_parked();
-    assert!(h.cx.update(|window, cx| window.has_active_dialog(cx)));
-    h.cx.simulate_keystrokes("tab enter");
+    let role = role_id * 2 + 1;
+    let pick = format!("pick-override-{role}").leak();
+    h.wait_until("role picker", |cx| cx.debug_bounds(pick).is_some());
+    click(h.cx, pick);
+    click(h.cx, format!("override-{role}-ViewChannel").leak());
+    click(h.cx, format!("override-{role}-SendMessages").leak());
+    assert!(overrides().is_empty());
+    click(h.cx, "override-apply");
     h.wait_until("role override added", |cx| {
         cx.debug_bounds("add-override").is_some()
     });
@@ -3856,6 +4020,68 @@ fn an_owner_confirms_channel_privacy_and_keeps_its_overrides() {
             .permissions
             .contains(&ChannelPermission::SendMessages)
     );
+    // A server role change can alter the result without changing any channel rules.
+    rt.block_on(
+        client.request::<SetChannelOverride>(SetChannelOverrideParams {
+            subject,
+            permissions: vec![],
+        }),
+    )
+    .unwrap();
+    click(h.cx, "check-access");
+    h.wait_until("member picker", |cx| cx.debug_bounds(check).is_some());
+    click(h.cx, check);
+    click(h.cx, "edit-override");
+    click(h.cx, remove);
+    h.cx.simulate_accessibility_activation();
+    h.cx.run_until_parked();
+    let dialog = |cx: &mut VisualTestContext| cx.update(|w, _| w.debug_a11y_tree_json().unwrap());
+    assert!(dialog(h.cx).contains("After removal: Read & send"));
+    let mut default_role =
+        h.cx.update(|_, cx| chat.read(cx).state.roles[&role_id].clone());
+    default_role
+        .permissions
+        .retain(|p| *p != Permission::SendMessages);
+    rt.block_on(client.request::<UpdateRole>(UpdateRoleParams {
+        role_id,
+        name: default_role.name,
+        color: default_role.color,
+        permissions: default_role.permissions,
+    }))
+    .unwrap();
+    h.wait_until("updated removal summary", |cx| {
+        dialog(cx).contains("After removal: Read only")
+    });
+    click(h.cx, "confirm-admin");
+    h.wait_until("personal override removed", |cx| {
+        cx.debug_bounds("add-override").is_some()
+    });
+    assert_eq!(overrides(), grants);
+    // Another admin revokes Send while the editor still has the previous grant.
+    // Applying a different change must not restore Send, even on a retry.
+    click(h.cx, format!("override-{role}").leak());
+    click(h.cx, format!("override-{role}-ViewChannel").leak());
+    rt.block_on(
+        client.request::<SetChannelOverride>(SetChannelOverrideParams {
+            subject: ChannelOverrideSubject {
+                channel_id: id,
+                role_id: Some(role_id),
+                user_id: None,
+            },
+            permissions: vec![ChannelPermission::ViewChannel],
+        }),
+    )
+    .unwrap();
+    click(h.cx, "override-apply");
+    h.wait_until("stale override rejected", |cx| {
+        cx.debug_bounds("reload-overrides").is_some()
+    });
+    assert!(h.cx.debug_bounds("override-apply").is_none());
+    click(h.cx, "reload-overrides");
+    h.wait_until("updated grants loaded", |cx| {
+        cx.debug_bounds("add-override").is_some()
+    });
+    assert_eq!(overrides()[0].permissions, [ChannelPermission::ViewChannel]);
     rt.block_on(client.request::<DeleteChannel>(ChannelIdParams { channel_id: id }))
         .unwrap();
 }

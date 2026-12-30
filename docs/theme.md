@@ -17,7 +17,7 @@ On iOS, choose Messages, Navigation, Voice or Controls. Select a component and u
 
 ## Give each visual cue one job
 
-- Use `navigation` for sidebars, `chat` for the main surface, `raised` for previews, popovers and expanded editors, and `stage` behind video. Group ordinary content with spacing and headings.
+- Use `navigation` for sidebars, `chat` for the main surface, `raised` for previews and popovers, and `stage` behind video. Group ordinary content with spacing and headings.
 - Use `heading` for hierarchy, `body` for reading and `secondary` for supporting detail. Reserve the accent for actions, focus and emphasis. Use `mention`, `reaction`, `online`, `away`, `silenced` and `danger` for their named states, plus `speaking` on iOS. Pair important states with text or an icon. Keep selection visible after hover ends.
 - Keep fixed UI colours in the palette. User-chosen role and profile colours are content. Check `apply_palette` before overriding desktop controls: `gpui-component` calls the action colour `primary` and the highlighted fill `accent`.
 - Use the type roles and spacing scale. Desktop uses Figtree and zoom-aware `ui` units. Pass rems directly to GPUI and resolve them once for pixel-only APIs. iOS shares the dark palette and hierarchy while supporting light appearance, Increased Contrast and Dynamic Type. Keep touch targets at least 44 × 44 points.
@@ -34,6 +34,8 @@ Make the effect clear before someone acts. If live and draft controls share a pa
 | Independent preference | Use a flat [settings row](../crates/desktop/src/settings.rs) with a label, short consequence and trailing control. A device change applies immediately. Stack wide controls below the label when space runs out. |
 | Related changes | Put labels above inputs and previews beside drafts. End with quiet Cancel and a specific action such as Save profile. Keep both shortcuts and the [release delay](../crates/desktop/src/settings/delay.rs) together so people can swap keys before saving. |
 | Managing a list | Put creation above the list. Keep row actions reachable and expand [complex editors](../crates/desktop/src/settings/admin.rs) in place. Mark unsaved rows. Separate destructive actions from Save and name the target in the confirmation. |
+
+Try the [desktop settings controls](../crates/desktop/src/settings/controls.rs) in **Component library → Server settings**. Show both choices and their consequences together when a switch would hide the alternative. Keep the save bar outside the scroll area and show it only for a draft. Expand a summary row on the page background, with an inset accent rail to connect the fields to their row. Use a tinted shield for a role and an avatar for a person.
 
 Use sentence case and short verbs. Explain correctable errors beside the field and preserve the rest of the draft. Give icon buttons accessible names. Keep keyboard focus visible and respect reduced motion.
 

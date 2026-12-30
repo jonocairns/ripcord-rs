@@ -276,8 +276,8 @@ impl SettingsView {
                     )
                 })
         });
-        let overflow = |id, label, action| {
-            segment(id, label, editor.overflow == action, cx)
+        let overflow = |id, label, detail, action| {
+            controls::choice(id, None, label, detail, editor.overflow == action, cx)
                 .disabled(busy)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(e) = &mut this.storage.editor {
@@ -289,8 +289,8 @@ impl SettingsView {
         let meter = saved.used_bytes.filter(|_| saved.quota > 0).map(|used| {
             let fraction = (used as f32 / saved.quota as f32).clamp(0., 1.);
             div()
-                .mt(space::SM)
-                .h(ui(6.))
+                .mt(space::MD)
+                .h(ui(16.))
                 .rounded_full()
                 .bg(colors.control_highlight)
                 .child(
@@ -322,49 +322,55 @@ impl SettingsView {
                 "New uploads can permanently delete the oldest message attachments across the server. If that won’t free enough space, the upload is refused.",
             ),
         };
-        let cancel = Button::new("cancel-storage")
-            .ghost()
-            .label("Cancel")
-            .disabled(busy || !dirty)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.storage.editor = Some(Editor::new(saved, window, cx));
-                this.storage.error = None;
-                cx.notify();
-            }));
-        let save = Button::new("save-storage")
-            .primary()
-            .label(if busy && dirty {
-                "Saving…"
-            } else {
-                "Save storage"
-            })
-            .debug_selector(|| "save-storage".into())
-            .disabled(busy || !dirty || editor.changes(cx).is_none())
-            .on_click(cx.listener(|this, _, window, cx| this.save_storage(window, cx)));
         let quota = if saved.quota == 0 {
             "Unlimited".into()
         } else {
             limit_text(saved.quota)
         };
         v_flex()
-            .child(setting_row(format!("Current server quota · {quota}"), "Stored files only. Remaining quota isn’t free disk space.", cx).child(refresh))
-            .child(div().id("storage-usage").role(gpui::Role::Label).aria_label(usage.clone())
-                .mt(space::MD).type_role(Type::Title).text_color(if full { colors.danger } else { colors.heading }).child(usage))
+            .child(h_flex().gap(space::MD).flex_wrap()
+                .child(div().id("storage-usage").role(gpui::Role::Label).aria_label(usage.clone())
+                    .flex_1().min_w(ui(175.)).type_role(Type::Heading).text_color(if full { colors.danger } else { colors.heading }).child(usage))
+                .child(refresh))
             .children(meter)
+            .child(div().mt(space::SM).type_role(Type::Caption).text_color(colors.secondary).child(format!("Server quota: {quota}. Remaining quota isn’t free disk space.")))
             .child(section_break(cx))
-            .child(setting_row("Allow uploads", "Save storage to apply changes to attachments, profile images, emoji and the server logo.", cx)
+            .child(setting_row("Allow uploads", "Includes attachments, profile images, emoji and the server logo.", cx)
                 .child(div().debug_selector(|| "allow-uploads".into()).child(uploads)))
             .child(section_title("Limits", "Enter whole sizes in B, KiB, MiB, GiB or TiB. Set a quota to 0 for unlimited storage.", cx).mt(space::LG))
             .child(h_flex().items_start().gap(space::MD).when(stacked, |row| row.flex_col().items_stretch()).children(fields))
             .child(section_break(cx))
             .child(section_title("When the server quota is full", "Exceeding a per-user quota always blocks the upload.", cx))
-            .child(segment_group("overflow", "Server quota overflow", cx).self_start().when(stacked, |row| row.flex_col().items_stretch())
-                .child(overflow("prevent", "Refuse upload", Prevent))
-                .child(overflow("delete-oldest", "Delete oldest attachments", DeleteOldFiles)))
+            .child(h_flex().id("overflow").role(gpui::Role::Group).aria_label("Server quota overflow").items_stretch().flex_wrap().gap(space::MD)
+                .child(overflow("prevent", "Refuse uploads", "Keep existing files until someone frees up space.", Prevent))
+                .child(overflow("delete-oldest", "Delete oldest attachments", "Remove old attachments to make room.", DeleteOldFiles)))
             .when_some(warning, |el, text| el.child(div().mt(space::SM).text_color(colors.danger).child(text)))
             .children(error)
-            .child(h_flex().mt(space::XL).flex_wrap().justify_end().gap(space::SM).child(cancel).child(save))
             .into_any_element()
+    }
+
+    pub(super) fn storage_actions(&self, cx: &Context<Self>) -> Option<gpui::Div> {
+        let editor = self.storage.editor.as_ref()?;
+        let saved = editor.saved;
+        let busy = self.storage.pending.is_some();
+        self.storage.dirty(cx).then(|| {
+            controls::save_bar(
+                Button::new("cancel-storage")
+                    .label("Cancel")
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.storage.editor = Some(Editor::new(saved, window, cx));
+                        this.storage.error = None;
+                        cx.notify();
+                    })),
+                Button::new("save-storage")
+                    .label(if busy { "Saving…" } else { "Save storage" })
+                    .debug_selector(|| "save-storage".into())
+                    .disabled(busy || editor.changes(cx).is_none())
+                    .on_click(cx.listener(|this, _, window, cx| this.save_storage(window, cx))),
+                cx,
+            )
+        })
     }
 }
 

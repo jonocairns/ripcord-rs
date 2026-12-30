@@ -73,7 +73,7 @@ struct Shared {
     /// Held while spending a refresh token, which works once, so
     /// [`Client::refresh_tokens`] and the reconnect loop never spend the
     /// same one.
-    refreshing: tokio::sync::Mutex<()>,
+    refreshing: Arc<tokio::sync::Mutex<()>>,
     /// Counts the `ready` snapshots the state was built from.
     generation: AtomicU64,
 }
@@ -104,7 +104,7 @@ impl Client {
             changed: watch::Sender::new(()),
             events: broadcast::Sender::new(256),
             sounds: Mutex::default(),
-            refreshing: tokio::sync::Mutex::new(()),
+            refreshing: Arc::default(),
             generation: AtomicU64::new(1),
         });
         let task = tokio::spawn(run(shared.clone(), events));
@@ -180,17 +180,26 @@ impl Client {
     }
 
     async fn refresh_for(&self, used: &Tokens, action: &Action) -> Result<Tokens, Error> {
-        let _refreshing = self.shared.refreshing.lock().await;
+        let guard = self.shared.refreshing.clone().lock_owned().await;
         let current = self.tokens();
         if current != *used {
             return Ok(current);
         }
-        let fresh = self
-            .shared
-            .auth
-            .refresh_for(&used.refresh_token, action)
-            .await?;
-        self.shared.save_refreshed(used, fresh);
+        // The server may spend the token before the response arrives. If the
+        // transfer is cancelled, finish this rotation under the same lock.
+        let shared = self.shared.clone();
+        let action = action.clone();
+        tokio::spawn(async move {
+            let _refreshing = guard;
+            let fresh = shared
+                .auth
+                .refresh_for(&current.refresh_token, &action)
+                .await?;
+            shared.save_refreshed(&current, fresh);
+            Ok::<_, Error>(())
+        })
+        .await
+        .expect("session refresh task panicked")?;
         Ok(self.tokens())
     }
 
