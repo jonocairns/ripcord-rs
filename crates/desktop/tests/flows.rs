@@ -4633,17 +4633,18 @@ fn voice_stage_keeps_chat_and_watched_media() {
     h.click("stage-voice-mute");
     assert!(h.cx.update(|_, cx| voice.read(cx).mic_muted));
 
-    // Switching from a whole display to a window and choosing quality must
-    // never start capture until the user confirms the selected source.
+    // Expired picker tokens must not select a different source or publish.
     h.cx.simulate_accessibility_activation();
     let sources = vec![
         Source {
-            source: ShareSource::Display(1),
+            source: ShareSource::Display(0),
             name: "Main display".into(),
+            owner: None,
         },
         Source {
-            source: ShareSource::Window(2),
+            source: ShareSource::Window(0),
             name: "Notes".into(),
+            owner: None,
         },
     ];
     let sources = Sources {
@@ -4660,6 +4661,12 @@ fn voice_stage_keeps_chat_and_watched_media() {
     h.cx.simulate_keystrokes("tab");
     h.press_enter();
     h.accessible("Button", "Share window");
+    h.wait_until("unavailable window", |cx| {
+        cx.debug_bounds("share-unavailable").is_some()
+    });
+    h.click("share-start");
+    assert!(h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(h.cx.debug_bounds("share-preview").is_none());
     h.accessible("Button", "Resolution: 1080p");
     h.accessible("Button", "FPS: 60");
     h.cx.simulate_keystrokes("tab tab");
@@ -4839,6 +4846,109 @@ fn voice_stage_keeps_chat_and_watched_media() {
     // The sidebar badge can be below the fold at 150% in a populated server.
     h.click(format!("stop-watching-screen-{}", share.user_id).leak());
     assert!(h.cx.debug_bounds(last).is_none());
+
+    // With a pin, a second watch and both outgoing sources at 150%, the
+    // previews must still leave room for the call controls.
+    h.cx.update(|_, cx| {
+        voice.update(cx, |v, _| {
+            use ripcord_desktop::media::{Cmd, P720_30};
+            let session = v.session.as_ref().unwrap();
+            session.send(Cmd::Camera(Some("ripcord:synthetic".into())));
+            session.send(Cmd::Share(Some((
+                ShareSource::Synthetic,
+                ShareSound::Off,
+                P720_30,
+            ))));
+        })
+    });
+    h.wait_until("both local previews on stage", |cx| {
+        cx.debug_bounds("camera-preview").is_some() && cx.debug_bounds("screen-preview").is_some()
+    });
+    for id in ["stop-camera", "stop-sharing", "stage-voice-leave"] {
+        let bounds = h.cx.debug_bounds(id).unwrap();
+        assert!(
+            bounds.right() <= gpui::px(640.) && bounds.bottom() <= gpui::px(480.),
+            "{id}: {bounds:?}"
+        );
+    }
+    h.click("toggle-previews");
+    h.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(820.)));
+    h.cx.run_until_parked();
+    assert!(unread(h.cx) > 0);
+    h.click("back-to-chat");
+    h.wait_until("visible chat marked read", |cx| unread(cx) == 0);
+    assert_eq!(h.cx.update(|_, cx| input.read(cx).value()), "Unsent");
+    assert!(h.cx.debug_bounds("watched-video").is_some());
+    assert!(h.cx.debug_bounds("chat-pane").is_some());
+    h.accessible("Button", "Show your previews");
+    h.accessible("Button", "Stop camera");
+    h.accessible("Button", "Stop sharing");
+    assert!(h.cx.debug_bounds("camera-preview").is_none());
+    assert!(h.cx.debug_bounds("screen-preview").is_none());
+
+    // At 150%, scroll the attachments rather than push Send below the window.
+    h.click("toggle-previews");
+    h.cx.simulate_resize(gpui::size(gpui::px(960.), gpui::px(480.)));
+    let paths = (1..=3)
+        .map(|i| {
+            let path = h._dir.0.join(format!("notes-{i}.txt"));
+            std::fs::write(&path, format!("Note {i}")).unwrap();
+            path
+        })
+        .collect();
+    h.cx.update(|window, cx| chat.update(cx, |c, cx| c.attach_paths(paths, window, cx)));
+    h.wait_until("three attachments alongside both previews", |cx| {
+        cx.debug_bounds("camera-preview").is_some()
+            && cx.debug_bounds("screen-preview").is_some()
+            && cx.update(|_, cx| chat.read(cx).draft.pending.len() == 3)
+    });
+    for id in [
+        "stop-camera",
+        "stop-sharing",
+        "send-message",
+        "composer-bar",
+    ] {
+        let bounds = h.cx.debug_bounds(id).unwrap();
+        assert!(
+            bounds.right() <= gpui::px(960.) && bounds.bottom() <= gpui::px(480.),
+            "{id}: {bounds:?}"
+        );
+    }
+    // A full-length draft must still leave room to remove a file and send.
+    let draft = "One\nTwo\nThree\nFour\nFive\nSix\nSeven\nEight";
+    h.cx.update(|window, cx| input.update(cx, |i, cx| i.set_value(draft, window, cx)));
+    h.cx.run_until_parked();
+    let bar = h.cx.debug_bounds("composer-bar").unwrap();
+    let first_file = h.cx.debug_bounds("remove-pending-0").unwrap();
+    assert!(bar.bottom() <= gpui::px(480.) && first_file.bottom() <= bar.top());
+    h.cx.simulate_event(gpui::ScrollEvent {
+        position: first_file.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-500.))),
+        ..Default::default()
+    });
+    h.cx.run_until_parked();
+    for id in ["remove-pending-2", "remove-pending-1"] {
+        assert!(
+            h.cx.debug_bounds(id).unwrap().bottom()
+                <= h.cx.debug_bounds("composer-bar").unwrap().top()
+        );
+        h.click(id);
+    }
+    h.click("send-message");
+    h.wait_until("all eight lines and the remaining file sent", |cx| {
+        cx.update(|_, cx| {
+            let chat = chat.read(cx);
+            chat.draft.pending.is_empty()
+                && chat
+                    .messages
+                    .read(cx)
+                    .messages
+                    .iter()
+                    .any(|m| m.content == draft && m.files.len() == 1)
+        })
+    });
+    h.cx.update(|window, cx| input.update(cx, |i, cx| i.set_value("Unsent", window, cx)));
+    h.click("toggle-previews");
     h.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(820.)));
     h.cx.run_until_parked();
     h.click("open-settings");
@@ -4846,12 +4956,18 @@ fn voice_stage_keeps_chat_and_watched_media() {
     h.click("restore-defaults");
     h.click("apply-preview");
     h.click("back-to-chat");
-    assert!(unread(h.cx) > 0);
-    h.click("back-to-chat");
-    h.wait_until("visible chat marked read", |cx| unread(cx) == 0);
-    assert_eq!(h.cx.update(|_, cx| input.read(cx).value()), "Unsent");
-    assert!(h.cx.debug_bounds("watched-video").is_some());
-    assert!(h.cx.debug_bounds("chat-pane").is_some());
+    h.click("stop-camera");
+    h.wait_until("only the share is live", |cx| {
+        cx.debug_bounds("stop-camera").is_none() && cx.debug_bounds("stop-sharing").is_some()
+    });
+    h.click("toggle-previews");
+    h.wait_until("screen preview in chat", |cx| {
+        cx.debug_bounds("screen-preview").is_some()
+    });
+    h.click("stop-sharing");
+    h.wait_until("both local sources stopped", |cx| {
+        cx.debug_bounds("self-view").is_none()
+    });
     h.cx.simulate_resize(gpui::size(gpui::px(680.), gpui::px(760.)));
     h.cx.run_until_parked();
     let large = h.cx.debug_bounds(camera).unwrap();
@@ -5151,24 +5267,35 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     };
     for round in 0..2 {
         if round == 0 {
-            // Picking a source only selects it; the button names what it
-            // will share and starts it.
+            // The preview and the matching app are both local until confirmation.
             let sources = vec![
                 Source {
                     source: ShareSource::Synthetic,
                     name: "Test pattern".into(),
+                    owner: Some(17),
                 },
                 Source {
-                    source: ShareSource::Window(u32::MAX),
-                    name: "Notes".into(),
+                    source: ShareSource::Window(0),
+                    name: "Test pattern".into(),
+                    owner: None,
                 },
             ];
-            let weak = voice.downgrade();
-            let sources = Sources {
-                pictures: sources,
-                apps: vec![(17, "Music".into())],
+            let listing = || Sources {
+                pictures: sources.clone(),
+                apps: vec![(24, "Another app".into()), (17, "Music".into())],
             };
-            h.cx.update(|window, cx| open_picker(weak, sources, window, cx));
+            h.cx.update(|window, cx| open_picker(voice.downgrade(), listing(), window, cx));
+            click(h.cx, "share-source-0");
+            h.wait_until("local preview", |cx| {
+                cx.debug_bounds("share-preview").is_some()
+            });
+            h.accessible("Button", "Share audio: No audio");
+            click(h.cx, "share-suggested");
+            h.accessible("Button", "Share audio: App: Music");
+            click(h.cx, "share-cancel");
+            assert!(!sharing(h.cx));
+            assert!(h.cx.update(|_, cx| voice.read(cx).share_name.is_none()));
+            h.cx.update(|window, cx| open_picker(voice.downgrade(), listing(), window, cx));
             click(h.cx, "share-resolution");
             h.cx.simulate_keystrokes("down enter");
             h.accessible("Button", "Resolution: 720p");
@@ -5178,17 +5305,35 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
             h.accessible("Button", "FPS: 120");
             h.accessible("Button", "Share audio: No audio");
             click(h.cx, "share-audio");
-            h.cx.simulate_keystrokes("down down down enter");
+            h.cx.simulate_keystrokes("down down down down enter");
+            click(h.cx, "share-source-0");
+            h.wait_until("preview before switching", |cx| {
+                cx.debug_bounds("share-preview").is_some()
+            });
             click(h.cx, "share-source-1");
             h.accessible("Button", "Share window");
+            h.wait_until("closed window", |cx| {
+                cx.debug_bounds("share-unavailable").is_some()
+            });
+            assert!(h.cx.debug_bounds("share-preview").is_none());
             click(h.cx, "share-source-0");
+            h.wait_until("preview after switching", |cx| {
+                cx.debug_bounds("share-preview").is_some()
+            });
             h.accessible("Button", "Share test pattern");
             h.accessible("Button", "Share audio: App: Music");
             assert!(!sharing(h.cx), "selecting a source does not share it");
             // The other source, resolution, FPS, audio, Cancel, then Share.
             h.cx.simulate_keystrokes("tab tab tab tab tab tab");
+            // Hold the worker before it can publish. A late source listing
+            // must not show a private preview on the outgoing display.
+            let changes =
+                h.cx.update(|_, cx| voice.read(cx).session.as_ref().unwrap().subscribe());
+            let stall = changes.borrow();
             h.press_enter();
+            h.cx.update(|window, cx| open_picker(voice.downgrade(), listing(), window, cx));
             assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
+            drop(stall);
             rt.block_on(walt.wait_received(
                 me,
                 TrackSource::ScreenshareAudio,
@@ -5205,6 +5350,7 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
                         pictures: vec![Source {
                             source: ShareSource::Synthetic,
                             name: "Test pattern".into(),
+                            owner: None,
                         }],
                         apps: vec![],
                     },
@@ -5215,6 +5361,10 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
             h.accessible("Button", "Share audio: No audio");
             h.accessible("Button", "Resolution: 720p");
             h.accessible("Button", "FPS: 120");
+            click(h.cx, "share-source-0");
+            h.wait_until("silent preview", |cx| {
+                cx.debug_bounds("share-preview").is_some()
+            });
             click(h.cx, "share-start");
         }
         let frame = rt
@@ -5322,11 +5472,26 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
     rt.block_on(watcher(&mut events, true));
     rt.block_on(watcher(&mut events, false));
 
-    // Leaving frees the seat.
+    // Leaving frees the seat and cancels even a local-only preview.
+    let sources = Sources {
+        pictures: vec![Source {
+            source: ShareSource::Synthetic,
+            name: "Test pattern".into(),
+            owner: None,
+        }],
+        apps: vec![],
+    };
+    h.cx.update(|window, cx| open_picker(voice.downgrade(), sources, window, cx));
+    click(h.cx, "share-source-0");
+    h.wait_until("local preview before leaving", |cx| {
+        cx.debug_bounds("share-preview").is_some()
+    });
     h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
     h.wait_until("the desktop out of voice", |cx| {
         cx.update(|_, cx| c.read(cx).state.my_voice().is_none())
     });
+    assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(h.cx.debug_bounds("share-preview").is_none());
     assert_eq!(cues.try_iter().collect::<Vec<_>>(), [Sound::Leave]);
 
     // Signing out and quitting free the seat too, rather than leaving a
@@ -6346,8 +6511,9 @@ fn recovery_call(outage_secs: u64, rtc_delay: Duration) {
             })
         });
         grid_frames(h, &voice, &[(peer.user_id, TrackSource::Screenshare, 320)]);
-        h.wait_until("local camera alongside the watched share", |cx| {
+        h.wait_until("both local previews alongside the watched share", |cx| {
             cx.debug_bounds("camera-preview").is_some()
+                && cx.debug_bounds("screen-preview").is_some()
                 && cx.debug_bounds("watched-video").is_some()
         });
     };
@@ -6426,7 +6592,11 @@ fn recovery_call(outage_secs: u64, rtc_delay: Duration) {
         h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
         h.wait_until("seat released", |_| client.state().my_voice().is_none());
         assert!(h.cx.debug_bounds("camera-preview").is_none());
-        assert!(h.cx.update(|_, cx| voice.read(cx).preview.read(cx).frame.is_none()));
+        assert!(h.cx.debug_bounds("screen-preview").is_none());
+        assert!(h.cx.update(|_, cx| {
+            let v = voice.read(cx);
+            v.preview.read(cx).frame.is_none() && v.screen_preview.read(cx).frame.is_none()
+        }));
         rt.block_on(walt.close());
         return;
     }
@@ -6549,11 +6719,13 @@ fn recovery_call(outage_secs: u64, rtc_delay: Duration) {
                 s.camera.is_none()
                     && s.preview().is_none()
                     && s.sharing.is_none()
+                    && s.screen_preview().is_none()
                     && s.watching.is_empty()
             })
             .unwrap()
     }));
     assert!(h.cx.debug_bounds("camera-preview").is_none());
+    assert!(h.cx.debug_bounds("screen-preview").is_none());
     assert!(
         !walt
             .log()

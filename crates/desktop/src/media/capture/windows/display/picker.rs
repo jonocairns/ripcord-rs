@@ -280,7 +280,7 @@ pub(super) fn enumerate() -> Result<Sources> {
         interop
             .CreateForMonitor::<GraphicsCaptureItem>(m)
             .ok()
-            .map(|item| (item, None))
+            .map(|item| (item, None, None))
     });
     let mut owners = HashMap::new();
     let windows = windows.into_iter().filter_map(|hwnd| unsafe {
@@ -295,22 +295,23 @@ pub(super) fn enumerate() -> Result<Sources> {
         if !window_matches(hwnd, pid) {
             return None;
         }
-        if let Some((app, process)) = audio_owner(hwnd, (pid, handle)) {
+        let owner = audio_owner(hwnd, (pid, handle)).map(|(app, process)| {
             owners.entry(app).or_insert(process);
-        }
-        item.map(|item| (item, Some((hwnd.0 as isize, pid))))
+            app
+        });
+        item.map(|item| (item, Some((hwnd.0 as isize, pid)), owner))
     });
 
     let mut picker = PICKER.lock().unwrap();
     picker.entries.clear();
     picker.apps.clear();
-    let mut sources = Sources::default();
-    for (item, window) in displays.chain(windows) {
+    let mut pictures = Vec::new();
+    for (item, window, owner) in displays.chain(windows) {
         let Ok(size) = item.Size() else { continue };
         let name = if window.is_none() {
             format!(
                 "Screen {} ({}×{})",
-                sources.pictures.len() + 1,
+                pictures.len() + 1,
                 size.Width,
                 size.Height
             )
@@ -350,14 +351,16 @@ pub(super) fn enumerate() -> Result<Sources> {
                 closed_token,
             }),
         ));
-        sources.pictures.push(Source { source, name });
+        pictures.push((source, name, owner));
     }
     ensure!(
-        !sources.pictures.is_empty(),
+        !pictures.is_empty(),
         "No accessible Windows capture sources"
     );
     // Snapshot only after pinning the owners. Unknown ancestry means no apps.
     let candidates = audio_candidates().unwrap_or_default();
+    let mut tokens = HashMap::new();
+    let mut apps = Vec::new();
     for (pid, owner) in owners {
         let Some(name) = candidates.get(&pid) else {
             continue;
@@ -374,9 +377,18 @@ pub(super) fn enumerate() -> Result<Sources> {
                 _process: owner,
             }),
         ));
-        sources.apps.push((token, format!("{name} ({pid})")));
+        tokens.insert(pid, token);
+        apps.push((token, format!("{name} ({pid})")));
     }
-    Ok(sources)
+    let pictures = pictures
+        .into_iter()
+        .map(|(source, name, pid)| Source {
+            source,
+            name,
+            owner: pid.and_then(|id| tokens.get(&id).copied()),
+        })
+        .collect();
+    Ok(Sources { pictures, apps })
 }
 
 #[cfg(test)]

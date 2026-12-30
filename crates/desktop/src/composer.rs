@@ -77,6 +77,8 @@ impl EventEmitter<Submit> for Composer {}
 impl EventEmitter<Typed> for Composer {}
 
 impl Composer {
+    pub(crate) const MAX_ROWS: usize = 8;
+
     pub fn new(
         state: Arc<State>,
         origin: String,
@@ -85,7 +87,7 @@ impl Composer {
     ) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(1, 8)
+                .auto_grow(1, Self::MAX_ROWS)
                 .submit_on_enter(true)
         });
         let _subscription =
