@@ -10,6 +10,7 @@ use std::{collections::HashMap, sync::Arc};
 mod admin;
 mod appearance;
 pub(crate) mod avatar;
+pub(crate) mod controls;
 mod delay;
 mod storage;
 pub(crate) use delay::ReleaseDelay;

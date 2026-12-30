@@ -33,7 +33,9 @@ use crate::{
     },
     composer::{Composer, ComposerBar, Submit},
     messages::{MessageRow, history_error, mention_tag, reaction_chip, unavailable_notice},
-    settings::{ReleaseDelay, labelled_input, status_control, wide_row, with_banner_colour},
+    settings::{
+        ReleaseDelay, controls, labelled_input, status_control, wide_row, with_banner_colour,
+    },
     theme::{Role, TypeStyle as _, palette, radius, size, space},
     ui, ui_px,
 };
@@ -67,6 +69,9 @@ struct Library {
     status: PresenceStatus,
     show_avatar: bool,
     show_errors: bool,
+    registration: bool,
+    saved_registration: bool,
+    expanded: bool,
     delay: Entity<ReleaseDelay>,
     inputs: [Entity<InputState>; 3],
     action: Option<&'static str>,
@@ -128,6 +133,9 @@ impl Library {
             status: PresenceStatus::Online,
             show_avatar: true,
             show_errors: true,
+            registration: false,
+            saved_registration: false,
+            expanded: false,
             delay: cx.new(|cx| {
                 let input = cx.new(|cx| InputState::new(window, cx).default_value("20"));
                 ReleaseDelay::new(input, window, cx)
@@ -360,6 +368,82 @@ impl Library {
             )
     }
 
+    fn server_controls(&self, cx: &Context<Self>) -> impl IntoElement {
+        let option = |id, icon, title, detail, open| {
+            controls::choice(id, Some(icon), title, detail, self.registration == open, cx).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.registration = open;
+                    cx.notify();
+                }),
+            )
+        };
+        v_flex()
+            .child(section(
+                "Choices and save bar · try changing the policy",
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap(space::MD)
+                    .child(option(
+                        "sample-invite",
+                        IconName::Link2,
+                        "Invite only",
+                        "Require a code to join.",
+                        false,
+                    ))
+                    .child(option(
+                        "sample-open",
+                        IconName::Users,
+                        "Open registration",
+                        "Allow sign-ups without a code.",
+                        true,
+                    )),
+            )
+            .when(self.registration != self.saved_registration, |el| {
+                el.child(
+                    controls::save_bar(
+                        Button::new("sample-cancel")
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.registration = this.saved_registration;
+                                cx.notify();
+                            })),
+                        Button::new("sample-save")
+                            .label("Save example")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.saved_registration = this.registration;
+                                cx.notify();
+                            })),
+                        cx,
+                    )
+                    .mt(space::MD),
+                )
+            })
+            .child(section("Expandable permission row", cx))
+            .child(
+                controls::summary_row(
+                    ("sample-role", 1),
+                    controls::role_icon(palette(cx).online),
+                    "Moderator",
+                    "3 members",
+                    self.expanded,
+                    div().child("Read & send"),
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.expanded = !this.expanded;
+                    cx.notify();
+                })),
+            )
+            .when(self.expanded, |el| {
+                el.child(
+                    controls::rail(cx).child("Members can read and send messages in this channel."),
+                )
+            })
+    }
+
     fn controls(&self, cx: &Context<Self>) -> impl IntoElement {
         let [name, colour, identity] = &self.inputs;
         let swatch = crate::parse_color(colour.read(cx).value().trim());
@@ -531,6 +615,7 @@ impl Render for Library {
             "Messages" => self.messages(window, cx).into_any_element(),
             "Navigation" => self.navigation(cx).into_any_element(),
             "Voice" => self.voice(cx).into_any_element(),
+            "Server settings" => self.server_controls(cx).into_any_element(),
             _ => self.controls(cx).into_any_element(),
         };
         h_flex()
@@ -556,21 +641,27 @@ impl Render for Library {
                             .child("Component library"),
                     )
                     .children(
-                        ["Messages", "Navigation", "Voice", "Controls"]
-                            .into_iter()
-                            .map(|page| {
-                                let selected = self.page == page;
-                                Button::new(page)
-                                    .ghost()
-                                    .toggled(selected)
-                                    .debug_selector(move || format!("library-{page}"))
-                                    .when(selected, |b| b.bg(colors.selected))
-                                    .child(div().w_full().type_role(Role::Navigation).child(page))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.page = page;
-                                        cx.notify();
-                                    }))
-                            }),
+                        [
+                            "Messages",
+                            "Navigation",
+                            "Voice",
+                            "Controls",
+                            "Server settings",
+                        ]
+                        .into_iter()
+                        .map(|page| {
+                            let selected = self.page == page;
+                            Button::new(page)
+                                .ghost()
+                                .toggled(selected)
+                                .debug_selector(move || format!("library-{page}"))
+                                .when(selected, |b| b.bg(colors.selected))
+                                .child(div().w_full().type_role(Role::Navigation).child(page))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.page = page;
+                                    cx.notify();
+                                }))
+                        }),
                     ),
             )
             .child(
