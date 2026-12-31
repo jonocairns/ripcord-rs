@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use ripcord_client::{
     Auth, Client, Error, Status,
     protocol::{
@@ -17,8 +17,8 @@ use ripcord_client::{
 use crate::{
     Env,
     support::{
-        connect, ensure, expect_err, fresh_totp_code, login, login_request, start_server,
-        test_password, totp_code, wait_closed, wait_for, wait_until,
+        connect, ensure, expect_err, fresh_totp_code, login, login_request, password_for,
+        start_server, test_password, totp_code, wait_closed, wait_for, wait_until,
     },
 };
 
@@ -40,7 +40,7 @@ pub async fn reject_redirects() -> Result<()> {
     tokio::select! {
         _ = other.accept() => bail!("a redirect reached another origin"),
         result = async {
-            ensure(matches!(auth.login(&login_request("dummy", "password")).await, Err(Error::Protocol(_))), "login followed redirect")?;
+            ensure(matches!(auth.login(&login_request("dummy", &test_password())).await, Err(Error::Protocol(_))), "login followed redirect")?;
             ensure(matches!(auth.refresh("dummy").await, Err(Error::Protocol(_))), "refresh followed redirect")?;
             ensure(matches!(auth.upload("dummy", "file", vec![1]).await, Err(Error::Protocol(_))), "upload followed redirect")?;
             ensure(matches!(auth.download(&file).await, Err(Error::Protocol(_))), "file followed redirect")?;
@@ -94,7 +94,7 @@ pub async fn register_and_login(env: &Env) -> Result<()> {
         "wrong password names the password field",
     )?;
     expect_err(
-        auth.login(&login_request("ann", "abc")).await,
+        auth.login(&login_request("ann", &password[..3])).await,
         ErrorCode::BadRequest,
     )?;
     Ok(())
@@ -102,7 +102,7 @@ pub async fn register_and_login(env: &Env) -> Result<()> {
 
 pub async fn websocket_ready(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
-    let (_, bea, ready, mut bea_events) = connect(&auth, "bea", "bea-password").await?;
+    let (_, bea, ready, mut bea_events) = connect(&auth, "bea", &test_password()).await?;
     ensure(
         ready.me.identity == "bea" && !ready.me.must_change_password,
         "ready.me is bea",
@@ -131,7 +131,7 @@ pub async fn websocket_ready(env: &Env) -> Result<()> {
     )?;
 
     // Events after ready are numbered from 2 without gaps.
-    let cid_tokens = login(&auth, "cid", "cid-password").await?;
+    let cid_tokens = login(&auth, "cid", &test_password()).await?;
     let mut expected_seq = 2;
     let cid_id = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -188,7 +188,7 @@ pub async fn owner_setup(url: &str) -> Result<ripcord_client::protocol::Tokens> 
         "fresh servers require invites",
     )?;
     let register = |identity: &str, code: Option<&str>| {
-        let mut req = login_request(identity, "fixture-password");
+        let mut req = login_request(identity, &test_password());
         req.mode = Some(LoginMode::Register);
         req.invite = code.map(str::to_owned);
         req
@@ -201,7 +201,7 @@ pub async fn owner_setup(url: &str) -> Result<ripcord_client::protocol::Tokens> 
             ErrorCode::Forbidden,
         )?;
     }
-    let first = setup::owner(&auth, &code, OWNER, "forgotten-password").await?;
+    let first = setup::owner(&auth, &code, OWNER, &test_password()).await?;
     expect_err(
         auth.login(&register("replay", Some(&code))).await,
         ErrorCode::Forbidden,
@@ -227,7 +227,8 @@ pub async fn owner_setup(url: &str) -> Result<ripcord_client::protocol::Tokens> 
         auth.login(&register(OWNER, Some(&recovery))).await,
         ErrorCode::Conflict,
     )?;
-    let rescue = setup::owner(&auth, &recovery, "rescue", "rescue-password").await?;
+    let rescue_password = test_password();
+    let rescue = setup::owner(&auth, &recovery, "rescue", &rescue_password).await?;
     let (helper, ready, _) = auth.connect(&rescue.token).await?;
     let helper_id = ready.me.id;
     helper
@@ -244,7 +245,7 @@ pub async fn owner_setup(url: &str) -> Result<ripcord_client::protocol::Tokens> 
     }
     let setup = helper
         .request::<TotpSetup>(PasswordParams {
-            password: "rescue-password".into(),
+            password: rescue_password.clone(),
         })
         .await?;
     let mut used = vec![];
@@ -254,13 +255,14 @@ pub async fn owner_setup(url: &str) -> Result<ripcord_client::protocol::Tokens> 
             code: fresh_totp_code(&setup.secret, &mut used).await?,
         })
         .await?;
+    let temporary = test_password();
     let reset = |code: &str| ResetPasswordParams {
         target: OwnerResetParams {
             user_id: original_id,
-            owner_password: "rescue-password".into(),
+            owner_password: rescue_password.clone(),
             owner_code: code.into(),
         },
-        new_password: "temporary-password".into(),
+        new_password: temporary.clone(),
     };
     expect_err(
         helper.request::<ResetUserPassword>(reset("")).await,
@@ -281,15 +283,15 @@ pub async fn owner_setup(url: &str) -> Result<ripcord_client::protocol::Tokens> 
         auth.refresh(&first.refresh_token).await,
         ErrorCode::Unauthorized,
     )?;
-    let (_, locked, ready, _) = connect(&auth, OWNER, "temporary-password").await?;
+    let (_, locked, ready, _) = connect(&auth, OWNER, &temporary).await?;
     ensure(
         ready.me.must_change_password,
         "reset requires a new password",
     )?;
     let tokens = locked
         .request::<ChangePassword>(ChangePasswordParams {
-            current_password: "temporary-password".into(),
-            new_password: "olive-password".into(),
+            current_password: temporary,
+            new_password: password_for(OWNER),
         })
         .await?;
     let (restored, ready, _) = auth.connect(&tokens.token).await?;
@@ -301,7 +303,7 @@ pub async fn owner_setup(url: &str) -> Result<ripcord_client::protocol::Tokens> 
         .request::<DeleteUser>(UserIdParams { user_id: helper_id })
         .await?;
     setup::open(&auth, &tokens).await?;
-    let (_, observer, _, _) = connect(&auth, "obi", "obi-password").await?;
+    let (_, observer, _, _) = connect(&auth, "obi", &test_password()).await?;
     expect_err(
         observer
             .request::<ClaimOwnership>(ClaimOwnershipParams { token: code })
@@ -334,7 +336,7 @@ pub async fn join_password_and_invites(env: &Env) -> Result<()> {
     .await?;
 
     let with_password = |identity: &str, server_password: Option<&str>| {
-        let mut request = login_request(identity, &format!("{identity}-password"));
+        let mut request = login_request(identity, &password_for(identity));
         request.server_password = server_password.map(Into::into);
         request
     };
@@ -377,12 +379,13 @@ pub async fn join_password_and_invites(env: &Env) -> Result<()> {
     )?;
 
     let with_invite = |identity: &str, invite: &str| {
-        let mut request = login_request(identity, &format!("{identity}-password"));
+        let mut request = login_request(identity, &password_for(identity));
         request.invite = Some(invite.into());
         request
     };
     let closed = expect_err(
-        auth.login(&login_request("ivy", "ivy-password")).await,
+        auth.login(&login_request("ivy", &password_for("ivy")))
+            .await,
         ErrorCode::Forbidden,
     )?;
     ensure(
@@ -408,7 +411,7 @@ pub async fn join_password_and_invites(env: &Env) -> Result<()> {
         invite.max_uses == Some(1) && invite.expires_at == Some(invite.created_at + 604_800_000),
         "default invites last seven days and grant one use",
     )?;
-    let mut register = login_request("ivy", "ivy-password");
+    let mut register = login_request("ivy", &password_for("ivy"));
     register.mode = Some(LoginMode::Register);
     let closed = expect_err(auth.login(&register).await, ErrorCode::Forbidden)?;
     ensure(
@@ -447,7 +450,7 @@ pub async fn join_password_and_invites(env: &Env) -> Result<()> {
         ErrorCode::Forbidden,
     )?;
     ensure(unknown.message.contains("not found"), unknown.message)?;
-    login(&auth, "jo", "jo-password").await?;
+    login(&auth, "jo", &password_for("jo")).await?;
 
     expect_err(
         olive
@@ -539,7 +542,8 @@ pub async fn separate_sign_in_and_registration(env: &Env) -> Result<()> {
 
 pub async fn refresh_rotation(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
-    let first = login(&auth, "rex", "rex-password").await?;
+    let password = test_password();
+    let first = login(&auth, "rex", &password).await?;
 
     // The response to this refresh is lost, so the client retries with
     // `first` inside the 10 s grace window and gets a working pair.
@@ -577,7 +581,7 @@ pub async fn refresh_rotation(env: &Env) -> Result<()> {
         ErrorCode::Unauthorized,
     )?;
 
-    let fresh = login(&auth, "rex", "rex-password").await?;
+    let fresh = login(&auth, "rex", &password).await?;
     auth.logout(&fresh.refresh_token).await?;
     expect_err(
         auth.refresh(&fresh.refresh_token).await,
@@ -592,7 +596,10 @@ async fn login_status(base: &str, forwarded_for: &str) -> Result<u16> {
     let response = reqwest::Client::new()
         .post(format!("{base}/login"))
         .header("x-forwarded-for", forwarded_for)
-        .json(&login_request("proxy-owner", "rc-canary-wrong"))
+        .json(&login_request(
+            "proxy-owner",
+            &format!("rc-canary-{}", test_password()),
+        ))
         .send()
         .await?;
     Ok(response.status().as_u16())
@@ -629,8 +636,9 @@ pub async fn trusted_proxy_rate_limits(env: &Env) -> Result<()> {
 
     // Establish a real member before exhausting a different client's budget.
     let auth = Auth::new(&proxy);
-    ripcord_e2e::setup::local(&auth, &data_dir, "proxy-owner", "owner-password").await?;
-    login(&auth, "neighbour", "neighbour-password").await?;
+    ripcord_e2e::setup::local(&auth, &data_dir, "proxy-owner", &test_password()).await?;
+    let neighbour_password = test_password();
+    login(&auth, "neighbour", &neighbour_password).await?;
 
     // Through the proxy, each forwarded client has its own budget.
     for _ in 0..3 {
@@ -648,7 +656,7 @@ pub async fn trusted_proxy_rate_limits(env: &Env) -> Result<()> {
         429,
         "client A with a spoofed first hop",
     )?;
-    let mut sign_in = login_request("neighbour", "neighbour-password");
+    let mut sign_in = login_request("neighbour", &neighbour_password);
     sign_in.mode = Some(LoginMode::SignIn);
     let response = reqwest::Client::new()
         .post(format!("{proxy}/login"))
@@ -685,11 +693,12 @@ pub async fn private_diagnostics(env: &Env) -> Result<()> {
     let (owner, _, _) = auth.connect(&env.owner.token).await?;
     // Authenticated legacy names can contain free text. They get an
     // omission marker, not the text or a substitute identifier.
-    let legacy = login(&auth, "rc-canary@example.org", "rc-canary-password").await?;
+    let canary = || format!("rc-canary-{}", test_password());
+    let legacy = login(&auth, "rc-canary@example.org", &canary()).await?;
     drop(auth.connect(&legacy.token).await?);
-    let mut tokens = login(&auth, "iris", "rc-canary-password").await?;
+    let mut tokens = login(&auth, "iris", &canary()).await?;
     let client = Client::connect(auth.clone(), &mut tokens).await?;
-    let mut wrong = login_request("rc-canary-member", "rc-canary-wrong");
+    let mut wrong = login_request("rc-canary-member", &canary());
     wrong.mode = Some(LoginMode::SignIn);
     wrong.invite = Some("rc-canary-invite".into());
     expect_err(auth.login(&wrong).await, ErrorCode::NotFound)?;
@@ -1081,15 +1090,11 @@ pub async fn two_factor(env: &Env) -> Result<()> {
 /// Runs against a server whose idle timeout is shortened for the suite.
 pub async fn idle_timeout(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.idle_url);
-    let owner = ripcord_e2e::setup::owner(
-        &auth,
-        &crate::owner_code("idle")?,
-        OWNER,
-        "idle-owner-password",
-    )
-    .await?;
+    let owner =
+        ripcord_e2e::setup::owner(&auth, &crate::owner_code("idle")?, OWNER, &test_password())
+            .await?;
     ripcord_e2e::setup::open(&auth, &owner).await?;
-    let tokens = login(&auth, "sid", "sid-password").await?;
+    let tokens = login(&auth, "sid", &test_password()).await?;
     let (sender, _, _) = auth.connect(&owner.token).await?;
     let ws_url = format!("{}/ws", env.idle_url.replacen("http://", "ws://", 1));
     let auth_frame = serde_json::json!({"t": "auth", "token": tokens.token}).to_string();
@@ -1191,8 +1196,8 @@ pub async fn idle_timeout(env: &Env) -> Result<()> {
 pub async fn kick_and_ban(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
     let (olive, ready, mut olive_events) = auth.connect(&env.owner.token).await?;
-    let (kim_tokens, _kim, kim_ready, mut kim_events) =
-        connect(&auth, "kim", "kim-password").await?;
+    let password = test_password();
+    let (kim_tokens, _kim, kim_ready, mut kim_events) = connect(&auth, "kim", &password).await?;
     let kim_id = kim_ready.me.id;
     let target = |reason: Option<&str>| ModerateUserParams {
         user_id: kim_id,
@@ -1230,7 +1235,7 @@ pub async fn kick_and_ban(env: &Env) -> Result<()> {
     .await?;
 
     let refused = expect_err(
-        auth.login(&login_request("kim", "kim-password")).await,
+        auth.login(&login_request("kim", &password)).await,
         ErrorCode::Forbidden,
     )?;
     ensure(refused.message.contains("spam"), refused.message)?;
@@ -1311,29 +1316,34 @@ pub async fn v28_fixture(env: &Env) -> Result<()> {
 
     // The dev-seeded owner kept the default password, so the server rotated
     // it at start and requires a change.
+    let seed = &env.fixture["seedOwner"];
+    let identity = seed["identity"].as_str().context("seed owner identity")?;
+    let default_password = seed["password"].as_str().context("seed owner password")?;
     expect_err(
-        auth.login(&login_request("ripcord", "ripcord")).await,
+        auth.login(&login_request(identity, default_password)).await,
         ErrorCode::Unauthorized,
     )?;
+    let rescue_password = test_password();
     let rescue = ripcord_e2e::setup::owner(
         &auth,
         &crate::owner_code("fixture")?,
         "rescue",
-        "fixture-rescue",
+        &rescue_password,
     )
     .await?;
     let (helper, _, _) = auth.connect(&rescue.token).await?;
+    let temporary = test_password();
     helper
         .request::<ResetUserPassword>(ResetPasswordParams {
             target: OwnerResetParams {
                 user_id: 1,
-                owner_password: "fixture-rescue".into(),
+                owner_password: rescue_password,
                 owner_code: String::new(),
             },
-            new_password: "fixture-reset-password".into(),
+            new_password: temporary.clone(),
         })
         .await?;
-    let (_, owner, ready, _) = connect(&auth, "ripcord", "fixture-reset-password").await?;
+    let (_, owner, ready, _) = connect(&auth, identity, &temporary).await?;
     ensure(
         ready.me.must_change_password && ready.members.is_empty(),
         "the rotated owner must change their password first",
@@ -1344,8 +1354,8 @@ pub async fn v28_fixture(env: &Env) -> Result<()> {
     )?;
     let tokens = owner
         .request::<ChangePassword>(ChangePasswordParams {
-            current_password: "fixture-reset-password".into(),
-            new_password: "ripcord-rust-password".into(),
+            current_password: temporary,
+            new_password: test_password(),
         })
         .await?;
     let (_, ready, _) = auth.connect(&tokens.token).await?;

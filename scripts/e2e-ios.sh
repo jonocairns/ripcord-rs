@@ -174,10 +174,17 @@ for _ in $(seq 200); do
 done
 [ -n "$url" ] || { echo "the server did not start listening" >&2; exit 1; }
 
-# The fixture seeds the server, prints NAME=value lines for the tests, then
-# keeps running as the proxy.
+# Share fresh passwords with the fixture and its clients without writing
+# them to fixture.out. The fixture prints only identities and the proxy URL.
+test_password() { python3 -c 'import secrets; print(secrets.token_hex(16))'; }
+owner_password=$(test_password)
+peer_password=$(test_password)
+visitor_password=$(test_password)
+voice_password=$(test_password)
 mkdir -p "$work/control"
-RIPCORD_E2E_SERVER_BIN="$CARGO_TARGET_DIR/debug/ripcord-server" \
+RIPCORD_OWNER_PASSWORD="$owner_password" RIPCORD_PEER_PASSWORD="$peer_password" \
+  RIPCORD_VISITOR_PASSWORD="$visitor_password" RIPCORD_VOICE_PEER_PASSWORD="$voice_password" \
+  RIPCORD_E2E_SERVER_BIN="$CARGO_TARGET_DIR/debug/ripcord-server" \
   "$CARGO_TARGET_DIR/debug/ripcord-ios-fixture" "$url" "$work/data" "$work/control" \
   >"$work/fixture.out" 2>"$work/fixture.log" &
 fixture_pid=$!
@@ -196,9 +203,8 @@ python3 scripts/seed-legacy-logins.py "$work/data/db.sqlite"
 # so the peer can start before the tests send any mute or unmute commands.
 mkfifo "$work/control/voice-peer"
 peer_identity=$(sed -n 's/^RIPCORD_VOICE_PEER_IDENTITY=//p' "$work/fixture.out")
-peer_password=$(sed -n 's/^RIPCORD_VOICE_PEER_PASSWORD=//p' "$work/fixture.out")
 "$CARGO_TARGET_DIR/debug/ripcord-voice-peer" --url "$url" --identity "$peer_identity" \
-  --password "$peer_password" --channel "General Voice" --size 1280x720 --camera 640x480 \
+  --password "$voice_password" --channel "General Voice" --size 1280x720 --camera 640x480 \
   <>"$work/control/voice-peer" >"$work/peer.out" 2>"$work/peer.log" &
 peer_pid=$!
 for _ in $(seq 300); do
@@ -212,6 +218,9 @@ stage "test ${RIPCORD_IOS_SHARD:-all}"
 # xcodebuild passes TEST_RUNNER_-prefixed variables to the tests without the
 # prefix.
 xcode TEST_RUNNER_RIPCORD_SERVER_URL="$url" "${fixture_env[@]}" \
+  TEST_RUNNER_RIPCORD_OWNER_PASSWORD="$owner_password" \
+  TEST_RUNNER_RIPCORD_PEER_PASSWORD="$peer_password" \
+  TEST_RUNNER_RIPCORD_VISITOR_PASSWORD="$visitor_password" \
   TEST_RUNNER_RIPCORD_SYNTHETIC_AUDIO=1 \
   TEST_RUNNER_RIPCORD_SYNTHETIC_CAMERA=1 \
   TEST_RUNNER_RIPCORD_E2E_SERVER_LOG="$work/server.log" \

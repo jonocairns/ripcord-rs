@@ -56,27 +56,42 @@ pub fn is_current(stored: &str) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn verifies_a_hash_written_by_bun_password() {
-        // Bun.password.hash("hunter22", { algorithm: "argon2id" }), as v2.8 stores it.
-        let stored = "argon2$$argon2id$v=19$m=65536,t=2,p=1$OmwF8mRdtuAvpqIJWRGPZRpzJ8LTbGDdGsgyBGDDAyY$UmDSjxMaFSxuDRF/YHY7Qr0d2WWBcM/rpj/YdFEKMbw";
-        assert!(verify_sync("hunter22", stored));
-        assert!(!verify_sync("hunter23", stored));
-        assert!(!is_current("$argon2id$v=19$m=65536,t=2,p=1$abc$def"));
-    }
+    #[tokio::test]
+    async fn verifies_bun_and_legacy_password_hashes() -> Result<()> {
+        use sqlx::{ConnectOptions, sqlite::SqliteConnectOptions};
 
-    #[test]
-    fn verifies_legacy_sha256_hashes() {
-        let stored = crate::db::sha256_hex("legacy-pass");
-        assert!(verify_sync("legacy-pass", &stored));
-        assert!(!verify_sync("legacy-pas", &stored));
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../e2e/fixtures/v2.8/fixture.json"))?;
+        let user = &fixture["users"][0];
+        let password = user["password"].as_str().unwrap();
+        let mut db = SqliteConnectOptions::new()
+            .filename("../e2e/fixtures/v2.8/db.sqlite")
+            .immutable(true)
+            .connect()
+            .await?;
+        let stored: String = sqlx::query_scalar("SELECT password FROM users WHERE identity = ?")
+            .bind(user["identity"].as_str().unwrap())
+            .fetch_one(&mut db)
+            .await?;
+        assert!(verify_sync(password, &stored));
+        assert!(!verify_sync(&format!("{password}!"), &stored));
+        let bare = stored.strip_prefix(PREFIX).unwrap();
+        assert!(!is_current(bare));
+        assert!(verify_sync(password, bare));
+
+        // SHA-256 of Alice's fixture password, computed independently of the verifier.
+        let legacy = "87fa5379541d3f2c49575bc9d6946889a3da58d9594d2cd5e66a81224420e14e";
+        assert!(verify_sync(password, legacy));
+        assert!(!verify_sync(&format!("{password}!"), legacy));
+        Ok(())
     }
 
     #[tokio::test]
     async fn new_hashes_are_prefixed_and_verify() {
-        let stored = hash("correct horse".into()).await.unwrap();
+        let password = hex::encode(rand::random::<[u8; 16]>());
+        let stored = hash(password.clone()).await.unwrap();
         assert!(is_current(&stored));
-        assert!(verify("correct horse".into(), stored.clone()).await);
-        assert!(!verify("wrong horse".into(), stored).await);
+        assert!(verify(password.clone(), stored.clone()).await);
+        assert!(!verify(password[1..].into(), stored).await);
     }
 }

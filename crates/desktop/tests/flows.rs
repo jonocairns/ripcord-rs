@@ -8,7 +8,7 @@ mod vault;
 
 use std::{
     path::PathBuf,
-    sync::{Arc, atomic::Ordering::Relaxed},
+    sync::{Arc, LazyLock, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
 
@@ -49,7 +49,7 @@ use ripcord_e2e::peer::{Media, Peer};
 use vault::TestVault;
 
 const WAIT: Duration = Duration::from_secs(15);
-const PASSWORD: &str = "desktop-flows-1";
+static PASSWORD: LazyLock<String> = LazyLock::new(ripcord_e2e::setup::test_password);
 
 fn url() -> String {
     std::env::var("RIPCORD_E2E_URL").expect("RIPCORD_E2E_URL")
@@ -281,7 +281,7 @@ impl Harness {
         self.cx
             .update(|_, cx| view.update(cx, |view, cx| view.set_register(register, cx)));
         self.type_into(|v| &v.identity, &view, identity);
-        self.type_into(|v| &v.password, &view, PASSWORD);
+        self.type_into(|v| &v.password, &view, &PASSWORD);
         view
     }
 }
@@ -308,7 +308,7 @@ fn register(
 ) -> ripcord_client::protocol::Tokens {
     let request = LoginRequest {
         identity: identity.into(),
-        password: PASSWORD.into(),
+        password: PASSWORD.clone(),
         ..Default::default()
     };
     match rt.block_on(auth.login(&request)).unwrap() {
@@ -389,7 +389,7 @@ fn sign_in_and_create_account_are_separate_choices() {
     let rt = tokio();
     let sign_in = LoginRequest {
         identity: identity.clone(),
-        password: PASSWORD.into(),
+        password: PASSWORD.clone(),
         mode: Some(LoginMode::SignIn),
         ..Default::default()
     };
@@ -1602,7 +1602,7 @@ fn two_factor_sign_in_with_a_code_and_a_recovery_code() {
     let client = rt.block_on(Client::connect(auth, &mut tokens)).unwrap();
     let setup = rt
         .block_on(client.request::<TotpSetup>(PasswordParams {
-            password: PASSWORD.into(),
+            password: PASSWORD.clone(),
         }))
         .unwrap();
     let code = |offset_steps| totp_code(&setup.secret, offset_steps);
@@ -1717,7 +1717,7 @@ fn an_owner_sets_the_server_password_and_registration_from_access() {
     let login = |server_password: Option<&str>| {
         rt.block_on(Auth::new(&host.url()).login(&LoginRequest {
             identity: "owner".into(),
-            password: PASSWORD.into(),
+            password: PASSWORD.clone(),
             server_password: server_password.map(Into::into),
             ..Default::default()
         }))
@@ -2360,7 +2360,7 @@ fn a_saved_session_resumes_and_survives_two_factor_enrolment() {
             input.update(cx, |state, cx| state.set_value(text, window, cx));
         });
     };
-    set(&mut h, |i| &i.totp_password, PASSWORD.into());
+    set(&mut h, |i| &i.totp_password, PASSWORD.clone());
     h.cx.update(|window, cx| settings.update(cx, |s, cx| s.start_totp(window, cx)));
     let s = settings.clone();
     h.wait_until("the 2FA secret", |cx| {
@@ -2657,7 +2657,7 @@ impl OwnServer {
                 &Auth::new(&server.url()),
                 &server.data.0,
                 identity,
-                PASSWORD,
+                &PASSWORD,
             ))
             .unwrap();
         server
@@ -5775,7 +5775,7 @@ fn voice_keys_need_a_fresh_press_after_interruption() {
             &auth,
             &host.data.0,
             "owner",
-            PASSWORD,
+            &PASSWORD,
         ))
         .unwrap();
     let (owner, ready, _events) = rt.block_on(auth.connect(&tokens.token)).unwrap();
@@ -6137,7 +6137,7 @@ fn an_owner_resets_a_password_with_fresh_proof() {
         .unwrap();
     let setup = rt
         .block_on(client.request::<TotpSetup>(PasswordParams {
-            password: PASSWORD.into(),
+            password: PASSWORD.clone(),
         }))
         .unwrap();
     rt.block_on(client.request_renewing::<TotpConfirm>(TotpConfirmParams {
@@ -6161,7 +6161,7 @@ fn an_owner_resets_a_password_with_fresh_proof() {
     owner.click("temporary-password");
     owner.cx.simulate_input("temporary-password-1");
     owner.click("moderate-reset-password");
-    owner.cx.simulate_input(PASSWORD);
+    owner.cx.simulate_input(&PASSWORD);
     owner.cx.simulate_keystrokes("tab");
     owner.cx.simulate_input(&setup.recovery_codes[0]);
     owner.click("confirm-moderation");

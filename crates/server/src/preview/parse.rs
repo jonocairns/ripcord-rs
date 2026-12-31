@@ -176,6 +176,10 @@ pub fn from_metadata(secret: &str, message_id: i64, raw: &str) -> Option<LinkPre
 mod tests {
     use super::*;
 
+    fn signing_key() -> String {
+        hex::encode(rand::random::<[u8; 32]>())
+    }
+
     #[test]
     fn picks_the_first_explicit_web_link_outside_code() {
         let message = "<@12> <:wave:2> `https://inline.test`\n```sh\nhttps://block.test\n```\n\
@@ -219,7 +223,7 @@ mod tests {
             stored[0]["images"][0],
             "https://site.test/final/poster.jpg?a=1&b=2"
         );
-        let card = from_metadata("key", 42, &raw).unwrap();
+        let card = from_metadata(&signing_key(), 42, &raw).unwrap();
         assert_eq!(card.url, "https://short.test");
         assert_eq!(card.title, "Film & TV");
         assert_eq!(card.site_name.as_deref(), Some("Example"));
@@ -230,8 +234,9 @@ mod tests {
     #[test]
     fn requires_a_title_and_falls_back_to_twitter_then_html() {
         let url = Url::parse("https://site.test").unwrap();
+        let key = signing_key();
         let card = |html: &[u8]| {
-            from_metadata("key", 42, &metadata(url.as_str(), &url, html)?).map(|p| p.title)
+            from_metadata(&key, 42, &metadata(url.as_str(), &url, html)?).map(|p| p.title)
         };
         assert_eq!(
             card(b"<title> A &amp; B </title>").as_deref(),
@@ -252,7 +257,8 @@ mod tests {
         let raw = r#"[null, {"title":null}, {"url":"https://a.test","title":" "},
             {"url":"https://b.test","title":"B","videos":[{}],"images":[null,"/a.jpg"]},
             {"url":"https://c.test","title":"C"}]"#;
-        let card = from_metadata("key", 42, raw).unwrap();
+        let key = signing_key();
+        let card = from_metadata(&key, 42, raw).unwrap();
         assert_eq!(card.title, "B");
         assert!(card.video);
         assert!(
@@ -260,7 +266,7 @@ mod tests {
                 .unwrap()
                 .starts_with("/preview-image?url=https%3A%2F%2Fb.test%2Fa.jpg&messageId=42&sig=")
         );
-        assert!(from_metadata("key", 42, "null").is_none());
-        assert!(from_metadata("key", 42, "garbage").is_none());
+        assert!(from_metadata(&key, 42, "null").is_none());
+        assert!(from_metadata(&key, 42, "garbage").is_none());
     }
 }

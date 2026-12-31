@@ -13,6 +13,10 @@ use ripcord_client::{
     },
 };
 
+pub fn test_password() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
 pub fn code(data: &Path) -> Result<String> {
     let output = std::process::Command::new(std::env::var("RIPCORD_E2E_SERVER_BIN")?)
         .env("RIPCORD_DATA_DIR", data)
