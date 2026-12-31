@@ -1108,12 +1108,43 @@ fn zoomed_chat_keeps_titles_and_keyboard_suggestions_visible() {
     h.cx.run_until_parked();
     assert!(h.cx.update(|_, cx| composer.read(cx).wire(cx).starts_with("<@")));
 
-    // Offscreen members don't render until scrolling or Tab brings them into view.
-    let (owner, peer) = h.cx.update(|_, cx| {
+    // A full draft and attachments must leave space to read the conversation.
+    let path = h._dir.0.join("notes.txt");
+    std::fs::write(&path, "Notes").unwrap();
+    h.cx.update(|w, cx| {
+        composer.update(cx, |c, cx| c.insert("\na\nb\nc\nd\ne\nf\ng", w, cx));
+        chat.update(cx, |c, cx| c.attach_paths(vec![path], w, cx));
+    });
+    h.wait_until("attachment", |cx| {
+        cx.debug_bounds("remove-pending-0").is_some()
+    });
+    let history = h.cx.debug_bounds("chat-history").unwrap();
+    assert!(history.size.height >= px(80.));
+    assert!(history.bottom() <= h.cx.debug_bounds("remove-pending-0").unwrap().top());
+    assert!(h.cx.debug_bounds("composer-bar").unwrap().bottom() <= pane.bottom());
+
+    let (owner, peer, drew) = h.cx.update(|_, cx| {
         let members = &chat.read(cx).state.members;
         let id = |name: &str| members.values().find(|m| m.name == name).unwrap().id;
-        (id("owner"), id("alex"))
+        (id("owner"), id("alex"), id("drew"))
     });
+    // A separate caption shortens the drawer even on a width-only resize.
+    h.cx.simulate_resize(size(px(900.), px(513.)));
+    h.click("members-button");
+    let row = h.cx.debug_bounds(format!("member-{drew}").leak()).unwrap();
+    h.cx.simulate_click(
+        gpui::point(row.center().x, row.top() + px(10.)),
+        Default::default(),
+    );
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("profile-message").is_some());
+    h.cx.simulate_resize(size(px(640.), px(513.)));
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("profile-message").is_some());
+    h.cx.simulate_keystrokes("escape escape");
+    h.cx.simulate_resize(size(px(640.), px(480.)));
+
+    // Offscreen members don't render until scrolling or Tab brings them into view.
     let owner_row: &'static str = format!("member-{owner}").leak();
     h.click("members-button");
     assert!(h.cx.debug_bounds(owner_row).is_none());
@@ -2528,7 +2559,8 @@ fn an_owner_opens_every_admin_page() {
     h.cx.run_until_parked();
     assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
     click(h.cx, "back-to-chat");
-    click(h.cx, "review-draft");
+    h.tab_to(|label| label == "Review Channels");
+    h.press_enter();
     assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
     assert_eq!(h.cx.update(|_, cx| settings.read(cx).page), Page::Channels);
     click(h.cx, "page-Channels");
@@ -6634,6 +6666,8 @@ fn an_owner_resets_a_password_with_fresh_proof() {
     owner.cx.simulate_input("temporary-password-1");
     owner.click("moderate-reset-password");
     owner.cx.simulate_input(&PASSWORD);
+    owner.press_enter();
+    assert!(owner.cx.debug_bounds("confirm-moderation").is_some());
     owner.cx.simulate_keystrokes("tab");
     owner.cx.simulate_input(&setup.recovery_codes[0]);
     owner.click("confirm-moderation");

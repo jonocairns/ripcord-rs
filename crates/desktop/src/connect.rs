@@ -751,7 +751,8 @@ impl Render for ConnectView {
             body.child(
                 crate::library::entry(cx)
                     .track_focus(&self.library_focus)
-                    .label("Developer · Component library"),
+                    .label("Developer · Component library")
+                    .when(self.busy, widgets::disable),
             )
         });
         auth_screen(title, subtitle, body, cx).into_any_element()

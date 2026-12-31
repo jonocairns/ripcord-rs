@@ -65,6 +65,7 @@ use crate::{
 pub struct SignedOut(pub Option<String>);
 
 const CHAT_WIDTH: gpui::Pixels = px(440.);
+const MIN_HISTORY: gpui::Rems = ui(64.);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Panel {
@@ -1961,11 +1962,17 @@ impl ChatView {
                         )
                     })
                     .when(reset, |body| {
-                        body.child(widgets::field("Your password", &owner_password))
-                            .child(widgets::field(
+                        body.child(
+                            widgets::field("Your password", &owner_password)
+                                .key_context("ConfirmBody"),
+                        )
+                        .child(
+                            widgets::field(
                                 "Your authenticator or recovery code (if 2FA is on)",
                                 &owner_code,
-                            ))
+                            )
+                            .key_context("ConfirmBody"),
+                        )
                     })
             },
             move |window, cx| {
@@ -2811,7 +2818,7 @@ impl ChatView {
         let active = window.use_keyed_state("active-member", cx, |_, _| {
             Cell::<Option<ActiveMember>>::default()
         });
-        let height = client.size.height;
+        let height = crate::app::chat_height(window, cx);
         if let Some(previous) = active.read(cx).take()
             && let Some(index) = rows
                 .iter()
@@ -3114,17 +3121,25 @@ impl ChatView {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let colors = palette(cx);
+        let media = self.render_media(width, cx);
+        // Let a batch of attachments scroll before it hides the last message.
+        let history = if media.is_empty() {
+            MIN_HISTORY
+        } else {
+            ui(0.)
+        };
         v_flex()
             .debug_selector(|| "chat-pane".into())
             .flex_1()
             .min_w_0()
             .h_full()
             .overflow_hidden()
-            .children(self.render_media(width, cx))
+            .children(media)
             .child(match self.destination {
                 Some(_) => div()
                     .flex_1()
-                    .min_h_0()
+                    .min_h(history)
+                    .debug_selector(|| "chat-history".into())
                     .flex()
                     .child(self.messages.clone())
                     .into_any_element(),
@@ -3669,23 +3684,21 @@ impl Render for ChatView {
         // Scroll long drafts inside the field, not behind Send. The split
         // Windows caption takes a physical row above the zoomed chat layout.
         let publishing = voice.read(|s| s.camera.is_some() || s.sharing.is_some()) == Some(true);
-        let rows = if publishing || self.inline_watches(cx).next().is_some() {
-            let mut height = window.viewport_size().height;
-            if crate::app::split_chat_caption(window, cx) {
-                height -= crate::app::caption_height(window, cx);
-            }
-            // Reserve the header, video and bar padding, plus an upload row
-            // for local previews or attachments, including failed uploads.
-            let reserve = if publishing || self.draft.has_uploads() {
+        let height = crate::app::chat_height(window, cx) / zoom;
+        let uploads = self.draft.has_uploads();
+        let reserve = if publishing || self.inline_watches(cx).next().is_some() {
+            // Reserve space for video and, when present, previews or attachments.
+            if publishing || uploads {
                 px(260.)
             } else {
                 px(200.)
-            };
-            let available = height / zoom - reserve;
-            ((available / px(22.)) as usize).clamp(1, Composer::MAX_ROWS)
+            }
         } else {
-            Composer::MAX_ROWS
+            // Include the bar's padding and margin, plus one file and its gap.
+            let file = if uploads { ui(40.) + space::SM } else { ui(0.) };
+            logical(size::HEADER + MIN_HISTORY + ui(32.) + file)
         };
+        let rows = (((height - reserve) / px(22.)) as usize).clamp(1, Composer::MAX_ROWS);
         if self.composer_rows != rows {
             self.composer_rows = rows;
             let input = self.composer.read(cx).input.clone();

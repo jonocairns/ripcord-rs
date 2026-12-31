@@ -109,6 +109,16 @@ pub(crate) fn split_chat_caption(window: &Window, cx: &App) -> bool {
             < CAPTION_BUTTON_WIDTH * 3. + crate::ui_px(f32::from(sidebar) + 234., cx)
 }
 
+/// Only a separate caption takes height away from chat and its drawers.
+pub(crate) fn chat_height(window: &Window, cx: &App) -> Pixels {
+    let height = window.viewport_size().height;
+    if split_chat_caption(window, cx) {
+        height - CAPTION_HEIGHT
+    } else {
+        height
+    }
+}
+
 // Interactive children occlude the drag region so Windows leaves their clicks to GPUI.
 pub(crate) fn sidebar_header(
     title: Option<&'static str>,

@@ -149,7 +149,7 @@ pub fn init(cx: &mut App) {
         gpui::KeyBinding::new(
             "enter",
             gpui::Unbind(<gpui_component::dialog::Confirm as gpui::Action>::name_for_type().into()),
-            Some("PeopleDialog || SharePicker || DesktopUpdates"),
+            Some("PeopleDialog || SharePicker || DesktopUpdates || ConfirmBody"),
         ),
     ]);
     theme::init(cx);

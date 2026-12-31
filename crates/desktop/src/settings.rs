@@ -1222,6 +1222,7 @@ impl SettingsView {
                     .when_some(review, |dialog, page| {
                         dialog.child(
                             widgets::button("review-draft")
+                                .key_context("ConfirmBody")
                                 .outline()
                                 .w_full()
                                 .icon(page.icon())
