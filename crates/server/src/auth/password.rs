@@ -57,7 +57,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn verifies_a_hash_written_by_bun_password() -> Result<()> {
+    async fn verifies_bun_and_legacy_password_hashes() -> Result<()> {
         use sqlx::{ConnectOptions, sqlite::SqliteConnectOptions};
 
         let fixture: serde_json::Value =
@@ -78,15 +78,12 @@ mod tests {
         let bare = stored.strip_prefix(PREFIX).unwrap();
         assert!(!is_current(bare));
         assert!(verify_sync(password, bare));
-        Ok(())
-    }
 
-    #[test]
-    fn verifies_legacy_sha256_hashes() {
-        let password = hex::encode(rand::random::<[u8; 16]>());
-        let stored = crate::db::sha256_hex(&password);
-        assert!(verify_sync(&password, &stored));
-        assert!(!verify_sync(&password[1..], &stored));
+        // SHA-256 of Alice's fixture password, computed independently of the verifier.
+        let legacy = "87fa5379541d3f2c49575bc9d6946889a3da58d9594d2cd5e66a81224420e14e";
+        assert!(verify_sync(password, legacy));
+        assert!(!verify_sync(&format!("{password}!"), legacy));
+        Ok(())
     }
 
     #[tokio::test]

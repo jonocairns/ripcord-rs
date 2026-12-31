@@ -9,9 +9,9 @@
 //! speak. The Owner adds a `cat` custom emoji, and in a `gallery` text
 //! channel the second member posts a message with an image, text and audio
 //! attached, which others react to with 👍, 🎉, and `cat`. Tone is set away,
-//! so the member list shows each presence. It prints the credentials and the proxy's URL as `NAME=value`
-//! lines for
-//! `scripts/e2e-ios.sh` to pass to the tests. It then forwards
+//! so the member list shows each presence. `scripts/e2e-ios.sh` supplies the
+//! passwords in the environment. Only identities and the proxy URL go to
+//! stdout as `NAME=value` lines for the tests. It then forwards
 //! connections from the proxy URL to the server until killed. While
 //! `<control-dir>/proxy-down` exists, it drops every proxied connection and
 //! refuses new ones, so a test can cut the app off from the server while the
@@ -90,7 +90,10 @@ async fn main() -> Result<()> {
         })?;
     let auth = Auth::new(&url);
 
-    let owner_password = test_password();
+    let owner_password = std::env::var("RIPCORD_OWNER_PASSWORD")?;
+    let peer_password = std::env::var("RIPCORD_PEER_PASSWORD")?;
+    let visitor_password = std::env::var("RIPCORD_VISITOR_PASSWORD")?;
+    let voice_password = std::env::var("RIPCORD_VOICE_PEER_PASSWORD")?;
     ripcord_e2e::setup::local(&auth, data_dir.as_ref(), OWNER.0, &owner_password).await?;
     let (owner, ready, owner_tokens) = connect(&auth, OWNER, &owner_password).await?;
     let category = owner
@@ -242,7 +245,6 @@ async fn main() -> Result<()> {
             name: "cat".into(),
         })
         .await?;
-    let peer_password = test_password();
     let (peer, _, peer_tokens) = connect(&auth, PEER, &peer_password).await?;
     let mut files = Vec::new();
     for (name, bytes) in [
@@ -279,7 +281,6 @@ async fn main() -> Result<()> {
             channel_id: gallery,
         })
         .await?;
-    let visitor_password = test_password();
     let (_, visitor, _) = connect(&auth, VISITOR, &visitor_password).await?;
     owner
         .request::<RemoveUserRole>(UserRoleParams {
@@ -290,7 +291,6 @@ async fn main() -> Result<()> {
     drop((owner, posters, peer));
     // Chosen away is stored, so Tone shows away while ripcord-voice-peer
     // keeps them connected.
-    let voice_password = test_password();
     connect(&auth, VOICE_PEER, &voice_password)
         .await?
         .0
@@ -306,13 +306,9 @@ async fn main() -> Result<()> {
         .to_string();
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     println!("RIPCORD_OWNER_IDENTITY={}", OWNER.0);
-    println!("RIPCORD_OWNER_PASSWORD={owner_password}");
     println!("RIPCORD_PEER_IDENTITY={}", PEER.0);
-    println!("RIPCORD_PEER_PASSWORD={peer_password}");
     println!("RIPCORD_VISITOR_IDENTITY={}", VISITOR.0);
-    println!("RIPCORD_VISITOR_PASSWORD={visitor_password}");
     println!("RIPCORD_VOICE_PEER_IDENTITY={}", VOICE_PEER.0);
-    println!("RIPCORD_VOICE_PEER_PASSWORD={voice_password}");
     println!("RIPCORD_PROXY_URL=http://{}", listener.local_addr()?);
 
     let control = PathBuf::from(control_dir);
