@@ -1,34 +1,26 @@
 //! Inline channel and role editors. Only the expanded row owns the inputs;
 //! collapsed rows keep their unsaved values until settings closes.
 use super::*;
-use gpui_component::{
-    menu::{DropdownMenu, PopupMenuItem},
-    switch::Switch,
-};
+use crate::widgets::MenuAction;
+use gpui_component::dialog::{Confirm, DialogFooter};
+use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use ripcord_client::protocol::{Channel, Role};
 
 fn item(
     view: &WeakEntity<SettingsView>,
-    label: impl Into<SharedString>,
+    action: PopupMenuItem,
     run: impl Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + 'static,
 ) -> PopupMenuItem {
     let view = view.clone();
-    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+    action.on_click(move |_, window, cx| {
         view.update(cx, |this, cx| run(this, window, cx)).ok();
     })
 }
 
 fn more(id: (&'static str, u64), label: &'static str) -> Button {
-    Button::new(id)
-        .cursor_pointer()
-        .small()
-        .ghost()
-        .icon(IconName::Ellipsis)
-        .tooltip(label)
-        .accessibility_label(label)
+    widgets::icon_button(id, IconName::Ellipsis, label)
 }
 
-/// The stock alert treats Enter as approval even with Cancel focused.
 pub(super) fn confirm(
     view: &WeakEntity<SettingsView>,
     title: String,
@@ -60,76 +52,46 @@ pub(super) fn confirm_with_detail(
     apply: impl Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + Copy + 'static,
 ) {
     let view = view.clone();
-    let approval = cx.focus_handle();
-    window.open_alert_dialog(cx, move |dialog, window, cx| {
-        let Some(settings) = view.upgrade() else {
-            return dialog;
-        };
-        let approval = approval.clone();
-        let click = view.clone();
-        let key = view.clone();
-        dialog
-            .centered()
-            .width(crate::ui_px(420., cx).min(window.viewport_size().width - crate::ui_px(24., cx)))
-            .title(title.clone())
-            .description(detail(settings.read(cx), cx))
-            .footer(
-                DialogFooter::new()
-                    .child(
-                        Button::new("cancel-admin")
-                            .label("Cancel")
-                            .on_click(|_, w, cx| w.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("confirm-admin")
-                            .label(action)
-                            .debug_selector(|| "confirm-admin".into())
-                            .danger()
-                            .track_focus(&approval)
-                            .on_click(move |_, w, cx| {
-                                w.close_dialog(cx);
-                                click.update(cx, |this, cx| apply(this, w, cx)).ok();
-                            }),
-                    ),
-            )
-            .on_ok(move |_, window, cx| {
-                if approval.is_focused(window) {
-                    key.update(cx, |this, cx| apply(this, window, cx)).ok();
-                }
-                true
-            })
-    });
+    let target = view.clone();
+    crate::app::confirm(
+        window,
+        cx,
+        "confirm-admin",
+        action,
+        "Cancel",
+        move |dialog, cx| {
+            let Some(settings) = view.upgrade() else {
+                return dialog;
+            };
+            dialog
+                .title(title.clone())
+                .description(detail(settings.read(cx), cx))
+        },
+        move |window, cx| {
+            target.update(cx, |this, cx| apply(this, window, cx)).ok();
+        },
+    );
 }
 
 fn delete_item(
     view: &WeakEntity<SettingsView>,
     label: &'static str,
+    enabled: bool,
     title: String,
     delete: impl Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + Copy + 'static,
 ) -> PopupMenuItem {
     let view = view.clone();
-    PopupMenuItem::new(label)
-        .icon(IconName::Trash)
-        .danger()
-        .on_click(move |_, window, cx| {
-            confirm(
-                &view,
-                title.clone(),
-                "This can’t be undone.",
-                "Delete",
-                window,
-                cx,
-                delete,
-            );
-        })
-}
-
-fn chevron(open: bool) -> IconName {
-    if open {
-        IconName::ChevronDown
-    } else {
-        IconName::ChevronRight
-    }
+    widgets::menu_action(label, MenuAction::Delete, enabled).on_click(move |_, window, cx| {
+        confirm(
+            &view,
+            title.clone(),
+            "This can’t be undone.",
+            "Delete",
+            window,
+            cx,
+            delete,
+        );
+    })
 }
 
 fn unsaved_marker(kind: &'static str, id: i64, cx: &gpui::App) -> gpui::Div {
@@ -156,13 +118,13 @@ fn editor_actions(
     save: impl Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + 'static,
 ) -> gpui::Div {
     controls::save_bar(
-        Button::new("cancel-edit")
+        widgets::button("cancel-edit")
             .label("Cancel")
             .debug_selector(|| "cancel-edit".into())
             .on_click(cx.listener(move |this, _, w, cx| cancel(this, w, cx))),
-        Button::new("save-edit")
+        widgets::button("save-edit")
             .label(label)
-            .disabled(!valid)
+            .when(!valid, widgets::disable)
             .debug_selector(|| "save-edit".into())
             .on_click(cx.listener(move |this, _, w, cx| save(this, w, cx))),
         cx,
@@ -198,14 +160,8 @@ impl SettingsView {
         }
     }
 
-    fn role_error(&self, cx: &gpui::App) -> Option<&'static str> {
-        if !(1..=26).contains(&value(&self.inputs.role_name, cx).chars().count()) {
-            Some("Use 1 to 26 characters for the role name.")
-        } else if crate::parse_color(&value(&self.inputs.role_color, cx)).is_none() {
-            Some("Use a hex colour like #5865f2.")
-        } else {
-            None
-        }
+    fn valid_role_name(&self, cx: &gpui::App) -> bool {
+        (1..=26).contains(&value(&self.inputs.role_name, cx).chars().count())
     }
 
     pub(super) fn admin_actions(&self, cx: &Context<Self>) -> Option<gpui::Div> {
@@ -231,7 +187,8 @@ impl SettingsView {
                 self.role_dirty(self.state.roles.get(&id)?, cx).then(|| {
                     editor_actions(
                         "Save role",
-                        self.role_error(cx).is_none(),
+                        self.valid_role_name(cx)
+                            && crate::parse_color(&value(&self.inputs.role_color, cx)).is_some(),
                         cx,
                         move |this, w, cx| this.edit_role(id, w, cx),
                         Self::save_role,
@@ -262,9 +219,10 @@ impl SettingsView {
         window.open_alert_dialog(cx, move |dialog, window, cx| {
             let view = view.clone();
             let length = value(&input, cx).chars().count();
+            let field_focus = input.focus_handle(cx);
             dialog
-                .confirm()
                 .centered()
+                .mt(crate::app::caption_height(window, cx) / 2.)
                 .width(
                     crate::ui_px(420., cx)
                         .min(window.viewport_size().width - crate::ui_px(24., cx)),
@@ -281,7 +239,31 @@ impl SettingsView {
                         })
                         .child(format!("Use 1 to {max} characters.")),
                 )
-                .ok_text(action)
+                .footer(
+                    DialogFooter::new()
+                        // Intercept the dialog's Enter binding only inside Cancel.
+                        .child(
+                            div()
+                                .on_action(|_: &Confirm, w, cx| w.close_dialog(cx))
+                                .child(
+                                    widgets::button("cancel")
+                                        .label("Cancel")
+                                        .on_click(|_, w, cx| w.close_dialog(cx)),
+                                ),
+                        )
+                        .child(
+                            widgets::button("submit-name")
+                                .primary()
+                                .label(action)
+                                .on_click(move |_, w, cx| {
+                                    field_focus.dispatch_action(
+                                        &Confirm { secondary: false },
+                                        w,
+                                        cx,
+                                    );
+                                }),
+                        ),
+                )
                 .on_ok(move |_, window, cx| {
                     view.update(cx, |this, cx| {
                         if !(1..=max).contains(&value(&this.inputs.new_name, cx).chars().count()) {
@@ -356,8 +338,7 @@ impl SettingsView {
 
     fn new_channel_menu(&self, id: i64, cx: &Context<Self>) -> impl IntoElement {
         let view = cx.entity().downgrade();
-        Button::new(("new-channel", id as u64))
-            .cursor_pointer()
+        widgets::button(("new-channel", id as u64))
             .ghost()
             .small()
             .icon(IconName::Plus)
@@ -380,14 +361,15 @@ impl SettingsView {
                         IconName::Volume2,
                     ),
                 ] {
-                    menu = menu.item(
-                        item(&view, label, move |this, w, cx| {
+                    menu = menu.item(item(
+                        &view,
+                        widgets::menu_action(label, MenuAction::Icon(icon), true),
+                        move |this, w, cx| {
                             this.prompt_name(title, "", 27, w, cx, move |this, w, cx| {
                                 this.create_channel(id, kind, w, cx)
                             });
-                        })
-                        .icon(icon),
-                    );
+                        },
+                    ));
                 }
                 menu
             })
@@ -405,41 +387,41 @@ impl SettingsView {
         more(("category-actions", id as u64), "Category actions").dropdown_menu_with_anchor(
             gpui::Anchor::TopRight,
             move |menu, _, _| {
-                let rename = item(&view, "Rename category", move |this, w, cx| {
-                    if let Some(c) = this.state.categories.get(&id) {
-                        this.prompt_name(
-                            "Rename category",
-                            &c.name,
-                            32,
-                            w,
-                            cx,
-                            move |this, w, cx| this.rename_category(id, w, cx),
-                        );
-                    }
-                });
+                let rename = item(
+                    &view,
+                    widgets::menu_action("Rename category", MenuAction::Plain, true),
+                    move |this, w, cx| {
+                        if let Some(c) = this.state.categories.get(&id) {
+                            this.prompt_name(
+                                "Rename category",
+                                &c.name,
+                                32,
+                                w,
+                                cx,
+                                move |this, w, cx| this.rename_category(id, w, cx),
+                            );
+                        }
+                    },
+                );
                 menu.item(rename)
-                    .item(
-                        item(&view, "Move up", move |this, w, cx| {
-                            this.move_category(id, -1, w, cx)
-                        })
-                        .disabled(!up),
-                    )
-                    .item(
-                        item(&view, "Move down", move |this, w, cx| {
-                            this.move_category(id, 1, w, cx)
-                        })
-                        .disabled(!down),
-                    )
+                    .item(item(
+                        &view,
+                        widgets::menu_action("Move up", MenuAction::Plain, up),
+                        move |this, w, cx| this.move_category(id, -1, w, cx),
+                    ))
+                    .item(item(
+                        &view,
+                        widgets::menu_action("Move down", MenuAction::Plain, down),
+                        move |this, w, cx| this.move_category(id, 1, w, cx),
+                    ))
                     .separator()
-                    .item(
-                        delete_item(
-                            &view,
-                            "Delete category",
-                            format!("Delete {name} and all its channels?"),
-                            move |this, w, cx| this.delete_category(id, w, cx),
-                        )
-                        .disabled(!can_delete),
-                    )
+                    .item(delete_item(
+                        &view,
+                        "Delete category",
+                        can_delete,
+                        format!("Delete {name} and all its channels?"),
+                        move |this, w, cx| this.delete_category(id, w, cx),
+                    ))
             },
         )
     }
@@ -457,15 +439,13 @@ impl SettingsView {
                 .gap(space::SM)
                 .justify_between()
                 .text_color(colors.heading)
-                .child(page_title(
-                    Page::Channels,
+                .child(page_description(
                     "Organise conversations and manage who can join each channel.",
                     cx,
                 ))
                 .when(categories, |el| {
                     el.child(
-                        Button::new("new-category")
-                            .cursor_pointer()
+                        widgets::button("new-category")
                             .primary()
                             .icon(IconName::Plus)
                             .label("New category")
@@ -500,6 +480,7 @@ impl SettingsView {
                     h_flex()
                         .flex_none()
                         .mt(space::LG)
+                        .mb(space::XS)
                         .gap(space::XS)
                         .type_role(Type::Section)
                         .text_color(colors.secondary)
@@ -556,7 +537,11 @@ impl SettingsView {
                             icon,
                             &c.name,
                             summary,
-                            open,
+                            if editable {
+                                controls::RowAction::Expand(open)
+                            } else {
+                                controls::RowAction::Disabled
+                            },
                             h_flex()
                                 .gap(space::SM)
                                 .type_role(Type::Caption)
@@ -568,12 +553,11 @@ impl SettingsView {
                             cx,
                         )
                         .flex_1()
-                        .disabled(!editable)
                         .when(unsaved, |b| {
                             b.accessibility_label(format!("{}, unsaved changes", c.name))
                         })
                         .when(editable, |b| {
-                            b.cursor_pointer().on_click(
+                            b.on_click(
                                 cx.listener(move |this, _, w, cx| this.toggle_channel(id, w, cx)),
                             )
                         }),
@@ -588,6 +572,7 @@ impl SettingsView {
                                         menu.item(delete_item(
                                             &view,
                                             "Delete channel",
+                                            true,
                                             format!("Delete {name}?"),
                                             move |this, w, cx| this.delete_channel(id, w, cx),
                                         ))
@@ -603,10 +588,7 @@ impl SettingsView {
                     }
                 }
                 rows.push(
-                    v_flex()
-                        .flex_none()
-                        .border_t_1()
-                        .border_color(colors.rule)
+                    widgets::list_item(pos, cx)
                         .child(header)
                         .when(open, |el| {
                             el.child(self.channel_editor(c, compact, up, down, cx))
@@ -616,7 +598,6 @@ impl SettingsView {
             }
         }
         v_flex()
-            .gap(space::XS)
             .id("admin-channels")
             .role(gpui::Role::List)
             .aria_label("Channels")
@@ -643,7 +624,10 @@ impl SettingsView {
         let tab = |id: &'static str, label: &'static str, access: bool| {
             segment(id, label, self.channel_access == access, cx)
                 .small()
-                .disabled(!access && (self.override_view.dirty() || self.saving_override()))
+                .when(
+                    !access && (self.override_view.dirty() || self.saving_override()),
+                    widgets::disable,
+                )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.focus.focus(window, cx);
                     this.channel_access = access;
@@ -680,19 +664,19 @@ impl SettingsView {
                                 h_flex()
                                     .gap(space::XS)
                                     .child(
-                                        Button::new("channel-up")
+                                        widgets::button("channel-up")
                                             .outline()
                                             .label("Up")
-                                            .disabled(!up)
+                                            .when(!up, widgets::disable)
                                             .on_click(cx.listener(move |this, _, w, cx| {
                                                 this.move_channel(channel_id, -1, w, cx)
                                             })),
                                     )
                                     .child(
-                                        Button::new("channel-down")
+                                        widgets::button("channel-down")
                                             .outline()
                                             .label("Down")
-                                            .disabled(!down)
+                                            .when(!down, widgets::disable)
                                             .on_click(cx.listener(move |this, _, w, cx| {
                                                 this.move_channel(channel_id, 1, w, cx)
                                             })),
@@ -710,7 +694,7 @@ impl SettingsView {
                         .border_color(colors.rule)
                         .pt(space::MD)
                         .child(
-                            Button::new("change-privacy")
+                            widgets::button("change-privacy")
                                 .outline()
                                 .label(if c.private {
                                     "Make public"
@@ -739,9 +723,12 @@ impl SettingsView {
                 el.child(setting_row(title, visibility, cx).when(manage, |row| {
                     row.child(
                         div().debug_selector(|| "channel-private".into()).child(
-                            Switch::new("channel-private")
+                            widgets::switch("channel-private")
                                 .checked(c.private)
-                                .disabled(self.override_view.dirty() || self.saving_override())
+                                .when(
+                                    self.override_view.dirty() || self.saving_override(),
+                                    widgets::disable,
+                                )
                                 .color(colors.accent)
                                 .accessibility_label("Private channel")
                                 .on_change(cx.listener(move |this, checked: &bool, w, cx| {
@@ -898,7 +885,7 @@ impl SettingsView {
                 .child(
                     controls::summary_row(("admin-role", id as u64),
                         controls::role_icon(crate::parse_color(&role.color).unwrap_or(colors.secondary)),
-                        &role.name, &summary, open,
+                        &role.name, &summary, controls::RowAction::Expand(open),
                         h_flex().gap(space::SM).type_role(Type::Caption)
                             .when(unsaved, |el| el.child(unsaved_marker("role", id, cx)))
                             .when(role.is_default, |el| el.child(badge("Default")))
@@ -917,20 +904,21 @@ impl SettingsView {
                                 gpui::Anchor::TopRight,
                                 move |menu, _, _| {
                                     let title = format!("Make {name} the default role?");
-                                    menu.item(item(&view, "Make default", move |_, w, cx| {
+                                    menu.item(item(&view, widgets::menu_action("Make default", MenuAction::Plain, can_grant), move |_, w, cx| {
                                         confirm(
                                             &cx.weak_entity(), title.clone(),
                                             "New members get this role’s saved permissions immediately. Existing members keep their roles.",
                                             "Make default", w, cx,
                                             move |this, w, cx| this.set_default_role(id, w, cx),
                                         )
-                                    }).disabled(!can_grant))
+                                    }))
                                     .when(
                                         deletable,
                                         |menu| {
                                             menu.separator().item(delete_item(
                                                 &view,
                                                 "Delete role",
+                                                true,
                                                 format!("Delete {name}?"),
                                                 move |this, w, cx| this.delete_role(id, w, cx),
                                             ))
@@ -940,12 +928,11 @@ impl SettingsView {
                             ),
                     )
                 });
-            v_flex().flex_none().border_t_1().border_color(colors.rule)
+            widgets::list_item(index, cx)
                 .child(header)
                 .when(open, |el| el.child(self.role_editor(role, cx)))
         });
         v_flex()
-            .gap(space::XS)
             .id("admin-roles")
             .role(gpui::Role::List)
             .aria_label("Roles")
@@ -959,16 +946,14 @@ impl SettingsView {
                     .gap(space::SM)
                     .justify_between()
                     .text_color(colors.heading)
-                    .mb(space::XS)
-                    .child(page_title(
-                        Page::Roles,
+                    .mb(space::SM)
+                    .child(page_description(
                         "New members get the default role. Expand a role to edit its permissions.",
                         cx,
                     ))
                     .child(
-                        Button::new("create-role")
+                        widgets::button("create-role")
                             .debug_selector(|| "create-role".into())
-                            .cursor_pointer()
                             .primary()
                             .label("New role")
                             .icon(IconName::Plus)
@@ -982,7 +967,6 @@ impl SettingsView {
     fn role_editor(&self, role: &Role, cx: &Context<Self>) -> gpui::Div {
         let colors = palette(cx);
         let owner = role.id == OWNER_ROLE_ID;
-        let error = self.role_error(cx);
         let name = value(&self.inputs.role_name, cx);
         let hex = value(&self.inputs.role_color, cx);
         let color = crate::parse_color(&hex);
@@ -994,36 +978,30 @@ impl SettingsView {
         controls::rail(cx)
             .child(
                 h_flex()
+                    .items_start()
                     .gap(space::MD)
                     .flex_wrap()
                     .child(
-                        div()
+                        field("Name", &self.inputs.role_name)
                             .flex_1()
                             .flex_basis(ui(140.))
                             .min_w_0()
-                            .child(field("Name", &self.inputs.role_name)),
+                            .when(!self.valid_role_name(cx), |el| {
+                                el.child(validation_hint(
+                                    "Use 1 to 26 characters for the role name.",
+                                    cx,
+                                ))
+                            }),
                     )
-                    .child(
-                        div()
-                            .w(ui(140.))
-                            .max_w_full()
-                            .flex_none()
-                            .child(labelled_input(
-                                "Colour",
-                                Input::new(&self.inputs.role_color)
-                                    .aria_label("Colour")
-                                    .when_some(color, |input, color| {
-                                        input.suffix(
-                                            div()
-                                                .size(ui(15.))
-                                                .rounded(radius::SM)
-                                                .bg(color)
-                                                .border_1()
-                                                .border_color(colors.rule),
-                                        )
-                                    }),
-                            )),
-                    ),
+                    .child(div().w(ui(140.)).max_w_full().flex_none().child(
+                        widgets::colour_field(
+                            "Colour",
+                            &self.inputs.role_color,
+                            color,
+                            color.is_none(),
+                            cx,
+                        ),
+                    )),
             )
             .child(
                 h_flex()
@@ -1032,7 +1010,7 @@ impl SettingsView {
                     .children(SWATCHES.iter().map(|&hex| {
                         let swatch = crate::parse_color(hex);
                         let picked = color == swatch;
-                        Button::new(hex)
+                        widgets::button(hex)
                             .ghost()
                             .toggled(picked)
                             .accessibility_label(format!("Colour {hex}"))
@@ -1090,7 +1068,6 @@ impl SettingsView {
                             )),
                     ),
             )
-            .when_some(error, |el, error| el.child(validation_hint(error, cx)))
             .child(
                 h_flex()
                     .justify_between()
@@ -1116,44 +1093,40 @@ impl SettingsView {
                             .iter()
                             .filter(|p| owner || self.role_permissions.contains(p))
                             .count();
-                        v_flex()
-                            .when(index > 0, |el| el.border_t_1().border_color(colors.rule))
+                        widgets::list_item(index, cx)
                             .child(
-                                Button::new(("permission-group", index))
-                                    .cursor_pointer()
-                                    .px_0()
-                                    .h(ui(42.))
-                                    .ghost()
-                                    .toggled(open)
-                                    .accessibility_label(*title)
-                                    .debug_selector(move || format!("group-{title}"))
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .gap(space::SM)
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .type_role(Type::Label)
-                                                    .child(*title),
-                                            )
-                                            .child(
-                                                div()
-                                                    .type_role(Type::Caption)
-                                                    .text_color(colors.secondary)
-                                                    .child(format!(
-                                                        "{count} / {}",
-                                                        permissions.len()
-                                                    )),
-                                            )
-                                            .child(chevron(open)),
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                widgets::row_button(
+                                    ("permission-group", index),
+                                    h_flex()
+                                        .gap(space::SM)
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .type_role(Type::Label)
+                                                .child(*title),
+                                        )
+                                        .child(
+                                            div()
+                                                .type_role(Type::Caption)
+                                                .text_color(colors.secondary)
+                                                .child(format!("{count} / {}", permissions.len())),
+                                        )
+                                        .child(widgets::chevron(open)),
+                                    true,
+                                    cx,
+                                )
+                                .h(ui(42.))
+                                .aria_expanded(open)
+                                .accessibility_label(*title)
+                                .debug_selector(move || format!("group-{title}"))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         this.permission_groups[index] = !open;
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             )
                             .when(open, |el| {
                                 el.child(
@@ -1170,7 +1143,7 @@ impl SettingsView {
                                                 .flex_basis(ui(214.))
                                                 .min_w_0()
                                                 .child(
-                                                    Checkbox::new(SharedString::from(format!(
+                                                    widgets::checkbox(SharedString::from(format!(
                                                         "perm-{}",
                                                         p.as_str()
                                                     )))
@@ -1178,8 +1151,9 @@ impl SettingsView {
                                                     .checked(
                                                         owner || self.role_permissions.contains(&p),
                                                     )
-                                                    .disabled(
+                                                    .when(
                                                         owner || !self.state.has_permission(p),
+                                                        widgets::disable,
                                                     )
                                                     .on_click(cx.listener(
                                                         move |this, checked: &bool, _, cx| {

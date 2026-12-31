@@ -1,8 +1,9 @@
 //! Full-size originals live only as long as their dialog, outside the thumbnail cache.
 use super::*;
+use crate::widgets::MenuAction;
 use gpui::App;
 use gpui_component::{
-    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt as _, PopupMenu},
     notification::Notification,
     scroll::ScrollableElement as _,
 };
@@ -143,9 +144,13 @@ impl Attachment {
         let save = self.clone();
         let copy = self.clone();
         menu.item(
-            PopupMenuItem::new("Save as…").on_click(move |_, window, cx| save.save_as(window, cx)),
+            widgets::menu_action("Save as…", MenuAction::Plain, true)
+                .on_click(move |_, window, cx| save.save_as(window, cx)),
         )
-        .item(PopupMenuItem::new("Copy image").on_click(move |_, window, cx| copy.copy(window, cx)))
+        .item(
+            widgets::menu_action("Copy image", MenuAction::Plain, true)
+                .on_click(move |_, window, cx| copy.copy(window, cx)),
+        )
     }
 
     pub(super) fn thumbnail(
@@ -382,7 +387,7 @@ impl gpui::Render for Viewer {
                             .child(format!("{} × {}", size.width.0, size.height.0)),
                     )
                     .child(
-                        Button::new("image-zoom")
+                        widgets::button("image-zoom")
                             .small()
                             .debug_selector(|| "image-zoom".into())
                             .label(if self.actual_size {
@@ -455,12 +460,12 @@ impl gpui::Render for Viewer {
                         h_flex()
                             .gap(space::SM)
                             .child(
-                                Button::new("retry-image")
+                                widgets::button("retry-image")
                                     .debug_selector(|| "retry-image".into())
                                     .label("Retry")
                                     .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
                             )
-                            .child(Button::new("save-image").label("Save as…").on_click(
+                            .child(widgets::button("save-image").label("Save as…").on_click(
                                 cx.listener(|this, _, window, cx| {
                                     this.attachment.save_as(window, cx)
                                 }),

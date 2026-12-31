@@ -11,17 +11,19 @@ use std::{ops::Range, sync::Arc};
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, img, prelude::FluentBuilder as _,
+    Styled as _, Subscription, Window, canvas, deferred, div, img, point,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    Disableable as _, Icon, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    Icon, Sizable as _,
+    button::ButtonVariants as _,
     h_flex,
     input::{
         Escape, IndentInline, InlineToken, InputContent, InputEvent, InputToken, MoveDown, MoveUp,
         Textarea, TextareaState,
     },
     popover::Popover,
+    scroll::Scrollbar,
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -31,6 +33,7 @@ use crate::{
     chat::DirectNames,
     messages::QUICK_REACTIONS,
     theme::{Role, TypeStyle as _, palette, radius, size, space, ui},
+    widgets,
 };
 
 /// Keep the exact input, including tokens and whitespace, until the reply.
@@ -67,6 +70,7 @@ pub struct Composer {
     /// The typed trigger's byte range and the matches, while the menu shows.
     completion: Option<(Range<usize>, Vec<Candidate>)>,
     selected: usize,
+    scroll: gpui::ScrollHandle,
     _subscription: Subscription,
 }
 
@@ -118,6 +122,7 @@ impl Composer {
             origin,
             completion: None,
             selected: 0,
+            scroll: gpui::ScrollHandle::new(),
             _subscription,
         }
     }
@@ -183,6 +188,9 @@ impl Composer {
                 != self.completion.as_ref().map(|c| c.0.start)
         {
             self.selected = 0;
+        }
+        if next != self.completion {
+            self.scroll.scroll_to_item(self.selected);
         }
         self.completion = next;
         cx.notify();
@@ -256,6 +264,7 @@ impl Composer {
         };
         let len = candidates.len() as isize;
         self.selected = (self.selected as isize + delta).rem_euclid(len) as usize;
+        self.scroll.scroll_to_item(self.selected);
         cx.notify();
         true
     }
@@ -422,9 +431,8 @@ impl ComposerBar {
             .bg(colors.raised)
             .when_some(on_attach, |el, on_attach| {
                 el.child(
-                    Button::new("attach")
+                    widgets::button("attach")
                         .ghost()
-                        .when(editable, |b| b.cursor_pointer())
                         .size(ui(32.))
                         .p_0()
                         .child(
@@ -439,7 +447,7 @@ impl ComposerBar {
                         )
                         .accessibility_label("Attach files")
                         .tooltip("Attach files")
-                        .disabled(!editable)
+                        .when(!editable, widgets::disable)
                         .on_click(on_attach),
                 )
             })
@@ -448,20 +456,16 @@ impl ComposerBar {
             .when(show_send, |el| {
                 let composer = composer.clone();
                 el.child(
-                    Button::new("send-message")
+                    widgets::icon_button("send-message", IconName::SendHorizontal, "Send message")
                         .debug_selector(|| "send-message".into())
-                        .ghost()
-                        .when(self.ready && editable, |b| b.cursor_pointer())
                         .size(ui(32.))
-                        .icon(IconName::SendHorizontal)
-                        .accessibility_label("Send message")
                         .tooltip("Send message (Enter)")
                         .text_color(if self.ready && editable {
                             colors.accent
                         } else {
                             colors.secondary
                         })
-                        .disabled(!self.ready || !editable)
+                        .when(!self.ready || !editable, widgets::disable)
                         .on_click(move |_, window, cx| {
                             composer.update(cx, |composer, cx| {
                                 composer
@@ -479,15 +483,10 @@ fn quick_emoji(composer: Entity<Composer>, editable: bool, cx: &gpui::App) -> Po
     Popover::new("quick-emoji")
         .anchor(gpui::Anchor::BottomRight)
         .trigger(
-            Button::new("emoji")
-                .ghost()
-                .when(editable, |b| b.cursor_pointer())
+            widgets::icon_button("emoji", IconName::FaceSlightlySmiling, "Emoji")
                 .size(ui(32.))
                 .text_color(palette(cx).secondary)
-                .icon(IconName::FaceSlightlySmiling)
-                .accessibility_label("Emoji")
-                .tooltip("Emoji")
-                .disabled(!editable)
+                .when(!editable, widgets::disable)
                 .debug_selector(|| "emoji".into()),
         )
         .content(move |_, _, cx| {
@@ -505,19 +504,7 @@ fn quick_emoji(composer: Entity<Composer>, editable: bool, cx: &gpui::App) -> Po
                         .gap(ui(2.))
                         .children(QUICK_REACTIONS.iter().enumerate().map(|(ix, &emoji)| {
                             let composer = composer.clone();
-                            // A Button truncates a wide glyph to "…".
-                            h_flex()
-                                .id(("quick-emoji", ix))
-                                .role(gpui::Role::Button)
-                                .aria_label(SharedString::from(emoji))
-                                .tab_index(0)
-                                .size(ui(36.))
-                                .justify_center()
-                                .rounded(radius::CONTROL)
-                                .cursor_pointer()
-                                .type_role(Role::Heading)
-                                .hover(|el| el.bg(colors.selected))
-                                .focus_visible(|el| el.bg(colors.control_highlight))
+                            widgets::emoji_button(("quick-emoji", ix), emoji, cx)
                                 .child(emoji)
                                 .debug_selector(move || format!("quick-emoji-{ix}"))
                                 .on_click(cx.listener(move |state, _, window, cx| {
@@ -533,27 +520,25 @@ impl Render for Composer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = palette(cx);
         let menu = self.completion.as_ref().map(|(_, candidates)| {
-            v_flex()
+            let inline = self.inline;
+            let scroll = self.scroll.clone();
+            let selected = self.selected;
+            let list = v_flex()
                 .id("completions")
                 .role(gpui::Role::ListBox)
                 .aria_label("Suggestions")
-                .absolute()
-                .bottom_full()
-                .left_0()
-                .mb(if self.inline { space::LG } else { space::XS })
-                .w(ui(280.))
+                .overflow_y_scroll()
+                .track_scroll(&scroll)
                 .p(space::XS)
-                .rounded(radius::CONTROL)
-                .border_1()
-                .border_color(colors.control_border)
-                .bg(colors.raised)
-                .shadow_md()
+                .pr(space::MD)
                 .type_role(Role::Navigation)
                 .text_color(colors.body)
                 .children(candidates.iter().enumerate().map(|(ix, candidate)| {
                     let selected = ix == self.selected;
                     h_flex()
                         .id(("completion", ix))
+                        .debug_selector(move || format!("completion-{ix}"))
+                        .flex_none()
                         .role(gpui::Role::ListBoxOption)
                         .gap(space::SM)
                         .aria_label(SharedString::from(candidate.label.clone()))
@@ -580,7 +565,63 @@ impl Render for Composer {
                                 .map(|url| img(url).size(ui(20.)).flex_none()),
                         )
                         .child(div().min_w_0().truncate().child(candidate.label.clone()))
-                }))
+                }));
+            let menu = div()
+                .relative()
+                .occlude()
+                .debug_selector(|| "suggestions".into())
+                .rounded(radius::CONTROL)
+                .border_1()
+                .border_color(colors.control_border)
+                .bg(colors.raised)
+                .shadow_md();
+            // Only prepaint knows the actual space above a growing textarea.
+            // Inline chat clips at the conversation edges; the edit dialog's
+            // popover is deferred so it can extend outside the dialog body.
+            let anchor = canvas(
+                move |input, window, cx| {
+                    let bounds = window.content_mask().bounds;
+                    let gap = crate::ui_px(4., cx);
+                    let top = bounds.top().max(crate::app::caption_height(window, cx)) + gap;
+                    let bottom = input.top() - if inline { crate::ui_px(16., cx) } else { gap };
+                    let height = (bottom - top).max(crate::ui_px(40., cx));
+                    let width =
+                        crate::ui_px(280., cx).min((bounds.size.width - gap * 2.).max(px(0.)));
+                    let left = input
+                        .left()
+                        .min(bounds.right() - gap - width)
+                        .max(bounds.left() + gap);
+                    let mut menu = menu
+                        .w(width)
+                        .child(list.max_h(height - px(2.)))
+                        .child(Scrollbar::vertical(&scroll))
+                        .into_any_element();
+                    let measured =
+                        menu.layout_as_root(gpui::size(width.into(), height.into()), window, cx);
+                    // Compare outer heights: at fractional display scales the
+                    // snapped borders aren't exactly two logical pixels.
+                    window.with_global_id("suggestions".into(), |id, window| {
+                        window.with_element_state(id, |previous, _| {
+                            if previous.is_some_and(|height| measured.height < height) {
+                                scroll.scroll_to_item(selected);
+                            }
+                            ((), measured.height)
+                        });
+                    });
+                    menu.prepaint_at(point(left, (bottom - measured.height).max(top)), window, cx);
+                    menu
+                },
+                |_, mut menu, window, cx| menu.paint(window, cx),
+            )
+            .absolute()
+            .inset_0();
+            if inline {
+                anchor.into_any_element()
+            } else {
+                deferred(anchor)
+                    .with_priority(gpui_base::POPUP_PRIORITY)
+                    .into_any_element()
+            }
         });
         div()
             .relative()

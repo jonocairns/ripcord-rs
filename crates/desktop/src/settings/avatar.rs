@@ -2,7 +2,7 @@
 use super::*;
 use crate::{connect::describe, messages::render_image, ui_px};
 use gpui::{Bounds, Corners, MouseButton, Pixels, Point, RenderImage, canvas, point, size};
-use gpui_component::slider::{Slider, SliderEvent, SliderState};
+use gpui_component::slider::{SliderEvent, SliderState};
 use image::{
     DynamicImage, GenericImageView as _, ImageDecoder as _, ImageFormat, ImageReader,
     imageops::{self, FilterType},
@@ -189,7 +189,6 @@ impl SettingsView {
         let editor = cx.new(|cx| Editor::new(self, source, window, cx));
         crate::app::open_dialog(window, cx, move |dialog, _, cx| {
             dialog
-                .centered()
                 .w(ui_px(400., cx))
                 .title("Edit avatar")
                 .overlay_closable(false)
@@ -463,10 +462,8 @@ impl Render for Editor {
                                 .flex_1()
                                 .debug_selector(|| "avatar-zoom".into())
                                 .child(
-                                    Slider::new(&self.slider)
-                                        .text_color(colors.accent)
-                                        .disabled(self.saving)
-                                        .accessibility_label("Avatar zoom"),
+                                    widgets::slider(&self.slider, "Avatar zoom", cx)
+                                        .when(self.saving, |s| s.disabled(true).cursor_default()),
                                 ),
                         )
                         .child(
@@ -498,11 +495,11 @@ impl Render for Editor {
                     .border_color(colors.rule)
                     .when_some(self.photo.as_ref(), |el, photo| {
                         el.child(
-                            Button::new("avatar-reset")
+                            widgets::button("avatar-reset")
                                 .ghost()
                                 .label("Reset")
                                 .debug_selector(|| "avatar-reset".into())
-                                .disabled(self.saving || photo.crop == photo.initial)
+                                .when(self.saving || photo.crop == photo.initial, widgets::disable)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let photo = this.photo.as_mut().unwrap();
                                     photo.crop = photo.initial;
@@ -514,18 +511,18 @@ impl Render for Editor {
                     })
                     .child(div().flex_1())
                     .child(
-                        Button::new("avatar-cancel")
+                        widgets::button("avatar-cancel")
                             .label("Cancel")
                             .debug_selector(|| "avatar-cancel".into())
-                            .disabled(self.saving)
+                            .when(self.saving, widgets::disable)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
-                        Button::new("avatar-apply")
+                        widgets::button("avatar-apply")
                             .primary()
                             .label(if self.saving { "Saving…" } else { "Apply" })
                             .debug_selector(|| "avatar-apply".into())
-                            .disabled(self.photo.is_none() || self.saving)
+                            .when(self.photo.is_none() || self.saving, widgets::disable)
                             .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
                     ),
             )

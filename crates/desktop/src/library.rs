@@ -5,17 +5,16 @@ use std::sync::Arc;
 use gpui::{
     App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    div, prelude::FluentBuilder as _, px,
+    div, prelude::FluentBuilder as _,
 };
 use gpui_component::{
-    Disableable as _, WindowExt as _,
+    Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
-    checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState},
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::DropdownMenu as _,
     notification::{Notification, NotificationType},
-    switch::Switch,
+    scroll::ScrollableElement as _,
     text::MarkdownExtensions,
     v_flex,
 };
@@ -33,33 +32,47 @@ use crate::{
     },
     composer::{Composer, ComposerBar, Submit},
     messages::{MessageRow, history_error, mention_tag, reaction_chip, unavailable_notice},
-    settings::{
-        ReleaseDelay, controls, labelled_input, status_control, wide_row, with_banner_colour,
-    },
+    settings::{ReleaseDelay, controls, status_control, wide_row},
     theme::{Role, TypeStyle as _, palette, radius, size, space},
     ui, ui_px,
+    widgets::{self, labelled_input, segment, segment_group},
 };
 
-pub fn entry() -> Button {
-    Button::new("component-library")
+const PAGES: [(&str, IconName); 5] = [
+    ("Messages", IconName::MessageSquare),
+    ("Navigation", IconName::Hash),
+    ("Voice", IconName::Mic),
+    ("Controls", IconName::SlidersHorizontal),
+    ("Server settings", IconName::Server),
+];
+
+pub fn entry(cx: &Context<crate::connect::ConnectView>) -> Button {
+    widgets::button("component-library")
         .debug_selector(|| "component-library".into())
         .ghost()
         .accessibility_label("Developer · Component library")
-        .on_click(|_, window, cx| {
+        .on_click(cx.listener(move |this, _, window, cx| {
+            let previous = window.focused(cx);
             let library = cx.new(|cx| Library::new(window, cx));
-            crate::app::open_dialog(window, cx, move |dialog, window, cx| {
-                let viewport = window.viewport_size();
-                let height = viewport.height - crate::app::caption_height(window, cx) - px(64.);
-                dialog
-                    .centered()
-                    .w(ui_px(1120., cx).min(viewport.width - px(32.)))
-                    .p_0()
-                    .child(div().h(height).child(library.clone()))
-            });
-        })
+            cx.subscribe_in(
+                &library,
+                window,
+                move |this, _, _: &gpui::DismissEvent, window, cx| {
+                    this.library = None;
+                    if let Some(focus) = &previous {
+                        focus.focus(window, cx);
+                    }
+                    cx.notify();
+                },
+            )
+            .detach();
+            this.library = Some(library);
+            cx.notify();
+        }))
 }
 
-struct Library {
+pub struct Library {
+    focus: gpui::FocusHandle,
     page: &'static str,
     examples: Arc<State>,
     selected: i64,
@@ -69,9 +82,11 @@ struct Library {
     status: PresenceStatus,
     show_avatar: bool,
     show_errors: bool,
+    show_offline: bool,
+    device: &'static str,
     registration: bool,
     saved_registration: bool,
-    expanded: bool,
+    expanded: Option<usize>,
     delay: Entity<ReleaseDelay>,
     inputs: [Entity<InputState>; 3],
     action: Option<&'static str>,
@@ -80,8 +95,10 @@ struct Library {
     _subscriptions: [Subscription; 3],
 }
 
+impl gpui::EventEmitter<gpui::DismissEvent> for Library {}
+
 impl Library {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let examples = Arc::new(State::new(serde_json::from_value(serde_json::json!({
             "protocolVersion": ripcord_client::protocol::PROTOCOL_VERSION,
             "server": {"id":"local", "name":"Local", "version":"1", "hasPassword":false, "allowNewUsers":true},
@@ -124,6 +141,7 @@ impl Library {
             ),
         ];
         Self {
+            focus: controls::page_focus(window, cx),
             page: "Messages",
             examples,
             selected: 1,
@@ -133,9 +151,11 @@ impl Library {
             status: PresenceStatus::Online,
             show_avatar: true,
             show_errors: true,
+            show_offline: true,
+            device: "System default",
             registration: false,
             saved_registration: false,
-            expanded: false,
+            expanded: None,
             delay: cx.new(|cx| {
                 let input = cx.new(|cx| InputState::new(window, cx).default_value("20"));
                 ReleaseDelay::new(input, window, cx)
@@ -224,7 +244,7 @@ impl Library {
                     colors,
                 ),
             )
-            .child(section("Composer · sends stay here", cx))
+            .child(section("Composer · try quick emoji and send locally", cx))
             .child(
                 div()
                     .debug_selector(|| "library-composer".into())
@@ -238,6 +258,37 @@ impl Library {
                         .mt(ui(10.)),
                 )
             })
+            .child(section(
+                "Attachment · long file name and toolbar action",
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .w(ui(360.))
+                    .max_w_full()
+                    .gap(space::SM)
+                    .p(space::SM)
+                    .rounded(radius::CONTROL)
+                    .bg(colors.raised)
+                    .child(widgets::file_details(
+                        "weekend-field-recordings-session-notes.txt".into(),
+                        24576,
+                        cx,
+                    ))
+                    .child(
+                        widgets::icon_button(
+                            "sample-download",
+                            IconName::Download,
+                            "Save attachment",
+                        )
+                        .on_click(|_, window, cx| {
+                            window.push_notification(
+                                Notification::info("Preview only. No file was saved."),
+                                cx,
+                            )
+                        }),
+                    ),
+            )
             .child(section("Markdown · link, code and table", cx))
             .child(row(4, 3, "19:45").render(markdown, colors))
     }
@@ -267,12 +318,30 @@ impl Library {
             )
             .child(section("Members · online, away and offline", cx))
             .child(
-                panel().bg(palette(cx).chat).w(size::MEMBERS).children(
-                    self.examples
-                        .members
-                        .values()
-                        .map(|member| member_row(member, member.name.clone(), "", cx)),
-                ),
+                panel()
+                    .bg(palette(cx).chat)
+                    .w(size::MEMBERS)
+                    .children([1, 2].map(|id| {
+                        let member = &self.examples.members[&id];
+                        member_row(member, member.name.clone(), "", cx)
+                    }))
+                    .child(
+                        widgets::section_toggle(
+                            "sample-offline",
+                            "Offline · 1",
+                            self.show_offline,
+                            cx,
+                        )
+                        .w_full()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_offline = !this.show_offline;
+                            cx.notify();
+                        })),
+                    )
+                    .when(self.show_offline, |el| {
+                        let member = &self.examples.members[&3];
+                        el.child(member_row(member, member.name.clone(), "", cx))
+                    }),
             )
     }
 
@@ -404,13 +473,13 @@ impl Library {
             .when(self.registration != self.saved_registration, |el| {
                 el.child(
                     controls::save_bar(
-                        Button::new("sample-cancel")
+                        widgets::button("sample-cancel")
                             .label("Cancel")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.registration = this.saved_registration;
                                 cx.notify();
                             })),
-                        Button::new("sample-save")
+                        widgets::button("sample-save")
                             .label("Save example")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.saved_registration = this.registration;
@@ -421,30 +490,58 @@ impl Library {
                     .mt(space::MD),
                 )
             })
-            .child(section("Expandable permission row", cx))
-            .child(
-                controls::summary_row(
-                    ("sample-role", 1),
-                    controls::role_icon(palette(cx).online),
-                    "Moderator",
-                    "3 members",
-                    self.expanded,
-                    div().child("Read & send"),
-                    cx,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.expanded = !this.expanded;
-                    cx.notify();
-                })),
+            .child(section("Permission rows · hover or expand a role", cx))
+            .children(
+                [
+                    (
+                        "Moderator",
+                        "3 members",
+                        palette(cx).online,
+                        Some("Members can read and send messages in this channel."),
+                    ),
+                    (
+                        "Guest",
+                        "8 members",
+                        palette(cx).accent,
+                        Some("Guests can read messages in this channel."),
+                    ),
+                    ("Owner", "Permissions locked", palette(cx).secondary, None),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (name, summary, color, detail))| {
+                    let open = self.expanded == Some(index);
+                    let action = if detail.is_some() {
+                        controls::RowAction::Expand(open)
+                    } else {
+                        controls::RowAction::Disabled
+                    };
+                    widgets::list_item(index, cx)
+                        .child(
+                            controls::summary_row(
+                                ("sample-role", index as u64 + 1),
+                                controls::role_icon(color),
+                                name,
+                                summary,
+                                action,
+                                div(),
+                                cx,
+                            )
+                            .when(detail.is_some(), |b| {
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.expanded = (!open).then_some(index);
+                                    cx.notify();
+                                }))
+                            }),
+                        )
+                        .when_some(detail.filter(|_| open), |el, text| {
+                            el.child(controls::rail(cx).child(text))
+                        })
+                }),
             )
-            .when(self.expanded, |el| {
-                el.child(
-                    controls::rail(cx).child("Members can read and send messages in this channel."),
-                )
-            })
     }
 
-    fn controls(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn controls(&self, stacked: bool, cx: &Context<Self>) -> impl IntoElement {
         let [name, colour, identity] = &self.inputs;
         let swatch = crate::parse_color(colour.read(cx).value().trim());
         let field = || {
@@ -454,7 +551,7 @@ impl Library {
                 .min_w_0()
                 .gap(space::XS)
         };
-        let notifications = Button::new("preview-notifications")
+        let notifications = widgets::button("preview-notifications")
             .debug_selector(|| "preview-notifications".into())
             .outline()
             .label("Preview notification")
@@ -467,19 +564,23 @@ impl Library {
                     ("Warning", NotificationType::Warning),
                     ("Error", NotificationType::Error),
                 ] {
-                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                        window.push_notification(
-                            Notification::new()
-                                .with_type(kind)
-                                .message(format!("{label} preview")),
-                            cx,
-                        );
-                    }));
+                    menu = menu.item(
+                        widgets::menu_action(label, widgets::MenuAction::Plain, true).on_click(
+                            move |_, window, cx| {
+                                window.push_notification(
+                                    Notification::new()
+                                        .with_type(kind)
+                                        .message(format!("{label} preview")),
+                                    cx,
+                                );
+                            },
+                        ),
+                    );
                 }
                 menu
             });
         let button = |label: &'static str| {
-            Button::new(label)
+            widgets::button(label)
                 .label(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.action = Some(label);
@@ -497,12 +598,40 @@ impl Library {
                     .gap(space::SM)
                     .child(button("Save").primary())
                     .child(button("Cancel").outline())
-                    .child(button("Delete").danger())
                     .child(
-                        Button::new("disabled")
+                        widgets::button("sample-delete")
+                            .debug_selector(|| "sample-delete".into())
+                            .label("Delete")
+                            .danger()
+                            .on_click(cx.listener(|_, _, window, cx| {
+                                let library = cx.weak_entity();
+                                crate::app::confirm(
+                                    window,
+                                    cx,
+                                    "confirm-sample-delete",
+                                    "Delete example",
+                                    "Cancel",
+                                    |dialog, _| {
+                                        dialog.title("Delete example?").description(
+                                            "This is a preview. Nothing will be deleted.",
+                                        )
+                                    },
+                                    move |_, cx| {
+                                        library
+                                            .update(cx, |this, cx| {
+                                                this.action = Some("Delete");
+                                                cx.notify();
+                                            })
+                                            .ok();
+                                    },
+                                );
+                            })),
+                    )
+                    .child(
+                        widgets::button("disabled")
                             .primary()
                             .label("Save")
-                            .disabled(true),
+                            .map(widgets::disable),
                     ),
             )
             .when_some(self.action, |el, label| {
@@ -519,17 +648,14 @@ impl Library {
                     .items_start()
                     .flex_wrap()
                     .gap(space::SM)
-                    .child(field().child(labelled_input(
-                        "Display name",
-                        Input::new(name).aria_label("Display name"),
-                    )))
-                    .child(with_banner_colour(
-                        field(),
+                    .child(field().child(widgets::field("Display name", name)))
+                    .child(field().child(widgets::colour_field(
+                        "Banner colour",
                         colour,
                         swatch,
                         swatch.is_none(),
                         cx,
-                    ))
+                    )))
                     .child(field().child(labelled_input(
                         "Username",
                         Input::new(identity).aria_label("Username").disabled(true),
@@ -549,7 +675,7 @@ impl Library {
                         cx,
                     ))
                     .child(
-                        Switch::new("preview-avatar")
+                        widgets::switch("preview-avatar")
                             .checked(self.show_avatar)
                             .accessibility_label("Show avatar")
                             .on_change(cx.listener(|this, value: &bool, _, cx| {
@@ -560,7 +686,7 @@ impl Library {
                     .child("Show avatar")
                     .when(self.show_avatar, |el| el.child(avatar("Ben", 2, 32.)))
                     .child(
-                        Checkbox::new("preview-errors")
+                        widgets::checkbox("preview-errors")
                             .debug_selector(|| "preview-errors".into())
                             .label("Show alerts")
                             .checked(self.show_errors)
@@ -575,11 +701,49 @@ impl Library {
                 "Release delay",
                 "How long the shortcut stays active after you let go.",
                 self.delay.clone(),
-                false,
+                stacked,
                 cx,
             ))
             .child(section("Notifications · tooltip and popup menu", cx))
             .child(h_flex().child(notifications))
+            .child(section("Dropdown · long device names", cx))
+            .child(wide_row(
+                "Speakers",
+                "Preview only.",
+                {
+                    let view = cx.weak_entity();
+                    let selected = self.device;
+                    widgets::dropdown(
+                        "sample-device",
+                        "Speakers",
+                        selected.to_owned(),
+                        cx,
+                        move |mut menu| {
+                            for device in [
+                                "System default",
+                                "Headphones",
+                                "Speakers (USB High Definition Audio Device)",
+                            ] {
+                                let view = view.clone();
+                                menu = menu.item(
+                                    widgets::dropdown_option(device, device == selected).on_click(
+                                        move |_, _, cx| {
+                                            view.update(cx, |this, cx| {
+                                                this.device = device;
+                                                cx.notify();
+                                            })
+                                            .ok();
+                                        },
+                                    ),
+                                );
+                            }
+                            menu
+                        },
+                    )
+                },
+                stacked,
+                cx,
+            ))
             .when(self.show_errors, |el| {
                 el.child(section("Error banner and unavailable conversation", cx))
                     .child(history_error(
@@ -608,18 +772,101 @@ fn section(label: &'static str, cx: &App) -> gpui::Div {
         .child(label)
 }
 
-impl Render for Library {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = palette(cx);
-        let examples = match self.page {
+impl Library {
+    fn examples(&self, stacked: bool, window: &Window, cx: &Context<Self>) -> gpui::AnyElement {
+        match self.page {
             "Messages" => self.messages(window, cx).into_any_element(),
             "Navigation" => self.navigation(cx).into_any_element(),
             "Voice" => self.voice(cx).into_any_element(),
             "Server settings" => self.server_controls(cx).into_any_element(),
-            _ => self.controls(cx).into_any_element(),
-        };
+            _ => self.controls(stacked, cx).into_any_element(),
+        }
+    }
+
+    fn select(&mut self, page: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = page;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn settings_body(
+        &self,
+        stacked: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let tabs = segment_group("library-tabs", "Component examples", cx)
+            .self_start()
+            .max_w_full()
+            .flex_wrap()
+            .children(PAGES.into_iter().map(|(page, _)| {
+                segment(format!("library-{page}"), page, self.page == page, cx)
+                    .flex_none()
+                    .on_click(cx.listener(move |this, _, w, cx| this.select(page, w, cx)))
+            }));
+        v_flex()
+            .track_focus(&self.focus)
+            .child(tabs)
+            .child(self.examples(stacked, window, cx))
+            .into_any_element()
+    }
+}
+
+impl Render for Library {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = palette(cx);
+        let width = window.viewport_size().width;
+        let icons_only = width < ui_px(640., cx);
+        let sidebar = if icons_only { 56. } else { 224. };
+        let stacked = width < ui_px(sidebar + 558., cx);
+        let inset = if stacked { space::LG } else { space::XL };
+        let examples = self.examples(stacked, window, cx);
+        let nav = v_flex()
+            .id("library-navigation")
+            .role(gpui::Role::Navigation)
+            .aria_label("Component library")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .p(space::SM)
+            .gap(ui(2.))
+            .children(PAGES.into_iter().map(|(page, icon)| {
+                let selected = self.page == page;
+                widgets::button(page)
+                    .ghost()
+                    .h(size::CHANNEL_ROW)
+                    .flex_none()
+                    .px(space::SM)
+                    .accessibility_label(page)
+                    .toggled(selected)
+                    .debug_selector(move || format!("library-{page}"))
+                    .when(selected, |b| b.bg(colors.selected))
+                    .when(icons_only, |b| b.tooltip(page))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap(space::SM)
+                            .when(icons_only, |row| row.justify_center())
+                            .child(
+                                div()
+                                    .text_color(if selected {
+                                        colors.accent
+                                    } else {
+                                        colors.secondary
+                                    })
+                                    .child(icon),
+                            )
+                            .when(!icons_only, |row| row.child(page)),
+                    )
+                    .on_click(cx.listener(move |this, _, w, cx| this.select(page, w, cx)))
+            }));
         h_flex()
+            .track_focus(&self.focus)
             .key_context("ComponentLibrary")
+            .on_action(cx.listener(|_, _: &gpui_component::input::Escape, _, cx| {
+                cx.emit(gpui::DismissEvent);
+                cx.stop_propagation();
+            }))
             .size_full()
             .items_stretch()
             .bg(colors.chat)
@@ -628,56 +875,44 @@ impl Render for Library {
             .child(
                 v_flex()
                     .flex_none()
-                    .w(ui(186.))
+                    .w(ui(sidebar))
                     .bg(colors.navigation)
-                    .p(space::MD)
-                    .gap(space::XS)
-                    .child(div().p(space::SM).type_role(Role::Title).child("Developer"))
-                    .child(
-                        div()
-                            .p(space::SM)
-                            .type_role(Role::Section)
+                    .child(crate::app::sidebar_header(
+                        (!icons_only).then_some("Component library"),
+                        widgets::icon_button("library-back", IconName::ArrowLeft, "Back")
+                            .with_size(gpui_component::Size::Medium)
+                            .debug_selector(|| "library-back".into())
                             .text_color(colors.secondary)
-                            .child("Component library"),
-                    )
-                    .children(
-                        [
-                            "Messages",
-                            "Navigation",
-                            "Voice",
-                            "Controls",
-                            "Server settings",
-                        ]
-                        .into_iter()
-                        .map(|page| {
-                            let selected = self.page == page;
-                            Button::new(page)
-                                .ghost()
-                                .toggled(selected)
-                                .debug_selector(move || format!("library-{page}"))
-                                .when(selected, |b| b.bg(colors.selected))
-                                .child(div().w_full().type_role(Role::Navigation).child(page))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.page = page;
-                                    cx.notify();
-                                }))
-                        }),
-                    ),
+                            .tooltip("Back (Esc)")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(gpui::DismissEvent))),
+                        window,
+                        cx,
+                    ))
+                    .child(nav),
             )
             .child(
-                div()
-                    .id(self.page)
+                v_flex()
                     .flex_1()
                     .min_w_0()
-                    .overflow_y_scroll()
-                    .p(space::LG)
+                    .border_l_1()
+                    .border_color(colors.rule)
                     .child(
-                        div()
+                        crate::app::main_header(window, cx)
+                            .pl(inset)
                             .type_role(Role::Title)
                             .text_color(colors.heading)
-                            .child(self.page),
+                            .child(div().min_w_0().truncate().child(self.page)),
                     )
-                    .child(examples),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .id(self.page)
+                            .px(inset)
+                            .pb(inset)
+                            .child(examples),
+                    ),
             )
     }
 }

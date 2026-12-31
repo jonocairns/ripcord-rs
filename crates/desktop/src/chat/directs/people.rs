@@ -6,12 +6,13 @@ use gpui::{
     Subscription, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
-    button::{Button, ButtonCustomVariant, ButtonVariants as _},
+    Icon, Sizable as _, WindowExt as _,
+    button::{ButtonCustomVariant, ButtonVariants as _},
     dialog::DialogId,
     h_flex,
     input::{Backspace, Enter, Input, InputEvent, InputState, MoveDown, MoveUp},
     live_region::LiveRegion,
+    scroll::Scrollbar,
     tooltip::Tooltip,
     v_flex,
 };
@@ -26,6 +27,7 @@ use super::{
     presence_label,
 };
 use crate::theme::{Role, TypeStyle as _, palette, radius, size, space};
+use crate::widgets;
 use crate::{messages::MessageError, net};
 
 pub(super) enum Purpose {
@@ -47,6 +49,7 @@ struct People {
     active: Option<i64>,
     active_row: usize,
     scroll: ScrollHandle,
+    body_scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -73,7 +76,6 @@ impl ChatView {
                 let people = cx.entity();
                 crate::app::open_dialog(window, cx, move |dialog, _, cx| {
                     dialog
-                        .centered()
                         .title(title)
                         .on_ok(|_, _, _| false)
                         .w(crate::ui_px(480., cx))
@@ -89,6 +91,7 @@ impl ChatView {
             active: None,
             active_row: 0,
             scroll: ScrollHandle::new(),
+            body_scroll: ScrollHandle::new(),
             _subscriptions: vec![
                 cx.observe(&chat, |_, _, cx| cx.notify()),
                 cx.subscribe(&search, |this, _, event, cx| {
@@ -261,7 +264,7 @@ impl People {
             .child(identity)
             .when(chat.state.can_send_direct(id), |el| {
                 el.child(
-                    Button::new(("message", id as u64))
+                    widgets::button(("message", id as u64))
                         .small()
                         .secondary()
                         .label("Message")
@@ -276,7 +279,7 @@ impl People {
                 )
             })
             .child(
-                Button::new(("block", id as u64))
+                widgets::button(("block", id as u64))
                     .ghost()
                     .small()
                     .when(blocked, |el| {
@@ -285,7 +288,6 @@ impl People {
                     })
                     .when(!blocked, |el| {
                         el.icon(IconName::Ban)
-                            .cursor_pointer()
                             .text_color(palette(cx).secondary)
                             .tooltip(format!("Block {name}"))
                             .accessibility_label(format!("Block {name}"))
@@ -324,9 +326,9 @@ impl People {
         };
         let chips = self.selected.iter().map(|&id| {
             let name = chat.direct_member_name(id);
-            Button::new(("remove", id as u64))
+            widgets::button(("remove", id as u64))
                 .small()
-                .disabled(self.creating)
+                .when(self.creating, widgets::disable)
                 .custom(
                     ButtonCustomVariant::new(cx)
                         .color(colors.accent)
@@ -344,11 +346,14 @@ impl People {
                 .child(Icon::new(gpui_component::IconName::Close).size_3())
                 .on_click(cx.listener(move |this, _, window, cx| this.toggle(id, window, cx)))
         });
-        let confirm = Button::new("confirm-recipients")
+        let confirm = widgets::button("confirm-recipients")
             .primary()
             .label(if group { "Start new group" } else { "Message" })
-            .loading(self.creating)
-            .disabled(!eligible || self.selected.is_empty() || (group && ids.len() < 2))
+            .when(self.creating, widgets::loading)
+            .when(
+                !eligible || self.selected.is_empty() || (group && ids.len() < 2),
+                widgets::disable,
+            )
             .debug_selector(|| "confirm-recipients".into())
             .on_click(cx.listener(move |this, _, window, cx| {
                 if group {
@@ -525,7 +530,7 @@ impl Render for People {
                     .directory_row(id, chat, identity, cx)
                     .into_any_element();
             }
-            let button = Button::new(("recipient", id as u64))
+            let button = widgets::button(("recipient", id as u64))
                 .custom(
                     ButtonCustomVariant::new(cx)
                         .hover(colors.hover)
@@ -536,7 +541,7 @@ impl Render for People {
                 .h(size::MEMBER_ROW)
                 .px(space::SM)
                 .toggled(checked)
-                .disabled(disabled)
+                .when(disabled, widgets::disable)
                 .accessibility_label(format!("{name}, {status}"))
                 .debug_selector(move || format!("recipient-{id}"))
                 .tooltip(name)
@@ -611,6 +616,10 @@ impl Render for People {
                     .p(space::XS)
                     .m(-space::XS)
                     .overflow_y_scroll()
+                    .track_scroll(&self.body_scroll)
+                    .when(self.body_scroll.max_offset().y > px(0.), |el| {
+                        el.pr(px(16.))
+                    })
             })
             .child(
                 LiveRegion::new("people-status", announcement)
@@ -628,16 +637,14 @@ impl Render for People {
                     ),
                 ];
                 el.child(
-                    h_flex()
+                    widgets::segment_group("member-filter", "Member filter", cx)
                         .flex_none()
-                        .gap(space::XS)
+                        .self_start()
+                        .max_w_full()
+                        .flex_wrap()
                         .children(tabs.into_iter().map(|(id, label, blocked)| {
-                            Button::new(id)
+                            widgets::segment(id, label, only_blocked == blocked, cx)
                                 .small()
-                                .ghost()
-                                .selected(only_blocked == blocked)
-                                .label(label)
-                                .debug_selector(move || id.into())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.purpose = if blocked {
                                         Purpose::Blocked
@@ -709,28 +716,44 @@ impl Render for People {
             })
             .child(self.search_field(&members, cx))
             .child(
-                v_flex()
-                    .id("people-results")
+                div()
+                    .relative()
                     .flex_1()
-                    .gap(crate::ui(2.))
                     .min_h(crate::ui(48.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .children(rows)
-                    .when(members.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .id("no-members")
-                                .debug_selector(|| "no-members".into())
-                                .type_role(Role::Label)
-                                .text_color(colors.secondary)
-                                .text_center()
-                                .py(space::MD)
-                                .child(empty),
-                        )
-                    }),
+                    .child(
+                        v_flex()
+                            .id("people-results")
+                            .h_full()
+                            .gap(crate::ui(2.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .when(self.scroll.max_offset().y > px(0.), |el| el.pr(px(16.)))
+                            .children(rows)
+                            .when(members.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .id("no-members")
+                                        .debug_selector(|| "no-members".into())
+                                        .type_role(Role::Label)
+                                        .text_color(colors.secondary)
+                                        .text_center()
+                                        .py(space::MD)
+                                        .child(empty),
+                                )
+                            }),
+                    )
+                    .child(Scrollbar::vertical(&self.scroll)),
             )
             .when(!directory, |el| el.child(self.selection(chat, cx)))
-            .into_any_element()
+            .map(|body| {
+                if caption == px(0.) {
+                    body.into_any_element()
+                } else {
+                    div()
+                        .child(body)
+                        .child(Scrollbar::vertical(&self.body_scroll))
+                        .into_any_element()
+                }
+            })
     }
 }

@@ -7,14 +7,11 @@ use gpui::{
     Point, Size, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point,
     prelude::FluentBuilder as _, px,
 };
-use gpui_component::{
-    Sizable as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-};
+use gpui_component::{Sizable as _, button::ButtonVariants as _, h_flex};
 
 use super::{Frame, Stage};
 use crate::theme::{palette, radius, space, ui};
+use crate::widgets;
 
 #[derive(Clone, Copy, Default)]
 struct Layout {
@@ -156,7 +153,7 @@ impl Zoom {
                     ("zoom-in", "Zoom in", "+".to_owned(), view.scale + 0.1),
                 ]
                 .map(|(id, title, label, scale)| {
-                    Button::new(id)
+                    widgets::button(id)
                         .ghost()
                         .xsmall()
                         .label(label)

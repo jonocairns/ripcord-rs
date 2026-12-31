@@ -6,9 +6,10 @@ use gpui::{
     relative,
 };
 use gpui_component::{
-    Disableable as _, Icon, Sizable as _,
+    Icon, Sizable as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
+    scroll::ScrollableElement as _,
     tooltip::Tooltip,
     v_flex,
 };
@@ -23,6 +24,7 @@ use super::{ChatView, member_avatar};
 use crate::{
     media::capture,
     theme::{Role, TypeStyle as _, logical, palette, radius, space, ui, ui_px},
+    widgets,
 };
 
 #[derive(Clone, Copy)]
@@ -41,8 +43,7 @@ pub(crate) fn call_control(
     cx: &App,
 ) -> Button {
     let colors = palette(cx);
-    let button = Button::new(id)
-        .cursor_pointer()
+    let button = widgets::button(id)
         .icon(icon)
         .with_size(ui_px(24., cx))
         .flex_none()
@@ -78,7 +79,6 @@ pub(crate) fn account_control(button: Button, cx: &App) -> Button {
         .size(ui(28.))
         .rounded(ui_px(8., cx))
         .text_color(palette(cx).secondary)
-        .cursor_pointer()
 }
 
 pub(crate) fn mixer_control(id: &'static str, muted: bool, compact: bool, cx: &App) -> Button {
@@ -215,24 +215,19 @@ impl ChatView {
                     .flex_none()
                     .when(tiny, |el| el.flex_col_reverse())
                     .child(
-                        Button::new("toggle-previews")
-                            .debug_selector(|| "toggle-previews".into())
-                            .ghost()
-                            .small()
-                            .cursor_pointer()
-                            .icon(if collapsed {
-                                IconName::ChevronRight
-                            } else {
-                                IconName::ChevronDown
-                            })
-                            .accessibility_label(toggle)
-                            .tooltip(toggle)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(session) = &this.voice.read(cx).session {
-                                    session.set_previews_collapsed(!collapsed);
-                                    cx.notify();
-                                }
-                            })),
+                        widgets::icon_button(
+                            "toggle-previews",
+                            widgets::chevron(!collapsed),
+                            toggle,
+                        )
+                        .debug_selector(|| "toggle-previews".into())
+                        .aria_expanded(!collapsed)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(session) = &this.voice.read(cx).session {
+                                session.set_previews_collapsed(!collapsed);
+                                cx.notify();
+                            }
+                        })),
                     )
                     .child(
                         div()
@@ -290,11 +285,10 @@ impl ChatView {
                         }),
                 )
                 .child(
-                    Button::new(stop_id)
+                    widgets::button(stop_id)
                         .debug_selector(move || stop_id.into())
                         .danger()
                         .small()
-                        .cursor_pointer()
                         .icon(icon)
                         .when(!tiny, |b| b.label("Stop"))
                         .accessibility_label(stop_label)
@@ -346,7 +340,6 @@ impl ChatView {
     ) -> impl IntoElement {
         let colors = palette(cx);
         let voice = self.voice.read(cx);
-        let buttons = self.call_buttons(Some(width), window, cx);
         let compact = width < logical(ui(320.))
             || (width < super::CHAT_WIDTH && crate::app::windows_frame(window, cx));
         let channel = self.state.channels.get(&id).map_or("Voice", |c| &c.name);
@@ -409,6 +402,9 @@ impl ChatView {
             .bg(colors.stage)
             .child(
                 crate::app::main_header(window, cx)
+                    .when(crate::app::split_chat_caption(window, cx), |el| {
+                        el.px(space::SM)
+                    })
                     .gap(space::SM)
                     .bg(colors.chat)
                     .text_color(colors.secondary)
@@ -425,9 +421,8 @@ impl ChatView {
                         el.child(div().flex_none().type_role(Role::Timestamp).child(status))
                     })
                     .child(
-                        Button::new("back-to-chat")
+                        widgets::button("back-to-chat")
                             .occlude()
-                            .cursor_pointer()
                             .debug_selector(|| "back-to-chat".into())
                             .ml_auto()
                             .ghost()
@@ -450,7 +445,7 @@ impl ChatView {
                         .id("voice-tiles")
                         .flex_1()
                         .min_h_0()
-                        .overflow_y_scroll()
+                        .overflow_y_scrollbar()
                         .px(space::XL)
                         .py(space::MD)
                         .child(div().mt_auto())
@@ -459,21 +454,30 @@ impl ChatView {
                 )
             })
             .child(
-                h_flex()
-                    .flex_none()
-                    .flex_wrap()
-                    .justify_center()
-                    .gap(space::SM)
+                self.call_controls(id, width, window, cx)
                     .pb(space::LG)
                     .pt(space::SM)
-                    .when(narrow_stage(width), |el| el.gap(space::XS).pb(space::SM))
-                    .child(buttons.camera)
-                    .child(buttons.mic)
-                    .child(buttons.sound)
-                    .child(self.audio_mixer(id, Some(width), cx))
-                    .child(buttons.share)
-                    .child(buttons.leave),
+                    .when(narrow_stage(width), |el| el.pb(space::SM)),
             )
+    }
+
+    pub(crate) fn call_controls(&self, id: i64, width: Pixels, window: &Window, cx: &App) -> Div {
+        let buttons = self.call_buttons(Some(width), window, cx);
+        h_flex()
+            .flex_none()
+            .flex_wrap()
+            .justify_center()
+            .gap(if narrow_stage(width) {
+                space::XS
+            } else {
+                space::SM
+            })
+            .child(buttons.camera)
+            .child(buttons.mic)
+            .child(buttons.sound)
+            .child(self.audio_mixer(id, Some(width), cx))
+            .child(buttons.share)
+            .child(buttons.leave)
     }
 
     pub(super) fn audio_mixer(
@@ -569,7 +573,7 @@ impl ChatView {
         } else {
             (badge.to_owned(), format!("{action}: {name}’s {what}"))
         };
-        Button::new((id, user as u64))
+        widgets::button((id, user as u64))
             .debug_selector(move || {
                 if tile {
                     format!("tile-{id}-{user}")
@@ -587,7 +591,9 @@ impl ChatView {
             // Outside the call, the badge still reports who's streaming.
             .when(sid.is_none() && !watching, |b| {
                 let colors = palette(cx);
-                b.disabled(true).bg(colors.raised).text_color(colors.danger)
+                b.map(widgets::disable)
+                    .bg(colors.raised)
+                    .text_color(colors.danger)
             })
             .tooltip(label)
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -654,7 +660,7 @@ impl ChatView {
             } else {
                 "Mute"
             },
-            if muted || held_mute || listen_only {
+            if (muted && !held) || held_mute || listen_only {
                 IconName::MicOff
             } else {
                 IconName::Mic
@@ -667,7 +673,7 @@ impl ChatView {
                 Normal
             },
         )
-        .when(listen_only, |b| b.disabled(true).cursor_default())
+        .when(listen_only, widgets::disable)
         .toggled(muted)
         .on_click(window.listener_for(&self.voice, move |voice, _, _, cx| {
             voice.set_muted(!muted, cx)
@@ -703,9 +709,7 @@ impl ChatView {
         .when(compact, |b| {
             b.flex_1().label(if sharing { "Stop" } else { "Share" })
         })
-        .when(!(sharing || allowed.screen && can_start), |b| {
-            b.disabled(true).cursor_default()
-        })
+        .when(!(sharing || allowed.screen && can_start), widgets::disable)
         .toggled(sharing)
         .on_click(
             window.listener_for(&self.voice, move |voice, _, window, cx| {
@@ -731,9 +735,7 @@ impl ChatView {
             if camera { Active } else { Silenced },
         )
         .when(compact, |b| b.flex_1().label("Camera"))
-        .when(!(camera || allowed.camera && can_start), |b| {
-            b.disabled(true).cursor_default()
-        })
+        .when(!(camera || allowed.camera && can_start), widgets::disable)
         .toggled(camera)
         .on_click(window.listener_for(&self.voice, move |voice, _, _, cx| {
             voice.set_camera(!camera, cx)

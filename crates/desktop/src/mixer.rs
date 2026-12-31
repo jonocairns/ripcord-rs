@@ -7,14 +7,14 @@ use std::{
 
 use gpui::{
     Anchor, App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    SharedString, Styled as _, Window, div,
 };
 use gpui_component::{
-    Sizable as _,
-    button::{Button, ButtonVariants as _},
+    button::Button,
     h_flex,
     popover::Popover,
-    slider::{Slider, SliderEvent, SliderState},
+    scroll::ScrollableElement as _,
+    slider::{SliderEvent, SliderState},
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -27,6 +27,7 @@ use crate::{
     media::audio::{Channel, Level, Mix},
     theme::{Role, TypeStyle as _, palette, radius, space, ui, ui_px},
     voice::identity,
+    widgets,
 };
 
 #[derive(Default)]
@@ -203,44 +204,41 @@ impl RenderOnce for Volume {
         h_flex()
             .gap(space::SM)
             .child(
-                Button::new(SharedString::from(toggle_id.clone()))
-                    .debug_selector(move || toggle_id.clone())
-                    .ghost()
-                    .small()
-                    .cursor_pointer()
-                    .icon(if level.muted {
+                widgets::icon_button(
+                    SharedString::from(toggle_id.clone()),
+                    if level.muted {
                         IconName::VolumeX
                     } else {
                         IconName::Volume2
-                    })
-                    .text_color(if level.muted {
-                        colors.silenced
-                    } else {
-                        colors.body
-                    })
-                    .accessibility_label(action.clone())
-                    .tooltip(action)
-                    .on_click(move |_, _, cx| {
-                        output.update(cx, |output, cx| {
-                            let mut level = output.level(&channel);
-                            level.muted = !level.muted;
-                            output.mix.lock().unwrap().set(&channel, level);
-                            output.save(&channel);
-                            cx.notify();
-                        });
-                    }),
+                    },
+                    action,
+                )
+                .debug_selector(move || toggle_id.clone())
+                .text_color(if level.muted {
+                    colors.silenced
+                } else {
+                    colors.body
+                })
+                .on_click(move |_, _, cx| {
+                    output.update(cx, |output, cx| {
+                        let mut level = output.level(&channel);
+                        level.muted = !level.muted;
+                        output.mix.lock().unwrap().set(&channel, level);
+                        output.save(&channel);
+                        cx.notify();
+                    });
+                }),
             )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .debug_selector(move || format!("volume-{id}"))
-                    .child(
-                        Slider::new(&slider)
-                            .bg(colors.accent)
-                            .text_color(colors.accent)
-                            .accessibility_label(format!("{label} volume in percent")),
-                    ),
+                    .child(widgets::slider(
+                        &slider,
+                        format!("{label} volume in percent"),
+                        cx,
+                    )),
             )
             .child(
                 div()
@@ -284,7 +282,8 @@ pub(crate) fn popover(
             };
             let mut rows = v_flex()
                 .id("mix-levels")
-                .overflow_y_scroll()
+                .h_auto()
+                .overflow_y_scrollbar()
                 .gap(space::SM)
                 .w(ui(272.))
                 .max_h((window.viewport_size().height * 0.56).min(ui_px(440., cx)))

@@ -14,6 +14,7 @@ use gpui::{
 use gpui_component::{
     Colorize as _, Theme, ThemeMode,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
+    scroll::ScrollbarMode,
 };
 
 const BASE: f32 = 16.;
@@ -243,10 +244,11 @@ pub(crate) fn zoom_size(percent: u16) -> Pixels {
     px(BASE * f32::from(percent) / 100.)
 }
 
-// gpui-component stores radii as pixels. Recompute from the design sizes on
+// gpui-component stores these sizes as pixels. Recompute from the design sizes on
 // every zoom change, never from the previously resolved values.
 fn set_zoom(theme: &mut Theme, percent: u16) {
     theme.font_size = zoom_size(percent);
+    theme.sheet.margin_top = size::HEADER.to_pixels(theme.font_size);
     theme.mono_font_size = ui(13.).to_pixels(theme.font_size);
     theme.radius = radius::CONTROL.to_pixels(theme.font_size);
     theme.radius_lg = radius::PANEL.to_pixels(theme.font_size);
@@ -260,6 +262,7 @@ pub(crate) fn init(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |theme| {
         theme.font_family = "Figtree".into();
+        theme.scrollbar_mode = ScrollbarMode::Always;
         set_zoom(theme, 100);
     });
     apply_palette(&QUIET, cx);

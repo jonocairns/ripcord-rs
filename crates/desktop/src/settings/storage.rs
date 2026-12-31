@@ -1,5 +1,4 @@
 use super::*;
-use gpui_component::switch::Switch;
 use ripcord_client::protocol::{
     StorageOverflowAction::{self, DeleteOldFiles, Prevent, Unknown},
     StorageSettings,
@@ -210,7 +209,7 @@ impl SettingsView {
         let colors = palette(cx);
         let busy = self.storage.pending.is_some();
         let dirty = self.storage.dirty(cx);
-        let refresh = Button::new("refresh-storage")
+        let refresh = widgets::button("refresh-storage")
             .outline()
             .small()
             .label(if busy && !dirty {
@@ -218,7 +217,7 @@ impl SettingsView {
             } else {
                 "Refresh"
             })
-            .disabled(busy || dirty)
+            .when(busy || dirty, widgets::disable)
             .on_click(cx.listener(|this, _, window, cx| this.request_storage(None, window, cx)));
         let error = self
             .storage
@@ -278,7 +277,7 @@ impl SettingsView {
         });
         let overflow = |id, label, detail, action| {
             controls::choice(id, None, label, detail, editor.overflow == action, cx)
-                .disabled(busy)
+                .when(busy, widgets::disable)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(e) = &mut this.storage.editor {
                         e.overflow = action;
@@ -301,11 +300,10 @@ impl SettingsView {
                         .bg(if full { colors.danger } else { colors.accent }),
                 )
         });
-        let uploads = Switch::new("allow-uploads")
+        let uploads = widgets::switch("allow-uploads")
             .accessibility_label("Allow uploads")
             .checked(editor.uploads)
-            .disabled(busy)
-            .color(colors.accent)
+            .when(busy, widgets::disable)
             .on_change(cx.listener(|this, checked: &bool, _, cx| {
                 if let Some(e) = &mut this.storage.editor {
                     e.uploads = *checked;
@@ -355,18 +353,18 @@ impl SettingsView {
         let busy = self.storage.pending.is_some();
         self.storage.dirty(cx).then(|| {
             controls::save_bar(
-                Button::new("cancel-storage")
+                widgets::button("cancel-storage")
                     .label("Cancel")
-                    .disabled(busy)
+                    .when(busy, widgets::disable)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.storage.editor = Some(Editor::new(saved, window, cx));
                         this.storage.error = None;
                         cx.notify();
                     })),
-                Button::new("save-storage")
+                widgets::button("save-storage")
                     .label(if busy { "Saving…" } else { "Save storage" })
                     .debug_selector(|| "save-storage".into())
-                    .disabled(busy || editor.changes(cx).is_none())
+                    .when(busy || editor.changes(cx).is_none(), widgets::disable)
                     .on_click(cx.listener(|this, _, window, cx| this.save_storage(window, cx))),
                 cx,
             )

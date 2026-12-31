@@ -10,11 +10,12 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 use gpui_component::{
-    Disableable as _, Icon, Sizable as _, WindowExt as _,
+    Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::InputState,
-    menu::{ContextMenuExt as _, PopupMenuItem},
+    menu::ContextMenuExt as _,
+    scroll::ScrollableElement as _,
     tooltip::Tooltip,
     v_flex,
 };
@@ -26,10 +27,11 @@ use ripcord_client::protocol::{
 };
 
 use super::{
-    ChatView, Destination, call, member_avatar, navigation_heading, presence_avatar,
-    presence_label, sidebar_row, unread_badge,
+    ChatView, Destination, call, member_avatar, presence_avatar, presence_label, sidebar_row,
+    unread_badge,
 };
 use crate::theme::{HoverButton, Role, TypeStyle as _, palette, size, space};
+use crate::widgets;
 use people::Purpose;
 
 const RECENT: usize = 6;
@@ -176,7 +178,7 @@ impl ChatView {
                 .child(div().min_w_0().child(gpui::text!(reason)))
                 .when_some(unblock, |el, id| {
                     el.child(
-                        Button::new("direct-unblock")
+                        widgets::button("direct-unblock")
                             .small()
                             .outline()
                             .label("Unblock")
@@ -301,44 +303,18 @@ impl ChatView {
                 .pt(space::XS)
                 .when(back, |el| {
                     el.child(
-                        Button::new("back-to-server")
-                            .cursor_pointer()
-                            .ghost()
-                            .small()
-                            .icon(IconName::ArrowLeft)
-                            .tooltip("Back to server members")
-                            .accessibility_label("Back to server members")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.select(None, window, cx)),
-                            ),
+                        widgets::icon_button(
+                            "back-to-server",
+                            IconName::ArrowLeft,
+                            "Back to server members",
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| this.select(None, window, cx))),
                     )
                 })
                 .child(
-                    Button::new("inbox-toggle")
-                        .cursor_pointer()
-                        .ghost()
-                        .small()
-                        .text_color(colors.secondary)
-                        .min_w_0()
+                    widgets::section_toggle("inbox-toggle", "Direct Messages", open, cx)
                         .flex_1()
-                        .aria_expanded(open)
                         .accessibility_label(format!("Direct Messages, {total} unread"))
-                        .debug_selector(|| "inbox-toggle".into())
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(space::XS)
-                                .child(navigation_heading(cx).child("Direct Messages"))
-                                .child(
-                                    Icon::new(if open {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    })
-                                    .size_3p5(),
-                                ),
-                        )
                         .when(!open && total > 0, |el| el.child(unread_badge(total, cx)))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.inbox_open = !this.inbox_open;
@@ -351,9 +327,7 @@ impl ChatView {
                         .ghost()
                         .small()
                         .tooltip("New message")
-                        .when(can_send, |button| {
-                            button.cursor_pointer().text_color(colors.secondary)
-                        })
+                        .when(can_send, |button| button.text_color(colors.secondary))
                         .icon(IconName::Plus);
                     if can_send {
                         HoverButton("compose-direct", new_message).into_any_element()
@@ -363,13 +337,8 @@ impl ChatView {
                 })
                 .child(HoverButton(
                     "people",
-                    Button::new("server-members")
-                        .cursor_pointer()
-                        .ghost()
-                        .small()
+                    widgets::icon_button("server-members", IconName::Users, "Server members")
                         .text_color(colors.secondary)
-                        .icon(IconName::Users)
-                        .accessibility_label("Server members")
                         .tooltip("Find server members and manage blocked people")
                         .debug_selector(|| "server-members".into())
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -475,19 +444,24 @@ impl ChatView {
                     )
                     .context_menu(move |menu, _, _| {
                         let chat = chat.clone();
-                        menu.item(PopupMenuItem::new("Conversation details").on_click(
-                            move |_, window, cx| {
+                        menu.item(
+                            widgets::menu_action(
+                                "Conversation details",
+                                widgets::MenuAction::Plain,
+                                true,
+                            )
+                            .on_click(move |_, window, cx| {
                                 chat.update(cx, |this, cx| this.open_details(target, window, cx))
                                     .ok();
-                            },
-                        ))
+                            }),
+                        )
                     })
                     .into_any_element(),
             );
         }
         if has_more {
             rows.push(
-                Button::new("show-all-directs")
+                widgets::button("show-all-directs")
                     .ghost()
                     .small()
                     .text_color(colors.secondary)
@@ -510,10 +484,13 @@ impl ChatView {
     }
 
     pub(super) fn new_message_button(&self, id: &'static str, cx: &Context<Self>) -> Button {
-        Button::new(id)
+        widgets::button(id)
             .accessibility_label("New message")
             .debug_selector(move || id.into())
-            .disabled(!self.state.has_permission(Permission::SendMessages))
+            .when(
+                !self.state.has_permission(Permission::SendMessages),
+                widgets::disable,
+            )
             .on_click(
                 cx.listener(|this, _, window, cx| this.open_people(Purpose::Message, window, cx)),
             )
@@ -523,13 +500,13 @@ impl ChatView {
         &self,
         target: Destination,
         compact: bool,
+        narrow: bool,
         cx: &Context<Self>,
     ) -> Button {
         let name = self.direct_title(target);
         let colors = palette(cx);
         let (face, detail, _) = self.direct_identity(target, false, colors.chat, cx);
-        Button::new("direct-details")
-            .cursor_pointer()
+        widgets::button("direct-details")
             .ghost()
             .flex_shrink_1()
             .min_w_0()
@@ -538,7 +515,7 @@ impl ChatView {
             .accessibility_label(format!("Conversation details for {name}, {detail}"))
             .tooltip(format!("{name} · Conversation details"))
             .debug_selector(|| "direct-details".into())
-            .child(face)
+            .when(!narrow, |button| button.child(face))
             .child(
                 self.direct_label(target, name)
                     .type_role(Role::Title)
@@ -565,7 +542,6 @@ impl ChatView {
                 .update(cx, |this, cx| this.render_details(target, window, cx))
                 .ok();
             dialog
-                .centered()
                 .title("Conversation details")
                 .w(crate::ui_px(460., cx))
                 .children(content)
@@ -603,7 +579,8 @@ impl ChatView {
             .aria_label("Conversation members")
             .gap(crate::ui(2.))
             .max_h((window.viewport_size().height - scaled(260.)).clamp(scaled(84.), scaled(340.)))
-            .overflow_y_scroll()
+            .h_auto()
+            .overflow_y_scrollbar()
             .children(participants.iter().map(|&id| {
                 let member = self.state.members.get(&id);
                 let name = self.direct_member_name(id);
@@ -651,7 +628,7 @@ impl ChatView {
             .border_color(colors.rule)
             .pt(space::MD)
             .child(
-                Button::new("start-new-group")
+                widgets::button("start-new-group")
                     .secondary()
                     .small()
                     .icon(IconName::Plus)
@@ -666,7 +643,10 @@ impl ChatView {
                         "Start a separate group without sharing previous messages"
                     })
                     .debug_selector(|| "start-new-group".into())
-                    .disabled(unavailable || participants.len() >= 9 || denied)
+                    .when(
+                        unavailable || participants.len() >= 9 || denied,
+                        widgets::disable,
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         window.close_dialog(cx);
                         this.open_people(Purpose::Fork(participants.clone()), window, cx)
@@ -676,7 +656,7 @@ impl ChatView {
             Destination::Peer(id) => {
                 let blocked = self.state.blocked_user_ids.contains(&id);
                 actions.child(
-                    Button::new("details-block")
+                    widgets::button("details-block")
                         .ghost()
                         .small()
                         .ml_auto()
@@ -695,7 +675,7 @@ impl ChatView {
             }
             Destination::Room(id) => actions
                 .child(
-                    Button::new("rename-group")
+                    widgets::button("rename-group")
                         .ghost()
                         .small()
                         .icon(IconName::Pencil)
@@ -708,7 +688,7 @@ impl ChatView {
                         })),
                 )
                 .child(
-                    Button::new("leave-group")
+                    widgets::button("leave-group")
                         .ghost()
                         .small()
                         .ml_auto()
@@ -748,43 +728,25 @@ impl ChatView {
         }
         let chat = cx.entity().downgrade();
         let name = self.direct_member_name(id);
-        crate::app::open_dialog(window, cx, move |dialog, _, cx| {
-            let chat = chat.clone();
-            let consequences = format!(
-                "You and {name} won’t be able to message each other directly or start new groups together. Existing groups won’t change."
-            );
-            let confirm = Button::new("confirm-block")
-                .danger()
-                .label("Block member")
-                .debug_selector(|| "confirm-block".into())
-                .on_click(move |_, window, cx| {
-                    window.close_dialog(cx);
-                    chat.update(cx, |this, cx| this.set_block(id, true, window, cx))
-                        .ok();
-                });
-            dialog
-                .centered()
-                .title(format!("Block {name}?"))
-                .w(crate::ui_px(410., cx))
-                .child(
-                    v_flex()
-                        .key_context("PeopleDialog")
-                        .gap(space::LG)
-                        .child(
-                            div()
-                                .type_role(Role::Label)
-                                .text_color(palette(cx).body)
-                                .child(gpui::text!(consequences)),
-                        )
-                        .child(
-                            h_flex()
-                                .gap(space::SM)
-                                .justify_end()
-                                .child(cancel())
-                                .child(confirm),
-                        ),
-                )
-        });
+        crate::app::confirm(
+            window,
+            cx,
+            "confirm-block",
+            "Block member",
+            "Cancel",
+            move |dialog, _| {
+                let consequences = format!(
+                    "You and {name} won’t be able to message each other directly or start new groups together. Existing groups won’t change."
+                );
+                dialog
+                    .title(format!("Block {name}?"))
+                    .description(gpui::text!(consequences))
+            },
+            move |window, cx| {
+                chat.update(cx, |this, cx| this.set_block(id, true, window, cx))
+                    .ok();
+            },
+        );
     }
 
     // The membership event and create reply can arrive in either order.
@@ -809,7 +771,6 @@ impl ChatView {
             let name = name.clone();
             let label = "Up to 64 characters. Leave blank to use members’ names.";
             dialog
-                .centered()
                 .title("Rename group")
                 .w(crate::ui_px(420., cx))
                 .child(
@@ -832,7 +793,7 @@ impl ChatView {
                         )
                         .child(
                             h_flex().justify_end().gap(space::SM).child(cancel()).child(
-                                Button::new("save-group-name")
+                                widgets::button("save-group-name")
                                     .primary()
                                     .label("Save")
                                     .debug_selector(|| "save-group-name".into())
@@ -861,51 +822,35 @@ impl ChatView {
 
     fn confirm_leave(&self, channel_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let chat = cx.entity().downgrade();
-        crate::app::open_dialog(window, cx, move |dialog, _, cx| {
-            let chat = chat.clone();
-            let warning =
-                "You’ll lose access to this conversation and its history on every device.";
-            dialog
-                .centered()
-                .title("Leave this group?")
-                .w(crate::ui_px(400., cx))
-                .child(
-                    v_flex()
-                        .gap(space::LG)
-                        .child(
-                            div()
-                                .type_role(Role::Label)
-                                .text_color(palette(cx).body)
-                                .child(warning),
-                        )
-                        .child(
-                            h_flex().justify_end().gap(space::SM).child(cancel()).child(
-                                Button::new("confirm-leave")
-                                    .danger()
-                                    .label("Leave group")
-                                    .debug_selector(|| "confirm-leave".into())
-                                    .on_click(move |_, window, cx| {
-                                        window.close_dialog(cx);
-                                        chat.update(cx, |this, cx| {
-                                            call::<LeaveGroup, _>(
-                                                &this.client,
-                                                LeaveGroupParams { channel_id },
-                                                window,
-                                                cx,
-                                                |_, _, _, _| {},
-                                            )
-                                        })
-                                        .ok();
-                                    }),
-                            ),
-                        ),
+        crate::app::confirm(
+            window,
+            cx,
+            "confirm-leave",
+            "Leave group",
+            "Cancel",
+            |dialog, _| {
+                dialog.title("Leave this group?").description(
+                    "You’ll lose access to this conversation and its history on every device.",
                 )
-        });
+            },
+            move |window, cx| {
+                chat.update(cx, |this, cx| {
+                    call::<LeaveGroup, _>(
+                        &this.client,
+                        LeaveGroupParams { channel_id },
+                        window,
+                        cx,
+                        |_, _, _, _| {},
+                    )
+                })
+                .ok();
+            },
+        );
     }
 }
 
 fn cancel() -> Button {
-    Button::new("cancel-direct")
+    widgets::button("cancel-direct")
         .ghost()
         .label("Cancel")
         .debug_selector(|| "cancel-direct".into())

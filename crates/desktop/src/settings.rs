@@ -23,15 +23,13 @@ use gpui::{
     Styled as _, StyledImage as _, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
-    checkbox::Checkbox,
-    dialog::{AlertDialog, DialogFooter},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     kbd::Kbd,
-    menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
+    scroll::Scrollbar,
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -65,8 +63,9 @@ use crate::{
     },
     media::{audio, capture, ptt},
     net,
-    theme::{HoverButton, Role as Type, TypeStyle as _, palette, radius, size, space, ui},
+    theme::{HoverButton, Role as Type, TypeStyle as _, palette, radius, resolve, size, space, ui},
     voice::{Prefs, Voice},
+    widgets::{self, field, labelled_input, segment, segment_group},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +80,8 @@ pub enum Page {
     Roles,
     Emoji,
     Storage,
+    #[cfg(debug_assertions)]
+    Library,
 }
 
 impl Page {
@@ -96,6 +97,8 @@ impl Page {
             Page::Roles => "Roles",
             Page::Invites => "Invites",
             Page::Emoji => "Emoji",
+            #[cfg(debug_assertions)]
+            Page::Library => "Component library",
         }
     }
 
@@ -111,6 +114,8 @@ impl Page {
             Page::Roles => IconName::Shield,
             Page::Invites => IconName::Link2,
             Page::Emoji => IconName::FaceSlightlySmiling,
+            #[cfg(debug_assertions)]
+            Page::Library => IconName::AppWindow,
         }
     }
 }
@@ -141,6 +146,20 @@ pub struct Inputs {
 }
 
 impl Inputs {
+    fn focused_draft_bounds(
+        &self,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
+        if self.bio.focus_handle(cx).is_focused(window) {
+            return Some(self.bio.read(cx).input_bounds());
+        }
+        [&self.name, &self.banner, &self.push_release_delay]
+            .into_iter()
+            .find(|input| input.focus_handle(cx).is_focused(window))
+            .map(|input| input.read(cx).input_bounds())
+    }
+
     fn reset_profile(&self, state: &State, window: &mut Window, cx: &mut gpui::App) {
         if let Some(me) = state.my_member() {
             self.name
@@ -183,6 +202,8 @@ fn input(
 }
 
 pub struct SettingsView {
+    #[cfg(debug_assertions)]
+    library: Option<Entity<crate::library::Library>>,
     client: Arc<Client>,
     /// The server's HTTP origin, for uploads and image URLs.
     origin: String,
@@ -201,6 +222,7 @@ pub struct SettingsView {
     pub renaming_emoji: Option<i64>,
     pub page: Page,
     page_changed: Option<std::time::Instant>,
+    navigation_scroll: gpui::ScrollHandle,
     appearance: Option<appearance::Preview>,
     storage: storage::Storage,
     pub inputs: Inputs,
@@ -269,27 +291,13 @@ fn heading(text: impl Into<SharedString>) -> impl IntoElement {
     div().type_role(Type::Title).child(text.into())
 }
 
-fn page_title(page: Page, detail: &'static str, cx: &gpui::App) -> gpui::Div {
-    v_flex()
+fn page_description(detail: &'static str, cx: &gpui::App) -> gpui::Div {
+    div()
         .flex_1()
         .min_w(ui(168.))
-        .gap(space::XS)
-        .child(
-            div()
-                .type_role(Type::Heading)
-                .text_color(palette(cx).heading)
-                .child(page.label()),
-        )
-        .child(
-            div()
-                .type_role(Type::Caption)
-                .text_color(palette(cx).secondary)
-                .child(detail),
-        )
-}
-
-fn settings_alert(dialog: AlertDialog, cx: &gpui::App) -> AlertDialog {
-    dialog.centered().width(crate::ui_px(420., cx))
+        .type_role(Type::Caption)
+        .text_color(palette(cx).secondary)
+        .child(detail)
 }
 
 fn section_break(cx: &gpui::App) -> gpui::Div {
@@ -357,93 +365,8 @@ pub(crate) fn wide_row(
         )
 }
 
-fn field(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
-    labelled_input(label, Input::new(input).aria_label(label))
-}
-
 fn inline_field(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
     div().flex_auto().min_w_0().child(field(label, input))
-}
-
-pub(crate) fn labelled_input(label: &'static str, input: impl IntoElement) -> impl IntoElement {
-    v_flex()
-        .gap(space::XS)
-        .child(div().type_role(Type::Label).child(label))
-        .child(input)
-}
-
-pub(crate) fn with_banner_colour(
-    form: gpui::Div,
-    input: &Entity<InputState>,
-    colour: Option<gpui::Hsla>,
-    invalid: bool,
-    cx: &gpui::App,
-) -> gpui::Div {
-    let colors = palette(cx);
-    form.child(labelled_input(
-        "Banner colour",
-        Input::new(input)
-            .aria_label("Banner colour")
-            .when_some(colour, |input, color| {
-                input.suffix(
-                    div()
-                        .size(ui(18.))
-                        .rounded(radius::SM)
-                        .bg(color)
-                        .border_1()
-                        .border_color(colors.rule),
-                )
-            }),
-    ))
-    .when(invalid, |el| {
-        el.child(
-            div()
-                .type_role(Type::Label)
-                .text_color(colors.danger)
-                .child("Use a hex colour like #5865f2."),
-        )
-    })
-}
-
-fn segment_group(
-    id: &'static str,
-    label: &'static str,
-    cx: &gpui::App,
-) -> gpui::Stateful<gpui::Div> {
-    h_flex()
-        .id(id)
-        .role(gpui::Role::Group)
-        .aria_label(label)
-        .rounded(radius::PANEL)
-        .p(space::XS)
-        .gap(space::XS)
-        .bg(palette(cx).navigation)
-}
-
-fn segment(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    selected: bool,
-    cx: &gpui::App,
-) -> Button {
-    let colors = palette(cx);
-    let id = id.into();
-    Button::new(id.clone())
-        .cursor_pointer()
-        .custom(
-            ButtonCustomVariant::new(cx)
-                .foreground(colors.secondary)
-                .hover_foreground(colors.heading)
-                .hover(colors.hover)
-                .active(colors.selected),
-        )
-        .selected(selected)
-        .toggled(selected)
-        .label(label)
-        .debug_selector(move || id.to_string())
-        .when(selected, |b| {
-            b.bg(colors.control_highlight).text_color(colors.heading)
-        })
 }
 
 fn list_metadata(cx: &gpui::App) -> gpui::Div {
@@ -544,8 +467,7 @@ impl SettingsView {
             })
             .detach();
         }
-        let focus = cx.focus_handle();
-        focus.focus(window, cx);
+        let focus = controls::page_focus(window, cx);
         cx.on_blur(&focus, window, |this, _, cx| this.stop_recording(cx))
             .detach();
         cx.observe_window_activation(window, |this, window, cx| {
@@ -563,6 +485,8 @@ impl SettingsView {
         })
         .detach();
         Self {
+            #[cfg(debug_assertions)]
+            library: None,
             focus,
             editing_banner: false,
             renaming_emoji: None,
@@ -579,6 +503,7 @@ impl SettingsView {
             password_request: None,
             page: Page::Account,
             page_changed: None,
+            navigation_scroll: gpui::ScrollHandle::new(),
             appearance: None,
             storage: storage::Storage::default(),
             inputs,
@@ -710,6 +635,8 @@ impl SettingsView {
         {
             pages.push(Page::Storage);
         }
+        #[cfg(debug_assertions)]
+        pages.push(Page::Library);
         pages
     }
 
@@ -724,6 +651,14 @@ impl SettingsView {
                 && let Some(voice) = self.voice(cx)
             {
                 voice.update(cx, |v, cx| v.set_mic_test(false, cx));
+            }
+            #[cfg(debug_assertions)]
+            {
+                self.library = (page == Page::Library).then(|| {
+                    let library = cx.new(|cx| crate::library::Library::new(window, cx));
+                    cx.observe(&library, |_, _, cx| cx.notify()).detach();
+                    library
+                });
             }
             self.page_changed = Some(cx.background_executor().now());
         }
@@ -930,12 +865,12 @@ impl SettingsView {
             "Listen locally before joining. Use headphones to avoid feedback."
         };
         let test = setting_row("Microphone test", detail, cx).child(
-            Button::new("test-mic")
+            widgets::button("test-mic")
                 .debug_selector(|| "test-mic".into())
                 .when(testing, |button| button.primary())
                 .when(!testing, |button| button.outline())
                 .label(if testing { "Stop test" } else { "Test mic" })
-                .disabled(in_call)
+                .when(in_call, widgets::disable)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(voice) = this.voice(cx) {
                         voice.update(cx, |v, cx| v.set_mic_test(!testing, cx));
@@ -950,10 +885,9 @@ impl SettingsView {
                       set: fn(&mut Prefs, bool)| {
             setting_row(label, detail, cx).child(
                 div().debug_selector(move || id.into()).child(
-                    gpui_component::switch::Switch::new(id)
+                    widgets::switch(id)
                         .checked(checked)
-                        .disabled(disabled)
-                        .color(colors.accent)
+                        .when(disabled, widgets::disable)
                         .accessibility_label(label)
                         .on_change(cx.listener(move |this, checked: &bool, window, cx| {
                             this.set_voice_prefs(|p| set(p, *checked), window, cx)
@@ -1066,7 +1000,7 @@ impl SettingsView {
                 .bg(colors.raised)
                 .border_color(if active { colors.accent } else { colors.rule })
                 .child(
-                    Button::new(record)
+                    widgets::button(record)
                         .ghost()
                         .min_h(ui(30.))
                         .px(space::SM)
@@ -1102,21 +1036,21 @@ impl SettingsView {
                 )
                 .when(chord.is_some() && !active, |el| {
                     el.child(
-                        Button::new(clear)
-                            .ghost()
-                            .small()
-                            .text_color(colors.secondary)
-                            .icon(gpui_component::IconName::Close)
-                            .tooltip("Clear shortcut")
-                            .accessibility_label(format!("Clear {label}"))
-                            .debug_selector(move || clear.into())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.stop_recording(cx);
-                                if let Some(keys) = &mut this.voice_keys {
-                                    keys[index] = None;
-                                }
-                                cx.notify();
-                            })),
+                        widgets::icon_button(
+                            clear,
+                            gpui_component::IconName::Close,
+                            format!("Clear {label}"),
+                        )
+                        .text_color(colors.secondary)
+                        .tooltip("Clear shortcut")
+                        .debug_selector(move || clear.into())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.stop_recording(cx);
+                            if let Some(keys) = &mut this.voice_keys {
+                                keys[index] = None;
+                            }
+                            cx.notify();
+                        })),
                     )
                 });
             shortcuts = shortcuts.child(setting_row(label, "", cx).child(control));
@@ -1135,31 +1069,6 @@ impl SettingsView {
         )
         .when(!stacked, |row| row.items_start())
         .mt(space::SM);
-        let actions = || {
-            h_flex()
-                .justify_end()
-                .mt(space::LG)
-                .gap(space::SM)
-                .child(
-                    Button::new("cancel-voice-keys")
-                        .ghost()
-                        .label("Cancel")
-                        .debug_selector(|| "cancel-voice-keys".into())
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.reset_voice_keys(window, cx)),
-                        ),
-                )
-                .child(
-                    Button::new("save-voice-keys")
-                        .primary()
-                        .label("Save shortcuts")
-                        .disabled(error.is_some())
-                        .debug_selector(|| "save-voice-keys".into())
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.save_voice_keys(window, cx)),
-                        ),
-                )
-        };
         page.child(section_break(cx))
             .child(shortcuts)
             .when_some(error.as_ref(), |el, error| {
@@ -1171,8 +1080,22 @@ impl SettingsView {
                 )
             })
             .child(delay)
-            .when(self.has_draft(Page::Voice, cx), |el| el.child(actions()))
             .into_any_element()
+    }
+
+    fn shortcut_actions(&self, cx: &Context<Self>) -> gpui::Div {
+        controls::save_bar(
+            widgets::button("cancel-voice-keys")
+                .label("Cancel")
+                .debug_selector(|| "cancel-voice-keys".into())
+                .on_click(cx.listener(|this, _, window, cx| this.reset_voice_keys(window, cx))),
+            widgets::button("save-voice-keys")
+                .label("Save shortcuts")
+                .when(self.shortcut_error().is_some(), widgets::disable)
+                .debug_selector(|| "save-voice-keys".into())
+                .on_click(cx.listener(|this, _, window, cx| this.save_voice_keys(window, cx))),
+            cx,
+        )
     }
 
     fn has_draft(&self, page: Page, cx: &gpui::App) -> bool {
@@ -1225,6 +1148,8 @@ impl SettingsView {
                         .is_some_and(|r| self.role_dirty(r, cx))
             }
             Page::Invites => !value(&inputs.invite_uses, cx).is_empty(),
+            #[cfg(debug_assertions)]
+            Page::Library => false,
             Page::Emoji => {
                 !value(&inputs.emoji_name, cx).is_empty()
                     || self
@@ -1283,60 +1208,35 @@ impl SettingsView {
         let message = format!(
             "Returning to {destination} discards only unsaved edits in {pages}. Changes already applied stay in effect."
         );
-        let discard = cx.focus_handle();
-        window.open_alert_dialog(cx, move |dialog, window, cx| {
-            let discard = discard.clone();
-            let leave = leave.clone();
-            let confirm = leave.clone();
-            let view = view.clone();
-            // The stock alert maps Enter to OK even when Keep editing has focus.
-            dialog
-                .centered()
-                .width(
-                    crate::ui_px(420., cx)
-                        .min(window.viewport_size().width - crate::ui_px(24., cx)),
-                )
-                .title("Discard unsaved changes?")
-                .description(message.clone())
-                .when_some(review, |dialog, page| {
-                    dialog.child(
-                        Button::new("review-draft")
-                            .outline()
-                            .w_full()
-                            .icon(page.icon())
-                            .label(format!("Review {}", page.label()))
-                            .debug_selector(|| "review-draft".into())
-                            .on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
-                                view.update(cx, |this, cx| this.open(page, window, cx)).ok();
-                            }),
-                    )
-                })
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            Button::new("keep-editing")
-                                .label("Keep editing")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("discard-changes")
-                                .label("Discard changes")
-                                .track_focus(&discard)
-                                .danger()
+        crate::app::confirm(
+            window,
+            cx,
+            "discard-changes",
+            "Discard changes",
+            "Keep editing",
+            move |dialog, _| {
+                let view = view.clone();
+                dialog
+                    .title("Discard unsaved changes?")
+                    .description(message.clone())
+                    .when_some(review, |dialog, page| {
+                        dialog.child(
+                            widgets::button("review-draft")
+                                .key_context("ConfirmBody")
+                                .outline()
+                                .w_full()
+                                .icon(page.icon())
+                                .label(format!("Review {}", page.label()))
+                                .debug_selector(|| "review-draft".into())
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
-                                    leave(window, cx);
+                                    view.update(cx, |this, cx| this.open(page, window, cx)).ok();
                                 }),
-                        ),
-                )
-                .on_ok(move |_, window, cx| {
-                    if discard.is_focused(window) {
-                        confirm(window, cx);
-                    }
-                    true
-                })
-        });
+                        )
+                    })
+            },
+            leave,
+        );
     }
 
     fn pick_image(
@@ -1448,22 +1348,18 @@ impl SettingsView {
     }
 
     fn confirm_sign_out_everywhere(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let view = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |dialog, _, cx| {
-            let view = view.clone();
-            settings_alert(dialog.confirm(), cx)
-                .title("Sign out everywhere?")
-                .description("This ends your calls and signs you out of this server on every device, including this one. Your account and messages stay here.")
-                .ok_text("Sign out everywhere")
-                .ok_variant(gpui_component::button::ButtonVariant::Danger)
-                .on_ok(move |_, window, cx| {
-                    view.update(cx, |this, cx| {
-                        // The terminal close clears this device, just like a remote reset.
-                        call::<SignOutEverywhere, _>(&this.client, Empty {}, window, cx, |_, _, _, _| {});
-                    }).ok();
-                    true
-                })
-        });
+        admin::confirm(
+            &cx.weak_entity(),
+            "Sign out everywhere?".into(),
+            "This ends your calls and signs you out of this server on every device, including this one. Your account and messages stay here.",
+            "Sign out everywhere",
+            window,
+            cx,
+            |this, window, cx| {
+                // The terminal close clears this device, just like a remote reset.
+                call::<SignOutEverywhere, _>(&this.client, Empty {}, window, cx, |_, _, _, _| {});
+            },
+        );
     }
 
     fn change_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2182,6 +2078,44 @@ fn swap_with_neighbour(ids: &mut [i64], id: i64, by: isize) -> bool {
 }
 
 impl SettingsView {
+    fn profile_actions(&self, cx: &Context<Self>) -> Option<gpui::Div> {
+        let changes = self.profile_changes(cx);
+        if self.account_security || !self.recovery_codes.is_empty() || !self.profile_dirty(&changes)
+        {
+            return None;
+        }
+        Some(controls::save_bar(
+            widgets::button("cancel-profile")
+                .label("Cancel")
+                .debug_selector(|| "cancel-profile".into())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.focus.focus(window, cx);
+                    this.inputs.reset_profile(&this.state, window, cx);
+                    this.editing_banner = false;
+                    cx.notify();
+                })),
+            widgets::button("save-profile")
+                .label("Save profile")
+                .when(
+                    self.invalid_colour(&changes) || changes.name.is_none(),
+                    widgets::disable,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.save_profile(window, cx))),
+            cx,
+        ))
+    }
+
+    fn invalid_colour(&self, changes: &UpdateProfileParams) -> bool {
+        // An omitted colour keeps the saved colour on the server.
+        match changes.banner_color.as_deref() {
+            Some(value) => crate::parse_color(value).is_none(),
+            None => self
+                .state
+                .my_member()
+                .is_some_and(|m| m.banner_color.is_some()),
+        }
+    }
+
     fn render_account(&self, stacked: bool, cx: &Context<Self>) -> gpui::AnyElement {
         let colors = palette(cx);
         let me = self.state.my_member();
@@ -2197,7 +2131,7 @@ impl SettingsView {
                         .flex_wrap()
                         .gap(space::SM)
                         .child(
-                            Button::new("regenerate-codes")
+                            widgets::button("regenerate-codes")
                                 .outline()
                                 .label("New recovery codes")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -2205,7 +2139,7 @@ impl SettingsView {
                                 })),
                         )
                         .child(
-                            Button::new("disable-totp")
+                            widgets::button("disable-totp")
                                 .danger()
                                 .label("Turn off 2FA")
                                 .on_click(
@@ -2233,7 +2167,7 @@ impl SettingsView {
                 )
                 .child(field("Authenticator code", &self.inputs.totp_code))
                 .child(
-                    Button::new("confirm-totp")
+                    widgets::button("confirm-totp")
                         .self_end()
                         .primary()
                         .label("Turn on 2FA")
@@ -2244,7 +2178,7 @@ impl SettingsView {
                 .gap(space::SM)
                 .child(field("Password", &self.inputs.totp_password))
                 .child(
-                    Button::new("start-totp")
+                    widgets::button("start-totp")
                         .self_end()
                         .outline()
                         .label("Set up two-factor sign-in")
@@ -2252,11 +2186,8 @@ impl SettingsView {
                 )
         };
         let changes = self.profile_changes(cx);
-        let dirty = self.profile_dirty(&changes);
         let colour = changes.banner_color.as_deref().and_then(crate::parse_color);
-        // An omitted colour keeps the saved colour on the server.
-        let invalid_colour = colour.is_none()
-            && (changes.banner_color.is_some() || me.is_some_and(|m| m.banner_color.is_some()));
+        let invalid_colour = self.invalid_colour(&changes);
         let editor = v_flex()
             .min_w_0()
             .gap(space::MD)
@@ -2276,53 +2207,19 @@ impl SettingsView {
                 )
             })
             .when(self.editing_banner || invalid_colour, |el| {
-                with_banner_colour(el, &self.inputs.banner, colour, invalid_colour, cx)
+                el.child(widgets::colour_field(
+                    "Banner colour",
+                    &self.inputs.banner,
+                    colour,
+                    invalid_colour,
+                    cx,
+                ))
             })
             .child(field("Display name", &self.inputs.name))
             .child(labelled_input(
                 "About me",
                 Textarea::new(&self.inputs.bio).aria_label("About me"),
             ))
-            .child(
-                h_flex()
-                    .justify_end()
-                    .flex_wrap()
-                    .gap(space::SM)
-                    .when(dirty, |el| {
-                        el.child(
-                            div()
-                                .flex_1()
-                                .min_w(ui(108.))
-                                .type_role(Type::Caption)
-                                .text_color(colors.secondary)
-                                .child("Unsaved changes"),
-                        )
-                    })
-                    .child(
-                        Button::new("cancel-profile")
-                            .ghost()
-                            .min_w(ui(84.))
-                            .label("Cancel")
-                            .debug_selector(|| "cancel-profile".into())
-                            .disabled(!dirty)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.focus.focus(window, cx);
-                                this.inputs.reset_profile(&this.state, window, cx);
-                                this.editing_banner = false;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("save-profile")
-                            .primary()
-                            .min_w(ui(102.))
-                            .label("Save profile")
-                            .disabled(!dirty || invalid_colour || changes.name.is_none())
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.save_profile(window, cx)),
-                            ),
-                    ),
-            )
             .child(
                 setting_row("Status", "Updates immediately.", cx)
                     .mt(space::XS)
@@ -2356,9 +2253,8 @@ impl SettingsView {
                 profile_card(&preview, &self.state, &self.origin, cx)
             };
             let edit = |id: &'static str| {
-                Button::new(id)
+                widgets::button(id)
                     .debug_selector(move || id.into())
-                    .cursor_pointer()
                     .block_mouse_except_scroll()
                     .absolute()
                     .small()
@@ -2480,7 +2376,7 @@ impl SettingsView {
                         ),
                 )
                 .child(
-                    Button::new("codes-saved")
+                    widgets::button("codes-saved")
                         .self_end()
                         .primary()
                         .label("I've saved my codes")
@@ -2515,7 +2411,7 @@ impl SettingsView {
                         .gap(space::SM)
                         .child(tabs)
                         .child(
-                            Button::new("sign-out")
+                            widgets::button("sign-out")
                                 .outline()
                                 .label("Sign out")
                                 .tooltip("Sign out on this device")
@@ -2541,7 +2437,7 @@ impl SettingsView {
         };
         let toggle = |form: &'static str, closed: &'static str| {
             let id = format!("toggle-{form}");
-            Button::new(SharedString::from(id.clone()))
+            widgets::button(SharedString::from(id.clone()))
                 .outline()
                 .label(if self.security_form == Some(form) {
                     "Close"
@@ -2573,14 +2469,13 @@ impl SettingsView {
                     .child(inline_field("New password", &self.inputs.new_password)),
             )
             .child(
-                Button::new("change-password")
+                widgets::button("change-password")
                     .self_end()
                     .primary()
                     .label("Change password")
                     .on_click(cx.listener(|this, _, window, cx| this.change_password(window, cx))),
             );
         v_flex()
-            .max_w(ui(680.))
             .child(tabs)
             .child(
                 v_flex()
@@ -2641,7 +2536,7 @@ impl SettingsView {
                     .child(row(
                         "All devices",
                         "Lost a device? End all sessions on this server.".into(),
-                        Button::new("sign-out-everywhere")
+                        widgets::button("sign-out-everywhere")
                             .outline()
                             .text_color(colors.danger)
                             .label("Sign out everywhere")
@@ -2688,7 +2583,7 @@ impl SettingsView {
                 self.page != Page::Access && self.state.has_permission(Permission::ManageSettings),
                 |el| {
                     el.child(
-                        Button::new("manage-access")
+                        widgets::button("manage-access")
                             .ghost()
                             .label("Manage access")
                             .text_color(palette(cx).secondary)
@@ -2701,7 +2596,7 @@ impl SettingsView {
                 self.page != Page::Invites && self.state.has_permission(Permission::ManageInvites),
                 |el| {
                     el.child(
-                        Button::new("open-invites")
+                        widgets::button("open-invites")
                             .primary()
                             .icon(IconName::Link2)
                             .label("Invites")
@@ -2762,16 +2657,16 @@ impl SettingsView {
     fn server_actions(&self, cx: &Context<Self>) -> gpui::Div {
         let (bad_name, long_description) = self.server_errors(cx);
         controls::save_bar(
-            Button::new("cancel-server")
+            widgets::button("cancel-server")
                 .label("Cancel")
                 .debug_selector(|| "cancel-server".into())
                 .on_click(
                     cx.listener(|this, _, w, cx| this.inputs.reset_server(&this.state, w, cx)),
                 ),
-            Button::new("save-server")
+            widgets::button("save-server")
                 .label("Save details")
                 .debug_selector(|| "save-server".into())
-                .disabled(bad_name || long_description)
+                .when(bad_name || long_description, widgets::disable)
                 .on_click(cx.listener(|this, _, w, cx| this.save_server(w, cx))),
             cx,
         )
@@ -2835,7 +2730,7 @@ impl SettingsView {
                     )
                     .when(can_manage && can_upload, |el| {
                         el.child(
-                            Button::new("upload-logo")
+                            widgets::button("upload-logo")
                                 .outline()
                                 .icon(IconName::Image)
                                 .tooltip("Logo changes apply immediately")
@@ -2851,7 +2746,7 @@ impl SettingsView {
                     })
                     .when(can_manage && server.logo.is_some(), |el| {
                         el.child(
-                            Button::new("remove-logo")
+                            widgets::button("remove-logo")
                                 .ghost()
                                 .small()
                                 .text_color(colors.danger)
@@ -2923,9 +2818,9 @@ impl SettingsView {
             .gap(space::SM)
             .flex_wrap()
             .child(
-                Button::new("change-server-password")
+                widgets::button("change-server-password")
                     .outline()
-                    .disabled(pending)
+                    .when(pending, widgets::disable)
                     .debug_selector(|| "change-server-password".into())
                     .label(match (self.password_form, has_password) {
                         (true, _) => "Cancel",
@@ -2947,10 +2842,10 @@ impl SettingsView {
             )
             .when(has_password && !self.password_form, |el| {
                 el.child(
-                    Button::new("remove-server-password")
+                    widgets::button("remove-server-password")
                         .ghost()
                         .small()
-                        .disabled(pending)
+                        .when(pending, widgets::disable)
                         .label(if pending { "Removing…" } else { "Remove" })
                         .text_color(colors.danger)
                         .accessibility_label("Remove server password")
@@ -2989,7 +2884,7 @@ impl SettingsView {
                         }),
                 )
                 .child(
-                    Button::new("set-server-password")
+                    widgets::button("set-server-password")
                         .primary()
                         .label(if pending {
                             "Setting…"
@@ -2997,7 +2892,10 @@ impl SettingsView {
                             "Set password"
                         })
                         .debug_selector(|| "set-server-password".into())
-                        .disabled(pending || new_password.is_empty() || too_long)
+                        .when(
+                            pending || new_password.is_empty() || too_long,
+                            widgets::disable,
+                        )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.set_server_password(new_password.clone(), window, cx)
                         })),
@@ -3041,7 +2939,7 @@ impl SettingsView {
                     setting_row("Invite codes", "Create, copy or revoke a code.", cx)
                         .mt(space::MD)
                         .child(
-                            Button::new("open-invites")
+                            widgets::button("open-invites")
                                 .ghost()
                                 .label("Manage invites")
                                 .debug_selector(|| "open-invites".into())
@@ -3069,88 +2967,93 @@ impl SettingsView {
         let now = jiff::Timestamp::now().as_millisecond();
         let uses = value(&self.inputs.invite_uses, cx);
         let invalid = invite_limit(&uses).is_none();
-        let rows = self.invites.iter().rev().map(|invite| {
-            let id = invite.id;
-            let expiry = match invite.expires_at {
-                Some(at) if at <= now => "Expired".into(),
-                Some(at) => format!("Expires {}", local_date(at)),
-                None => "No expiry".into(),
-            };
-            let uses = match invite.max_uses {
-                Some(1) if invite.uses == 0 => "Single use".into(),
-                Some(1) => "Used".into(),
-                Some(max) if max > 0 => format!("{} of {max} uses", invite.uses),
-                _ => format!("Unlimited · {} used", invite.uses),
-            };
-            let creator = self.state.members.get(&invite.creator_id);
-            let inactive = invite.expires_at.is_some_and(|at| at <= now)
-                || invite
-                    .max_uses
-                    .is_some_and(|max| max > 0 && invite.uses >= max);
-            let copied = !inactive && self.copied_invite == Some(id);
-            h_flex()
-                .id(("invite", id as u64))
-                .role(gpui::Role::ListItem)
-                .aria_label(SharedString::from(invite.code.clone()))
-                .flex_wrap()
-                .gap(space::MD)
-                .border_t_1()
-                .border_color(colors.rule)
-                .py(space::LG)
-                .child(div().text_color(colors.secondary).child(IconName::Link2))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w(ui(140.))
-                        .gap(ui(2.))
-                        .child(
-                            div()
-                                .truncate()
-                                .type_role(Type::Navigation)
-                                .text_color(colors.heading)
-                                .child(invite.code.clone()),
-                        )
-                        .child(
-                            list_metadata(cx)
-                                .child(div().child(uses))
-                                .child(div().whitespace_nowrap().child(expiry))
-                                .when_some(creator, |row, member| {
-                                    row.child(div().truncate().child(format!("By {}", member.name)))
-                                }),
-                        ),
-                )
-                .child(
-                    Button::new(("invite-copy", id as u64))
-                        .outline()
-                        .disabled(inactive)
-                        .small()
-                        .min_w(ui(84.))
-                        .when(copied, |button| button.text_color(colors.online))
-                        .icon(if copied {
-                            IconName::Check
-                        } else {
-                            IconName::Copy
-                        })
-                        .label(if copied { "Copied" } else { "Copy" })
-                        .debug_selector(move || format!("invite-copy-{id}"))
-                        .on_click(
-                            cx.listener(move |this, _, window, cx| {
+        let rows = self
+            .invites
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(index, invite)| {
+                let id = invite.id;
+                let expiry = match invite.expires_at {
+                    Some(at) if at <= now => "Expired".into(),
+                    Some(at) => format!("Expires {}", local_date(at)),
+                    None => "No expiry".into(),
+                };
+                let uses = match invite.max_uses {
+                    Some(1) if invite.uses == 0 => "Single use".into(),
+                    Some(1) => "Used".into(),
+                    Some(max) if max > 0 => format!("{} of {max} uses", invite.uses),
+                    _ => format!("Unlimited · {} used", invite.uses),
+                };
+                let creator = self.state.members.get(&invite.creator_id);
+                let inactive = invite.expires_at.is_some_and(|at| at <= now)
+                    || invite
+                        .max_uses
+                        .is_some_and(|max| max > 0 && invite.uses >= max);
+                let copied = !inactive && self.copied_invite == Some(id);
+                h_flex()
+                    .id(("invite", id as u64))
+                    .role(gpui::Role::ListItem)
+                    .aria_label(SharedString::from(invite.code.clone()))
+                    .flex_wrap()
+                    .gap(space::MD)
+                    .px(space::SM)
+                    .py(space::LG)
+                    .child(div().text_color(colors.secondary).child(IconName::Link2))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(ui(140.))
+                            .gap(ui(2.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .type_role(Type::Navigation)
+                                    .text_color(colors.heading)
+                                    .child(invite.code.clone()),
+                            )
+                            .child(
+                                list_metadata(cx)
+                                    .child(div().child(uses))
+                                    .child(div().whitespace_nowrap().child(expiry))
+                                    .when_some(creator, |row, member| {
+                                        row.child(
+                                            div().truncate().child(format!("By {}", member.name)),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        widgets::button(("invite-copy", id as u64))
+                            .outline()
+                            .when(inactive, widgets::disable)
+                            .small()
+                            .min_w(ui(84.))
+                            .when(copied, |button| button.text_color(colors.online))
+                            .icon(if copied {
+                                IconName::Check
+                            } else {
+                                IconName::Copy
+                            })
+                            .label(if copied { "Copied" } else { "Copy" })
+                            .debug_selector(move || format!("invite-copy-{id}"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 this.copy_invite(id, window, cx)
-                            }),
-                        ),
-                )
-                .child(
-                    Button::new(("invite-revoke", id as u64))
-                        .ghost()
-                        .small()
-                        .label("Revoke")
-                        .text_color(colors.danger)
-                        .debug_selector(move || format!("invite-revoke-{id}"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.confirm_revoke_invite(id, window, cx)
-                        })),
-                )
-        });
+                            })),
+                    )
+                    .child(
+                        widgets::button(("invite-revoke", id as u64))
+                            .ghost()
+                            .small()
+                            .label("Revoke")
+                            .text_color(colors.danger)
+                            .debug_selector(move || format!("invite-revoke-{id}"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.confirm_revoke_invite(id, window, cx)
+                            })),
+                    )
+                    .map(|row| widgets::list_item(index, cx).child(row))
+            });
         let empty = self.invites.is_empty().then(|| {
             v_flex()
                 .items_center()
@@ -3189,10 +3092,10 @@ impl SettingsView {
                         ),
                     )
                     .child(
-                        Button::new("create-invite")
+                        widgets::button("create-invite")
                             .primary()
                             .label("Create and copy")
-                            .disabled(invalid)
+                            .when(invalid, widgets::disable)
                             .debug_selector(|| "create-invite".into())
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.create_invite(window, cx)),
@@ -3210,13 +3113,12 @@ impl SettingsView {
                     .flex_wrap()
                     .gap(space::MD)
                     .mb(space::XL)
-                    .child(page_title(
-                        Page::Invites,
+                    .child(page_description(
                         "Invite new members with a code that expires in 7 days.",
                         cx,
                     ))
                     .child(
-                        Button::new("new-invite")
+                        widgets::button("new-invite")
                             .debug_selector(|| "new-invite".into())
                             .when(!self.adding_invite, |b| b.primary().icon(IconName::Plus))
                             .label(if self.adding_invite {
@@ -3255,20 +3157,15 @@ impl SettingsView {
 
 impl SettingsView {
     fn confirm_remove_avatar(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let view = cx.weak_entity();
-        window.open_alert_dialog(cx, move |dialog, _, cx| {
-            let view = view.clone();
-            settings_alert(dialog.confirm(), cx)
-                .title("Remove your avatar?")
-                .description("Your initial will appear in its place.")
-                .ok_text("Remove")
-                .ok_variant(gpui_component::button::ButtonVariant::Danger)
-                .on_ok(move |_, window, cx| {
-                    view.update(cx, |this, cx| this.set_image::<SetAvatar>(None, window, cx))
-                        .ok();
-                    true
-                })
-        });
+        admin::confirm(
+            &cx.weak_entity(),
+            "Remove your avatar?".into(),
+            "Your initial will appear in its place.",
+            "Remove avatar",
+            window,
+            cx,
+            |this, window, cx| this.set_image::<SetAvatar>(None, window, cx),
+        );
     }
 
     fn banner_actions(&self, has_banner: bool, cx: &Context<Self>) -> impl IntoElement {
@@ -3276,7 +3173,7 @@ impl SettingsView {
             .gap(space::XS)
             .flex_wrap()
             .child(
-                Button::new("upload-banner")
+                widgets::button("upload-banner")
                     .outline()
                     .label(if has_banner {
                         "Replace banner"
@@ -3289,7 +3186,7 @@ impl SettingsView {
             )
             .when(has_banner, |el| {
                 el.child(
-                    Button::new("remove-banner")
+                    widgets::button("remove-banner")
                         .ghost()
                         .text_color(palette(cx).danger)
                         .accessibility_label("Remove banner")
@@ -3357,7 +3254,7 @@ impl SettingsView {
                             }),
                     )
                     .child(
-                        Button::new(("emoji-delete", id as u64))
+                        widgets::button(("emoji-delete", id as u64))
                             .ghost()
                             .small()
                             .label("Delete")
@@ -3371,7 +3268,7 @@ impl SettingsView {
                         h_flex()
                             .gap(space::SM)
                             .child(
-                                Button::new("emoji-rename-cancel")
+                                widgets::button("emoji-rename-cancel")
                                     .ghost()
                                     .small()
                                     .label("Cancel")
@@ -3382,11 +3279,11 @@ impl SettingsView {
                                     })),
                             )
                             .child(
-                                Button::new("emoji-rename-save")
+                                widgets::button("emoji-rename-save")
                                     .primary()
                                     .small()
                                     .label("Save name")
-                                    .disabled(name == emoji.name || error.is_some())
+                                    .when(name == emoji.name || error.is_some(), widgets::disable)
                                     .debug_selector(|| "emoji-rename-save".into())
                                     .on_click(
                                         cx.listener(|this, _, w, cx| this.rename_emoji(w, cx)),
@@ -3401,9 +3298,8 @@ impl SettingsView {
                 .map(|m| format!(" by {}", m.name))
                 .unwrap_or_default();
             row.w(ui(112.)).p_0().child(
-                Button::new(("emoji-rename", id as u64))
+                widgets::button(("emoji-rename", id as u64))
                     .ghost()
-                    .cursor_pointer()
                     .w_full()
                     .h(ui(106.))
                     .px(space::XS)
@@ -3432,7 +3328,7 @@ impl SettingsView {
                                     .child(format!(":{}:", emoji.name)),
                             ),
                     )
-                    .disabled(self.renaming_emoji.is_some())
+                    .when(self.renaming_emoji.is_some(), widgets::disable)
                     .debug_selector(move || format!("emoji-rename-{id}"))
                     .on_click(
                         cx.listener(move |this, _, w, cx| this.start_rename_emoji(id, w, cx)),
@@ -3473,11 +3369,11 @@ impl SettingsView {
                             .child(field("New emoji name", &self.inputs.emoji_name)),
                     )
                     .child(
-                        Button::new("create-emoji")
+                        widgets::button("create-emoji")
                             .debug_selector(|| "create-emoji".into())
                             .primary()
                             .label("Choose and upload")
-                            .disabled(error.is_some())
+                            .when(error.is_some(), widgets::disable)
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.create_emoji(window, cx)),
                             ),
@@ -3493,7 +3389,7 @@ impl SettingsView {
                 )
             })
             .child(
-                Button::new("cancel-emoji")
+                widgets::button("cancel-emoji")
                     .ghost()
                     .self_start()
                     .label("Cancel")
@@ -3508,7 +3404,7 @@ impl SettingsView {
         v_flex()
             .when(can_upload && !self.adding_emoji, |el| {
                 el.child(
-                    Button::new("new-emoji")
+                    widgets::button("new-emoji")
                         .debug_selector(|| "new-emoji".into())
                         .ghost()
                         .w_full()
@@ -3517,7 +3413,6 @@ impl SettingsView {
                         .border_1()
                         .border_color(colors.control_border)
                         .bg(colors.accent.opacity(0.03))
-                        .cursor_pointer()
                         .accessibility_label("Upload an emoji")
                         .child(
                             v_flex()
@@ -3546,7 +3441,7 @@ impl SettingsView {
                         controls::rail(cx)
                             .child(format!("Uploading :{new_name}:…"))
                             .child(
-                                Button::new("cancel-emoji-upload")
+                                widgets::button("cancel-emoji-upload")
                                     .debug_selector(|| "cancel-emoji-upload".into())
                                     .ghost()
                                     .self_start()
@@ -3591,7 +3486,6 @@ fn device_menu(
     cx: &Context<SettingsView>,
     set: fn(&mut Prefs, Option<String>),
 ) -> impl IntoElement {
-    let colors = palette(cx);
     let choices: Vec<(Option<String>, String)> =
         std::iter::once((None, "System default".to_string()))
             .chain(devices.into_iter().map(|(value, name)| (Some(value), name)))
@@ -3605,41 +3499,24 @@ fn device_menu(
     wide_row(
         label,
         "",
-        Button::new(id)
-            .outline()
-            .w_full()
-            .bg(colors.raised)
-            .rounded(crate::theme::resolve(radius::CONTROL, cx))
-            .tooltip(selected.clone())
-            .dropdown_caret(true)
-            .accessibility_label(label)
-            .debug_selector(move || id.into())
-            .child(div().flex_1().min_w_0().truncate().child(selected))
-            .dropdown_menu(move |mut menu, window, cx| {
-                let viewport = window.viewport_size();
-                let available = viewport.width - crate::ui_px(24., cx);
-                menu = menu
-                    .min_w(crate::ui_px(260., cx).min(available))
-                    .max_w(crate::ui_px(440., cx).min(available))
-                    .max_h(crate::ui_px(320., cx).min(viewport.height * 0.7))
-                    .scrollable(true);
-                for (value, name) in &choices {
-                    let view = view.clone();
-                    let value = value.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(name.clone())
-                            .checked(value == current)
-                            .on_click(move |_, window, cx| {
-                                let value = value.clone();
-                                view.update(cx, |this, cx| {
-                                    this.set_voice_prefs(|p| set(p, value), window, cx)
-                                })
-                                .ok();
-                            }),
-                    );
-                }
-                menu
-            }),
+        widgets::dropdown(id, label, selected, cx, move |mut menu| {
+            for (value, name) in &choices {
+                let view = view.clone();
+                let value = value.clone();
+                menu = menu.item(
+                    widgets::dropdown_option(name.clone(), value == current).on_click(
+                        move |_, window, cx| {
+                            let value = value.clone();
+                            view.update(cx, |this, cx| {
+                                this.set_voice_prefs(|p| set(p, value), window, cx)
+                            })
+                            .ok();
+                        },
+                    ),
+                );
+            }
+            menu
+        }),
         stacked,
         cx,
     )
@@ -3686,7 +3563,11 @@ impl SettingsView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.navigation_scroll)
             .p(space::SM)
+            .when(self.navigation_scroll.max_offset().y > px(0.), |nav| {
+                nav.pr(px(16.))
+            })
             .gap(ui(2.));
         for page in self.pages() {
             #[cfg(any(windows, test))]
@@ -3698,7 +3579,6 @@ impl SettingsView {
                     button
                         .px(space::SM)
                         .h(size::CHANNEL_ROW)
-                        .cursor_pointer()
                         .child(row(IconName::RefreshCw, "Desktop updates", false))
                         .when(icons_only, |b| b.tooltip("Desktop updates")),
                 ));
@@ -3735,6 +3615,18 @@ impl SettingsView {
                     );
                 }
             }
+            #[cfg(debug_assertions)]
+            if !icons_only && page == Page::Library {
+                nav = nav.child(
+                    div()
+                        .px(space::SM)
+                        .pt(space::LG)
+                        .pb(space::XS)
+                        .type_role(Type::Section)
+                        .text_color(colors.secondary)
+                        .child("Developer"),
+                );
+            }
             if !icons_only && page == Page::Account {
                 nav = nav.child(
                     div()
@@ -3747,8 +3639,7 @@ impl SettingsView {
                 );
             }
             let selected = self.page == page;
-            let button = Button::new(SharedString::from(format!("page-{}", page.label())))
-                .cursor_pointer()
+            let button = widgets::button(SharedString::from(format!("page-{}", page.label())))
                 .px(if icons_only { space::XS } else { space::SM })
                 .h(if icons_only {
                     size::CHANNEL_ROW
@@ -3795,28 +3686,6 @@ impl SettingsView {
                 nav.child(HoverButton(page.label(), button))
             };
         }
-        #[cfg(debug_assertions)]
-        let nav = nav
-            .when(!icons_only, |nav| {
-                nav.child(
-                    div()
-                        .px(space::SM)
-                        .pt(space::LG)
-                        .pb(space::XS)
-                        .type_role(Type::Section)
-                        .text_color(colors.secondary)
-                        .child("Developer"),
-                )
-            })
-            .child(HoverButton(
-                "library-entry",
-                crate::library::entry()
-                    .px(space::SM)
-                    .h(size::CHANNEL_ROW)
-                    .cursor_pointer()
-                    .child(row(IconName::AppWindow, "Component library", false))
-                    .when(icons_only, |b| b.tooltip("Component library")),
-            ));
         nav
     }
 }
@@ -3829,8 +3698,8 @@ impl Render for SettingsView {
         let zoom = cx.theme().font_size / crate::theme::zoom_size(100);
         let width = window.viewport_size().width / zoom;
         let icons_only = width < px(540.);
-        let chat = self.chat.upgrade().unwrap();
-        let chat = chat.read(cx);
+        let chat_handle = self.chat.upgrade().unwrap();
+        let chat = chat_handle.read(cx);
         let limit = Panel::Settings.limit(width - px(420.));
         let nav_width = if icons_only {
             px(56.)
@@ -3841,7 +3710,7 @@ impl Render for SettingsView {
         let compact = content_width < px(558.);
         let inset = if compact { space::LG } else { space::XL };
         let stacked = content_width - if compact { px(32.) } else { px(48.) } < px(510.);
-        let in_voice = chat.voice.read(cx).channel_id.is_some();
+        let footer_call = chat.voice.read(cx).channel_id.filter(|_| icons_only);
         let windows_frame = crate::app::windows_frame(window, cx);
         let sidebar = v_flex()
             .debug_selector(|| "settings-sidebar".into())
@@ -3850,38 +3719,22 @@ impl Render for SettingsView {
             .h_full()
             .flex_none()
             .bg(colors.navigation)
-            .child(
-                h_flex()
-                    .h(size::HEADER)
-                    .flex_none()
-                    .type_role(Type::Title)
-                    .text_color(colors.heading)
-                    .border_b_1()
-                    .border_color(colors.rule)
-                    .when(windows_frame, |el| {
-                        el.window_control_area(gpui::WindowControlArea::Drag)
-                    })
-                    .px(space::SM)
-                    .gap(space::XS)
-                    .child(
-                        div().occlude().child(HoverButton(
-                            "settings-back",
-                            Button::new("close-settings")
-                                .cursor_pointer()
-                                .debug_selector(|| "back-to-chat".into())
-                                .ghost()
-                                .icon(IconName::ArrowLeft)
-                                .text_color(colors.secondary)
-                                .accessibility_label("Back to chat")
-                                .tooltip("Back to chat (Esc)")
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.close(window, cx)),
-                                ),
-                        )),
-                    )
-                    .when(!icons_only, |el| el.child("Settings")),
-            )
+            .child(crate::app::sidebar_header(
+                (!icons_only).then_some("Settings"),
+                HoverButton(
+                    "settings-back",
+                    widgets::icon_button("close-settings", IconName::ArrowLeft, "Back to chat")
+                        .with_size(gpui_component::Size::Medium)
+                        .debug_selector(|| "back-to-chat".into())
+                        .text_color(colors.secondary)
+                        .tooltip("Back to chat (Esc)")
+                        .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                ),
+                window,
+                cx,
+            ))
             .child(self.navigation(icons_only, cx))
+            .child(Scrollbar::vertical(&self.navigation_scroll))
             .when(!icons_only, |el| {
                 el.child(chat.render_voice_panel(window, cx))
             })
@@ -3899,10 +3752,27 @@ impl Render for SettingsView {
             Page::Roles => self.render_roles(compact, cx),
             Page::Invites => self.render_invites(cx),
             Page::Emoji => self.render_emoji(cx),
+            #[cfg(debug_assertions)]
+            Page::Library => self
+                .library
+                .as_ref()
+                .unwrap()
+                .update(cx, |library, cx| library.settings_body(stacked, window, cx)),
         };
         self.reveal_editor = false;
-        let scrolls_rows = matches!(page, Page::Channels | Page::Roles);
-        let server_page = !matches!(page, Page::Account | Page::Voice | Page::Appearance);
+        // The inline editors already track their lists to reveal the expanded row.
+        let rows = match page {
+            Page::Channels => Some(&self.channel_scroll),
+            Page::Roles => Some(&self.role_scroll),
+            _ => None,
+        };
+        let scroll = rows.cloned().unwrap_or_else(|| {
+            window
+                .use_keyed_state(page.label(), cx, |_, _| gpui::ScrollHandle::new())
+                .read(cx)
+                .clone()
+        });
+        let max_width = ui(if page == Page::Account { 800. } else { 736. });
         let subtitle = match page {
             Page::Server => Some("How your server looks to members."),
             Page::Access => Some("Registration changes take effect immediately for new sign-ups."),
@@ -3913,12 +3783,48 @@ impl Render for SettingsView {
             _ => None,
         };
         let actions = match page {
+            Page::Account => self.profile_actions(cx),
+            Page::Appearance => self.appearance_actions(cx),
+            Page::Voice if self.has_draft(page, cx) => Some(self.shortcut_actions(cx)),
             Page::Server if self.has_draft(page, cx) => Some(self.server_actions(cx)),
             Page::Storage => self.storage_actions(cx),
             Page::Roles | Page::Channels => self.admin_actions(cx),
             _ => None,
         };
+        // Keep the release delay in view when the shortcut bar takes space
+        // from a page already scrolled to the bottom.
+        if page == Page::Voice && actions.is_some() && scroll.offset().y <= -scroll.max_offset().y {
+            scroll.scroll_to_bottom();
+        }
+        let focused = actions
+            .as_ref()
+            .and_then(|_| self.inputs.focused_draft_bounds(window, cx));
         let main = v_flex()
+            .when_some(focused, |main, previous| {
+                // Reveal the editor after a save bar, a resize or a growing bio
+                // changes the layout. Leave manual scrolling alone.
+                let scroll = scroll.clone();
+                let old_size = scroll.bounds().size;
+                let settings = cx.entity();
+                main.on_children_prepainted(move |_, window, cx| {
+                    let Some(field) = settings.read(cx).inputs.focused_draft_bounds(window, cx)
+                    else {
+                        return;
+                    };
+                    let viewport = scroll.bounds();
+                    if viewport.size == old_size && field.size == previous.size {
+                        return;
+                    }
+                    // Input bounds cover the text, not its padding and focus ring.
+                    let margin = resolve(space::LG, cx);
+                    let delta = (viewport.bottom() - field.bottom() - margin).min(px(0.))
+                        + (viewport.top() - field.top() + margin).max(px(0.));
+                    if delta != px(0.) {
+                        scroll.set_offset(scroll.offset() + gpui::point(px(0.), delta));
+                        window.request_animation_frame();
+                    }
+                })
+            })
             .flex_1()
             .h_full()
             .min_w_0()
@@ -3928,58 +3834,56 @@ impl Render for SettingsView {
             .overflow_hidden()
             .child(
                 crate::app::main_header(window, cx)
-                    .when(server_page, |el| el.border_b_0().h(ui(36.)))
                     .pl(inset)
                     .type_role(Type::Title)
                     .text_color(colors.heading)
                     .gap(space::SM)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .when(!server_page, |el| el.child(page.label())),
-                    )
+                    .child(div().flex_1().min_w_0().truncate().child(page.label()))
                     .when(!windows_frame, |el| {
                         el.pr(space::SM).child(
-                            Button::new("dismiss-settings")
-                                .ghost()
-                                .cursor_pointer()
-                                .icon(gpui_component::IconName::Close)
-                                .accessibility_label("Close settings")
-                                .tooltip("Close settings (Esc)")
-                                .text_color(colors.secondary)
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.close(window, cx)),
-                                ),
+                            widgets::icon_button(
+                                "dismiss-settings",
+                                gpui_component::IconName::Close,
+                                "Close settings",
+                            )
+                            .with_size(gpui_component::Size::Medium)
+                            .tooltip("Close settings (Esc)")
+                            .text_color(colors.secondary)
+                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                         )
                     }),
             )
             .child(
-                div()
+                v_flex()
+                    .relative()
                     .id(page.label())
+                    .debug_selector(|| "settings-viewport".into())
                     .opacity(0.5 + 0.5 * progress)
                     .role(gpui::Role::Group)
                     .aria_label(page.label())
                     .flex_1()
                     .min_h_0()
-                    .when(!scrolls_rows, |el| el.overflow_y_scroll())
-                    .p(inset)
-                    .when(server_page, |el| el.pt_0())
+                    .when(rows.is_some(), |el| el.my(inset))
                     .child(
                         div()
-                            .when(scrolls_rows, |el| el.h_full())
-                            .when(server_page, |el| el.mx_auto())
-                            .max_w(ui(match page {
-                                Page::Account => 800.,
-                                _ if server_page => 736.,
-                                _ => 680.,
-                            }))
-                            .when_some(subtitle, |el, detail| {
-                                el.child(page_title(page, detail, cx).mb(space::XL))
+                            .id("settings-body")
+                            .h_full()
+                            .px(inset)
+                            .when(rows.is_none(), |el| {
+                                el.py(inset).overflow_y_scroll().track_scroll(&scroll)
                             })
-                            .child(content),
-                    ),
+                            .child(
+                                div()
+                                    .when(rows.is_some(), |el| el.h_full())
+                                    .mx_auto()
+                                    .max_w(max_width)
+                                    .when_some(subtitle, |el, detail| {
+                                        el.child(page_description(detail, cx).mb(space::XL))
+                                    })
+                                    .child(content),
+                            ),
+                    )
+                    .child(Scrollbar::vertical(&scroll).viewport_from_layout()),
             )
             .when_some(actions, |el, bar| {
                 el.child(
@@ -3987,11 +3891,22 @@ impl Render for SettingsView {
                         .flex_none()
                         .px(inset)
                         .pb(space::LG)
-                        .child(bar.max_w(ui(736.)).mx_auto()),
+                        .child(bar.max_w(max_width).mx_auto()),
                 )
             })
-            .when(icons_only && in_voice, |el| {
-                el.child(chat.render_voice_panel(window, cx))
+            .when_some(footer_call, |el, id| {
+                // Leave room for the form above the fixed draft actions.
+                let chat = chat_handle.read(cx);
+                el.child(
+                    h_flex()
+                        .flex_none()
+                        .px(space::LG)
+                        .py(space::SM)
+                        .gap(space::SM)
+                        .bg(colors.navigation)
+                        .child(chat.voice_status(id, true, cx))
+                        .child(chat.call_controls(id, content_width - px(160.), window, cx)),
+                )
             });
         h_flex()
             .size_full()
@@ -4010,9 +3925,14 @@ impl Render for SettingsView {
                     {
                         this.delay.update(cx, |delay, cx| delay.revert(window, cx));
                         this.focus.focus(window, cx);
-                    } else {
-                        this.close(window, cx);
+                        cx.stop_propagation();
                     }
+                }),
+            )
+            // A nested control (such as the library composer) gets first refusal.
+            .on_action(
+                cx.listener(|this, _: &gpui_component::input::Escape, window, cx| {
+                    this.close(window, cx);
                     cx.stop_propagation();
                 }),
             )

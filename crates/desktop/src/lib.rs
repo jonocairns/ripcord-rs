@@ -23,6 +23,7 @@ pub mod theme;
 #[cfg(any(windows, test))]
 mod updates;
 pub mod voice;
+mod widgets;
 
 use gpui::App;
 pub(crate) use theme::{apply_zoom, ui, ui_px};
@@ -139,12 +140,16 @@ pub fn init(cx: &mut App) {
         ))
         .expect("the bundled fonts load");
     cx.bind_keys([
-        gpui::KeyBinding::new("escape", gpui_component::input::Escape, Some("Settings")),
+        gpui::KeyBinding::new(
+            "escape",
+            gpui_component::input::Escape,
+            Some("Settings || ComponentLibrary"),
+        ),
         // Let Enter activate the focused control instead of dismissing the entire dialog.
         gpui::KeyBinding::new(
             "enter",
             gpui::Unbind(<gpui_component::dialog::Confirm as gpui::Action>::name_for_type().into()),
-            Some("PeopleDialog || ComponentLibrary || SharePicker || DesktopUpdates"),
+            Some("PeopleDialog || SharePicker || DesktopUpdates || ConfirmBody"),
         ),
     ]);
     theme::init(cx);

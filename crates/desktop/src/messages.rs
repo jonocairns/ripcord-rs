@@ -23,9 +23,7 @@ use gpui::{
     StyledImage as _, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariant, ButtonVariants as _},
-    h_flex,
+    Sizable as _, WindowExt as _, h_flex,
     message_scroller::{MessageScroller, MessageScrollerState},
     text::{
         MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextView,
@@ -53,6 +51,7 @@ use crate::{
     composer::{Composer, Submit},
     net,
     theme::{Palette, Role, TypeStyle as _, palette, radius, size, space, ui, ui_px},
+    widgets,
 };
 
 /// Messages per `messages.list` page.
@@ -656,15 +655,9 @@ impl MessageList {
                 return dialog;
             };
             let this = view.read(cx);
-            let colors = palette(cx);
             let mut choices: Vec<(String, gpui::AnyElement)> = QUICK_REACTIONS
                 .iter()
-                .map(|e| {
-                    (
-                        e.to_string(),
-                        div().type_role(Role::Heading).child(*e).into_any_element(),
-                    )
-                })
+                .map(|e| (e.to_string(), div().child(*e).into_any_element()))
                 .collect();
             choices.extend(this.state.emojis.values().map(|e| {
                 (
@@ -683,17 +676,7 @@ impl MessageList {
                             .enumerate()
                             .map(|(ix, (emoji, element))| {
                                 let list = list.clone();
-                                h_flex()
-                                    .id(("reaction-choice", ix))
-                                    .role(gpui::Role::Button)
-                                    .aria_label(SharedString::from(emoji.clone()))
-                                    .tab_index(0)
-                                    .size(ui(36.))
-                                    .justify_center()
-                                    .rounded(radius::CONTROL)
-                                    .cursor_pointer()
-                                    .hover(|el| el.bg(colors.selected))
-                                    .focus_visible(|el| el.bg(colors.selected))
+                                widgets::emoji_button(("reaction-choice", ix), emoji.clone(), cx)
                                     .on_click(move |_, window, cx| {
                                         window.close_dialog(cx);
                                         list.update(cx, |this, cx| {
@@ -773,33 +756,22 @@ impl MessageList {
 
     fn confirm_delete(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let list = cx.entity().downgrade();
-        crate::app::open_dialog(window, cx, move |dialog, _, cx| {
-            let list = list.clone();
-            dialog
-                .title("Delete this message?")
-                .w(ui_px(360., cx))
-                .child(
-                    h_flex()
-                        .gap(space::SM)
-                        .justify_end()
-                        .child(
-                            Button::new("cancel-delete")
-                                .ghost()
-                                .label("Cancel")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("confirm-delete")
-                                .danger()
-                                .label("Delete")
-                                .on_click(move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    list.update(cx, |this, cx| this.delete(message_id, window, cx))
-                                        .ok();
-                                }),
-                        ),
-                )
-        });
+        crate::app::confirm(
+            window,
+            cx,
+            "confirm-delete",
+            "Delete message",
+            "Cancel",
+            |dialog, _| {
+                dialog
+                    .title("Delete this message?")
+                    .description("The message and its attachments will be removed for everyone.")
+            },
+            move |window, cx| {
+                list.update(cx, |this, cx| this.delete(message_id, window, cx))
+                    .ok();
+            },
+        );
     }
 
     fn confirm_remove_attachment(
@@ -816,31 +788,25 @@ impl MessageList {
             format!("“{name}” will be removed for everyone.")
         };
         let list = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |dialog, _, cx| {
-            let list = list.clone();
-            dialog
-                .confirm()
-                .centered()
-                .width(ui_px(400., cx))
-                .title("Remove attachment?")
-                .description(detail.clone())
-                .ok_text("Remove")
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, window, cx| {
-                    list.update(cx, |this, cx| {
-                        let params = FileIdParams { file_id };
-                        call::<DeleteAttachment, _>(
-                            &this.client,
-                            params,
-                            window,
-                            cx,
-                            |_, _, _, _| {},
-                        );
-                    })
-                    .ok();
-                    true
+        crate::app::confirm(
+            window,
+            cx,
+            "confirm-remove-attachment",
+            "Remove",
+            "Cancel",
+            move |dialog, _| {
+                dialog
+                    .title("Remove attachment?")
+                    .description(detail.clone())
+            },
+            move |window, cx| {
+                list.update(cx, |this, cx| {
+                    let params = FileIdParams { file_id };
+                    call::<DeleteAttachment, _>(&this.client, params, window, cx, |_, _, _, _| {});
                 })
-        });
+                .ok();
+            },
+        );
     }
 
     fn link_preview(
@@ -1057,7 +1023,7 @@ impl MessageList {
                 let name = file.original_name.replace(['/', '\\', ':'], "_");
                 let open = media_extension(&name, &file.mime_type).map(|extension| {
                     let url = url.clone();
-                    Button::new(("open-media", file_id as u64))
+                    widgets::button(("open-media", file_id as u64))
                         .debug_selector(move || format!("open-media-{file_id}"))
                         .label("Open")
                         .small()
@@ -1089,21 +1055,11 @@ impl MessageList {
                     .hover(|el| el.bg(colors.selected))
                     .cursor_pointer()
                     .on_click(move |_, window, cx| attachment.save_as(window, cx))
-                    .child(gpui_kit_assets::IconName::FileText)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(file.original_name.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .type_role(Role::Timestamp)
-                            .text_color(colors.secondary)
-                            .child(human_size(file.size)),
-                    );
+                    .child(widgets::file_details(
+                        file.original_name.clone(),
+                        file.size,
+                        cx,
+                    ));
                 h_flex()
                     .relative()
                     .mt(space::SM)
@@ -1142,14 +1098,8 @@ impl MessageList {
                     })
                 });
         let action = |key: &'static str, label: &'static str, icon: IconName| {
-            Button::new(SharedString::from(format!("{key}-{id}")))
+            widgets::icon_button(SharedString::from(format!("{key}-{id}")), icon, label)
                 .debug_selector(move || format!("{key}-{id}"))
-                .ghost()
-                .cursor_pointer()
-                .small()
-                .icon(icon)
-                .accessibility_label(label)
-                .tooltip(label)
         };
         let toolbar = h_flex()
             .absolute()
@@ -1407,11 +1357,11 @@ impl MessageList {
                 )
                 .child(muted(error.clone()))
                 .child(
-                    Button::new("retry-history")
+                    widgets::button("retry-history")
                         .debug_selector(|| "retry-history".into())
                         .outline()
                         .label("Try again")
-                        .loading(self.loading)
+                        .when(self.loading, widgets::loading)
                         .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
                 )
                 .into_any_element();
@@ -1541,11 +1491,11 @@ pub(crate) fn history_error(
                 .child(format!("Couldn\u{2019}t load messages: {error}")),
         )
         .child(
-            Button::new("retry-history")
+            widgets::button("retry-history")
                 .debug_selector(|| "retry-history".into())
                 .outline()
                 .label("Retry")
-                .loading(loading)
+                .when(loading, widgets::loading)
                 .on_click(retry),
         )
         .into_any_element()

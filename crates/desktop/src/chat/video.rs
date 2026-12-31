@@ -19,6 +19,7 @@ use crate::{
     mixer::{Output, Volume},
     theme::{palette, space, ui, ui_px},
     voice::{Stage, Voice, Watch},
+    widgets,
 };
 
 impl ChatView {
@@ -189,7 +190,7 @@ pub(super) fn stop_button(
 ) -> Button {
     let voice = voice.clone();
     let stop = format!("Stop watching {title}");
-    Button::new("stop-watching")
+    widgets::button("stop-watching")
         .small()
         .accessibility_label(stop.clone())
         .tooltip(stop)
@@ -201,25 +202,24 @@ pub(super) fn stop_button(
 pub(super) fn fps_button(stage: &Entity<Stage>, title: &str, cx: &App) -> Button {
     let show = stage.read(cx).show_fps;
     let stage = stage.clone();
-    Button::new("stage-fps")
-        .cursor_pointer()
-        .small()
-        .icon(IconName::Gauge)
-        .when(show, |b| b.primary())
-        .when(!show, |b| b.ghost())
-        .toggled(show)
-        .accessibility_label(format!("Frame rate for {title}"))
-        .tooltip(if show {
-            "Hide frame rate"
-        } else {
-            "Show frame rate"
-        })
-        .on_click(move |_, _, cx| {
-            stage.update(cx, |stage, cx| {
-                stage.show_fps = !stage.show_fps;
-                cx.notify();
-            });
-        })
+    widgets::icon_button(
+        "stage-fps",
+        IconName::Gauge,
+        format!("Frame rate for {title}"),
+    )
+    .when(show, |b| b.primary())
+    .toggled(show)
+    .tooltip(if show {
+        "Hide frame rate"
+    } else {
+        "Show frame rate"
+    })
+    .on_click(move |_, _, cx| {
+        stage.update(cx, |stage, cx| {
+            stage.show_fps = !stage.show_fps;
+            cx.notify();
+        });
+    })
 }
 
 struct VideoWindow {
@@ -326,7 +326,7 @@ impl Render for VideoWindow {
                     .hover(|s| s.opacity(1.))
             })
             .child(
-                Button::new("return-video")
+                widgets::button("return-video")
                     .debug_selector(|| "return-video".into())
                     .small()
                     .outline()
@@ -356,13 +356,8 @@ impl Render for VideoWindow {
         let controls = controls.when(!fullscreen, |el| {
             let pinned = self.stay_on_top;
             el.child(
-                Button::new("window-stay-on-top")
+                widgets::pin_button("window-stay-on-top", "Stay on top", pinned)
                     .debug_selector(|| "window-stay-on-top".into())
-                    .small()
-                    .when(pinned, |b| b.primary().icon(IconName::PinOff))
-                    .when(!pinned, |b| b.ghost().icon(IconName::Pin))
-                    .toggled(pinned)
-                    .accessibility_label("Stay on top")
                     .tooltip(if pinned {
                         "Turn off Stay on top"
                     } else {
@@ -377,24 +372,23 @@ impl Render for VideoWindow {
             )
         });
         let controls = controls.child(
-            Button::new("window-fullscreen")
-                .debug_selector(|| "window-fullscreen".into())
-                .small()
-                .ghost()
-                .icon(if fullscreen {
+            widgets::icon_button(
+                "window-fullscreen",
+                if fullscreen {
                     IconName::Minimize
                 } else {
                     IconName::Maximize
-                })
-                .accessibility_label(toggle)
-                .tooltip(toggle)
-                .on_click(move |_, window, _| {
-                    if direct {
-                        window.remove_window();
-                    } else {
-                        window.toggle_fullscreen();
-                    }
-                }),
+                },
+                toggle,
+            )
+            .debug_selector(|| "window-fullscreen".into())
+            .on_click(move |_, window, _| {
+                if direct {
+                    window.remove_window();
+                } else {
+                    window.toggle_fullscreen();
+                }
+            }),
         );
         v_flex()
             .id("video-window")

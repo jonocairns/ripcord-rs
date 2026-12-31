@@ -9,7 +9,6 @@ use gpui::{
     AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId,
     Pixels,
 };
-use gpui_component::switch::Switch;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Preview {
@@ -71,7 +70,6 @@ impl Preview {
 
 impl SettingsView {
     pub(super) fn render_appearance(&self, stacked: bool, cx: &Context<Self>) -> AnyElement {
-        let colors = palette(cx);
         let chat = self.chat.upgrade().unwrap();
         let saved = Preview {
             zoom: (cx.theme().font_size / zoom_size(100) * 100.).round() as u16,
@@ -121,9 +119,8 @@ impl SettingsView {
                 .mt(space::MD)
                 .child(
                     div().debug_selector(|| "show-avatars".into()).child(
-                        Switch::new("show-avatars")
+                        widgets::switch("show-avatars")
                             .checked(preview.avatars)
-                            .color(colors.accent)
                             .accessibility_label("Show avatars in messages")
                             .on_change(cx.listener(move |this, avatars: &bool, _, cx| {
                                 change(
@@ -145,36 +142,47 @@ impl SettingsView {
                     .gap(space::SM)
                     .pt(ui(20.))
                     .child(
-                        Button::new("restore-defaults")
+                        widgets::button("restore-defaults")
                             .ghost()
                             .label("Restore defaults")
                             .debug_selector(|| "restore-defaults".into())
-                            .disabled(preview == Preview::DEFAULT)
+                            .when(preview == Preview::DEFAULT, widgets::disable)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 change(this, Preview::DEFAULT, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("apply-preview")
-                            .primary()
-                            .label("Apply preview")
-                            .debug_selector(|| "apply-preview".into())
-                            .disabled(self.appearance.is_none())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let chat = chat.read(cx);
-                                store::save_appearance(&chat.dir, preview.zoom, preview.avatars);
-                                let messages = chat.messages.clone();
-                                messages.update(cx, |list, cx| {
-                                    list.show_avatars = preview.avatars;
-                                    cx.notify();
-                                });
-                                crate::apply_zoom(preview.zoom, cx);
-                                this.appearance = None;
-                                cx.notify();
                             })),
                     ),
             )
             .into_any_element()
+    }
+
+    pub(super) fn appearance_actions(&self, cx: &Context<Self>) -> Option<gpui::Div> {
+        let preview = self.appearance?;
+        let chat = self.chat.upgrade()?;
+        Some(controls::save_bar(
+            widgets::button("cancel-preview")
+                .label("Cancel")
+                .debug_selector(|| "cancel-preview".into())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.appearance = None;
+                    cx.notify();
+                })),
+            widgets::button("apply-preview")
+                .label("Apply preview")
+                .debug_selector(|| "apply-preview".into())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let chat = chat.read(cx);
+                    store::save_appearance(&chat.dir, preview.zoom, preview.avatars);
+                    let messages = chat.messages.clone();
+                    messages.update(cx, |list, cx| {
+                        list.show_avatars = preview.avatars;
+                        cx.notify();
+                    });
+                    crate::apply_zoom(preview.zoom, cx);
+                    this.appearance = None;
+                    cx.notify();
+                })),
+            cx,
+        ))
     }
 }
 

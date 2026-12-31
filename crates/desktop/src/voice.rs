@@ -21,10 +21,11 @@ use gpui::{
     Window, div, prelude::FluentBuilder as _,
 };
 use gpui_component::{
-    Disableable as _, Icon, WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    Icon, WindowExt as _,
+    button::ButtonVariants as _,
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
+    scroll::ScrollableElement as _,
     tooltip::Tooltip,
     v_flex,
 };
@@ -54,6 +55,7 @@ use crate::{
     },
     net,
     theme::{Role, TypeStyle as _, palette, radius, space, ui},
+    widgets,
 };
 
 /// Voice settings, kept per computer in `voice.json` next to the session.
@@ -1350,7 +1352,6 @@ impl Voice {
                 };
                 crate::app::open_dialog(window, cx, move |dialog, _, cx| {
                     dialog
-                        .centered()
                         .title("Screen sharing unavailable")
                         .child(
                             div()
@@ -1360,7 +1361,7 @@ impl Voice {
                         )
                         .footer(
                             h_flex().justify_end().child(
-                                Button::new("share-close")
+                                widgets::button("share-close")
                                     .label("Close")
                                     .on_click(|_, window, cx| window.close_dialog(cx)),
                             ),
@@ -1517,24 +1518,9 @@ pub fn open_picker(
                     .position(|(choice, _)| *choice == ShareSound::App(token))
             });
         let summary = format!("{}p · {} fps · {label}", preset.height, preset.fps);
-        let audio = Button::new("share-audio")
-            .debug_selector(|| "share-audio".into())
-            .outline()
-            .w_full()
-            .dropdown_caret(true)
-            .accessibility_label(format!("Share audio: {label}"))
-            .tooltip(label.clone())
-            .child(div().flex_1().min_w_0().truncate().child(label));
         let menu_choices = choices.clone();
         let menu_heard = heard.clone();
-        let audio = audio.dropdown_menu(move |mut menu, window, cx| {
-            let viewport = window.viewport_size();
-            let available = viewport.width - crate::ui_px(24., cx);
-            menu = menu
-                .min_w(crate::ui_px(260., cx).min(available))
-                .max_w(crate::ui_px(440., cx).min(available))
-                .max_h(crate::ui_px(320., cx).min(viewport.height * 0.7))
-                .scrollable(true);
+        let audio = widgets::dropdown("share-audio", "Share audio", label, cx, move |mut menu| {
             for (ix, (_, name)) in menu_choices.iter().enumerate() {
                 if ix == 2 {
                     menu = menu.item(PopupMenuItem::separator());
@@ -1545,14 +1531,12 @@ pub fn open_picker(
                 } else {
                     name.clone()
                 };
-                menu = menu.item(
-                    PopupMenuItem::new(name)
-                        .checked(ix == audio_index)
-                        .on_click(move |_, window, _| {
-                            heard.set(ix);
-                            window.refresh();
-                        }),
-                );
+                menu = menu.item(widgets::dropdown_option(name, ix == audio_index).on_click(
+                    move |_, window, _| {
+                        heard.set(ix);
+                        window.refresh();
+                    },
+                ));
             }
             if menu_choices.len() == 2 {
                 menu = menu.item(PopupMenuItem::label("No apps available"));
@@ -1589,7 +1573,7 @@ pub fn open_picker(
                         .child(title),
                 )
                 .child(
-                    Button::new(id)
+                    widgets::button(id)
                         .debug_selector(move || id.into())
                         .outline()
                         .dropdown_caret(true)
@@ -1600,7 +1584,7 @@ pub fn open_picker(
                             for &p in &options {
                                 let voice = choose.clone();
                                 menu = menu.item(
-                                    PopupMenuItem::new(label(p)).checked(p == preset).on_click(
+                                    widgets::dropdown_option(label(p), p == preset).on_click(
                                         move |_, _, cx| {
                                             voice
                                                 .update(cx, |voice, cx| {
@@ -1721,10 +1705,10 @@ pub fn open_picker(
             let voice = voice.clone();
             let source = source.cloned();
             let picker = picker.clone();
-            Button::new("share-start")
+            widgets::button("share-start")
                 .debug_selector(|| "share-start".into())
                 .primary()
-                .disabled(!allowed.screen || !ready)
+                .when(!allowed.screen || !ready, widgets::disable)
                 .icon(IconName::ScreenShare)
                 .label(match source.as_ref().map(|s| s.source) {
                     Some(ShareSource::Window(_)) => "Share window",
@@ -1806,11 +1790,11 @@ pub fn open_picker(
                     .when(allowed.screen_audio, |row| row.child(audio))
                     .when(!allowed.screen_audio, |row| {
                         row.child(
-                            Button::new("share-audio-off")
+                            widgets::button("share-audio-off")
                                 .outline()
                                 .w_full()
                                 .label("No audio")
-                                .disabled(true),
+                                .map(widgets::disable),
                         )
                     }),
             )
@@ -1819,7 +1803,7 @@ pub fn open_picker(
                 let app = choices[ix].1.trim_start_matches("App: ");
                 let action = format!("Include {app} audio");
                 row.child(
-                    Button::new("share-suggested")
+                    widgets::button("share-suggested")
                         .debug_selector(|| "share-suggested".into())
                         .outline()
                         .max_w(gpui::relative(0.63))
@@ -1838,7 +1822,7 @@ pub fn open_picker(
             .gap(space::SM)
             .flex_wrap()
             .child(
-                Button::new("share-cancel")
+                widgets::button("share-cancel")
                     .debug_selector(|| "share-cancel".into())
                     .ghost()
                     .label("Cancel")
@@ -1888,7 +1872,6 @@ pub fn open_picker(
             )
             .child(actions);
         dialog
-            .centered()
             .title("Share your screen")
             .on_ok(|_, _, _| false)
             .w(crate::ui_px(684., cx))
@@ -1925,7 +1908,7 @@ pub fn open_picker(
                                     .flex_1()
                                     .min_w_0()
                                     .h_full()
-                                    .overflow_y_scroll()
+                                    .overflow_y_scrollbar()
                                     .children(rows),
                             )
                             .child(preview),

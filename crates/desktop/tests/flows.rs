@@ -32,7 +32,7 @@ use ripcord_client::{
     },
 };
 use ripcord_desktop::{
-    app::{RipcordApp, Screen},
+    app::{RipcordApp, Screen, WindowsFrame},
     chat::{Action, ChatView},
     connect::ConnectView,
     media::{
@@ -122,6 +122,13 @@ impl Harness {
         open_app_in(self._dir.clone(), self.vault.clone())
     }
 
+    fn use_windows_frame(&mut self) {
+        self.cx.update(|window, cx| {
+            let frame = cx.new(|_| WindowsFrame(self.app.clone()));
+            window.replace_root(cx, |window, cx| Root::new(frame, window, cx));
+        });
+    }
+
     fn store(&self) -> Store {
         Store::with_vault(self._dir.0.clone(), self.vault.clone())
     }
@@ -161,6 +168,44 @@ impl Harness {
             .center();
         self.cx.simulate_click(at, Default::default());
         self.cx.run_until_parked();
+    }
+
+    fn right_click(&mut self, selector: &'static str) {
+        let at = self.cx.debug_bounds(selector).unwrap().center();
+        self.cx
+            .simulate_mouse_down(at, gpui::MouseButton::Right, Default::default());
+        self.cx
+            .simulate_mouse_up(at, gpui::MouseButton::Right, Default::default());
+        self.cx.run_until_parked();
+    }
+
+    fn shows_hand(&mut self, selector: &'static str) -> bool {
+        let at = self.cx.debug_bounds(selector).unwrap().center();
+        self.cx.simulate_mouse_move(at, None, Default::default());
+        self.cx.cx.read(|app| {
+            app.debug_state()["windows"][0]["cursor_style"]
+                == serde_json::json!(gpui::CursorStyle::PointingHand)
+        })
+    }
+
+    fn tab_to(&mut self, matches: impl Fn(&str) -> bool) {
+        self.cx.simulate_accessibility_activation();
+        for _ in 0..40 {
+            self.cx.simulate_keystrokes("tab");
+            self.cx.run_until_parked();
+            if self.cx.update(|window, _| {
+                let tree: serde_json::Value =
+                    serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
+                tree["gpui_focus"].as_str().is_some_and(|id| {
+                    tree["nodes"][id]["aria"]["label"]
+                        .as_str()
+                        .is_some_and(&matches)
+                })
+            }) {
+                return;
+            }
+        }
+        panic!("Tab did not reach the requested control");
     }
 
     fn press_enter(&mut self) {
@@ -382,6 +427,7 @@ fn sign_in_and_create_account_are_separate_choices() {
     // Sign in with an unknown username is refused without creating it.
     let view = h.sign_in_again(&identity);
     failed(&mut h, &view, "the unknown-username error");
+    assert!(h.shows_hand("change-server"));
     h.cx.simulate_accessibility_activation();
     h.accessible("Label", ripcord_client::TRUST_NOTICE);
     h.accessible("Label", &url());
@@ -684,7 +730,14 @@ fn sign_in_pick_a_channel_and_see_presence() {
     assert_eq!(h.cx.update(|_, cx| settings.read(cx).page), Page::Account);
     assert_eq!(
         h.cx.update(|_, cx| settings.read(cx).pages()),
-        [Page::Account, Page::Appearance, Page::Voice, Page::Server]
+        [
+            Page::Account,
+            Page::Appearance,
+            Page::Voice,
+            Page::Server,
+            #[cfg(debug_assertions)]
+            Page::Library,
+        ]
     );
     assert!(h.cx.debug_bounds("page-Roles").is_none());
 
@@ -838,19 +891,15 @@ fn sign_in_pick_a_channel_and_see_presence() {
 fn windows_caption_shares_the_chat_header_and_receives_presses_with_overlays_open() {
     use gpui::{MouseButton, point, px, size};
     use gpui_component::GlobalState;
-    use ripcord_desktop::app::WindowsFrame;
 
     let mut h = open_app();
     assert!(h.cx.debug_bounds("window-caption").is_none());
-    h.cx.update(|window, cx| {
-        let frame = cx.new(|_| WindowsFrame(h.app.clone()));
-        window.replace_root(cx, |window, cx| Root::new(frame, window, cx));
-    });
-    h.cx.simulate_resize(size(px(580.), px(360.)));
+    h.use_windows_frame();
+    h.cx.simulate_resize(size(px(640.), px(360.)));
     h.cx.simulate_accessibility_activation();
     h.cx.run_until_parked();
     let bar = h.cx.debug_bounds("window-caption").unwrap();
-    assert_eq!(bar.size, size(px(580.), px(32.)));
+    assert_eq!(bar.size, size(px(640.), px(32.)));
     let brand = h.cx.debug_bounds("caption-brand").unwrap();
     assert_eq!(brand.left(), bar.left() + px(16.));
     assert_eq!(brand.center().y, bar.center().y);
@@ -960,6 +1009,11 @@ fn windows_caption_shares_the_chat_header_and_receives_presses_with_overlays_ope
         h.cx.debug_bounds("direct-details").unwrap().right()
             <= h.cx.debug_bounds("members-button").unwrap().left()
     );
+    h.click("members-button");
+    assert_eq!(h.cx.debug_bounds("window-caption").unwrap(), controls);
+    assert!(h.cx.update(|window, cx| window.has_active_sheet(cx)));
+    press_caption(h.cx);
+    h.cx.simulate_keystrokes("escape");
     h.click("direct-details");
     h.click("start-new-group");
     h.cx.simulate_keystrokes("enter tab tab");
@@ -990,6 +1044,166 @@ fn windows_caption_shares_the_chat_header_and_receives_presses_with_overlays_ope
                 .any(|d| d.name.as_deref() == Some("Saturday"))
         })
     });
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn zoomed_chat_keeps_titles_and_keyboard_suggestions_visible() {
+    use gpui::{px, size};
+    let server = OwnServer::start();
+    let auth = Auth::new(&server.url());
+    let rt = tokio();
+    for name in ["alex", "ben", "casey", "drew", "emily", "faye"] {
+        register(&auth, &rt, name);
+    }
+    let dir = Arc::new(TempDir(std::env::temp_dir().join(unique("zoomed-chat-"))));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    std::fs::write(dir.0.join("zoom-percent"), "150").unwrap();
+    let mut h = open_app_in(dir, Arc::new(TestVault::default()));
+    h.use_windows_frame();
+    h.sign_in_at(&server.url(), "maya");
+    let chat = h.chat_view();
+    h.cx.simulate_scale_factor_change(1.25);
+    h.cx.simulate_resize(size(px(1024.), px(900.)));
+    let composer = h.cx.update(|_, cx| chat.read(cx).composer.clone());
+    h.cx.update(|w, cx| composer.update(cx, |c, cx| c.insert("@", w, cx)));
+    h.cx.run_until_parked();
+    h.cx.simulate_keystrokes("up");
+    h.cx.run_until_parked();
+    h.cx.simulate_resize(size(px(640.), px(480.)));
+    h.cx.run_until_parked();
+    let caption = h.cx.debug_bounds("window-caption").unwrap();
+    let pane = h.cx.debug_bounds("chat-pane").unwrap();
+    let title = h.cx.debug_bounds("channel-title").unwrap();
+    assert_eq!(caption.size, size(px(640.), px(32.)));
+    assert!(title.top() >= caption.bottom() && title.size.width > px(80.));
+    assert!(title.right() < h.cx.debug_bounds("members-button").unwrap().left());
+    let menu = h.cx.debug_bounds("suggestions").unwrap();
+    assert!(
+        menu.left() >= pane.left() && menu.right() <= pane.right(),
+        "{menu:?} in {pane:?}"
+    );
+    assert!(
+        menu.top() >= pane.top()
+            && menu.bottom() <= h.cx.debug_bounds("composer-bar").unwrap().top(),
+        "{menu:?} in {pane:?}"
+    );
+    let last = h.cx.debug_bounds("completion-7").unwrap();
+    assert!(
+        last.top() >= menu.top() && last.bottom() <= menu.bottom(),
+        "{last:?} in {menu:?}"
+    );
+    h.cx.simulate_keystrokes("down");
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("completion-0").unwrap().top() >= menu.top());
+    h.cx.simulate_event(gpui::ScrollEvent {
+        position: menu.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-500.))),
+        ..Default::default()
+    });
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("completion-7").unwrap().bottom() <= menu.bottom());
+    h.cx.simulate_keystrokes("up");
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    assert!(h.cx.update(|_, cx| composer.read(cx).wire(cx).starts_with("<@")));
+
+    // A full draft and attachments must leave space to read the conversation.
+    let path = h._dir.0.join("notes.txt");
+    std::fs::write(&path, "Notes").unwrap();
+    h.cx.update(|w, cx| {
+        composer.update(cx, |c, cx| c.insert("\na\nb\nc\nd\ne\nf\ng", w, cx));
+        chat.update(cx, |c, cx| c.attach_paths(vec![path], w, cx));
+    });
+    h.wait_until("attachment", |cx| {
+        cx.debug_bounds("remove-pending-0").is_some()
+    });
+    let history = h.cx.debug_bounds("chat-history").unwrap();
+    assert!(history.size.height >= px(80.));
+    assert!(history.bottom() <= h.cx.debug_bounds("remove-pending-0").unwrap().top());
+    assert!(h.cx.debug_bounds("composer-bar").unwrap().bottom() <= pane.bottom());
+
+    let (owner, peer, drew) = h.cx.update(|_, cx| {
+        let members = &chat.read(cx).state.members;
+        let id = |name: &str| members.values().find(|m| m.name == name).unwrap().id;
+        (id("owner"), id("alex"), id("drew"))
+    });
+    // A separate caption shortens the drawer even on a width-only resize.
+    h.cx.simulate_resize(size(px(900.), px(513.)));
+    h.click("members-button");
+    let row = h.cx.debug_bounds(format!("member-{drew}").leak()).unwrap();
+    h.cx.simulate_click(
+        gpui::point(row.center().x, row.top() + px(10.)),
+        Default::default(),
+    );
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("profile-message").is_some());
+    h.cx.simulate_resize(size(px(640.), px(513.)));
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("profile-message").is_some());
+    h.cx.simulate_keystrokes("escape escape");
+    h.cx.simulate_resize(size(px(640.), px(480.)));
+
+    // Offscreen members don't render until scrolling or Tab brings them into view.
+    let owner_row: &'static str = format!("member-{owner}").leak();
+    h.click("members-button");
+    assert!(h.cx.debug_bounds(owner_row).is_none());
+    let position = h.cx.debug_bounds("offline-toggle").unwrap().center();
+    h.cx.simulate_event(gpui::ScrollEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-600.))),
+        ..Default::default()
+    });
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds(owner_row).unwrap().bottom() <= px(480.));
+    h.click(owner_row);
+    assert!(h.cx.debug_bounds("profile-message").is_some());
+    h.cx.simulate_keystrokes("escape escape");
+    h.cx.simulate_resize(size(px(1440.), px(480.)));
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds(owner_row).is_none());
+    h.tab_to(|label| label == "owner, Offline");
+    assert!(h.cx.debug_bounds(owner_row).unwrap().bottom() <= px(480.));
+
+    // Keep the active member mounted when the viewport shrinks or presence
+    // moves them to the opposite end of the list.
+    h.press_enter();
+    assert!(h.cx.debug_bounds("profile-message").is_some());
+    h.cx.simulate_resize(size(px(1440.), px(900.)));
+    h.cx.run_until_parked();
+    h.cx.simulate_resize(size(px(1440.), px(480.)));
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("profile-message").is_some());
+    let tokens = register(&auth, &rt, "owner");
+    let (other, _, _events) = rt.block_on(auth.connect(&tokens.token)).unwrap();
+    h.wait_until("owner online", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.members[&owner].status == PresenceStatus::Online)
+    });
+    assert!(h.cx.debug_bounds("profile-message").is_some());
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("profile-message").is_none());
+    drop(other);
+    h.wait_until("owner offline", |cx| {
+        cx.update(|_, cx| chat.read(cx).state.members[&owner].status == PresenceStatus::Offline)
+    });
+    h.press_enter();
+    assert!(h.cx.debug_bounds("profile-message").is_some());
+    h.cx.simulate_keystrokes("escape");
+
+    h.cx.simulate_resize(size(px(640.), px(480.)));
+    h.cx.update(|w, cx| chat.update(cx, |c, cx| c.message_peer(peer, w, cx)));
+    h.click("members-button");
+    assert_eq!(h.cx.debug_bounds("window-caption").unwrap(), caption);
+    assert!(h.cx.debug_bounds("direct-details").unwrap().top() >= caption.bottom());
+    h.cx.simulate_keystrokes("escape");
+    h.cx.simulate_resize(size(px(1100.), px(480.)));
+    h.cx.run_until_parked();
+    assert_eq!(h.cx.debug_bounds("conversation").unwrap().top(), px(0.));
+    assert!(
+        h.cx.debug_bounds("members-button").unwrap().right()
+            < h.cx.debug_bounds("window-caption").unwrap().left()
+    );
 }
 
 #[test]
@@ -1050,6 +1264,21 @@ fn resizing_navigation_preserves_chat_space_and_survives_relaunch() {
     layout(&mut h, 839., 248., 591.);
     layout(&mut h, 840., 220., 440.);
     layout(&mut h, 911., 248., 440.);
+    // In a short viewport both sidebar tracks should work without a wheel.
+    h.cx.simulate_resize(size(px(912.), px(210.)));
+    h.cx.run_until_parked();
+    let pane = h.cx.debug_bounds("chat-pane").unwrap();
+    let account = h.cx.debug_bounds("account-panel").unwrap();
+    let rail = h.cx.debug_bounds("members-rail").unwrap();
+    for (row, edge) in [
+        ("channel-1", point(pane.left(), account.top())),
+        ("my-member-row", rail.bottom_right()),
+    ] {
+        let top = h.cx.debug_bounds(row).unwrap().top();
+        h.cx.simulate_click(edge - point(px(7.), px(14.)), Default::default());
+        h.cx.run_until_parked();
+        assert!(h.cx.debug_bounds(row).unwrap().top() < top, "{row}");
+    }
     layout(&mut h, 912., 248., 440.);
     assert_eq!(h.cx.debug_bounds("channel-1").unwrap().size.height, px(32.));
     assert_eq!(
@@ -1129,6 +1358,24 @@ fn resizing_navigation_preserves_chat_space_and_survives_relaunch() {
     reset(&mut h, 358.);
     assert_eq!(settings_width(&mut h), px(248.));
     drag(&mut h, 246., 280.);
+    h.cx.simulate_resize(size(px(1200.), px(480.)));
+    h.click("page-Voice & video");
+    h.wait_until("the device menus", |cx| {
+        cx.debug_bounds("voice-input").is_some()
+    });
+    let sidebar = h.cx.debug_bounds("page-Voice & video").unwrap();
+    let gain = h.cx.debug_bounds("automatic-gain-control").unwrap();
+    assert!(gain.bottom() > px(480.));
+    // The page scrollbar reveals the lower controls without moving the sidebar.
+    h.cx.simulate_click(point(px(1192.), px(470.)), Default::default());
+    h.cx.run_until_parked();
+    assert!(
+        h.cx.debug_bounds("automatic-gain-control")
+            .unwrap()
+            .bottom()
+            <= px(480.)
+    );
+    assert_eq!(h.cx.debug_bounds("page-Voice & video").unwrap(), sidebar);
     h.click("back-to-chat");
     layout(&mut h, 740., 300., 440.);
     layout(&mut h, 640., 220., 420.);
@@ -1286,8 +1533,19 @@ fn microphone_test_plays_only_locally_and_stops_before_join() {
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn component_library_keeps_examples_local_before_and_after_sign_in() {
     let mut h = open_app();
+    h.use_windows_frame();
     h.cx.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(800.)));
-    h.click("component-library");
+    h.tab_to(|label| label == "Developer · Component library");
+    h.press_enter();
+    assert!(h.cx.debug_bounds("library-composer").is_some());
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("component-library").is_some());
+    // Escape returns focus to the launcher, so Enter can open it again.
+    h.press_enter();
+    assert!(h.cx.debug_bounds("library-composer").is_some());
+    assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(h.cx.debug_bounds("caption-brand").is_none());
     h.click("library-composer");
     h.cx.simulate_input("Local only");
     h.click("send-message");
@@ -1299,38 +1557,148 @@ fn component_library_keeps_examples_local_before_and_after_sign_in() {
     h.cx.simulate_accessibility_activation();
     h.accessible("Button", "Unmute");
     h.click("library-Controls");
+    assert!(h.shows_hand("delay-slider"));
+    h.click("delay-number");
+    h.cx.dispatch_action(gpui_component::input::SelectAll);
+    h.cx.simulate_input("42");
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("delay-number").is_some());
+    h.cx.dispatch_action(gpui_component::input::SelectAll);
+    h.cx.dispatch_action(gpui_component::input::Copy);
+    assert_eq!(h.cx.read_from_clipboard().unwrap().text().unwrap(), "20");
+    h.click("sample-delete");
+    h.accessible("AlertDialog", "Delete example?");
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
     h.click("status-away");
     h.click("status-online");
     assert!(h.cx.debug_bounds("direct-unavailable").is_some());
+    assert!(h.shows_hand("preview-errors"));
     h.click("preview-errors");
     assert!(h.cx.debug_bounds("direct-unavailable").is_none());
     h.click("preview-errors");
     h.click("retry-history");
     assert!(h.cx.debug_bounds("retry-history").is_none());
+    h.click("sample-device");
+    h.cx.simulate_keystrokes("down down enter");
+    h.accessible("Button", "Speakers: Headphones");
+    h.click("sample-device");
+    assert!(h.shows_hand("dropdown-option-Headphones"));
+    assert!(h.shows_hand("dropdown-option-System default"));
+    h.click("dropdown-option-System default");
+    h.accessible("Button", "Speakers: System default");
     h.click("preview-notifications");
     h.cx.simulate_keystrokes("down enter");
     h.cx.run_until_parked();
     assert!(h.cx.update(|window, cx| !window.notifications(cx).is_empty()));
+    h.click("library-Server settings");
+    assert!(h.shows_hand("sample-role-2"));
+    assert!(!h.shows_hand("sample-role-3"));
+    // The clear space above the rounded fill still belongs to the row.
+    let guest = h.cx.debug_bounds("sample-role-2").unwrap();
+    let owner = h.cx.debug_bounds("sample-role-3").unwrap();
+    h.cx.simulate_click(
+        gpui::point(guest.center().x, guest.top() + gpui::px(1.)),
+        Default::default(),
+    );
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("sample-role-3").unwrap().top() > owner.top());
+    h.click("sample-role-2");
+    h.click("sample-open");
+    h.tab_to(|label| label == "Save example");
+    h.press_enter();
     h.cx.simulate_keystrokes("escape");
     h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("caption-brand").is_some());
 
     h.sign_in(&unique("library"));
     let chat = h.chat_view();
     h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
-    h.click("component-library");
+    let settings = h.cx.update(|_, cx| chat.read(cx).settings.clone().unwrap());
+    let name = h.cx.update(|_, cx| settings.read(cx).inputs.name.clone());
+    h.cx.update(|w, cx| name.update(cx, |input, cx| input.set_value("Draft", w, cx)));
+    h.click("page-Component library");
+    assert!(h.cx.debug_bounds("settings-sidebar").is_some());
+    h.click("library-Voice");
+    h.click("sample-mic");
+    h.click("library-Messages");
     assert!(h.cx.debug_bounds("library-composer").is_some());
     assert!(h.cx.debug_bounds("library-sent").is_none());
     h.click("library-composer");
-    h.cx.simulate_input("Another local example");
+    h.cx.simulate_input("@B");
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("suggestions").is_some());
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("suggestions").is_none());
+    assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
     h.cx.simulate_keystrokes("enter");
     h.cx.run_until_parked();
     assert!(h.cx.debug_bounds("library-sent").is_some());
-    h.cx.simulate_keystrokes("escape");
+    h.click("page-My account");
+    assert!(h.cx.debug_bounds("library-composer").is_none());
+    assert_eq!(h.cx.update(|_, cx| name.read(cx).value()), "Draft");
+    h.click("cancel-profile");
     h.click("back-to-chat");
     h.cx.update(|_, cx| {
         let chat = chat.read(cx);
         assert!(chat.composer.read(cx).wire(cx).is_empty());
     });
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
+fn profile_save_bar_keeps_the_focused_field_in_view() {
+    use gpui::{px, size};
+
+    let host = OwnServer::start();
+    let dir = Arc::new(TempDir(
+        std::env::temp_dir().join(unique("zoomed-profile-")),
+    ));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    std::fs::write(dir.0.join("zoom-percent"), "150").unwrap();
+    let mut h = open_app_in(dir, Arc::new(TestVault::default()));
+    h.use_windows_frame();
+    h.enter(&host.url(), "owner", false);
+    let chat = h.chat_view();
+    h.cx.simulate_resize(size(px(640.), px(480.)));
+    h.click("open-settings");
+    let name = h.cx.update(|_, cx| {
+        chat.read(cx)
+            .settings
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .inputs
+            .name
+            .clone()
+    });
+    let at = h.cx.update(|_, cx| name.read(cx).input_bounds().center());
+    h.cx.simulate_click(at, Default::default());
+    h.cx.simulate_input("x");
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("cancel-profile").is_some());
+    let check_name = |cx: &mut VisualTestContext| {
+        cx.update(|w, cx| w.simulate_next_frame(cx));
+        cx.run_until_parked();
+        let viewport = cx.debug_bounds("settings-viewport").unwrap();
+        let field = cx.update(|_, cx| name.read(cx).input_bounds());
+        assert!(
+            field.top() >= viewport.top() && field.bottom() <= viewport.bottom(),
+            "{field:?} in {viewport:?}"
+        );
+    };
+    check_name(h.cx);
+
+    // Restoring a maximised window stacks the preview above the same draft.
+    h.cx.simulate_resize(size(px(1650.), px(1200.)));
+    h.cx.run_until_parked();
+    check_name(h.cx);
+    h.cx.simulate_resize(size(px(640.), px(480.)));
+    h.cx.run_until_parked();
+    check_name(h.cx);
 }
 
 #[test]
@@ -1347,12 +1715,13 @@ fn profile_camera_opens_the_picker_and_removal_requires_confirmation() {
     h.wait_until("away status", |cx| {
         cx.update(|_, cx| chat.read(cx).state.my_member().unwrap().status == PresenceStatus::Away)
     });
-    let profile = h.cx.debug_bounds("cancel-profile").unwrap();
+    assert!(h.cx.debug_bounds("cancel-profile").is_none());
+    let profile = h.cx.debug_bounds("upload-avatar").unwrap();
     h.click("upload-avatar");
     assert!(h.cx.did_prompt_for_paths());
     h.cx.simulate_path_prompt_response(|_| None);
     h.cx.run_until_parked();
-    assert_eq!(h.cx.debug_bounds("cancel-profile").unwrap(), profile);
+    assert_eq!(h.cx.debug_bounds("upload-avatar").unwrap(), profile);
     assert!(h.cx.debug_bounds("remove-avatar").is_none());
 
     let path = h._dir.0.join("landscape.png");
@@ -1512,7 +1881,23 @@ fn zoom_scales_settings_and_chat_and_survives_relaunch() {
         h.cx.debug_bounds("preview-avatar").unwrap().size.width,
         px(40.)
     );
+    assert!(h.cx.debug_bounds("apply-preview").is_none());
+    h.click("zoom-150");
+    h.cx.simulate_resize(size(px(640.), px(480.)));
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("apply-preview").unwrap().bottom() <= px(480.));
+    h.click("cancel-preview");
+    assert!(h.cx.debug_bounds("apply-preview").is_none());
+    assert_eq!(
+        h.cx.debug_bounds("preview-avatar").unwrap().size.width,
+        px(40.)
+    );
+    h.cx.simulate_resize(size(px(1000.), px(700.)));
+    h.cx.run_until_parked();
+    assert!(!h.shows_hand("restore-defaults"));
+    assert!(h.shows_hand("show-avatars"));
     h.click("show-avatars");
+    assert!(h.shows_hand("restore-defaults"));
     h.click("zoom-125");
     assert_eq!(
         h.cx.debug_bounds("preview-initial").unwrap().size.width,
@@ -1523,7 +1908,8 @@ fn zoom_scales_settings_and_chat_and_survives_relaunch() {
         original_height
     );
     assert!(h.cx.debug_bounds("draft-Appearance").is_some());
-    h.click("apply-preview");
+    h.tab_to(|label| label == "Apply preview");
+    h.press_enter();
     assert!(h.cx.debug_bounds("draft-Appearance").is_none());
     assert_eq!(
         h.cx.debug_bounds("preview-initial").unwrap().size.width,
@@ -1538,7 +1924,9 @@ fn zoom_scales_settings_and_chat_and_survives_relaunch() {
     assert_eq!(code_size, px(16.25));
     let height = h.cx.debug_bounds("page-Appearance").unwrap().size.height;
     assert!((height - original_height * 1.25).abs() < px(1.));
-    h.click("back-to-chat");
+    // Removing the focused draft action must not disable Settings shortcuts.
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
     assert!(h.cx.debug_bounds(initial).is_some());
     assert!(h.cx.debug_bounds(photo).is_none());
     assert_eq!(h.cx.debug_bounds("chat-pane").unwrap().origin.x, px(310.));
@@ -2019,6 +2407,46 @@ fn channel_headings_follow_access_but_settings_keeps_empty_categories() {
 
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
+fn category_prompt_respects_keyboard_focus() {
+    let host = OwnServer::start();
+    let mut h = open_app();
+    h.cx.simulate_accessibility_activation();
+    h.enter(&host.url(), "owner", false);
+    let chat = h.chat_view();
+    h.click("open-settings");
+    h.click("page-Channels");
+    for name in ["Cancelled", "Created"] {
+        h.tab_to(|label| label == "New category");
+        h.press_enter();
+        h.accessible("AlertDialog", "New category");
+        h.cx.simulate_input(name);
+        h.cx.run_until_parked();
+        if name == "Cancelled" {
+            h.tab_to(|label| label == "Cancel");
+        }
+        h.press_enter();
+        assert!(!h.cx.update(|w, cx| w.has_active_dialog(cx)));
+    }
+    h.wait_until("category submitted from the input", |cx| {
+        cx.update(|_, cx| {
+            chat.read(cx)
+                .state
+                .categories
+                .values()
+                .any(|c| c.name == "Created")
+        })
+    });
+    assert!(!h.cx.update(|_, cx| {
+        chat.read(cx)
+            .state
+            .categories
+            .values()
+            .any(|c| c.name == "Cancelled")
+    }));
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
 fn an_owner_opens_every_admin_page() {
     let host = OwnServer::start();
     let mut h = open_app();
@@ -2042,6 +2470,8 @@ fn an_owner_opens_every_admin_page() {
             Page::Roles,
             Page::Emoji,
             Page::Storage,
+            #[cfg(debug_assertions)]
+            Page::Library,
         ]
     );
     // In a short window the wheel must reach the sidebar over unselected rows.
@@ -2095,6 +2525,16 @@ fn an_owner_opens_every_admin_page() {
         cx.simulate_click(target, Default::default());
         cx.run_until_parked();
     };
+    let scroll = |cx: &mut VisualTestContext, selector, lines| {
+        let position = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_mouse_move(position, None, Default::default());
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Lines(gpui::point(0., lines)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    };
     click(h.cx, "page-Channels");
     click(h.cx, "admin-channel-1");
     let topic =
@@ -2102,6 +2542,8 @@ fn an_owner_opens_every_admin_page() {
     let original = h.cx.update(|_, cx| topic.read(cx).value());
     h.cx.update(|w, cx| topic.update(cx, |i, cx| i.set_value("Plans", w, cx)));
     h.cx.run_until_parked();
+    // The compact editor and save bar leave only part of the next row visible.
+    scroll(h.cx, "admin-channel-1", -3.);
     click(h.cx, "admin-channel-2");
     assert!(h.cx.debug_bounds("draft-channel-1").is_some());
     assert_eq!(h.cx.update(|_, cx| settings.read(cx).channel), Some(2));
@@ -2117,19 +2559,13 @@ fn an_owner_opens_every_admin_page() {
     h.cx.run_until_parked();
     assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
     click(h.cx, "back-to-chat");
-    click(h.cx, "review-draft");
+    h.tab_to(|label| label == "Review Channels");
+    h.press_enter();
     assert!(!h.cx.update(|window, cx| window.has_active_dialog(cx)));
     assert_eq!(h.cx.update(|_, cx| settings.read(cx).page), Page::Channels);
     click(h.cx, "page-Channels");
     // The compact editor brought the second channel to the top of the list.
-    let second = h.cx.debug_bounds("admin-channel-2").unwrap().center();
-    h.cx.simulate_mouse_move(second, None, Default::default());
-    h.cx.simulate_event(gpui::ScrollEvent {
-        position: second,
-        delta: gpui::ScrollDelta::Lines(gpui::point(0., 10.)),
-        ..Default::default()
-    });
-    h.cx.run_until_parked();
+    scroll(h.cx, "admin-channel-2", 10.);
     click(h.cx, "admin-channel-1");
     assert!(h.cx.debug_bounds("draft-channel-1").is_none());
     assert_eq!(h.cx.update(|_, cx| topic.read(cx).value()), "Plans");
@@ -2253,6 +2689,8 @@ fn an_owner_opens_every_admin_page() {
 fn an_owner_copies_and_revokes_an_invite() {
     let host = OwnServer::fresh();
     let mut h = open_app();
+    h.use_windows_frame();
+    h.cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(700.)));
     let view = h.credentials(&host.url(), "owner", true);
     h.type_into(
         |v| &v.invite,
@@ -2268,6 +2706,12 @@ fn an_owner_copies_and_revokes_an_invite() {
     let settings = h.cx.update(|_, cx| chat.read(cx).settings.clone()).unwrap();
     h.cx.update(|w, cx| settings.update(cx, |s, cx| s.open(Page::Invites, w, cx)));
     h.cx.run_until_parked();
+    let caption = h.cx.debug_bounds("window-caption").unwrap();
+    let create = h.cx.debug_bounds("new-invite").unwrap();
+    assert!(
+        !caption.intersects(&create),
+        "{caption:?} covers {create:?}"
+    );
     let click = |cx: &mut VisualTestContext, selector: &'static str| {
         let target = cx.debug_bounds(selector).unwrap().center();
         cx.simulate_click(target, Default::default());
@@ -3229,6 +3673,9 @@ fn attachment_removal_keeps_the_rest_of_the_message_for_everyone() {
     assert!(!author.cx.did_prompt_for_new_path());
     author.accessible("AlertDialog", "Remove attachment?");
     author.cx.simulate_keystrokes("escape");
+    // Enter on the initially focused Cancel must leave the note intact.
+    author.click(note);
+    author.press_enter();
     let thumbnail = format!("thumbnail-{}", post.files[0].id).leak();
     reader.click(thumbnail);
     reader.wait_until("reader viewing the original", |cx| {
@@ -3350,14 +3797,12 @@ fn channel_image_retries_saves_the_original_and_closes_on_access_loss() {
     );
 
     let start_save = |reader: &mut Harness| {
-        let at = before.center();
+        reader.right_click(thumb);
+        assert!(reader.shows_hand("dropdown-option-Save as…"));
+        assert!(reader.shows_hand("dropdown-option-Copy image"));
         reader
             .cx
-            .simulate_mouse_down(at, gpui::MouseButton::Right, Default::default());
-        reader
-            .cx
-            .simulate_mouse_up(at, gpui::MouseButton::Right, Default::default());
-        reader.cx.run_until_parked();
+            .simulate_mouse_move(before.center(), None, Default::default());
         reader.cx.simulate_keystrokes("down enter");
         reader.cx.run_until_parked();
         assert!(reader.cx.did_prompt_for_new_path());
@@ -4830,8 +5275,12 @@ fn voice_grid_resumes_after_livekit_restart() {
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn voice_stage_keeps_chat_and_watched_media() {
+    // Keep live frame delivery independent of the channels and members other flows add.
+    let server = OwnServer::start();
+    let url = server.url();
     let mut h = open_app();
-    h.sign_in(&unique("stage"));
+    h.use_windows_frame();
+    h.sign_in_at(&url, &unique("stage"));
     let chat = h.chat_view();
     let (text, room, input, voice) = h.cx.update(|window, cx| {
         window.activate_window();
@@ -4922,13 +5371,13 @@ fn voice_stage_keeps_chat_and_watched_media() {
     });
 
     let rt = tokio();
-    let auth = Auth::new(&url());
+    let auth = Auth::new(&url);
     let tokens = register(&auth, &rt, &unique("speaker"));
     let (conn, _, _events) = rt.block_on(auth.connect(&tokens.token)).unwrap();
     let (peer, _) = rt
         .block_on(Peer::join(
             &conn,
-            &url(),
+            &url,
             room,
             Media {
                 mic: Some(440.),
@@ -5006,20 +5455,7 @@ fn voice_stage_keeps_chat_and_watched_media() {
     // Moving between the grid and the large tile must keep the button focused.
     let original = h.cx.debug_bounds(camera).unwrap();
     h.cx.update(|window, cx| window.blur(cx));
-    let focused = (0..40).any(|_| {
-        h.cx.simulate_keystrokes("tab");
-        h.cx.run_until_parked();
-        h.cx.update(|window, _| {
-            let tree: serde_json::Value =
-                serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
-            tree["gpui_focus"].as_str().is_some_and(|id| {
-                tree["nodes"][id]["aria"]["label"]
-                    .as_str()
-                    .is_some_and(|label| label.starts_with("Pin ") && label.ends_with("camera"))
-            })
-        })
-    });
-    assert!(focused, "Tab did not reach Pin camera");
+    h.tab_to(|label| label.starts_with("Pin ") && label.ends_with("camera"));
     h.press_enter();
     assert!(h.cx.debug_bounds(camera).unwrap().size.width > original.size.width);
     h.press_enter();
@@ -5031,7 +5467,7 @@ fn voice_stage_keeps_chat_and_watched_media() {
     let (share, _) = rt
         .block_on(Peer::join(
             &other,
-            &url(),
+            &url,
             room,
             Media {
                 screen: Some((480, 270)),
@@ -5052,14 +5488,41 @@ fn voice_stage_keeps_chat_and_watched_media() {
     h.click("page-Appearance");
     h.click("zoom-150");
     h.click("apply-preview");
-    h.click("back-to-chat");
     h.cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(480.)));
     h.cx.run_until_parked();
+    // Even with both fixed bars, leave room to edit the form and control the call.
+    h.click("page-My account");
+    h.cx.update(|w, cx| {
+        let name = chat
+            .read(cx)
+            .settings
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .inputs
+            .name
+            .clone();
+        name.update(cx, |i, cx| i.set_value("Draft", w, cx));
+    });
+    h.cx.run_until_parked();
+    let form = h.cx.debug_bounds("settings-viewport").unwrap();
+    let cancel = h.cx.debug_bounds("cancel-profile").unwrap();
+    let leave = h.cx.debug_bounds("stage-voice-leave").unwrap();
+    assert!(form.size.height >= gpui::px(150.) && form.bottom() <= cancel.top());
+    assert!(
+        leave.top() >= cancel.bottom()
+            && leave.right() <= gpui::px(640.)
+            && leave.bottom() <= gpui::px(480.)
+    );
+    h.click("cancel-profile");
+    h.click("back-to-chat");
     let pin = h.cx.debug_bounds(camera).unwrap();
     let first = h.cx.debug_bounds(screen).unwrap();
     let stage = h.cx.debug_bounds("watched-video").unwrap();
     assert!(pin.size.height > first.size.height, "{pin:?} vs {first:?}");
     assert!(first.bottom() <= stage.bottom());
+    h.cx.update(|window, cx| window.blur(cx));
+    h.tab_to(|label| label.starts_with("Unpin ") && label.ends_with("camera"));
     h.cx.simulate_event(gpui::ScrollEvent {
         position: first.center(),
         delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-500.))),
@@ -5069,9 +5532,52 @@ fn voice_stage_keeps_chat_and_watched_media() {
     assert_eq!(h.cx.debug_bounds(camera), Some(pin));
     let revealed = h.cx.debug_bounds(last).unwrap();
     assert!(revealed.top() >= pin.bottom() && revealed.bottom() <= stage.bottom());
-    // The sidebar badge can be below the fold at 150% in a populated server.
+    // Unpinning must reveal the focused tile, not inherit the thumbnail offset.
+    h.press_enter();
+    let returned = h.cx.debug_bounds(camera).unwrap();
+    assert!(returned.top() >= stage.top() && returned.bottom() <= stage.bottom());
+    h.press_enter();
+    assert_eq!(h.cx.debug_bounds(camera), Some(pin));
+    assert!(unread(h.cx) > 0);
+    h.click("back-to-chat");
+    h.wait_until("visible chat marked read", |cx| unread(cx) == 0);
+    assert_eq!(h.cx.update(|_, cx| input.read(cx).value()), "Unsent");
+    h.cx.update(|w, cx| input.update(cx, |i, cx| i.set_value("a\nb\nc\nd\ne\nf", w, cx)));
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("composer-bar").unwrap().bottom() <= gpui::px(480.));
+    let missing = h._dir.0.join("missing.png");
+    h.cx.update(|w, cx| chat.update(cx, |c, cx| c.attach(missing, w, cx)));
+    h.wait_until("failed upload beside draft", |cx| {
+        cx.debug_bounds("dismiss-upload-0").is_some()
+    });
+    let bar = h.cx.debug_bounds("composer-bar").unwrap();
+    assert!(bar.bottom() <= gpui::px(480.), "{bar:?}");
+    h.click("dismiss-upload-0");
+    h.cx.update(|w, cx| input.update(cx, |i, cx| i.set_value("Unsent", w, cx)));
+
+    // When both tracks overflow, paging the thumbnails must leave the pin still.
+    h.cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(565.)));
+    h.cx.run_until_parked();
+    let stack = h.cx.debug_bounds("watched-video").unwrap();
+    let pin = h.cx.debug_bounds(camera).unwrap();
+    let old_top = h.cx.debug_bounds(last).unwrap().top();
+    let track = gpui::point(stack.right() - gpui::px(4.), pin.bottom() + gpui::px(16.));
+    h.cx.simulate_click(track, Default::default());
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds(last).unwrap().top() > old_top);
+    assert_eq!(h.cx.debug_bounds(camera), Some(pin));
+    let track = gpui::point(stack.left() + gpui::px(4.), stack.bottom() - gpui::px(11.));
+    h.cx.simulate_click(track, Default::default());
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds(camera).unwrap().top() < pin.top());
+
+    // Reopen the stage with the room row above the fold.
+    h.cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(1100.)));
+    h.click(room_row);
+    assert!(h.cx.debug_bounds("voice-stage").is_some());
     h.click(format!("stop-watching-screen-{}", share.user_id).leak());
     assert!(h.cx.debug_bounds(last).is_none());
+    h.cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(480.)));
 
     // With a pin, a second watch and both outgoing sources at 150%, the
     // previews must still leave room for the call controls.
@@ -5100,9 +5606,7 @@ fn voice_stage_keeps_chat_and_watched_media() {
     h.click("toggle-previews");
     h.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(820.)));
     h.cx.run_until_parked();
-    assert!(unread(h.cx) > 0);
     h.click("back-to-chat");
-    h.wait_until("visible chat marked read", |cx| unread(cx) == 0);
     assert_eq!(h.cx.update(|_, cx| input.read(cx).value()), "Unsent");
     assert!(h.cx.debug_bounds("watched-video").is_some());
     assert!(h.cx.debug_bounds("chat-pane").is_some());
@@ -6162,6 +6666,8 @@ fn an_owner_resets_a_password_with_fresh_proof() {
     owner.cx.simulate_input("temporary-password-1");
     owner.click("moderate-reset-password");
     owner.cx.simulate_input(&PASSWORD);
+    owner.press_enter();
+    assert!(owner.cx.debug_bounds("confirm-moderation").is_some());
     owner.cx.simulate_keystrokes("tab");
     owner.cx.simulate_input(&setup.recovery_codes[0]);
     owner.click("confirm-moderation");
@@ -6970,6 +7476,35 @@ fn recovery_call(outage_secs: u64, rtc_delay: Duration) {
 
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
+fn upload_scrollbar_leaves_remove_buttons_clickable_at_small_zoom() {
+    let server = OwnServer::start();
+    let dir = Arc::new(TempDir(std::env::temp_dir().join(unique("small-uploads-"))));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    std::fs::write(dir.0.join("zoom-percent"), "80").unwrap();
+    let mut h = open_app_in(dir, Arc::new(TestVault::default()));
+    h.enter(&server.url(), "owner", false);
+    let chat = h.chat_view();
+    for n in 0..4 {
+        let path = h._dir.0.join(format!("notes{n}.txt"));
+        std::fs::write(&path, format!("notes {n}")).unwrap();
+        h.cx.update(|w, cx| chat.update(cx, |c, cx| c.attach(path, w, cx)));
+    }
+    h.wait_until("four attachments", |cx| {
+        cx.update(|_, cx| chat.read(cx).draft.pending.len() == 4)
+    });
+    h.click("remove-pending-1");
+    assert_eq!(h.cx.update(|_, cx| chat.read(cx).draft.pending.len()), 3);
+    let missing = h._dir.0.join("missing.txt");
+    h.cx.update(|w, cx| chat.update(cx, |c, cx| c.attach(missing, w, cx)));
+    h.wait_until("failed attachment", |cx| {
+        cx.debug_bounds("dismiss-upload-0").is_some()
+    });
+    h.click("dismiss-upload-0");
+    assert!(h.cx.debug_bounds("dismiss-upload-0").is_none());
+}
+
+#[test]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
 fn chat_feedback_history_failure_and_upload_retry() {
     // Its own server, so the channel holds only the rows this flow sends.
     let server = OwnServer::start();
@@ -7183,7 +7718,9 @@ fn direct_block_leaves_only_my_reaction_clickable() {
     };
     h.click(chip);
     h.wait_until("both reacted", both);
-    h.click("direct-details");
+    h.right_click(row);
+    assert!(h.shows_hand("dropdown-option-Conversation details"));
+    h.click("dropdown-option-Conversation details");
     h.click("details-block");
     h.click("confirm-block");
     h.wait_until("blocked", |cx| cx.debug_bounds("direct-unblock").is_some());
@@ -7255,6 +7792,16 @@ fn direct_edit_keeps_rejected_and_newer_input() {
         window.clear_notifications(cx);
         list.read(cx).messages[0].id
     });
+    // The last suggestion overlaps the dialog and must receive the click.
+    h.edit_message(id, "@");
+    h.cx.run_until_parked();
+    h.click("completion-1");
+    h.cx.update(|window, cx| {
+        assert_eq!(window.focused_input(cx).unwrap().value(cx).trim(), "@bob");
+    });
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+
     let too_long = "x".repeat(4001);
     h.edit_message(id, &too_long);
     h.cx.simulate_keystrokes("enter");
@@ -7916,7 +8463,7 @@ fn direct_profile_group_picker_block_and_leave_during_a_call() {
     });
     h.click(member);
     h.click("profile-block");
-    h.accessible("Dialog", &format!("Block {bob_name}?"));
+    h.accessible("AlertDialog", &format!("Block {bob_name}?"));
     h.click("confirm-block");
     h.wait_until("outgoing block", |cx| {
         cx.update(|_, cx| chat.read(cx).state.blocked_user_ids.contains(&peer))
@@ -8355,9 +8902,9 @@ fn direct_search_keyboard_limit_and_members_without_channels() {
     );
     let block: &'static str = format!("block-{peer}").leak();
     h.click(block);
-    h.accessible("Dialog", "Block Olive?");
+    h.accessible("AlertDialog", "Block Olive?");
     h.accessible("Label", "Existing groups won’t change.");
-    h.click("cancel-direct");
+    h.press_enter();
     assert!(h.cx.update(|_, cx| chat.read(cx).state.blocked_user_ids.is_empty()));
     h.click(block);
     h.click("confirm-block");
@@ -8365,6 +8912,18 @@ fn direct_search_keyboard_limit_and_members_without_channels() {
         cx.update(|_, cx| chat.read(cx).state.blocked_user_ids.contains(&peer))
     });
     h.click("blocked-members");
+    let tree: serde_json::Value = h
+        .cx
+        .update(|window, _| serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap());
+    for (label, selected) in [("Blocked (1)", "True"), ("All members", "False")] {
+        assert!(
+            tree["nodes"].as_object().unwrap().values().any(|node| {
+                let aria = &node["aria"];
+                aria["label"] == label && aria["toggled"] == selected
+            }),
+            "expected {label} toggled={selected}"
+        );
+    }
     h.click(block);
     h.wait_until("empty blocked list", |cx| {
         cx.debug_bounds("no-members").is_some()
