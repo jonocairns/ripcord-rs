@@ -37,29 +37,22 @@ use ripcord_client::{
         },
     },
 };
+use ripcord_e2e::setup::test_password;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, copy_bidirectional},
     net::{TcpListener, TcpStream},
     sync::watch,
 };
 
-const OWNER: (&str, &str, &str) = ("olive", "olive-fixture-password", "Olive");
-const PEER: (&str, &str, &str) = ("sam", "sam-fixture-password", "Sam");
+const OWNER: (&str, &str) = ("olive", "Olive");
+const PEER: (&str, &str) = ("sam", "Sam");
 /// No roles or send permission. Blocking must still be reachable.
-const VISITOR: (&str, &str, &str) = (
-    "visitor",
-    "visitor-fixture-password",
-    "Alexandria Montgomery",
-);
+const VISITOR: (&str, &str) = ("visitor", "Alexandria Montgomery");
 /// `ripcord-voice-peer` signs in as this member to sit in voice.
-const VOICE_PEER: (&str, &str, &str) = ("tone", "tone-fixture-password", "Tone");
+const VOICE_PEER: (&str, &str) = ("tone", "Tone");
 /// Post the history between them, since a member may send 60 messages a
 /// minute.
-const POSTERS: [(&str, &str, &str); 3] = [
-    ("ava", "ava-fixture-password", "Ava"),
-    ("ben", "ben-fixture-password", "Ben"),
-    ("cleo", "cleo-fixture-password", "Cleo"),
-];
+const POSTERS: [(&str, &str); 3] = [("ava", "Ava"), ("ben", "Ben"), ("cleo", "Cleo")];
 const HISTORY_MESSAGES: usize = 120;
 /// The custom emoji's image and the gallery's attachments.
 const CAT_PNG: &[u8] = include_bytes!("../../../../spikes/desktop-chat/assets/emoji/cat.png");
@@ -97,8 +90,9 @@ async fn main() -> Result<()> {
         })?;
     let auth = Auth::new(&url);
 
-    ripcord_e2e::setup::local(&auth, data_dir.as_ref(), OWNER.0, OWNER.1).await?;
-    let (owner, ready, owner_tokens) = connect(&auth, OWNER).await?;
+    let owner_password = test_password();
+    ripcord_e2e::setup::local(&auth, data_dir.as_ref(), OWNER.0, &owner_password).await?;
+    let (owner, ready, owner_tokens) = connect(&auth, OWNER, &owner_password).await?;
     let category = owner
         .request::<CreateCategory>(CreateCategoryParams {
             name: "Staff".into(),
@@ -197,7 +191,7 @@ async fn main() -> Result<()> {
         .await?;
     let mut posters = Vec::new();
     for poster in POSTERS {
-        posters.push(connect(&auth, poster).await?);
+        posters.push(connect(&auth, poster, &test_password()).await?);
     }
     for n in 1..=HISTORY_MESSAGES {
         posters[n % posters.len()]
@@ -248,7 +242,8 @@ async fn main() -> Result<()> {
             name: "cat".into(),
         })
         .await?;
-    let (peer, _, peer_tokens) = connect(&auth, PEER).await?;
+    let peer_password = test_password();
+    let (peer, _, peer_tokens) = connect(&auth, PEER, &peer_password).await?;
     let mut files = Vec::new();
     for (name, bytes) in [
         ("ripcord-logo.png", LOGO_PNG.to_vec()),
@@ -284,7 +279,8 @@ async fn main() -> Result<()> {
             channel_id: gallery,
         })
         .await?;
-    let (_, visitor, _) = connect(&auth, VISITOR).await?;
+    let visitor_password = test_password();
+    let (_, visitor, _) = connect(&auth, VISITOR, &visitor_password).await?;
     owner
         .request::<RemoveUserRole>(UserRoleParams {
             user_id: visitor.me.id,
@@ -294,7 +290,8 @@ async fn main() -> Result<()> {
     drop((owner, posters, peer));
     // Chosen away is stored, so Tone shows away while ripcord-voice-peer
     // keeps them connected.
-    connect(&auth, VOICE_PEER)
+    let voice_password = test_password();
+    connect(&auth, VOICE_PEER, &voice_password)
         .await?
         .0
         .request::<SetStatus>(SetStatusParams {
@@ -309,13 +306,13 @@ async fn main() -> Result<()> {
         .to_string();
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     println!("RIPCORD_OWNER_IDENTITY={}", OWNER.0);
-    println!("RIPCORD_OWNER_PASSWORD={}", OWNER.1);
+    println!("RIPCORD_OWNER_PASSWORD={owner_password}");
     println!("RIPCORD_PEER_IDENTITY={}", PEER.0);
-    println!("RIPCORD_PEER_PASSWORD={}", PEER.1);
+    println!("RIPCORD_PEER_PASSWORD={peer_password}");
     println!("RIPCORD_VISITOR_IDENTITY={}", VISITOR.0);
-    println!("RIPCORD_VISITOR_PASSWORD={}", VISITOR.1);
+    println!("RIPCORD_VISITOR_PASSWORD={visitor_password}");
     println!("RIPCORD_VOICE_PEER_IDENTITY={}", VOICE_PEER.0);
-    println!("RIPCORD_VOICE_PEER_PASSWORD={}", VOICE_PEER.1);
+    println!("RIPCORD_VOICE_PEER_PASSWORD={voice_password}");
     println!("RIPCORD_PROXY_URL=http://{}", listener.local_addr()?);
 
     let control = PathBuf::from(control_dir);
@@ -418,7 +415,8 @@ async fn stage_speaker(auth: &Auth, tokens: &Tokens, stage: i64, flag: PathBuf) 
 /// and tokens.
 async fn connect(
     auth: &Auth,
-    (identity, password, name): (&str, &str, &str),
+    (identity, name): (&str, &str),
+    password: &str,
 ) -> Result<(ripcord_client::Connection, Ready, Tokens)> {
     let request = LoginRequest {
         identity: identity.into(),

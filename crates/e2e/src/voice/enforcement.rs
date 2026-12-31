@@ -118,7 +118,7 @@ pub async fn run(env: &Env) -> Result<()> {
     .await?;
     let url = format!("http://127.0.0.1:{port}");
     let auth = Auth::new(&url);
-    let tokens = ripcord_e2e::setup::local(&auth, &data, "owner", "owner-password").await?;
+    let tokens = ripcord_e2e::setup::local(&auth, &data, "owner", &test_password()).await?;
     wait_livekit_ready(&log).await?;
     let (owner, ready, _) = auth.connect(&tokens.token).await?;
     let (alice, a, mut events) = user(&auth, "venforce-alice").await?;

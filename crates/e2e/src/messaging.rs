@@ -19,7 +19,10 @@ use ripcord_client::{
 
 use crate::{
     Env,
-    support::{collect_until, connect, ensure, expect_err, login, wait_for, wait_until},
+    support::{
+        collect_until, connect, ensure, expect_err, login, password_for, test_password, wait_for,
+        wait_until,
+    },
 };
 
 struct User {
@@ -40,12 +43,8 @@ async fn user(auth: &Auth, identity: &str, owner: &Tokens) -> Result<User> {
         Some(tokens) => tokens,
         None if identity == OWNER => owner.clone(),
         None => {
-            let tokens = login(
-                auth,
-                &format!("msg-{identity}"),
-                &format!("{identity}-password"),
-            )
-            .await?;
+            let username = format!("msg-{identity}");
+            let tokens = login(auth, &username, &password_for(&username)).await?;
             cache
                 .lock()
                 .expect("tokens lock")
@@ -831,12 +830,12 @@ pub async fn link_previews(env: &Env) -> Result<()> {
         &auth,
         &env.work_dir.join("previews"),
         OWNER,
-        "preview-password",
+        &test_password(),
     )
     .await?;
-    let (_, author, ready, _) = connect(&auth, "author", "author-password").await?;
-    let (_, viewer, peer, mut events) = connect(&auth, "viewer", "viewer-password").await?;
-    let (_, _, third, _) = connect(&auth, "third", "third-password").await?;
+    let (_, author, ready, _) = connect(&auth, "author", &test_password()).await?;
+    let (_, viewer, peer, mut events) = connect(&auth, "viewer", &test_password()).await?;
+    let (_, _, third, _) = connect(&auth, "third", &test_password()).await?;
     // Even a fetch that never produces a card would disclose the private URL.
     let pair = author
         .request::<SendDirect>(SendDirectParams {
@@ -1464,7 +1463,7 @@ pub async fn uploads_and_range(env: &Env) -> Result<()> {
     )?;
     // The server drains a refused body, so a large one gets the 401 rather
     // than a reset, and the client knows to refresh.
-    let tokens = login(&auth, "msg-rhea", "rhea-password").await?;
+    let tokens = login(&auth, "msg-rhea", &test_password()).await?;
     for _ in 0..8 {
         expect_err(
             auth.upload("expired", "big.bin", sample(4 << 20)).await,
@@ -1750,7 +1749,7 @@ pub async fn attachment_access(env: &Env) -> Result<()> {
             ..Default::default()
         })
         .await?;
-    let mut register = crate::support::login_request("msg-reader", "reader-password");
+    let mut register = crate::support::login_request("msg-reader", &password_for("msg-reader"));
     register.mode = Some(LoginMode::Register);
     register.invite = Some(invite.code);
     let registration = auth.login(&register).await;
@@ -1943,27 +1942,28 @@ pub async fn attachment_access(env: &Env) -> Result<()> {
         other.read_attachment_range(file, 3000, 512).await? == audio[3000..3512],
         "global sign-out affected another listener",
     )?;
+    let temporary = test_password();
     olive
         .conn
         .request::<ResetUserPassword>(ResetPasswordParams {
             target: OwnerResetParams {
                 user_id: sam.ready.me.id,
-                owner_password: "olive-password".into(),
+                owner_password: password_for(OWNER),
                 owner_code: String::new(),
             },
-            new_password: "temporary-password".into(),
+            new_password: temporary.clone(),
         })
         .await?;
     ensure(
         denied(&sam.tokens.token).await? == (401, 401),
         "old token version still works",
     )?;
-    let locked = login(&auth, "msg-listener", "temporary-password").await?;
+    let locked = login(&auth, "msg-listener", &temporary).await?;
     ensure(
         denied(&locked.token).await? == (403, 403),
         "forced password change bypass",
     )?;
-    let fresh = login(&auth, "msg-reader", "reader-password").await?;
+    let fresh = login(&auth, "msg-reader", &register.password).await?;
     olive
         .conn
         .request::<BanUser>(ModerateUserParams {

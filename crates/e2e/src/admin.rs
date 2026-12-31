@@ -17,7 +17,7 @@ use crate::{
     Env,
     support::{
         collect_until, connect, ensure, expect_err, fresh_totp_code, login, login_request,
-        wait_closed, wait_for,
+        password_for, test_password, wait_closed, wait_for,
     },
 };
 
@@ -90,7 +90,7 @@ async fn new_role(owner: &Connection, name: &str, permissions: Vec<Permission>) 
 pub async fn channel_and_role_admin(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
     let (olive, olive_ready, _olive_events) = auth.connect(&env.owner.token).await?;
-    let (_, ada, ada_ready, mut ada_events) = connect(&auth, "ada", "ada-password").await?;
+    let (_, ada, ada_ready, mut ada_events) = connect(&auth, "ada", &test_password()).await?;
     let ada_id = ada_ready.me.id;
 
     expect_err(
@@ -397,10 +397,10 @@ pub async fn private_channel_visibility(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
     let (olive, _, mut olive_events) = auth.connect(&env.owner.token).await?;
     let (pia_tokens, _pia, pia_ready, mut pia_events) =
-        connect(&auth, "pia", "pia-password").await?;
+        connect(&auth, "pia", &test_password()).await?;
     let (quinn_tokens, _quinn, quinn_ready, mut quinn_events) =
-        connect(&auth, "quinn", "quinn-password").await?;
-    let (_, _ned, _, mut ned_events) = connect(&auth, "ned", "ned-password").await?;
+        connect(&auth, "quinn", &test_password()).await?;
+    let (_, _ned, _, mut ned_events) = connect(&auth, "ned", &test_password()).await?;
     let (pia_id, quinn_id) = (pia_ready.me.id, quinn_ready.me.id);
 
     let category = olive
@@ -648,7 +648,7 @@ async fn wait_presence(events: &mut Events, user_id: i64, wanted: PresenceStatus
 pub async fn profile_and_presence(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
     let (_watcher, _, mut watch) = auth.connect(&env.owner.token).await?;
-    let (pat_tokens, pat, pat_ready, _pat_events) = connect(&auth, "pat", "pat-password").await?;
+    let (pat_tokens, pat, pat_ready, _pat_events) = connect(&auth, "pat", &test_password()).await?;
     let pat_id = pat_ready.me.id;
 
     let me = pat
@@ -748,7 +748,7 @@ pub async fn owner_bypass(env: &Env) -> Result<()> {
     let auth = Auth::new(&env.url);
     let (olive, olive_ready, _) = auth.connect(&env.owner.token).await?;
     let olive_id = olive_ready.me.id;
-    let (_, mona, mona_ready, mut mona_events) = connect(&auth, "mona", "mona-password").await?;
+    let (_, mona, mona_ready, mut mona_events) = connect(&auth, "mona", &test_password()).await?;
     let mona_id = mona_ready.me.id;
 
     let mods = new_role(
@@ -941,8 +941,9 @@ pub async fn moderation(env: &Env) -> Result<()> {
         })
         .await?;
     let public_owner = format!("Owner Community Lead (#{olive_id})");
-    let (uma_tokens, _uma, uma_ready, mut uma_events) =
-        connect(&auth, "uma", "uma-password").await?;
+    let owner_password = password_for(&olive_ready.me.identity);
+    let original = test_password();
+    let (uma_tokens, _uma, uma_ready, mut uma_events) = connect(&auth, "uma", &original).await?;
     let uma_id = uma_ready.me.id;
     let target = UserIdParams { user_id: uma_id };
 
@@ -963,10 +964,11 @@ pub async fn moderation(env: &Env) -> Result<()> {
         _ => None,
     })
     .await?;
-    login(&auth, "uma", "uma-password").await?;
+    login(&auth, "uma", &original).await?;
 
     // MANAGE_USERS is not enough for the Owner-only actions.
-    let (_, vic, vic_ready, _) = connect(&auth, "vic", "vic-password").await?;
+    let vic_password = test_password();
+    let (_, vic, vic_ready, _) = connect(&auth, "vic", &vic_password).await?;
     let moderators = new_role(&olive, "Moderators", vec![Permission::ManageUsers]).await?;
     olive
         .request::<AddUserRole>(UserRoleParams {
@@ -982,14 +984,14 @@ pub async fn moderation(env: &Env) -> Result<()> {
     };
     expect_err(
         vic.request::<ResetUserPassword>(ResetPasswordParams {
-            target: proof(uma_id, "vic-password"),
+            target: proof(uma_id, &vic_password),
             new_password: "something-long".into(),
         })
         .await,
         ErrorCode::Forbidden,
     )?;
     expect_err(
-        vic.request::<ResetUserTotp>(proof(uma_id, "vic-password"))
+        vic.request::<ResetUserTotp>(proof(uma_id, &vic_password))
             .await,
         ErrorCode::Forbidden,
     )?;
@@ -1004,22 +1006,23 @@ pub async fn moderation(env: &Env) -> Result<()> {
     )?;
     expect_err(
         olive
-            .request::<ResetUserTotp>(proof(olive_id, "olive-password"))
+            .request::<ResetUserTotp>(proof(olive_id, &owner_password))
             .await,
         ErrorCode::BadRequest,
     )?;
 
     // Reset password: sessions end and the new password must be changed.
     let (_uma, _, mut uma_events) = auth.connect(&uma_tokens.token).await?;
+    let temporary = test_password();
     let reset = |new_password: &str| ResetPasswordParams {
-        target: proof(uma_id, "olive-password"),
+        target: proof(uma_id, &owner_password),
         new_password: new_password.into(),
     };
     expect_err(
         olive
             .request::<ResetUserPassword>(ResetPasswordParams {
                 target: proof(uma_id, "wrong-password"),
-                ..reset("uma-reset-password")
+                ..reset(&temporary)
             })
             .await,
         ErrorCode::BadRequest,
@@ -1029,7 +1032,7 @@ pub async fn moderation(env: &Env) -> Result<()> {
         ErrorCode::BadRequest,
     )?;
     olive
-        .request::<ResetUserPassword>(reset("uma-reset-password"))
+        .request::<ResetUserPassword>(reset(&temporary))
         .await?;
     let closed = wait_closed(&mut uma_events).await?;
     ensure(
@@ -1044,17 +1047,17 @@ pub async fn moderation(env: &Env) -> Result<()> {
         ErrorCode::Unauthorized,
     )?;
     expect_err(
-        auth.login(&login_request("uma", "uma-password")).await,
+        auth.login(&login_request("uma", &original)).await,
         ErrorCode::Unauthorized,
     )?;
-    let (_, uma, ready, mut restricted) = connect(&auth, "uma", "uma-reset-password").await?;
+    let (_, uma, ready, mut restricted) = connect(&auth, "uma", &temporary).await?;
     ensure(
         ready.me.must_change_password
             && ready.me.reset_notices == [closed.reason]
             && ready.channels.is_empty(),
         "uma must change her password",
     )?;
-    let _other = connect(&auth, "notice-control", "control-password").await?;
+    let _other = connect(&auth, "notice-control", &test_password()).await?;
     ensure(
         _other.2.me.reset_notices.is_empty(),
         "reset notice is private",
@@ -1071,16 +1074,17 @@ pub async fn moderation(env: &Env) -> Result<()> {
     )?;
     expect_err(
         uma.request::<ChangePassword>(ChangePasswordParams {
-            current_password: "uma-reset-password".into(),
-            new_password: "uma-reset-password".into(),
+            current_password: temporary.clone(),
+            new_password: temporary.clone(),
         })
         .await,
         ErrorCode::BadRequest,
     )?;
+    let chosen = test_password();
     let tokens = uma
         .request::<ChangePassword>(ChangePasswordParams {
-            current_password: "uma-reset-password".into(),
-            new_password: "uma-own-password".into(),
+            current_password: temporary,
+            new_password: chosen.clone(),
         })
         .await?;
 
@@ -1088,7 +1092,7 @@ pub async fn moderation(env: &Env) -> Result<()> {
     let (uma, _, _) = auth.connect(&tokens.token).await?;
     let setup = uma
         .request::<TotpSetup>(PasswordParams {
-            password: "uma-own-password".into(),
+            password: chosen.clone(),
         })
         .await?;
     let mut used = Vec::new();
@@ -1104,12 +1108,13 @@ pub async fn moderation(env: &Env) -> Result<()> {
         ..Default::default()
     };
     let LoginResponse::TwoFactorRequired { challenge_token } =
-        auth.login(&uma_login("uma-own-password")).await?
+        auth.login(&uma_login(&chosen)).await?
     else {
         bail!("uma needs 2FA")
     };
+    let temporary = test_password();
     olive
-        .request::<ResetUserPassword>(reset("temporary-uma"))
+        .request::<ResetUserPassword>(reset(&temporary))
         .await?;
     expect_err(
         auth.refresh(&tokens.refresh_token).await,
@@ -1125,7 +1130,7 @@ pub async fn moderation(env: &Env) -> Result<()> {
         ErrorCode::Unauthorized,
     )?;
     let LoginResponse::TwoFactorRequired { challenge_token } =
-        auth.login(&uma_login("temporary-uma")).await?
+        auth.login(&uma_login(&temporary)).await?
     else {
         bail!("password reset removed 2FA")
     };
@@ -1139,8 +1144,8 @@ pub async fn moderation(env: &Env) -> Result<()> {
     )?;
     let tokens = locked
         .request::<ChangePassword>(ChangePasswordParams {
-            current_password: "temporary-uma".into(),
-            new_password: "uma-own-password".into(),
+            current_password: temporary,
+            new_password: chosen.clone(),
         })
         .await?;
     let (_uma, _, mut uma_events) = auth.connect(&tokens.token).await?;
@@ -1151,16 +1156,16 @@ pub async fn moderation(env: &Env) -> Result<()> {
         ErrorCode::BadRequest,
     )?;
     olive
-        .request::<ResetUserTotp>(proof(uma_id, "olive-password"))
+        .request::<ResetUserTotp>(proof(uma_id, &owner_password))
         .await?;
     ensure(
         wait_closed(&mut uma_events).await?.code == close::KICKED,
         "the 2FA reset closes uma",
     )?;
-    let tokens = login(&auth, "uma", "uma-own-password").await?;
+    let tokens = login(&auth, "uma", &chosen).await?;
     expect_err(
         olive
-            .request::<ResetUserTotp>(proof(uma_id, "olive-password"))
+            .request::<ResetUserTotp>(proof(uma_id, &owner_password))
             .await,
         ErrorCode::BadRequest,
     )?;
@@ -1196,7 +1201,7 @@ pub async fn moderation(env: &Env) -> Result<()> {
         ErrorCode::NotFound,
     )?;
     // The identity is free again: signing in registers a new account.
-    let (_, _, ready, _) = connect(&auth, "uma", "uma-new-password").await?;
+    let (_, _, ready, _) = connect(&auth, "uma", &test_password()).await?;
     ensure(ready.me.id != uma_id, "a new account, not the deleted one")?;
 
     olive

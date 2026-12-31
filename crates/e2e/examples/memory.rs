@@ -563,7 +563,7 @@ async fn measure(server: &Server, out: &Path, url: &str, summary: &mut Value) ->
         &auth,
         server.owner_code().trim(),
         "mem-owner",
-        "mem-owner-password",
+        &ripcord_e2e::setup::test_password(),
     )
     .await?;
     ripcord_e2e::setup::open(&auth, &tokens).await?;

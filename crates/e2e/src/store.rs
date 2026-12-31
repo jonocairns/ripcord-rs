@@ -17,7 +17,7 @@ use ripcord_client::{
 
 use crate::{
     Env,
-    support::{connect, ensure, login, start_server, stop_server, wait_until},
+    support::{connect, ensure, login, start_server, stop_server, test_password, wait_until},
 };
 
 /// A token the server refuses, as an expired one would be.
@@ -33,7 +33,8 @@ pub async fn two_clients(env: &Env) -> Result<()> {
     let owner = Client::connect(auth.clone(), &mut env.owner.clone()).await?;
 
     // An expired access token is refreshed over HTTP.
-    let tokens = login(&auth, "stu", "stu-password").await?;
+    let password = test_password();
+    let tokens = login(&auth, "stu", &password).await?;
     let mut stu_tokens = with_expired_access(tokens.clone());
     let stu = Client::connect(auth.clone(), &mut stu_tokens).await?;
     ensure(
@@ -105,7 +106,7 @@ pub async fn two_clients(env: &Env) -> Result<()> {
     )?;
 
     // A refused refresh token stops with UNAUTHORIZED.
-    let revoked = login(&auth, "stu", "stu-password").await?;
+    let revoked = login(&auth, "stu", &password).await?;
     auth.logout(&revoked.refresh_token).await?;
     match Client::connect(auth.clone(), &mut with_expired_access(revoked)).await {
         Err(Error::Closed(Some(info))) if info.code == close::UNAUTHORIZED => Ok(()),
@@ -124,14 +125,14 @@ pub async fn reconnect(env: &Env) -> Result<()> {
         .port();
     let mut server = start_server(&env.server_bin, &data_dir, port, &log, &[]).await?;
     let auth = Auth::new(&format!("http://127.0.0.1:{port}"));
-    ripcord_e2e::setup::local(&auth, &data_dir, "owner", "reconnect-password").await?;
+    ripcord_e2e::setup::local(&auth, &data_dir, "owner", &test_password()).await?;
 
     let ray = Client::connect(
         auth.clone(),
-        &mut login(&auth, "ray", "ray-password").await?,
+        &mut login(&auth, "ray", &test_password()).await?,
     )
     .await?;
-    let (_, _bo, bo_ready, _bo_events) = connect(&auth, "bo", "bo-password").await?;
+    let (_, _bo, bo_ready, _bo_events) = connect(&auth, "bo", &test_password()).await?;
     let bo_id = bo_ready.me.id;
     wait_until(&ray, "ray sees bo online", |state, _| {
         state

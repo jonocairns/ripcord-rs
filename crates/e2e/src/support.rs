@@ -1,4 +1,9 @@
-use std::{path::Path, time::Duration};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{LazyLock, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow, bail};
 use ripcord_client::{
@@ -10,12 +15,21 @@ use ripcord_client::{
 };
 use tokio::process::{Child, Command};
 
+pub use ripcord_e2e::setup::test_password;
+
 const WAIT: Duration = Duration::from_secs(5);
 /// Long enough for a client's reconnect backoff to reach a restarted server.
 const CLIENT_WAIT: Duration = Duration::from_secs(15);
 
-pub fn test_password() -> String {
-    format!("{:032x}", rand::random::<u128>())
+/// Keep the same credential across devices and reconnects within one suite run.
+pub fn password_for(identity: &str) -> String {
+    static PASSWORDS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Mutex::default);
+    PASSWORDS
+        .lock()
+        .unwrap()
+        .entry(identity.into())
+        .or_insert_with(test_password)
+        .clone()
 }
 
 pub fn login_request(identity: &str, password: &str) -> LoginRequest {

@@ -162,9 +162,10 @@ pub async fn run(env: &Env) -> Result<()> {
     )
     .await?;
     let auth = Auth::new(&format!("http://127.0.0.1:{port}"));
-    let actor = ripcord_e2e::setup::local(&auth, &data, "actor", "actor-password").await?;
+    let actor = ripcord_e2e::setup::local(&auth, &data, "actor", &test_password()).await?;
     let (a, ready, _) = auth.connect(&actor.token).await?;
-    let (session, b, member, _) = connect(&auth, "listener", "listener-password").await?;
+    let listener_password = test_password();
+    let (session, b, member, _) = connect(&auth, "listener", &listener_password).await?;
     let (third, _, _) = user(&auth, "third").await?;
     let public = voice_channel(&a, &ready, "Hangout", None).await?.id;
     let private = voice_channel(&a, &ready, "Surprise", None).await?.id;
@@ -192,7 +193,7 @@ pub async fn run(env: &Env) -> Result<()> {
         .await?;
     b.request::<SetVoiceAlerts>(register(2, "BEEF", &session, &both))
         .await?;
-    let removed = login(&auth, "listener", "listener-password").await?;
+    let removed = login(&auth, "listener", &listener_password).await?;
     b.request::<SetVoiceAlerts>(register(3, "cafe", &removed, &both))
         .await?;
     auth.logout(&removed.refresh_token).await?;
@@ -310,7 +311,8 @@ pub async fn run(env: &Env) -> Result<()> {
             }),
         "legacy voice selection must not opt into messages",
     )?;
-    let (reader_session, reader, profile, _) = connect(&auth, "reader", "reader-password").await?;
+    let reader_password = test_password();
+    let (reader_session, reader, profile, _) = connect(&auth, "reader", &reader_password).await?;
     let id = profile.me.id;
     let initial = reader.request::<GetPushSettings>(device(7)).await?;
     let general = *initial
@@ -487,7 +489,7 @@ pub async fn run(env: &Env) -> Result<()> {
 
     // Hold *both* HTTP/2 responses: whichever arrives first must not prevent
     // the other request. Later jobs must still respect changes while queued.
-    let other = login(&auth, "reader", "reader-password").await?;
+    let other = login(&auth, "reader", &reader_password).await?;
     reader
         .request::<SetPushSettings>(push(7, "fac0", &reader_session, &defaults))
         .await?;

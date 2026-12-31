@@ -32,8 +32,8 @@ use ripcord_e2e::peer::{Media, Peer};
 use crate::{
     Env,
     support::{
-        connect, ensure, expect_err, login, start_server, stop_server, test_password, wait_closed,
-        wait_for,
+        connect, ensure, expect_err, login, password_for, start_server, stop_server, test_password,
+        wait_closed, wait_for,
     },
 };
 
@@ -54,12 +54,8 @@ async fn owner(env: &Env) -> Result<(ripcord_client::protocol::Tokens, Connectio
     Ok((env.owner.clone(), conn, ready, events))
 }
 
-fn password(identity: &str) -> String {
-    format!("{identity}-password")
-}
-
 async fn user(auth: &Auth, identity: &str) -> Result<(Connection, Ready, Events)> {
-    let (_, conn, ready, events) = connect(auth, identity, &password(identity)).await?;
+    let (_, conn, ready, events) = connect(auth, identity, &password_for(identity)).await?;
     Ok((conn, ready, events))
 }
 
@@ -69,7 +65,7 @@ async fn user_as(
     identity: &str,
     instance: &str,
 ) -> Result<(Connection, Ready, Events)> {
-    let tokens = login(auth, identity, &password(identity)).await?;
+    let tokens = login(auth, identity, &password_for(identity)).await?;
     Ok(auth.connect_as(&tokens.token, instance).await?)
 }
 
@@ -1063,7 +1059,7 @@ pub async fn voice_peer_binary(env: &Env) -> Result<()> {
             "--identity",
             "vbot",
             "--password",
-            "vbot-password",
+            &test_password(),
         ])
         .args(["--channel", "e2e-voice-bot", "--size", "640x360"])
         .stdout(std::process::Stdio::piped())
@@ -1201,10 +1197,10 @@ async fn revoke_devices(
     control: &Connection,
     events: &mut Events,
 ) -> Result<[(Tokens, VoiceJoinOutput); 2]> {
-    let (first, desktop, ready, mut desktop_events) =
-        connect(auth, "lost", "lost-password").await?;
-    let (other, phone, _, mut phone_events) = connect(auth, "lost", "lost-password").await?;
-    let ordinary = login(auth, "lost", "lost-password").await?;
+    let password = test_password();
+    let (first, desktop, ready, mut desktop_events) = connect(auth, "lost", &password).await?;
+    let (other, phone, _, mut phone_events) = connect(auth, "lost", &password).await?;
+    let ordinary = login(auth, "lost", &password).await?;
     let raced = auth.refresh(&ordinary.refresh_token).await?;
     auth.logout(&ordinary.refresh_token).await?;
     expect_err(
@@ -1242,16 +1238,16 @@ async fn revoke_devices(
     }
 
     // A new sign-in and a new seat in the same room must not revive old grants.
-    let (current, member, _, _) = connect(auth, "lost", "lost-password").await?;
-    let (stale, _sibling, _, mut sibling_events) = connect(auth, "lost", "lost-password").await?;
+    let (current, member, _, _) = connect(auth, "lost", &password).await?;
+    let (stale, _sibling, _, mut sibling_events) = connect(auth, "lost", &password).await?;
     let (peer, fresh) = Peer::join(&member, url, voice, TONE).await?;
     for (tokens, call) in &revoked {
         refused(auth, url, tokens, call).await?;
     }
     let renewed = member
         .request::<ChangePassword>(ChangePasswordParams {
-            current_password: "lost-password".into(),
-            new_password: "found-password".into(),
+            current_password: password,
+            new_password: test_password(),
         })
         .await?;
     ensure(
@@ -1274,10 +1270,10 @@ async fn revoke_devices(
         .request::<ResetUserPassword>(ResetPasswordParams {
             target: OwnerResetParams {
                 user_id: ready.me.id,
-                owner_password: "owner-password".into(),
+                owner_password: password_for("owner"),
                 owner_code: String::new(),
             },
-            new_password: "temporary-password".into(),
+            new_password: test_password(),
         })
         .await?;
     ensure(
@@ -1309,7 +1305,7 @@ pub async fn livekit_restart(env: &Env) -> Result<()> {
     let server = start_server(&env.server_bin, &data_dir, port, &log, &[]).await?;
     let url = format!("http://127.0.0.1:{port}");
     let auth = Auth::new(&url);
-    ripcord_e2e::setup::local(&auth, &data_dir, "owner", "owner-password").await?;
+    ripcord_e2e::setup::local(&auth, &data_dir, "owner", &password_for("owner")).await?;
     let old_pid = wait_livekit_ready(&log).await?;
 
     let (ann, ann_ready, _) = user(&auth, "vrestart-ann").await?;
