@@ -29,6 +29,14 @@ expect() {
 }
 every='linux windows mac-desktop mac-ios'
 expect '' docs/plan.md AGENTS.md
+expect '' docs/website.md docs/preview.md
+expect 'website' website/src/pages/index.astro
+expect 'website' .github/workflows/website.yml
+expect 'website' docs/self-hosting.md
+expect 'website' docs/windows-updates.md docs/theme.md
+expect 'linux mac-desktop mac-ios website' crates/server/src/files.rs website/src/pages/index.astro
+expect 'linux website' Dockerfile docs/self-hosting.md
+expect "$every website" Cargo.lock website/package-lock.json
 expect 'linux' Dockerfile
 expect 'linux mac-ios' ios/Ripcord/ChatView.swift docs/theme.md
 expect 'linux mac-ios' crates/ffi/src/lib.rs
@@ -43,10 +51,14 @@ expect "$every" something/new
 expect "$every" ios/Ripcord/ChatView.swift crates/desktop/src/chat.rs
 
 # No diff runs everything, and a move counts as both paths.
-[ "$(bash "$script" --names | xargs)" = "$every" ]
+[ "$(bash "$script" --names | xargs)" = "$every website" ]
 git switch -qc change
 mkdir docs
 git mv crates/server/src/moved.rs docs/moved.md
 git commit -qm move
 [ "$(bash "$script" --names | xargs)" = 'linux mac-desktop mac-ios' ]
+mkdir website
+git mv docs/moved.md website/moved.md
+git commit -qm 'move to website'
+[ "$(bash "$script" --names | xargs)" = 'linux mac-desktop mac-ios website' ]
 echo 'Suite selection checks passed'
