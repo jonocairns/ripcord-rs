@@ -13,6 +13,8 @@ The theme defines colours, typography and spacing by purpose. Components decide 
 
 Reuse the components behind these examples. The libraries use local data so you can try states without sending messages or changing a call. Show new shared states there. Keep exact values in the theme files and update this guide when a design rule changes.
 
+On desktop, **try base controls in the component library first**. Look for a working example before building one. If a button, input, picker or other control is missing a state, add it to [widgets](../crates/desktop/src/widgets.rs) and exercise it in [the library](../crates/desktop/src/library.rs) with local data. Check hover, keyboard focus, disabled states and narrow layouts there, then use the same control in the feature. Keep real actions and data in the feature, out of the example.
+
 On iOS, choose Messages, Navigation, Voice or Controls. Select a component and use the bottom panel to change its state, appearance and text size. Check the same example with larger text before resetting it.
 
 ## Give each visual cue one job
@@ -20,6 +22,9 @@ On iOS, choose Messages, Navigation, Voice or Controls. Select a component and u
 - Use `navigation` for sidebars, `chat` for the main surface, `raised` for previews and popovers, and `stage` behind video. Group ordinary content with spacing and headings.
 - Use `heading` for hierarchy, `body` for reading and `secondary` for supporting detail. Reserve the accent for actions, focus and emphasis. Use `mention`, `reaction`, `online`, `away`, `silenced` and `danger` for their named states, plus `speaking` on iOS. Pair important states with text or an icon. Keep selection visible after hover ends.
 - Keep fixed UI colours in the palette. User-chosen role and profile colours are content. Check `apply_palette` before overriding desktop controls: `gpui-component` calls the action colour `primary` and the highlighted fill `accent`.
+- Use the shared [desktop controls](../crates/desktop/src/widgets.rs) for buttons, switches, checkboxes, sliders and dropdowns. Show a pointing hand only on enabled controls, including the whole row of a dropdown option or menu action. Apply `.when(condition, widgets::disable)` or `.when(busy, widgets::loading)` to buttons so the cursor changes with the control.
+- In desktop lists, use `widgets::list_item` to start each section with a full-width rule and align the dividers between rows with the leading icon and trailing control. Use `widgets::row_button` when the whole row responds. Keep the rounded highlight clear of both rules without shrinking the click target. Leave navigation rows rounded and undivided.
+- On desktop, show a scrollbar whenever content overflows, even at rest. Use `overflow_y_scrollbar()` for ordinary lists. If a view already tracks scrolling, attach the scrollbar to the same handle. A sheet already scrolls its body.
 - Use the type roles and spacing scale. Desktop uses Figtree and zoom-aware `ui` units. Pass rems directly to GPUI and resolve them once for pixel-only APIs. iOS shares the dark palette and hierarchy while supporting light appearance, Increased Contrast and Dynamic Type. Keep touch targets at least 44 × 44 points.
 
 ## Match the control to what happens next

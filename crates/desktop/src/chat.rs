@@ -8,7 +8,7 @@ mod directs;
 mod video;
 
 pub(crate) use directs::DirectNames;
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{cell::Cell, collections::HashMap, path::PathBuf, sync::Arc};
 
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight, Hsla,
@@ -17,15 +17,15 @@ use gpui::{
     Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
-    checkbox::Checkbox,
     h_flex,
     input::{Input, InputContent, InputState},
     notification::Notification,
     popover::Popover,
     resizable::HandleEdge,
     resize_handle,
+    scroll::{ScrollableElement as _, Scrollbar, ScrollbarPlacement},
     tooltip::Tooltip,
     v_flex,
 };
@@ -57,6 +57,7 @@ use crate::{
     store,
     theme::{HoverButton, Role, TypeStyle as _, logical, palette, radius, size, space, ui},
     voice::{Problem, Voice},
+    widgets,
 };
 
 /// The session ended. Carries the reason to show, or `None` after the user
@@ -102,9 +103,23 @@ pub struct Draft {
     pub pending: Vec<TempFile>,
     pub uploading: usize,
     pub failed: Vec<(PathBuf, String)>,
+    upload_scroll: gpui::ScrollHandle,
     sending: bool,
     pub send_error: Option<MessageError>,
     serial: u64,
+}
+
+impl Draft {
+    fn has_uploads(&self) -> bool {
+        self.uploading > 0 || !self.pending.is_empty() || !self.failed.is_empty()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ActiveMember {
+    id: i64,
+    index: usize,
+    height: gpui::Pixels,
 }
 
 pub struct ChatView {
@@ -128,6 +143,7 @@ pub struct ChatView {
     created_group: Option<i64>,
     pub composer: Entity<Composer>,
     composer_rows: usize,
+    compact_composer: bool,
     pub messages: Entity<MessageList>,
     pub thumbnails: Entity<Thumbnails>,
     pub draft: Draft,
@@ -152,6 +168,10 @@ pub struct ChatView {
     /// Placement belongs to the view. The call still owns every watch and decoder.
     video_windows: std::collections::HashSet<gpui::EntityId>,
     pinned_video: Option<gpui::EntityId>,
+    reveal_video: Cell<Option<gpui::EntityId>>,
+    grid_scroll: gpui::ScrollHandle,
+    thumbnail_scroll: gpui::ScrollHandle,
+    stage_scroll: gpui::ScrollHandle,
     /// The button moves between different element paths in the grid and stage.
     pin_focus: HashMap<gpui::EntityId, gpui::FocusHandle>,
     /// The conversation stays loaded behind the stage, including its draft.
@@ -670,7 +690,7 @@ pub(crate) fn channel_row(
 pub(crate) fn member_row(member: &Member, name: String, origin: &str, cx: &gpui::App) -> Button {
     let colors = palette(cx);
     let avatar = member_avatar(Some(member), &member.name, member.id, origin, 32.);
-    Button::new(("member", member.id as u64))
+    widgets::button(("member", member.id as u64))
         .custom(
             ButtonCustomVariant::new(cx)
                 .hover(colors.hover)
@@ -681,7 +701,6 @@ pub(crate) fn member_row(member: &Member, name: String, origin: &str, cx: &gpui:
         .h(size::MEMBER_ROW)
         .accessibility_label(format!("{name}, {}", presence_label(member.status)))
         .px(space::SM)
-        .cursor_pointer()
         .child(presence_avatar(avatar, member.status, Some(colors.chat), cx).mr(space::XS))
         .child(
             div()
@@ -858,6 +877,7 @@ impl ChatView {
             created_group: None,
             composer,
             composer_rows: Composer::MAX_ROWS,
+            compact_composer: false,
             messages,
             thumbnails,
             draft: Draft::default(),
@@ -874,6 +894,10 @@ impl ChatView {
             voice,
             video_windows: Default::default(),
             pinned_video: None,
+            reveal_video: Cell::new(None),
+            grid_scroll: gpui::ScrollHandle::new(),
+            thumbnail_scroll: gpui::ScrollHandle::new(),
+            stage_scroll: gpui::ScrollHandle::new(),
             pin_focus: HashMap::new(),
             stage_open: false,
             current_password: password("Current password", window, cx),
@@ -1084,12 +1108,7 @@ impl ChatView {
             let mut old = std::mem::take(&mut self.draft);
             if let Some(key) = self.destination.filter(|d| d.available(&self.state)) {
                 let content = self.composer.read(cx).input.read(cx).content();
-                if !content.text().is_empty()
-                    || old.sending
-                    || old.uploading > 0
-                    || !old.pending.is_empty()
-                    || !old.failed.is_empty()
-                {
+                if !content.text().is_empty() || old.sending || old.has_uploads() {
                     old.text = Some(content);
                     self.parked.insert(key, old);
                 }
@@ -1225,8 +1244,18 @@ impl ChatView {
         self.messages.update(cx, |messages, cx| {
             messages.set_state(self.state.clone(), names.clone(), self.pair_peer(), cx);
         });
-        let placeholder = if let Some(target) = self.destination.filter(|_| participants.is_some())
-        {
+        let placeholder = self.composer_placeholder(can_send, participants.is_some());
+        self.composer.update(cx, |composer, cx| {
+            composer.set_state(self.state.clone(), participants, names, cx);
+            composer.set_placeholder(placeholder, window, cx);
+            composer.set_disabled(!can_send, cx);
+        });
+    }
+
+    fn composer_placeholder(&self, can_send: bool, is_direct: bool) -> String {
+        if self.compact_composer && can_send {
+            "Message".into()
+        } else if let Some(target) = self.destination.filter(|_| is_direct) {
             let name = self.direct_title(target);
             if matches!(target, Destination::Room(_)) && name.chars().count() > 32 {
                 "Message this group".into()
@@ -1239,12 +1268,7 @@ impl ChatView {
             format!("Message #{}", room.name)
         } else {
             "You cannot send messages in this channel".into()
-        };
-        self.composer.update(cx, |composer, cx| {
-            composer.set_state(self.state.clone(), participants, names, cx);
-            composer.set_placeholder(placeholder, window, cx);
-            composer.set_disabled(!can_send, cx);
-        });
+        }
     }
 
     pub fn send(&mut self, content: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1411,7 +1435,12 @@ impl ChatView {
                 draft.uploading -= 1;
                 match upload {
                     Ok(file) => draft.pending.push(file),
-                    Err(message) => draft.failed.push((path, message)),
+                    Err(message) => {
+                        // Failures precede the pending files, even if the user
+                        // has scrolled to the bottom of the attachment list.
+                        draft.upload_scroll.scroll_to_item(draft.failed.len());
+                        draft.failed.push((path, message));
+                    }
                 }
                 cx.notify();
             })
@@ -1480,11 +1509,13 @@ impl ChatView {
 
     fn profile_popover(
         &self,
-        id: i64,
+        row: ActiveMember,
+        active: Entity<Cell<Option<ActiveMember>>>,
         trigger: Button,
         client: gpui::Bounds<gpui::Pixels>,
         cx: &Context<Self>,
     ) -> Popover {
+        let id = row.id;
         let chat = cx.entity().downgrade();
         Popover::new(("profile", id as u64))
             .anchor(gpui::Anchor::RightCenter)
@@ -1494,6 +1525,7 @@ impl ChatView {
             .p_0()
             .rounded(radius::PANEL)
             .content(move |_, _, cx| {
+                active.read(cx).set(Some(row));
                 let Some(view) = chat.upgrade() else {
                     return div();
                 };
@@ -1506,7 +1538,7 @@ impl ChatView {
                 let card = profile_card(member, &this.state, &this.server_url, cx)
                     .relative()
                     .child(
-                        Button::new("close-profile")
+                        widgets::button("close-profile")
                             .ghost()
                             .small()
                             .rounded(crate::ui_px(14., cx))
@@ -1517,7 +1549,6 @@ impl ChatView {
                             .bg(palette(cx).navigation.opacity(0.8))
                             .text_color(palette(cx).heading)
                             .icon(gpui_component::IconName::Close)
-                            .cursor_pointer()
                             .debug_selector(|| "close-profile".into())
                             .accessibility_label("Close profile")
                             .on_click(
@@ -1528,13 +1559,13 @@ impl ChatView {
                         let message = chat.clone();
                         let block = chat.clone();
                         let blocked = this.state.blocked_user_ids.contains(&id);
-                        let message = Button::new("profile-message")
+                        let message = widgets::button("profile-message")
                             .primary()
                             .flex_1()
                             .debug_selector(|| "profile-message".into())
                             .icon(IconName::MessageSquare)
                             .label("Message")
-                            .disabled(!this.state.can_send_direct(id))
+                            .when(!this.state.can_send_direct(id), widgets::disable)
                             .on_click(cx.listener(move |state, _, window, cx| {
                                 state.dismiss(window, cx);
                                 if window.has_active_sheet(cx) {
@@ -1549,7 +1580,7 @@ impl ChatView {
                         } else {
                             "Stop direct messages and new groups together."
                         };
-                        let toggle = Button::new("profile-block")
+                        let toggle = widgets::button("profile-block")
                             .ghost()
                             .debug_selector(|| "profile-block".into())
                             .label(if blocked { "Unblock" } else { "Block" })
@@ -1573,7 +1604,7 @@ impl ChatView {
                     })
                     .when(is_me || this.can_manage(member), |el| {
                         el.child(
-                            Button::new("profile-action")
+                            widgets::button("profile-action")
                                 .small()
                                 .outline()
                                 .h(crate::ui(30.))
@@ -1611,7 +1642,8 @@ impl ChatView {
                     div()
                         .id("profile-scroll")
                         .max_h(client.size.height - crate::ui_px(32., cx))
-                        .overflow_y_scroll()
+                        .h_auto()
+                        .overflow_y_scrollbar()
                         .child(card),
                 )
             })
@@ -1655,7 +1687,6 @@ impl ChatView {
                 )
             });
             dialog
-                .centered()
                 .w(crate::ui_px(440., cx))
                 .children(content.map(|content| {
                     // Dialogs render outside the window's image cache.
@@ -1696,7 +1727,7 @@ impl ChatView {
             let chat = chat.clone();
             let reason = reason.clone();
             let new_password = new_password.clone();
-            Button::new(id)
+            widgets::button(id)
                 .label(label)
                 .debug_selector(move || format!("moderate-{id}"))
                 .when(danger, |b| b.danger())
@@ -1758,7 +1789,7 @@ impl ChatView {
                             let has = member.role_ids.contains(&role.id);
                             let chat = chat.clone();
                             let role_id = role.id;
-                            Checkbox::new(("role", role.id as u64))
+                            widgets::checkbox(("role", role.id as u64))
                                 .debug_selector(move || format!("member-role-{role_id}"))
                                 .label(role.name.clone())
                                 .checked(has)
@@ -1799,7 +1830,7 @@ impl ChatView {
                         .border_color(colors.rule)
                         .pt(space::XS)
                         .child(
-                            Button::new("owner-actions")
+                            widgets::button("owner-actions")
                                 .ghost()
                                 .w_full()
                                 .aria_expanded(open)
@@ -1821,11 +1852,7 @@ impl ChatView {
                                                 .text_color(colors.secondary)
                                                 .child("Owner only"),
                                         )
-                                        .child(if open {
-                                            IconName::ChevronDown
-                                        } else {
-                                            IconName::ChevronRight
-                                        }),
+                                        .child(widgets::chevron(open)),
                                 )
                                 .on_click(move |_, window, cx| {
                                     owner_actions.update(cx, |open, cx| {
@@ -1882,7 +1909,7 @@ impl ChatView {
             .members
             .get(&user_id)
             .map_or_else(|| "this user".to_string(), |m| m.name.clone());
-        let (title, mut detail, confirm) = match action {
+        let (title, detail, confirm) = match action {
             Action::Ban => (
                 format!("Ban {name}?"),
                 format!("{name} will be signed out and can’t return until you unban them."),
@@ -1905,85 +1932,60 @@ impl ChatView {
                 "Reset 2FA",
             ),
         };
-        if let (Action::Ban, Some(reason)) = (action, &reason) {
-            detail = format!("{detail} Reason: {reason}");
-        }
+        let ban_reason = reason
+            .as_ref()
+            .filter(|_| matches!(action, Action::Ban))
+            .map(|text| format!("Reason: {text}"));
         let reset = matches!(action, Action::ResetPassword | Action::ResetTotp);
         let owner_password = cx.new(|cx| InputState::new(window, cx).masked(true));
         let owner_code = cx.new(|cx| InputState::new(window, cx).masked(true));
         let chat = cx.entity().downgrade();
-        crate::app::open_dialog(window, cx, move |dialog, _, cx| {
-            let chat = chat.clone();
-            dialog
-                .centered()
-                .title(title.clone())
-                .w(crate::ui_px(400., cx))
-                .child(
-                    v_flex()
-                        .gap(space::LG)
-                        .child(
+        let password = owner_password.clone();
+        let code = owner_code.clone();
+        crate::app::confirm(
+            window,
+            cx,
+            "confirm-moderation",
+            confirm,
+            "Cancel",
+            move |dialog, cx| {
+                dialog
+                    .title(title.clone())
+                    .description(detail.clone())
+                    .when_some(ban_reason.as_ref(), |body, reason| {
+                        body.child(
                             div()
                                 .type_role(Role::Label)
                                 .text_color(palette(cx).body)
-                                .child(detail.clone()),
+                                .child(reason.clone()),
                         )
-                        .when(reset, |body| {
-                            body.child(crate::connect::field("Your password", &owner_password))
-                                .child(crate::connect::field(
-                                    "Your authenticator or recovery code (if 2FA is on)",
-                                    &owner_code,
-                                ))
-                        })
-                        .child(
-                            h_flex()
-                                .gap(space::SM)
-                                .justify_end()
-                                .child(
-                                    Button::new("cancel-moderation")
-                                        .ghost()
-                                        .label("Cancel")
-                                        .on_click(|_, window, cx| window.close_dialog(cx)),
-                                )
-                                .child(
-                                    Button::new("confirm-moderation")
-                                        .danger()
-                                        .label(confirm)
-                                        .debug_selector(|| "confirm-moderation".into())
-                                        .on_click({
-                                            let reason = reason.clone();
-                                            let new_password = new_password.clone();
-                                            let password = owner_password.clone();
-                                            let code = owner_code.clone();
-                                            move |_, window, cx| {
-                                                window.close_dialog(cx);
-                                                chat.update(cx, |this, cx| {
-                                                    this.moderate(
-                                                        user_id,
-                                                        action,
-                                                        reason.clone(),
-                                                        ResetCredentials {
-                                                            new_password: new_password.clone(),
-                                                            owner_password: password
-                                                                .read(cx)
-                                                                .value()
-                                                                .to_string(),
-                                                            owner_code: code
-                                                                .read(cx)
-                                                                .value()
-                                                                .trim()
-                                                                .into(),
-                                                        },
-                                                        window,
-                                                        cx,
-                                                    )
-                                                })
-                                                .ok();
-                                            }
-                                        }),
-                                ),
-                        ),
-                )
-        });
+                    })
+                    .when(reset, |body| {
+                        body.child(widgets::field("Your password", &owner_password))
+                            .child(widgets::field(
+                                "Your authenticator or recovery code (if 2FA is on)",
+                                &owner_code,
+                            ))
+                    })
+            },
+            move |window, cx| {
+                chat.update(cx, |this, cx| {
+                    this.moderate(
+                        user_id,
+                        action,
+                        reason.clone(),
+                        ResetCredentials {
+                            new_password: new_password.clone(),
+                            owner_password: password.read(cx).value().to_string(),
+                            owner_code: code.read(cx).value().trim().into(),
+                        },
+                        window,
+                        cx,
+                    )
+                })
+                .ok();
+            },
+        );
     }
 
     fn set_role(
@@ -2170,8 +2172,9 @@ impl ChatView {
             .aria_label("Channels")
             .flex_1()
             .min_w_0()
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .p(space::SM)
+            .pr(space::LG)
             .gap(ui(2.))
             .children(rows)
     }
@@ -2308,6 +2311,54 @@ impl ChatView {
         self.account_panel(None, window, cx)
     }
 
+    fn mic_status(&self, cx: &gpui::App) -> Option<(&'static str, Hsla)> {
+        let colors = palette(cx);
+        let voice = self.voice.read(cx);
+        if voice.deafened {
+            Some(("Deafened", colors.silenced))
+        } else if !voice.read(|s| s.allowed.mic).unwrap_or_default() {
+            Some(("Listen only", colors.secondary))
+        } else if voice.mic_muted && voice.transmitting() {
+            Some(("Live · key held", colors.online))
+        } else if !voice.mic_muted && !voice.transmitting() {
+            Some(("Muted · key held", colors.silenced))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn voice_status(&self, id: i64, compact: bool, cx: &gpui::App) -> gpui::Div {
+        let colors = palette(cx);
+        let channel = self.state.channels.get(&id).map_or("Voice", |c| &c.name);
+        let (state, state_color) = if self.reconnecting_voice(cx) {
+            ("Reconnecting…", colors.accent)
+        } else if self.voice.read(cx).session.is_none() {
+            ("Connecting…", colors.secondary)
+        } else if compact && let Some(status) = self.mic_status(cx) {
+            status
+        } else {
+            ("Voice connected", colors.online)
+        };
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .type_role(Role::Label)
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(state_color)
+                    .child(state),
+            )
+            .child(
+                div()
+                    .type_role(Role::Timestamp)
+                    .truncate()
+                    .text_color(colors.secondary)
+                    .child(channel.to_owned()),
+            )
+    }
+
     /// Settings shares the call and account controls without a link to itself.
     fn account_panel(
         &self,
@@ -2320,23 +2371,12 @@ impl ChatView {
         let voice = self.voice.read(cx);
         let me = self.state.my_member();
         let name = me.map_or(&self.state.me.identity, |m| &m.name);
-        let connected = voice.session.is_some();
-        let allowed = voice.read(|s| s.allowed).unwrap_or_default();
-        let deafened = voice.deafened;
-        let muted = voice.mic_muted || deafened;
         let presence = me.map_or(PresenceStatus::Online, |m| m.status);
-        let (status, color) = if !connected {
+        let (status, color) = if voice.session.is_none() {
             (presence_label(presence), colors.secondary)
-        } else if deafened {
-            ("Deafened", colors.silenced)
-        } else if !allowed.mic {
-            ("Listen only", colors.secondary)
-        } else if muted && voice.transmitting() {
-            ("Live · key held", colors.online)
-        } else if !muted && !voice.transmitting() {
-            ("Muted · key held", colors.silenced)
         } else {
-            ("In voice", colors.secondary)
+            self.mic_status(cx)
+                .unwrap_or(("In voice", colors.secondary))
         };
         v_flex()
             .flex_none()
@@ -2345,14 +2385,6 @@ impl ChatView {
             .rounded(radius::CONTROL)
             .bg(colors.raised)
             .when_some(voice.channel_id, |panel, id| {
-                let channel = self.state.channels.get(&id).map_or("Voice", |c| &c.name);
-                let (state, state_color) = if self.reconnecting_voice(cx) {
-                    ("Reconnecting…", colors.accent)
-                } else if connected {
-                    ("Voice connected", colors.online)
-                } else {
-                    ("Connecting…", colors.secondary)
-                };
                 panel.child(
                     v_flex()
                         .id("voice-panel")
@@ -2372,26 +2404,7 @@ impl ChatView {
                                         .text_color(colors.body)
                                         .child(IconName::Signal),
                                 )
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .type_role(Role::Label)
-                                                .truncate()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(state_color)
-                                                .child(state),
-                                        )
-                                        .child(
-                                            div()
-                                                .type_role(Role::Timestamp)
-                                                .truncate()
-                                                .text_color(colors.secondary)
-                                                .child(channel.to_owned()),
-                                        ),
-                                )
+                                .child(self.voice_status(id, false, cx))
                                 .child(self.audio_mixer(id, None, cx))
                                 .child(HoverButton("leave", buttons.leave)),
                         )
@@ -2475,6 +2488,7 @@ impl ChatView {
         let stacked = pinned.is_some() && !rail;
         let has_self_view = !parts.is_empty();
         let scroll_stack = stacked && (!self.stage_open || has_self_view);
+        let fixed_pin = stacked && !scroll_stack;
         let tile_width = if stacked { ui(216.) } else { ui(264.) };
         let grid_width = if rail { logical(tile_width) } else { width };
         let columns = ((watches.len() as f32).sqrt().ceil() as usize)
@@ -2482,6 +2496,17 @@ impl ChatView {
             .max(1);
         let rows = watches.len().div_ceil(columns);
         let compact = grid_width / (columns as f32) < logical(ui(440.));
+        let scroll = if pinned.is_some() {
+            &self.thumbnail_scroll
+        } else {
+            // The grid can change column count while a video is pinned.
+            if let Some(id) = self.reveal_video.take()
+                && let Some(index) = watches.iter().position(|w| w.stage.entity_id() == id)
+            {
+                self.grid_scroll.scroll_to_item(index / columns);
+            }
+            &self.grid_scroll
+        };
         let grid = v_flex()
             .id(if pinned.is_some() {
                 "other-videos"
@@ -2490,6 +2515,7 @@ impl ChatView {
             })
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(scroll)
             .gap(space::XS)
             .when(pinned.is_none(), |el| el.flex_1())
             .when(rail, |el| el.flex_none().w(tile_width))
@@ -2503,7 +2529,13 @@ impl ChatView {
                 h_flex()
                     .w_full()
                     .flex_1()
-                    .min_h(if pinned.is_some() { ui(96.) } else { ui(120.) })
+                    .min_h(if fixed_pin && rows == 1 {
+                        ui(0.)
+                    } else if pinned.is_some() {
+                        ui(96.)
+                    } else {
+                        ui(120.)
+                    })
                     .when(rail, |el| el.max_h(ui(240.)))
                     .gap(space::XS)
                     .children(
@@ -2529,7 +2561,9 @@ impl ChatView {
                 } else {
                     ui(120.)
                 })
-                .when(scroll_stack, |el| el.overflow_y_scroll())
+                .when(scroll_stack, |el| {
+                    el.overflow_y_scroll().track_scroll(&self.stage_scroll)
+                })
                 .bg(colors.stage)
                 .gap(space::XS)
                 .border_b_1()
@@ -2538,12 +2572,23 @@ impl ChatView {
                 .when_some(pinned, |el, watch| {
                     el.child(
                         self.video_tile(watch, width < logical(ui(440.)), &call, cx)
-                            .when(stacked, |tile| tile.min_h(ui(120.))),
+                            // Split the available stage after the caption and controls.
+                            .when(fixed_pin, |tile| tile.min_h(gpui::relative(0.5)))
+                            .when(scroll_stack, |tile| tile.min_h(ui(120.))),
                     )
                 })
                 .child(grid)
+                .child(Scrollbar::vertical(scroll))
                 .into_any_element(),
         );
+        if scroll_stack {
+            // Leave the right edge exclusively for the thumbnail grid.
+            parts.push(
+                Scrollbar::vertical(&self.stage_scroll)
+                    .placement(ScrollbarPlacement::BottomLeft)
+                    .into_any_element(),
+            );
+        }
         parts
     }
 
@@ -2644,45 +2689,41 @@ impl ChatView {
                             .debug_selector(move || format!("stage-fps-{what}-{user}")),
                     )
                     .child(
-                        Button::new("pin-video")
+                        widgets::pin_button("pin-video", format!("{pin} {title}"), pinned)
                             .debug_selector(move || format!("pin-{what}-{user}"))
                             .when_some(self.pin_focus.get(&stage_id), |b, focus| {
                                 b.track_focus(focus)
                             })
-                            .small()
-                            .when(pinned, |b| b.primary().icon(IconName::PinOff))
-                            .when(!pinned, |b| b.ghost().icon(IconName::Pin))
-                            .toggled(pinned)
-                            .accessibility_label(format!("{pin} {title}"))
-                            .tooltip(format!("{pin} {title}"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.pinned_video = (!pinned).then_some(stage_id);
+                                this.reveal_video.set(pinned.then_some(stage_id));
+                                this.stage_scroll.set_offset(Default::default());
                                 cx.notify();
                             })),
                     )
                     .child(
-                        Button::new("pop-out")
-                            .debug_selector(move || format!("pop-out-{what}-{user}"))
-                            .small()
-                            .ghost()
-                            .icon(IconName::PictureInPicture2)
-                            .accessibility_label(format!("Pop out {title}"))
-                            .tooltip("Pop out")
-                            .on_click(cx.listener(move |_, _, window, cx| {
-                                Self::open_video(stage_id, false, window, cx)
-                            })),
+                        widgets::icon_button(
+                            "pop-out",
+                            IconName::PictureInPicture2,
+                            format!("Pop out {title}"),
+                        )
+                        .debug_selector(move || format!("pop-out-{what}-{user}"))
+                        .tooltip("Pop out")
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            Self::open_video(stage_id, false, window, cx)
+                        })),
                     )
                     .child(
-                        Button::new("fullscreen")
-                            .debug_selector(move || format!("fullscreen-{what}-{user}"))
-                            .small()
-                            .ghost()
-                            .icon(IconName::Maximize)
-                            .accessibility_label(format!("Fullscreen {title}"))
-                            .tooltip("Fullscreen")
-                            .on_click(cx.listener(move |_, _, window, cx| {
-                                Self::open_video(stage_id, true, window, cx)
-                            })),
+                        widgets::icon_button(
+                            "fullscreen",
+                            IconName::Maximize,
+                            format!("Fullscreen {title}"),
+                        )
+                        .debug_selector(move || format!("fullscreen-{what}-{user}"))
+                        .tooltip("Fullscreen")
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            Self::open_video(stage_id, true, window, cx)
+                        })),
                     )
                     .child(
                         video::stop_button(&self.voice, user, source, &title)
@@ -2701,7 +2742,17 @@ impl ChatView {
             )
     }
 
-    fn render_members(&self, window: &Window, cx: &Context<Self>) -> (gpui::Div, impl IntoElement) {
+    fn render_members(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (gpui::Div, gpui::Stateful<gpui::Div>) {
+        enum Row {
+            Heading(&'static str, usize),
+            Offline(usize),
+            Member(i64),
+        }
+
         let colors = palette(cx);
         let client = gpui::Bounds::from_corners(
             gpui::point(px(0.), crate::app::caption_height(window, cx)),
@@ -2714,7 +2765,7 @@ impl ChatView {
             .values()
             .filter(|m| participants.as_ref().is_none_or(|ids| ids.contains(&m.id)))
             .collect();
-        members.sort_by_key(|m| m.name.to_lowercase());
+        members.sort_by_cached_key(|m| m.name.to_lowercase());
         // Keep all participants visible, including banned group members.
         let (banned, members): (Vec<&Member>, Vec<&Member>) =
             members.into_iter().partition(|m| m.banned);
@@ -2731,88 +2782,152 @@ impl ChatView {
             .type_role(Role::Title)
             .text_color(colors.heading)
             .child(format!("Members · {count}"));
-        let row = |member: &Member, cx: &Context<Self>| {
-            let id = member.id;
-            let name = if participants.is_some() {
-                self.direct_member_name(id)
-            } else {
-                member.name.clone()
-            };
-            let mine = id == self.state.me.id;
-            let trigger =
-                member_row(member, name, &self.server_url, cx).debug_selector(move || {
-                    if mine {
-                        "my-member-row".into()
-                    } else {
-                        format!("member-{id}")
-                    }
-                });
-            self.profile_popover(id, trigger, client, cx)
-        };
-        let heading = |text: String| {
-            navigation_heading(cx)
-                .flex_none()
-                .px(space::SM)
-                .py(space::XS)
-                .child(text)
-        };
-        let online_heading = heading(format!("Online · {}", online.len()));
-        let offline_open = self.offline_open;
-        let has_offline = !offline.is_empty();
-        let offline_heading = Button::new("offline-toggle")
-            .ghost()
-            .xsmall()
-            .w_full()
-            .flex_none()
-            .mt(space::LG)
-            .px(space::SM)
-            .text_color(colors.secondary)
-            .debug_selector(|| "offline-toggle".into())
-            .accessibility_label(format!("Offline, {}", offline.len()))
-            .aria_expanded(offline_open)
-            .child(
-                h_flex()
-                    .flex_1()
-                    .gap(space::XS)
-                    .child(navigation_heading(cx).child(format!("Offline · {}", offline.len())))
-                    .child(
-                        Icon::new(if offline_open {
-                            IconName::ChevronDown
+        // Keep only IDs here. Building a button, avatar and popover for every
+        // offline member on every video frame crowds out input on large servers.
+        let direct = participants.is_some();
+        let mut rows = Vec::with_capacity(count + 3);
+        let row = |m: &Member| Row::Member(m.id);
+        rows.push(Row::Heading("Online", online.len()));
+        rows.extend(online.into_iter().map(row));
+        if !offline.is_empty() {
+            rows.push(Row::Offline(offline.len()));
+            if self.offline_open {
+                rows.extend(offline.into_iter().map(row));
+            }
+        }
+        if !banned.is_empty() {
+            rows.push(Row::Heading("Banned", banned.len()));
+            rows.extend(banned.into_iter().map(row));
+        }
+
+        let scroll = window
+            .use_keyed_state("members-scroll", cx, |_, _| {
+                gpui::UniformListScrollHandle::new()
+            })
+            .read(cx)
+            .clone();
+        // Keep the focused row or open profile mounted through reorders and
+        // resizes. Ordinary wheel scrolling must still be free to move away.
+        let active = window.use_keyed_state("active-member", cx, |_, _| {
+            Cell::<Option<ActiveMember>>::default()
+        });
+        let height = client.size.height;
+        if let Some(previous) = active.read(cx).take()
+            && let Some(index) = rows
+                .iter()
+                .position(|row| matches!(row, Row::Member(id) if *id == previous.id))
+            && (index != previous.index || height < previous.height)
+        {
+            scroll.scroll_to_item(index, gpui::ScrollStrategy::Nearest);
+        }
+        let reveal = scroll.clone();
+        let items = gpui::uniform_list(
+            "member-rows",
+            rows.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
+                // Tab only sees mounted controls. When keyboard focus reaches
+                // an edge, reveal a neighbour and allow for the Banned heading.
+                let mut row_focus = |key: gpui::ElementId, ix: usize, cx: &mut gpui::App| {
+                    let state = window
+                        .use_keyed_state(key, cx, |_, cx| (cx.focus_handle(), Cell::new(false)));
+                    let (focus, was_focused) = state.read(cx);
+                    let focused = focus.is_focused(window);
+                    if !was_focused.replace(focused) && focused && window.last_input_was_keyboard()
+                    {
+                        let target = if ix - range.start < 2 {
+                            ix.saturating_sub(2)
                         } else {
-                            IconName::ChevronRight
-                        })
-                        .size_3p5(),
-                    ),
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.offline_open = !this.offline_open;
-                cx.notify();
-            }));
-        let online: Vec<_> = online.into_iter().map(|m| row(m, cx)).collect();
-        let offline: Vec<_> = if offline_open {
-            offline.into_iter().map(|m| row(m, cx)).collect()
-        } else {
-            Vec::new()
-        };
-        let banned_heading = (!banned.is_empty())
-            .then(|| heading(format!("Banned · {}", banned.len())).mt(space::LG));
-        let banned: Vec<_> = banned.into_iter().map(|m| row(m, cx)).collect();
-        let list = v_flex()
+                            (ix + 2).min(rows.len() - 1)
+                        };
+                        reveal.scroll_to_item(target, gpui::ScrollStrategy::Nearest);
+                        window.request_animation_frame();
+                    }
+                    (focus.clone(), focused)
+                };
+                range
+                    .clone()
+                    .map(|ix| {
+                        let slot = v_flex().w_full().h(size::MEMBER_ROW + ui(2.)).justify_end();
+                        match rows[ix] {
+                            Row::Heading(label, n) => slot.child(
+                                navigation_heading(cx)
+                                    .px(space::SM)
+                                    .py(space::XS)
+                                    .child(format!("{label} · {n}")),
+                            ),
+                            Row::Offline(n) => slot.child(
+                                widgets::section_toggle(
+                                    "offline-toggle",
+                                    format!("Offline · {n}"),
+                                    this.offline_open,
+                                    cx,
+                                )
+                                .track_focus(&row_focus("offline-focus".into(), ix, cx).0)
+                                .xsmall()
+                                .w_full()
+                                .px(space::SM)
+                                .accessibility_label(format!("Offline, {n}"))
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.offline_open = !this.offline_open;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                            Row::Member(id) => {
+                                let member = &this.state.members[&id];
+                                let name = if direct {
+                                    this.direct_member_name(id)
+                                } else {
+                                    member.name.clone()
+                                };
+                                let mine = id == this.state.me.id;
+                                let row = ActiveMember {
+                                    id,
+                                    index: ix,
+                                    height,
+                                };
+                                let (focus, focused) =
+                                    row_focus(("member-focus", id as u64).into(), ix, cx);
+                                if focused {
+                                    active.read(cx).set(Some(row));
+                                }
+                                let trigger = member_row(member, name, &this.server_url, cx)
+                                    .track_focus(&focus)
+                                    .debug_selector(move || {
+                                        if mine {
+                                            "my-member-row".into()
+                                        } else {
+                                            format!("member-{id}")
+                                        }
+                                    });
+                                slot.child(this.profile_popover(
+                                    row,
+                                    active.clone(),
+                                    trigger,
+                                    client,
+                                    cx,
+                                ))
+                            }
+                        }
+                    })
+                    .collect()
+            }),
+        )
+        .size_full()
+        .pl(space::SM)
+        .pr(space::LG)
+        .track_scroll(&scroll);
+        let list = div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .image_cache(self.thumbnails.clone())
             .id("members")
             .role(gpui::Role::List)
             .aria_label(format!("Members, {count}"))
-            .px(space::SM)
-            .py(space::MD)
-            .gap(ui(2.))
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .child(online_heading)
-            .children(online)
-            .when(has_offline, |el| el.child(offline_heading))
-            .children(offline)
-            .children(banned_heading)
-            .children(banned);
+            .child(items)
+            .child(Scrollbar::vertical(&scroll));
         (title, list)
     }
 
@@ -2833,6 +2948,7 @@ impl ChatView {
             window,
             cx,
         );
+        let narrow = crate::app::split_chat_caption(window, cx);
         let compact = width < CHAT_WIDTH && crate::app::windows_frame(window, cx);
         let colors = palette(cx);
         let channel = self.selected.and_then(|id| self.state.channels.get(&id));
@@ -2851,6 +2967,7 @@ impl ChatView {
             .child(
                 crate::app::main_header(window, cx)
                     .gap(space::MD)
+                    .when(narrow, |el| el.px(space::SM).gap(space::XS))
                     .when_some(self.destination, |el, target| {
                         if let Some(channel) = channel {
                             el.child(
@@ -2860,6 +2977,7 @@ impl ChatView {
                             )
                             .child(
                                 div()
+                                    .debug_selector(|| "channel-title".into())
                                     .min_w_0()
                                     .truncate()
                                     .type_role(Role::Title)
@@ -2867,7 +2985,7 @@ impl ChatView {
                                     .child(channel.name.clone()),
                             )
                         } else {
-                            el.child(self.direct_header(target, compact, cx).occlude())
+                            el.child(self.direct_header(target, compact, narrow, cx).occlude())
                         }
                     })
                     .when_some(topic.filter(|_| !compact), |el, topic| {
@@ -2893,8 +3011,7 @@ impl ChatView {
                     .child(div().ml_auto().flex_none().occlude().child(HoverButton(
                         "members-toggle",
                         {
-                            let button = Button::new("show-members")
-                                .cursor_pointer()
+                            let button = widgets::button("show-members")
                                 .flex_none()
                                 .ghost()
                                 .icon(IconName::Users)
@@ -2925,16 +3042,17 @@ impl ChatView {
                                             view.update(cx, |chat, cx| {
                                                 let (title, list) = chat.render_members(window, cx);
                                                 sheet
+                                                    .when(
+                                                        crate::app::split_chat_caption(window, cx),
+                                                        |sheet| {
+                                                            sheet.mt(crate::app::CAPTION_HEIGHT)
+                                                        },
+                                                    )
                                                     .title(title)
                                                     .size(ui(f32::from(chat.members_width)))
                                                     .p_0()
                                                     .bg(palette(cx).chat)
-                                                    .child(
-                                                        v_flex()
-                                                            .h_full()
-                                                            .image_cache(chat.thumbnails.clone())
-                                                            .child(list),
-                                                    )
+                                                    .child(list)
                                             })
                                         });
                                     }))
@@ -3001,6 +3119,7 @@ impl ChatView {
             .flex_1()
             .min_w_0()
             .h_full()
+            .overflow_hidden()
             .children(self.render_media(width, cx))
             .child(match self.destination {
                 Some(_) => div()
@@ -3051,27 +3170,13 @@ impl ChatView {
             })
     }
 
-    /// Above the composer: failed uploads with Retry and Dismiss, and a note
-    /// that the draft waits while the app reconnects.
-    fn render_feedback(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+    fn failed_uploads(&self, cx: &Context<Self>) -> impl Iterator<Item = impl IntoElement> {
         let colors = palette(cx);
-        let reconnecting = self.status == Status::Reconnecting;
-        let restriction = self.direct_restriction(cx);
-        let error = self
-            .draft
-            .send_error
-            .as_ref()
-            .filter(|_| restriction.is_none());
-        if self.draft.failed.is_empty() && error.is_none() && !reconnecting && restriction.is_none()
-        {
-            return None;
-        }
-        let failures = self
-            .draft
+        self.draft
             .failed
             .iter()
             .enumerate()
-            .map(|(ix, (path, why))| {
+            .map(move |(ix, (path, why))| {
                 let name = path.file_name().map_or_else(
                     || path.display().to_string(),
                     |n| n.to_string_lossy().into_owned(),
@@ -3079,6 +3184,8 @@ impl ChatView {
                 h_flex()
                     .id(("upload-failed", ix))
                     .role(gpui::Role::Alert)
+                    .flex_none()
+                    .text_color(colors.body)
                     .gap(space::MD)
                     .pl(space::MD)
                     .pr(space::XS)
@@ -3102,7 +3209,7 @@ impl ChatView {
                             ),
                     )
                     .child(
-                        Button::new(("retry-upload", ix))
+                        widgets::button(("retry-upload", ix))
                             .debug_selector(move || format!("retry-upload-{ix}"))
                             .outline()
                             .small()
@@ -3116,29 +3223,41 @@ impl ChatView {
                             })),
                     )
                     .child(
-                        Button::new(("dismiss-upload", ix))
-                            .cursor_pointer()
-                            .debug_selector(move || format!("dismiss-upload-{ix}"))
-                            .ghost()
-                            .small()
-                            .icon(gpui_component::IconName::Close)
-                            .accessibility_label(format!("Dismiss {name}"))
-                            .tooltip("Dismiss")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if ix < this.draft.failed.len() {
-                                    this.draft.failed.remove(ix);
-                                }
-                                cx.notify();
-                            })),
+                        widgets::icon_button(
+                            ("dismiss-upload", ix),
+                            gpui_component::IconName::Close,
+                            format!("Dismiss {name}"),
+                        )
+                        .debug_selector(move || format!("dismiss-upload-{ix}"))
+                        .tooltip("Dismiss")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if ix < this.draft.failed.len() {
+                                this.draft.failed.remove(ix);
+                            }
+                            cx.notify();
+                        })),
                     )
-            });
+            })
+    }
+
+    fn render_feedback(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let colors = palette(cx);
+        let reconnecting = self.status == Status::Reconnecting;
+        let restriction = self.direct_restriction(cx);
+        let error = self
+            .draft
+            .send_error
+            .as_ref()
+            .filter(|_| restriction.is_none());
+        if error.is_none() && !reconnecting && restriction.is_none() {
+            return None;
+        }
         Some(
             v_flex()
                 .mx(space::MD)
                 .mb(space::SM)
                 .gap(space::XS)
                 .text_color(colors.body)
-                .children(failures)
                 .children(restriction)
                 .when_some(error, |el, error| {
                     let MessageError::Retryable(error) = error else {
@@ -3150,12 +3269,12 @@ impl ChatView {
                         .type_role(Role::Label)
                         .text_color(colors.danger)
                         .child(gpui::text!(format!("Send failed · {error}")));
-                    let retry = Button::new("retry-send")
+                    let retry = widgets::button("retry-send")
                         .small()
                         .outline()
                         .label("Retry")
                         .debug_selector(|| "retry-send".into())
-                        .disabled(reconnecting || !self.can_send())
+                        .when(reconnecting || !self.can_send(), widgets::disable)
                         .on_click(cx.listener(|this, _, window, cx| {
                             let content = this.composer.read(cx).wire(cx);
                             this.send(content, window, cx);
@@ -3209,52 +3328,49 @@ impl ChatView {
                 .bg(colors.raised)
                 .type_role(Role::Label)
                 .text_color(colors.body)
-                .child(IconName::FileText)
+                .child(widgets::file_details(
+                    file.original_name.clone(),
+                    file.size,
+                    cx,
+                ))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(file.original_name.clone()),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .type_role(Role::Timestamp)
-                        .text_color(colors.secondary)
-                        .child(crate::messages::human_size(file.size)),
-                )
-                .child(
-                    Button::new(("remove-pending", ix))
-                        .cursor_pointer()
-                        .debug_selector(move || format!("remove-pending-{ix}"))
-                        .ghost()
-                        .size(ui(32.))
-                        .icon(gpui_component::IconName::Close)
-                        .accessibility_label(format!("Remove {}", file.original_name))
-                        .tooltip("Remove attachment")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if ix < this.draft.pending.len() {
-                                this.draft.pending.remove(ix);
-                            }
-                            cx.notify();
-                        })),
+                    widgets::icon_button(
+                        ("remove-pending", ix),
+                        gpui_component::IconName::Close,
+                        format!("Remove {}", file.original_name),
+                    )
+                    .debug_selector(move || format!("remove-pending-{ix}"))
+                    .size(ui(32.))
+                    .tooltip("Remove attachment")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if ix < this.draft.pending.len() {
+                            this.draft.pending.remove(ix);
+                        }
+                        cx.notify();
+                    })),
                 )
         });
         v_flex()
-            // With live previews above, let the upload list scroll sooner.
-            // The input bar itself stays at its full height.
+            // Uploads and their errors share the space above the input so
+            // even a batch of failures can't push Send out of the window.
             .min_h_0()
             .mx(space::MD)
             .mb(space::MD)
             .gap(space::SM)
-            .when(bar.has_attachments || self.draft.uploading > 0, |el| {
+            .when(self.draft.has_uploads(), |el| {
                 el.child(
                     v_flex()
                         .id("uploads")
                         .max_h(ui(136.))
+                        .h_auto()
                         .overflow_y_scroll()
+                        .track_scroll(&self.draft.upload_scroll)
+                        // The overlay track takes 16 logical pixels even at 80% app zoom.
+                        .when(self.draft.upload_scroll.max_offset().y > px(0.), |list| {
+                            list.pr(px(16.))
+                        })
                         .gap(space::XS)
+                        .children(self.failed_uploads(cx))
                         .children(files)
                         .when(self.draft.uploading > 0, |el| {
                             el.child(
@@ -3268,6 +3384,7 @@ impl ChatView {
                             )
                         }),
                 )
+                .child(Scrollbar::vertical(&self.draft.upload_scroll))
             })
             .child(bar.render(&self.composer, attach, cx))
     }
@@ -3276,16 +3393,13 @@ impl ChatView {
         let body = v_flex()
             .gap(space::LG)
             .children(reset_notices(&self.state.me.reset_notices, cx))
-            .child(crate::connect::field(
-                "Current password",
-                &self.current_password,
-            ))
-            .child(crate::connect::field("New password", &self.new_password))
+            .child(widgets::field("Current password", &self.current_password))
+            .child(widgets::field("New password", &self.new_password))
             .child(
                 v_flex()
                     .gap(space::SM)
                     .child(
-                        Button::new("change-password")
+                        widgets::button("change-password")
                             .primary()
                             .label("Change password")
                             .on_click(
@@ -3293,7 +3407,7 @@ impl ChatView {
                             ),
                     )
                     .child(
-                        Button::new("sign-out")
+                        widgets::button("sign-out")
                             .ghost()
                             .label("Sign out")
                             .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
@@ -3552,10 +3666,22 @@ impl Render for ChatView {
         let width = window.viewport_size().width / zoom;
         let voice = self.voice.read(cx);
         let stage = voice.channel_id.filter(|_| self.stage_open);
-        // Reserve the header, stacked previews, one upload and the bar's
-        // padding. Scroll long drafts inside the field, not behind Send.
-        let rows = if voice.read(|s| s.camera.is_some() || s.sharing.is_some()) == Some(true) {
-            let available = window.viewport_size().height / zoom - px(260.);
+        // Scroll long drafts inside the field, not behind Send. The split
+        // Windows caption takes a physical row above the zoomed chat layout.
+        let publishing = voice.read(|s| s.camera.is_some() || s.sharing.is_some()) == Some(true);
+        let rows = if publishing || self.inline_watches(cx).next().is_some() {
+            let mut height = window.viewport_size().height;
+            if crate::app::split_chat_caption(window, cx) {
+                height -= crate::app::caption_height(window, cx);
+            }
+            // Reserve the header, video and bar padding, plus an upload row
+            // for local previews or attachments, including failed uploads.
+            let reserve = if publishing || self.draft.has_uploads() {
+                px(260.)
+            } else {
+                px(200.)
+            };
+            let available = height / zoom - reserve;
             ((available / px(22.)) as usize).clamp(1, Composer::MAX_ROWS)
         } else {
             Composer::MAX_ROWS
@@ -3575,6 +3701,17 @@ impl Render for ChatView {
         };
         let limit = Panel::Channels.limit(width - CHAT_WIDTH - reserve);
         let sidebar_width = self.sidebar_width.min(limit);
+        let compact_composer = width - sidebar_width < px(300.);
+        if self.compact_composer != compact_composer {
+            self.compact_composer = compact_composer;
+            let direct = self
+                .destination
+                .is_some_and(|d| self.participants(d).is_some());
+            let placeholder = self.composer_placeholder(self.can_send(), direct);
+            self.composer.update(cx, |composer, cx| {
+                composer.set_placeholder(placeholder, window, cx)
+            });
+        }
         let server = &self.state.server;
         let logo = server.logo.as_ref().map(|logo| {
             img(format!("{}{}", self.server_url, logo.path()))
@@ -3584,7 +3721,7 @@ impl Render for ChatView {
                 .object_fit(gpui::ObjectFit::Cover)
         });
         let colors = palette(cx);
-        let settings = call::account_control(Button::new("open-settings"), cx)
+        let settings = call::account_control(widgets::button("open-settings"), cx)
             .debug_selector(|| "open-settings".into())
             .icon(IconName::Settings)
             .accessibility_label("Settings")

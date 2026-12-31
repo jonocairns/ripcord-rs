@@ -19,8 +19,8 @@ use gpui::{
 };
 use gpui_component::{
     ActiveTheme as _, Root, TitleBar, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    dialog::{Dialog, DialogId},
+    button::ButtonVariants as _,
+    dialog::{AlertDialog, Dialog, DialogFooter, DialogId},
     h_flex,
     spinner::Spinner,
     v_flex,
@@ -36,6 +36,7 @@ use crate::{
     net,
     store::{self, Session, Store},
     theme::{Role, TypeStyle as _, palette, radius, resolve, size, space, ui},
+    widgets,
 };
 
 /// Only the main Windows window uses `TitleBar::window_options()`. The voice
@@ -99,7 +100,39 @@ pub(crate) fn caption_height(window: &Window, cx: &App) -> Pixels {
     }
 }
 
+/// At this width the channel sidebar is already at its minimum. Leave room
+/// for a compact title and Members before sharing the row with native buttons.
+pub(crate) fn split_chat_caption(window: &Window, cx: &App) -> bool {
+    let sidebar = crate::chat::Panel::Channels.min();
+    windows_frame(window, cx)
+        && window.viewport_size().width
+            < CAPTION_BUTTON_WIDTH * 3. + crate::ui_px(f32::from(sidebar) + 234., cx)
+}
+
 // Interactive children occlude the drag region so Windows leaves their clicks to GPUI.
+pub(crate) fn sidebar_header(
+    title: Option<&'static str>,
+    back: impl IntoElement,
+    window: &Window,
+    cx: &App,
+) -> gpui::Div {
+    let colors = palette(cx);
+    h_flex()
+        .h(size::HEADER)
+        .flex_none()
+        .type_role(Role::Title)
+        .text_color(colors.heading)
+        .border_b_1()
+        .border_color(colors.rule)
+        .when(windows_frame(window, cx), |el| {
+            el.window_control_area(WindowControlArea::Drag)
+        })
+        .px(space::SM)
+        .gap(space::XS)
+        .child(div().occlude().child(back))
+        .children(title)
+}
+
 pub(crate) fn main_header(window: &Window, cx: &App) -> gpui::Div {
     h_flex()
         .h(size::HEADER)
@@ -122,8 +155,57 @@ pub(crate) fn open_dialog(
 ) -> DialogId {
     let offset = caption_height(window, cx) / 2.;
     window.open_dialog(cx, move |dialog, window, cx| {
-        build(dialog.mt(offset), window, cx)
+        build(dialog.centered().mt(offset), window, cx)
     })
+}
+
+/// The stock alert maps Enter to OK even when Cancel has focus. Keep the
+/// destructive action behind an explicit click or its own keyboard focus.
+pub(crate) fn confirm(
+    window: &mut Window,
+    cx: &mut App,
+    id: &'static str,
+    action: &'static str,
+    cancel: &'static str,
+    build: impl Fn(AlertDialog, &App) -> AlertDialog + 'static,
+    apply: impl Fn(&mut Window, &mut App) + Clone + 'static,
+) {
+    let approval = cx.focus_handle();
+    let offset = caption_height(window, cx) / 2.;
+    window.open_alert_dialog(cx, move |dialog, window, cx| {
+        let approval = approval.clone();
+        let click = apply.clone();
+        let key = apply.clone();
+        build(dialog, cx)
+            .centered()
+            .mt(offset)
+            .width(crate::ui_px(420., cx).min(window.viewport_size().width - crate::ui_px(24., cx)))
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        widgets::button("cancel")
+                            .label(cancel)
+                            .on_click(|_, w, cx| w.close_dialog(cx)),
+                    )
+                    .child(
+                        widgets::button(id)
+                            .label(action)
+                            .debug_selector(move || id.into())
+                            .danger()
+                            .track_focus(&approval)
+                            .on_click(move |_, w, cx| {
+                                w.close_dialog(cx);
+                                click(w, cx);
+                            }),
+                    ),
+            )
+            .on_ok(move |_, window, cx| {
+                if approval.is_focused(window) {
+                    key(window, cx);
+                }
+                true
+            })
+    });
 }
 
 #[cfg(windows)]
@@ -171,10 +253,20 @@ fn invoke_caption(window: &Window, area: WindowControlArea) {
 
 impl Render for WindowsFrame {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let integrated = matches!(&self.0.read(cx).screen, Screen::Chat(chat) if !chat.read(cx).state.me.must_change_password);
-        // Sheets and tall dialogs can start immediately below the 32px caption.
-        let overlay = window.has_active_sheet(cx) || window.has_active_dialog(cx);
-        let height = if integrated && !overlay {
+        let (integrated, split) = match &self.0.read(cx).screen {
+            Screen::Chat(chat) if !chat.read(cx).state.me.must_change_password => {
+                let split = chat.read(cx).settings.is_none() && split_chat_caption(window, cx);
+                (!split, split)
+            }
+            #[cfg(debug_assertions)]
+            Screen::Connect(connect) if connect.read(cx).library.is_some() => (true, false),
+            _ => (false, false),
+        };
+        // Members opens below the whole header. Only a tall dialog can reach
+        // up to the 32px caption.
+        let sheet = window.has_active_sheet(cx);
+        let dialog = window.has_active_dialog(cx);
+        let height = if integrated && !dialog {
             resolve(size::HEADER, cx) - px(1.)
         } else {
             size::TITLE_BAR
@@ -188,11 +280,13 @@ impl Render for WindowsFrame {
                 .bg(colors.navigation)
                 .border_b_0()
                 .pl_0()
-                .child(
-                    brand("Ripcord", None, cx)
-                        .ml(space::LG)
-                        .debug_selector(|| "caption-brand".into()),
-                )
+                .when(!split, |bar| {
+                    bar.child(
+                        brand("Ripcord", None, cx)
+                            .ml(space::LG)
+                            .debug_selector(|| "caption-brand".into()),
+                    )
+                })
         };
         // Windows 11 and 10 share the caption glyph codes across both fonts.
         static CAPTION_FONT: OnceLock<&str> = OnceLock::new();
@@ -219,19 +313,20 @@ impl Render for WindowsFrame {
         let bar = h_flex()
             .debug_selector(|| "window-caption".into())
             .flex_none()
-            .bg(if integrated {
-                colors.chat
-            } else {
-                colors.navigation
-            })
+            // Let the sheet's backdrop dim the entire header continuously.
+            .when(integrated && !sheet, |el| el.bg(colors.chat))
             .occlude()
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                 gpui_component::GlobalState::suppress_text_selection(cx)
             })
             .when(!integrated, |el| {
-                let el = el.child(div().flex_1().min_w_0().child(caption()));
+                let el = el
+                    .bg(colors.navigation)
+                    .child(div().flex_1().min_w_0().child(caption()));
                 #[cfg(any(windows, test))]
-                let el = el.when(!overlay, |el| el.children(updates::icon(None, cx)));
+                let el = el.when(!split && !sheet && !dialog, |el| {
+                    el.children(updates::icon(None, cx))
+                });
                 el
             })
             .children(controls.into_iter().map(|(area, name, icon)| {
@@ -626,7 +721,7 @@ impl Render for RipcordApp {
                                 .child(failed)
                         }))
                         .child(
-                            Button::new("sign-in-instead")
+                            widgets::button("sign-in-instead")
                                 .debug_selector(|| "sign-in-instead".into())
                                 .ghost()
                                 .label("Sign in instead")

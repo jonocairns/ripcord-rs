@@ -12,10 +12,11 @@ use gpui::{
     Styled as _, StyledImage as _, Window, div, img, prelude::FluentBuilder as _,
 };
 use gpui_component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
-    button::{Button, ButtonGroup, ButtonVariants as _},
+    ActiveTheme as _, Icon, IconName, Sizable as _,
+    button::ButtonVariants as _,
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
+    scroll::ScrollableElement as _,
     v_flex,
 };
 use ripcord_client::{
@@ -29,6 +30,7 @@ use ripcord_client::{
 use crate::{
     net, store,
     theme::{Role, TypeStyle as _, palette, radius, space},
+    widgets::{self, field},
 };
 use ripcord_client::protocol::{self, http::LoginMode};
 
@@ -50,6 +52,11 @@ enum Step {
 }
 
 pub struct ConnectView {
+    #[cfg(debug_assertions)]
+    pub(crate) library: Option<Entity<crate::library::Library>>,
+    // Keep the button's focus handle alive while the library replaces the form.
+    #[cfg(debug_assertions)]
+    library_focus: gpui::FocusHandle,
     step: Step,
     auth: Option<Auth>,
     pub url: Entity<InputState>,
@@ -187,6 +194,10 @@ impl ConnectView {
         url.update(cx, |state, cx| state.focus(window, cx));
 
         Self {
+            #[cfg(debug_assertions)]
+            library: None,
+            #[cfg(debug_assertions)]
+            library_focus: cx.focus_handle(),
             step: Step::Server,
             auth: None,
             url,
@@ -405,14 +416,6 @@ impl ConnectView {
     }
 }
 
-/// A labelled input on a sign-in card.
-pub fn field(label: &'static str, input: &Entity<InputState>) -> gpui::Div {
-    v_flex()
-        .gap(space::XS)
-        .child(div().type_role(Role::Label).child(label))
-        .child(Input::new(input).aria_label(label))
-}
-
 /// Short help under a field.
 fn hint(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
     div()
@@ -438,7 +441,7 @@ pub(crate) fn storage_prompt(
         .gap(space::MD)
         .child(div().type_role(Role::Label).child(message))
         .child(
-            Button::new("retry-storage")
+            widgets::button("retry-storage")
                 .debug_selector(|| "retry-storage".into())
                 .primary()
                 .label("Try again")
@@ -446,7 +449,7 @@ pub(crate) fn storage_prompt(
         )
         .when_some(temporary, |body, temporary| {
             body.child(
-                Button::new("temporary-session")
+                widgets::button("temporary-session")
                     .debug_selector(|| "temporary-session".into())
                     .ghost()
                     .label("Use until I close Ripcord")
@@ -510,13 +513,12 @@ pub fn auth_screen(
         .child(
             div()
                 .id("auth-scroll")
-                .absolute()
                 .size_full()
                 .flex()
                 .flex_col()
                 .items_center()
                 .p(space::LG)
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .bg(palette(cx).navigation.opacity(0.4))
                 .child(
                     v_flex()
@@ -547,31 +549,18 @@ impl ConnectView {
         v_flex()
             .gap(space::MD)
             .when(separate, |form| {
-                let theme = cx.theme();
-                let choice = |id: &'static str, label: &'static str, selected: bool| {
-                    Button::new(id)
-                        .debug_selector(move || id.into())
+                let choice = |id: &'static str, label: &'static str, register: bool| {
+                    widgets::segment(id, label, self.register == register, cx)
                         .flex_1()
-                        .label(label)
-                        .selected(selected)
-                        .when(selected, |b| {
-                            b.bg(theme.accent).text_color(theme.foreground)
-                        })
-                        .when(!selected, |b| b.text_color(theme.muted_foreground))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.set_register(register, cx)),
+                        )
                 };
                 form.child(
-                    ButtonGroup::new("login-mode")
-                        .ghost()
+                    widgets::segment_group("login-mode", "Account access", cx)
                         .w_full()
-                        .p(space::XS)
-                        .gap(space::XS)
-                        .rounded(radius::CONTROL)
-                        .bg(theme.background)
-                        .child(choice("mode-sign-in", "Sign in", !self.register))
-                        .child(choice("mode-register", "Create account", self.register))
-                        .on_click(cx.listener(|this, clicked: &Vec<usize>, _, cx| {
-                            this.set_register(clicked.contains(&1), cx)
-                        })),
+                        .child(choice("mode-sign-in", "Sign in", false))
+                        .child(choice("mode-register", "Create account", true)),
                 )
             })
             .child(field("Username", &self.identity))
@@ -629,7 +618,7 @@ impl ConnectView {
                 cx,
             ))
             .child(
-                Button::new("recovery")
+                widgets::button("recovery")
                     .ghost()
                     .small()
                     .self_start()
@@ -652,6 +641,10 @@ impl ConnectView {
 
 impl Render for ConnectView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(debug_assertions)]
+        if let Some(library) = &self.library {
+            return library.clone().into_any_element();
+        }
         let address = self.auth.as_ref().map(|auth| auth.base_url().to_string());
         let (title, subtitle, form, submit_label): (
             SharedString,
@@ -687,7 +680,7 @@ impl Render for ConnectView {
             ),
         };
         let switch = (self.offer_switch && self.has_choice()).then(|| {
-            Button::new("switch-mode")
+            widgets::button("switch-mode")
                 .debug_selector(|| "switch-mode".into())
                 .outline()
                 .small()
@@ -736,25 +729,31 @@ impl Render for ConnectView {
                 v_flex()
                     .gap(space::SM)
                     .child(
-                        Button::new("submit")
+                        widgets::button("submit")
                             .primary()
                             .label(submit_label)
-                            .loading(self.busy)
+                            .when(self.busy, widgets::loading)
                             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                     )
                     .when(!matches!(self.step, Step::Server), |el| {
                         el.child(
-                            Button::new("back")
+                            widgets::button("back")
                                 .ghost()
                                 .label("Change server")
+                                .debug_selector(|| "change-server".into())
+                                .when(self.busy, widgets::disable)
                                 .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
                         )
                     }),
             );
         #[cfg(debug_assertions)]
         let body = body.when(matches!(self.step, Step::Server), |body| {
-            body.child(crate::library::entry().label("Developer · Component library"))
+            body.child(
+                crate::library::entry(cx)
+                    .track_focus(&self.library_focus)
+                    .label("Developer · Component library"),
+            )
         });
-        auth_screen(title, subtitle, body, cx)
+        auth_screen(title, subtitle, body, cx).into_any_element()
     }
 }

@@ -24,6 +24,7 @@ use crate::{
     ui, ui_px,
     updates::{Status, Updater},
     voice::Voice,
+    widgets,
 };
 
 impl gpui::Global for Updater {}
@@ -90,7 +91,7 @@ fn percent(bytes: u64, total: Option<u64>) -> Option<u64> {
 
 fn button(voice: Option<Entity<Voice>>, compact: bool) -> Button {
     let voice = voice.map(|v| v.downgrade());
-    Button::new("desktop-updates")
+    widgets::button("desktop-updates")
         .debug_selector(|| "desktop-updates".into())
         .ghost()
         .flex_none()
@@ -181,7 +182,7 @@ impl gpui::RenderOnce for UpdateIcon {
             .map(|b| {
                 if caption {
                     // The native caption stays at the OS scale, even at 150% app zoom.
-                    b.with_size(px(20.)).size(px(28.)).cursor_pointer()
+                    b.with_size(px(20.)).size(px(28.))
                 } else {
                     account_control(b, cx)
                 }
@@ -443,7 +444,6 @@ fn details(dialog: Dialog, status: &Status, compact: bool, in_call: bool, cx: &A
         );
     }
     let dialog = dialog
-        .centered()
         .w(ui_px(
             if compact && matches!(status, Status::Ready(_)) {
                 400.
@@ -464,13 +464,13 @@ fn details(dialog: Dialog, status: &Status, compact: bool, in_call: bool, cx: &A
     let actions = if matches!(status, Status::Ready(_)) {
         actions
             .child(
-                Button::new("later-update")
+                widgets::button("later-update")
                     .outline()
                     .label("Later")
                     .on_click(|_, window, cx| window.close_dialog(cx)),
             )
             .child(
-                Button::new("restart-update")
+                widgets::button("restart-update")
                     .debug_selector(|| "restart-update".into())
                     .primary()
                     .label("Restart now")
@@ -480,7 +480,7 @@ fn details(dialog: Dialog, status: &Status, compact: bool, in_call: bool, cx: &A
         let manual = matches!(status, Status::Failed(Some(_)));
         actions
             .child(
-                Button::new("check-update")
+                widgets::button("check-update")
                     .debug_selector(|| "check-update".into())
                     .when(manual, |b| b.ghost())
                     .when(!manual, |b| b.outline())
@@ -497,7 +497,7 @@ fn details(dialog: Dialog, status: &Status, compact: bool, in_call: bool, cx: &A
             )
             .when(manual, |actions| {
                 actions.child(
-                    Button::new("download-update")
+                    widgets::button("download-update")
                         .debug_selector(|| "download-update".into())
                         .primary()
                         .label("Download installer")

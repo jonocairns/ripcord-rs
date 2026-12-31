@@ -1,6 +1,25 @@
 //! Settings components shared by the live pages and the local component library.
 use super::*;
 
+pub(crate) fn page_focus<T: 'static>(
+    window: &mut Window,
+    cx: &mut Context<T>,
+) -> gpui::FocusHandle {
+    let focus = cx.focus_handle();
+    focus.focus(window, cx);
+    // Save and Cancel disappear with the draft. Only restore focus if this
+    // page is the closest surviving ancestor of the button that went away.
+    let page = focus.clone();
+    cx.on_focus_lost(window, move |_, window, cx| {
+        if window.focus_lost_restore_target(cx).as_ref() == Some(&page) {
+            page.focus(window, cx);
+            window.defer(cx, |window, _| window.refresh());
+        }
+    })
+    .detach();
+    focus
+}
+
 pub(crate) fn choice(
     id: &'static str,
     icon: Option<IconName>,
@@ -10,13 +29,12 @@ pub(crate) fn choice(
     cx: &gpui::App,
 ) -> Button {
     let colors = palette(cx);
-    Button::new(id)
+    widgets::button(id)
         .custom(
             ButtonCustomVariant::new(cx)
                 .hover(colors.hover)
                 .active(colors.selected),
         )
-        .cursor_pointer()
         .debug_selector(move || id.into())
         .accessibility_label(format!("{title}. {detail}"))
         .toggled(selected)
@@ -90,11 +108,17 @@ pub(crate) fn save_bar(cancel: Button, save: Button, cx: &gpui::App) -> gpui::Di
         .child(
             h_flex()
                 .flex_1()
-                .min_w(ui(138.))
+                .min_w(ui(88.))
                 .gap(space::SM)
                 .type_role(Type::Label)
                 .text_color(colors.body)
-                .child(div().size(ui(7.)).rounded_full().bg(colors.accent))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(ui(7.))
+                        .rounded_full()
+                        .bg(colors.accent),
+                )
                 .child("Unsaved changes"),
         )
         .child(
@@ -116,69 +140,62 @@ pub(crate) fn role_icon(color: gpui::Hsla) -> gpui::Div {
         .child(IconName::Shield)
 }
 
+pub(crate) enum RowAction {
+    Expand(bool),
+    Open,
+    Disabled,
+}
+
 pub(crate) fn summary_row(
     id: (&'static str, u64),
     leading: impl IntoElement,
     name: &str,
     summary: &str,
-    open: bool,
+    action: RowAction,
     trailing: impl IntoElement,
     cx: &gpui::App,
 ) -> Button {
     let colors = palette(cx);
-    Button::new(id)
-        .custom(
-            ButtonCustomVariant::new(cx)
-                .hover(colors.hover)
-                .active(colors.selected),
-        )
-        .cursor_pointer()
-        .w_full()
-        .min_w_0()
-        .h(ui(64.))
-        .px(space::SM)
-        .debug_selector(move || format!("{}-{}", id.0, id.1))
-        .accessibility_label(format!("{name}, {summary}"))
-        .toggled(open)
+    let open = matches!(action, RowAction::Expand(true));
+    let content = h_flex()
+        .gap(space::MD)
+        .text_color(if open {
+            colors.accent
+        } else {
+            colors.secondary
+        })
+        .child(leading)
         .child(
-            h_flex()
-                .w_full()
-                .gap(space::MD)
-                .text_color(if open {
-                    colors.accent
-                } else {
-                    colors.secondary
-                })
-                .child(leading)
+            v_flex()
+                .min_w_0()
+                .flex_1()
+                .gap(ui(2.))
                 .child(
-                    v_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .gap(ui(2.))
-                        .child(
-                            div()
-                                .truncate()
-                                .type_role(Type::Navigation)
-                                .text_color(if open { colors.accent } else { colors.heading })
-                                .child(name.to_owned()),
-                        )
-                        .when(!summary.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .truncate()
-                                    .type_role(Type::Caption)
-                                    .text_color(colors.secondary)
-                                    .child(summary.to_owned()),
-                            )
-                        }),
+                    div()
+                        .truncate()
+                        .type_role(Type::Navigation)
+                        .text_color(if open { colors.accent } else { colors.heading })
+                        .child(name.to_owned()),
                 )
-                .child(trailing)
-                .child(if open {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
+                .when(!summary.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .truncate()
+                            .type_role(Type::Caption)
+                            .text_color(colors.secondary)
+                            .child(summary.to_owned()),
+                    )
                 }),
         )
+        .child(trailing)
+        .child(widgets::chevron(open));
+    widgets::row_button(id, content, !matches!(action, RowAction::Disabled), cx)
+        .h(ui(64.))
+        .debug_selector(move || format!("{}-{}", id.0, id.1))
+        .accessibility_label(format!("{name}, {summary}"))
+        .when(matches!(action, RowAction::Expand(_)), |b| {
+            b.aria_expanded(open)
+        })
 }
 
 pub(crate) fn rail(cx: &gpui::App) -> gpui::Div {

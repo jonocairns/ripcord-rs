@@ -1,6 +1,6 @@
 use super::*;
 use gpui_base::ValueMapping;
-use gpui_component::slider::{Slider, SliderEvent, SliderState};
+use gpui_component::slider::{SliderEvent, SliderState};
 
 /// The slider holds the last accepted delay while the number is being edited.
 pub(crate) struct ReleaseDelay {
@@ -128,12 +128,11 @@ impl Render for ReleaseDelay {
                                     });
                                 },
                             ))
-                            .child(
-                                Slider::new(&self.slider)
-                                    .bg(colors.accent)
-                                    .text_color(colors.accent)
-                                    .accessibility_label("Release delay in milliseconds"),
-                            ),
+                            .child(widgets::slider(
+                                &self.slider,
+                                "Release delay in milliseconds",
+                                cx,
+                            )),
                     )
                     .child(
                         div()

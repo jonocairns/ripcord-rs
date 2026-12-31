@@ -3,6 +3,7 @@
 use super::*;
 use crate::chat::{DirectNames, member_avatar};
 use Grant::{Join, SendMessages, ShareScreen, Speak, ViewChannel, Webcam};
+use gpui_component::scroll::ScrollableElement as _;
 use ripcord_client::protocol::{Channel, ChannelPermission as Grant, MemberGrants};
 
 pub(super) enum OverrideRequest {
@@ -468,7 +469,7 @@ impl SettingsView {
         let action = if busy {
             note("Loading…", cx).into_any_element()
         } else if self.override_error.is_some() {
-            Button::new("reload-overrides")
+            widgets::button("reload-overrides")
                 .outline()
                 .label("Reload")
                 .debug_selector(|| "reload-overrides".into())
@@ -477,7 +478,7 @@ impl SettingsView {
                 }))
                 .into_any_element()
         } else {
-            Button::new("add-override")
+            widgets::button("add-override")
                 .primary()
                 .icon(IconName::Plus)
                 .label("Add override")
@@ -541,7 +542,7 @@ impl SettingsView {
                             t.icon(self, cx),
                             &t.name,
                             &t.detail,
-                            false,
+                            controls::RowAction::Open,
                             trailing,
                             cx,
                         )
@@ -567,19 +568,21 @@ impl SettingsView {
                     .child(
                         v_flex()
                             .mt(space::XS)
-                            .border_t_1()
+                            .border_b_1()
                             .border_color(colors.rule)
                             .when(rows.is_empty(), |el| {
                                 el.child(note("No overrides yet.", cx).py(space::MD))
                             })
-                            .children(rows.into_iter().map(|row| {
-                                div().border_b_1().border_color(colors.rule).child(row)
-                            })),
+                            .children(
+                                rows.into_iter()
+                                    .enumerate()
+                                    .map(|(index, row)| widgets::list_item(index, cx).child(row)),
+                            ),
                     ),
             );
         }
         root.child(v_flex().gap(space::XS)
-            .child(line("Check member access", Button::new("check-access").ghost().icon(IconName::Users)
+            .child(line("Check member access", widgets::button("check-access").ghost().icon(IconName::Users)
                 .label("Choose person").text_color(colors.accent).debug_selector(|| "check-access".into())
                 .on_click(cx.listener(move |this, _, w, cx| this.override_dialog(channel_id, Picker::Check, w, cx))), cx))
             .child(note("See what someone can do after server permissions and channel overrides combine.", cx)))
@@ -625,14 +628,14 @@ impl SettingsView {
                 .unwrap_or_else(|| note("Access information is no longer available.", cx));
             let viewport = window.viewport_size();
             dialog
-                .centered()
                 .w(crate::ui_px(462., cx).min(viewport.width - crate::ui_px(24., cx)))
                 .title(title.clone())
                 .child(
                     div()
                         .id("override-choices")
                         .max_h(viewport.height * 0.6)
-                        .overflow_y_scroll()
+                        .h_auto()
+                        .overflow_y_scrollbar()
                         .child(content),
                 )
         });
@@ -691,7 +694,7 @@ impl SettingsView {
                     t.icon(self, cx),
                     &t.name,
                     &t.detail,
-                    false,
+                    controls::RowAction::Open,
                     div(),
                     cx,
                 )
@@ -791,14 +794,14 @@ impl SettingsView {
                         .flex_wrap()
                         .gap(space::SM)
                         .child(
-                            Button::new("close-access")
+                            widgets::button("close-access")
                                 .ghost()
                                 .label("Close")
                                 .on_click(|_, w, cx| w.close_dialog(cx)),
                         )
                         .when(!member.is_owner && !member.banned, |el| {
                             el.child(
-                                Button::new("edit-override")
+                                widgets::button("edit-override")
                                     .primary()
                                     .label(if personal.is_some() {
                                         "Edit override"
@@ -839,10 +842,10 @@ impl SettingsView {
         let dirty = self.override_view.dirty();
         let saved = self.override_view.saved.as_deref();
         let subject = draft.subject;
-        let cancel = Button::new("override-cancel")
+        let cancel = widgets::button("override-cancel")
             .ghost()
             .label("Cancel")
-            .disabled(busy)
+            .when(busy, widgets::disable)
             .debug_selector(|| "override-cancel".into())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.override_view = OverrideView::default();
@@ -910,7 +913,8 @@ impl SettingsView {
             } else {
                 2
             })
-            .map(|row| {
+            .enumerate()
+            .map(|(index, row)| {
                 h_flex()
                     .gap(space::XL)
                     .children(row.iter().copied().map(|p| {
@@ -927,15 +931,15 @@ impl SettingsView {
                         } else {
                             None
                         };
-                        Checkbox::new(SharedString::from(format!("override-{key}-{p:?}")))
+                        widgets::checkbox(SharedString::from(format!("override-{key}-{p:?}")))
                             .debug_selector(move || format!("override-{key}-{p:?}"))
                             .flex_1()
                             .min_w_0()
                             .flex_row_reverse()
                             .items_center()
-                            .py(space::SM)
-                            .border_t_1()
-                            .border_color(colors.rule)
+                            .p(space::SM)
+                            .rounded(radius::CONTROL)
+                            .when(!busy, |el| el.hover(|s| s.bg(colors.hover)))
                             .accessibility_label(format!("{label}, {}", warning.unwrap_or(help)))
                             .child(
                                 div()
@@ -948,7 +952,7 @@ impl SettingsView {
                                     .when(warning.is_some(), |el| el.text_color(colors.away)),
                             )
                             .checked(applied.contains(&p))
-                            .disabled(busy)
+                            .when(busy, widgets::disable)
                             .on_change(cx.listener(move |this, checked: &bool, _, cx| {
                                 let Some(draft) = &mut this.override_view.draft else {
                                     return;
@@ -970,6 +974,7 @@ impl SettingsView {
                                 cx.notify();
                             }))
                     }))
+                    .map(|row| widgets::list_item(index, cx).child(row.my(space::XS)))
             });
         let apply = if busy {
             "Updating…"
@@ -1000,14 +1005,14 @@ impl SettingsView {
                 .when(!c.private, |el| el.child(note("Overrides are inactive while this channel is public.", cx).text_color(colors.away))))
             .when_some(self.override_error.clone(), |el, error| el.child(note(error, cx).text_color(colors.danger).debug_selector(|| "override-error".into())))
             .child(h_flex().flex_wrap().justify_end().gap(space::SM)
-                .when(saved.is_some(), |el| el.child(Button::new(("override-delete", key)).ghost().label("Remove override")
-                    .debug_selector(move || format!("override-delete-{key}")).text_color(colors.danger).disabled(busy).mr_auto()
+                .when(saved.is_some(), |el| el.child(widgets::button(("override-delete", key)).ghost().label("Remove override")
+                    .debug_selector(move || format!("override-delete-{key}")).text_color(colors.danger).when(busy, widgets::disable).mr_auto()
                     .on_click(cx.listener(move |_, _, w, cx| {
                         admin::confirm_with_detail(&cx.weak_entity(), title.clone(), consequence, "Remove override", w, cx,
                             move |this, w, cx| this.request_overrides(OverrideRequest::Remove(subject), w, cx));
                     }))))
                 .child(cancel)
-                .child(Button::new("override-apply").primary().label(apply).disabled(busy || !dirty)
+                .child(widgets::button("override-apply").primary().label(apply).when(busy || !dirty, widgets::disable)
                     .debug_selector(|| "override-apply".into())
                     .on_click(cx.listener(move |this, _, w, cx| {
                         if let Some(draft) = this.override_view.draft.clone() && draft.subject == subject {
