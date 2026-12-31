@@ -150,10 +150,13 @@ if [ "$dmg" = 1 ]; then
   rm -rf "$stage" "$image" && mkdir -p "$stage"
   /usr/bin/ditto "$app" "$stage/$name.app"
   ln -s /Applications "$stage/Applications"
-  # Hosted Macs have failed to create a DMG from an otherwise valid bundle.
+  # hdiutil can run out of space inside the auto-sized volume on hosted Macs.
+  # Round the payload up to MiB and leave 64 MiB for filesystem overhead.
+  stage_kib=$(/usr/bin/du -Ask "$stage" | awk '{print $1}')
+  size_mib=$(( (stage_kib + 1023) / 1024 + 64 ))
   # Keep the native error and retry only image creation, never signing or upload.
   for attempt in 1 2 3; do
-    if /usr/bin/hdiutil create -volname "$name" -srcfolder "$stage" -format UDZO -ov "$image" >&2; then
+    if /usr/bin/hdiutil create -volname "$name" -srcfolder "$stage" -size "${size_mib}m" -format UDZO -ov "$image" >&2; then
       break
     else
       status=$?
