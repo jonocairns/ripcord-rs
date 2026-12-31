@@ -16,6 +16,9 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -219,6 +222,7 @@ jobs:
 
   # A reusable workflow can succeed with skipped jobs. Require both for a release.
   preview-checks:
+    permissions: {}
     needs: [select, windows, linux]
     if: ${{ !cancelled() && github.event_name == 'push' }}
     runs-on: ubuntu-24.04
