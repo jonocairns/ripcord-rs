@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/jonocairns/ripcord-rs/compare/v0.4.0...v0.5.0) (2026-12-31)
+
+
+### Features
+
+* **desktop:** unify settings and controls and keep narrow chat usable ([#128](https://github.com/jonocairns/ripcord-rs/issues/128)) ([04aa021](https://github.com/jonocairns/ripcord-rs/commit/04aa02181828bc02ff61a22c917a8b34a3038f1b))
+
 ## [0.4.0](https://github.com/jonocairns/ripcord-rs/compare/v0.3.0...v0.4.0) (2026-12-30)
 
 
