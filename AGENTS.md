@@ -12,7 +12,7 @@ Ripcord is a self-hosted, Discord-like app: a Rust server that supervises LiveKi
 
 - Before changing desktop or iOS UI, read [the theme guide](docs/theme.md).
 - Hard design or library decisions go to a Fable (`anthropic/claude-fable-5-2`) or Astra (`openai/gpt-6.2-astra`) thread, with web research when picking a library.
-- Before calling a PR merge-ready, run `scripts/suites.sh`. Every suite it prints must pass on that revision. Report which passed and where; an Apple suite you could not run is a blocker.
+- Before merge, run `scripts/suites.sh` against the PR base. Each selected suite needs a local or CI pass. Reuse an earlier pass on the same PR only if the intervening diff cannot affect that suite, including shared code, dependencies and test setup. If unsure, rerun it. Investigate new failures before merging. Report where each suite passed and why any earlier result still applies.
 
 ## Reviews
 
