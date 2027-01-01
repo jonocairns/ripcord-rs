@@ -29,6 +29,7 @@ pr=$(jq -nc --arg sha "$GITHUB_SHA" '[{number:17, title:"release 9.9.9", merged_
   user:{type:"Bot",id:42}, labels:[{name:"autorelease: pending"}]}]')
 gh() {
   case $* in
+    *git/ref/heads/main*) echo "${tip:-$GITHUB_SHA}" ;;
     *commits/*/pulls) echo "$pr" ;;
     *contents/version.txt*) printf '%s\n' "${current:-0.2.0}" | base64 ;;
     *git/matching-refs/tags/v0.2.0)
@@ -61,13 +62,65 @@ curl() {
     # GitHub terminates the encoded content as well as the version file with a newline.
     */contents/version.txt?ref=main) jq -nc --arg v "${current:-0.2.0}" '{content:((($v + "\n") | @base64) + "\n")}' ;;
     */releases/tags/v0.2.0) echo '{"tag_name":"v0.2.0","draft":false,"prerelease":false}' ;;
-    */git/ref/tags/v0.2.0) jq -nc --arg sha "$GITHUB_SHA" '{object:{type:"commit",sha:$sha}}' ;;
+    */git/ref/tags/v0.2.0) jq -nc --arg sha "${target:-$GITHUB_SHA}" '{object:{type:"commit",sha:$sha}}' ;;
     *) return 22 ;;
   esac
 }
 export -f curl
 test "$(bash scripts/preview/release-sha.sh)" = "$GITHUB_SHA"
 if current=0.3.0 bash scripts/preview/release-sha.sh; then exit 1; fi
+GITHUB_EVENT_NAME=push bash scripts/preview/ios-authorized.sh
+if GITHUB_EVENT_NAME=push target=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bash scripts/preview/ios-authorized.sh; then exit 1; fi
+
+# Exercise the manual path with real Git trees but no network or signing credentials.
+(
+  export GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REF=refs/heads/main
+  export GITHUB_ACTOR=jonocairns GITHUB_TRIGGERING_ACTOR=jonocairns
+  mkdir -p "$work/trial/scripts/preview" "$work/trial/ios/Ripcord"
+  cp scripts/preview/ios-{authorized,source}.sh "$work/trial/scripts/preview/"
+  cd "$work/trial"
+  git init -q -b main
+  git config user.email test@example.org
+  git config user.name Test
+  echo original >ios/Ripcord/Voice.swift
+  git add . && git commit -qm base
+  base=$(git rev-parse HEAD)
+  echo trial >ios/Ripcord/Voice.swift
+  git commit -qam trial
+  reviewed=$(git rev-parse HEAD)
+  echo changed >>scripts/preview/ios-authorized.sh
+  git commit -qam mixed
+  mixed=$(git rev-parse HEAD)
+  git switch -q --detach "$reviewed"
+  rm ios/Ripcord/Voice.swift
+  ln -s ../../scripts/preview/ios-authorized.sh ios/Ripcord/Voice.swift
+  git commit -qam symlink
+  link=$(git rev-parse HEAD)
+  git switch -q --detach "$base"
+  git remote add origin "$PWD"
+  trial() {
+    local fixture
+    fixture=$(jq -nc --arg repo "$GITHUB_REPOSITORY" --arg head "${source:-$GITHUB_REPOSITORY}" \
+      --arg sha "${head_sha:-${SWIFT_SHA:-}}" '[{state:"open",user:{login:"jonocairns"},base:{ref:"main",repo:{full_name:$repo}},head:{repo:{full_name:$head},sha:$sha}}]')
+    GITHUB_SHA=$base pr=$fixture bash scripts/preview/ios-source.sh
+  }
+  reject() {
+    if trial >"$work/output" 2>&1; then echo 'Unexpected TestFlight approval' >&2; exit 1; fi
+    git diff --exit-code
+  }
+  trial
+  GITHUB_REF=refs/heads/other reject
+  GITHUB_TRIGGERING_ACTOR=other reject
+  tip=stale reject
+  SWIFT_SHA=main reject
+  SWIFT_SHA=$reviewed source=fork reject
+  SWIFT_SHA=$reviewed head_sha=$mixed reject
+  SWIFT_SHA=$mixed reject
+  SWIFT_SHA=$link reject
+  SWIFT_SHA=$reviewed trial
+  test "$(cat ios/Ripcord/Voice.swift)" = trial
+  git diff --exit-code "$reviewed"
+)
 
 # Exercise publication on a disposable checkout. Simulate a lost response
 # after creating the release, before the PR's pending label was removed.
