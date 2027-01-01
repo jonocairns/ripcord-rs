@@ -1,0 +1,53 @@
+---
+const { entry, sidebar } = Astro.locals.starlightRoute;
+const section = sidebar.find(item => item.type === 'group' &&
+  item.entries.some(link => link.type === 'link' && link.isCurrent));
+const illustrated = entry.id === 'docs/host' || entry.id === 'docs/join';
+---
+
+{section && (
+  <nav aria-label="Breadcrumb" data-pagefind-ignore>
+    <a href="/docs/">Docs</a> <span aria-hidden="true">›</span> {section.label}
+    <span aria-hidden="true">›</span> <b>{entry.data.title}</b>
+  </nav>
+)}
+<h1 id="_top" class:list={{ illustrated, join: entry.id === 'docs/join' }}>{entry.data.title}</h1>
+
+<style>
+  nav { display: flex; flex-wrap: wrap; align-items: center; gap: 0 .65rem; font-size: .875rem; color: var(--sl-color-gray-3); }
+  nav a { color: inherit; text-decoration: none; }
+  nav a:hover { text-decoration: underline; }
+  b { color: var(--sl-color-text-accent); }
+  h1 { font-size: clamp(2rem, 3vw, 2.375rem); font-weight: 900; letter-spacing: -.04em; line-height: 1.1; }
+  nav + h1 { margin-top: 1rem; }
+  .illustrated {
+    display: flex;
+    align-items: center;
+    position: relative;
+    padding: 1.5rem 32% 1.5rem 4%;
+    min-height: 11rem;
+    border-radius: 1.06rem;
+    color: #fffaf5;
+    background: #292854 url('/host.webp') right center / cover;
+    font-size: clamp(2rem, 3.1vw, 3.125rem);
+  }
+  .join { background-image: url('/join.webp'); }
+  .join::after {
+    content: '';
+    position: absolute;
+    right: 9%;
+    width: min(20%, 6rem);
+    aspect-ratio: 1;
+    border-radius: 50%;
+    box-shadow: 0 0 0 5px #ffffff42;
+    background: url('/friend.webp') center / cover;
+  }
+  @media (max-width: 42rem) {
+    .illustrated {
+      min-height: 9rem;
+      padding-inline-start: 6%;
+      background-image: linear-gradient(90deg, #24214ee6 10%, transparent 80%), url('/host.webp');
+    }
+    .join { background-image: url('/join.webp'); background-position: center; }
+  }
+</style>
