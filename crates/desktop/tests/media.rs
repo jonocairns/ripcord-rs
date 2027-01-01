@@ -9,6 +9,7 @@
 
 use std::{
     collections::HashMap,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     process::{Child, Command},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -34,6 +35,7 @@ use ripcord_desktop::media::{
     Allowed, Cmd, Frame, Join, P1080_60, P1080_120, P1440_30, Preset, Session, ShareSound,
     ShareSource, audio::Devices,
 };
+use socket2::{Domain, Socket, Type};
 
 const ROOM: &str = "media-test";
 const WAIT: Duration = Duration::from_secs(20);
@@ -53,16 +55,33 @@ impl Drop for LiveKit {
     }
 }
 
-fn free_port() -> u16 {
-    loop {
-        // LiveKit binds RTC on all interfaces, even with loopback signalling.
-        // A port free on localhost may be in TIME_WAIT on another interface.
-        let tcp = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-        let port = tcp.local_addr().unwrap().port();
-        if std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok() {
-            return port;
+// Match LiveKit's dual-stack RTC sockets. An IPv4-only probe can miss
+// IPv6 connections still in TIME_WAIT after the preceding call.
+fn bind_media(kind: Type, port: u16) -> std::io::Result<Socket> {
+    if let Ok(socket) = Socket::new(Domain::IPV6, kind, None) {
+        socket.set_only_v6(false)?;
+        socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
+        return Ok(socket);
+    }
+    let socket = Socket::new(Domain::IPV4, kind, None)?;
+    socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
+    Ok(socket)
+}
+
+fn free_port(exclude: u16) -> u16 {
+    for _ in 0..50 {
+        let tcp = bind_media(Type::STREAM, 0).unwrap();
+        let port = tcp.local_addr().unwrap().as_socket().unwrap().port();
+        if port == exclude {
+            continue;
+        }
+        match bind_media(Type::DGRAM, port) {
+            Ok(_) => return port,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(e) => panic!("probing LiveKit UDP port: {e}"),
         }
     }
+    panic!("no free LiveKit port")
 }
 
 fn start_livekit(port: u16) -> LiveKit {
@@ -72,7 +91,7 @@ fn start_livekit(port: u16) -> LiveKit {
             std::env::var("HOME").unwrap()
         )
     });
-    let rtc = free_port();
+    let rtc = free_port(port);
     let config = format!(
         "port: {port}\nbind_addresses: [\"127.0.0.1\"]\nrtc:\n  tcp_port: {rtc}\n  udp_port: {rtc}\n  use_external_ip: false\n  node_ip: 127.0.0.1\nkeys:\n  devkey: {SECRET}\nlogging:\n  level: warn\n"
     );
@@ -377,7 +396,7 @@ async fn call(codec: VideoCodec, audio: TrackSource) -> (LiveKit, Viewer, Sessio
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
-    let livekit = start_livekit(free_port());
+    let livekit = start_livekit(free_port(0));
     let url = format!("ws://127.0.0.1:{}", livekit.port);
     let viewer = Viewer::join(&url, codec, audio).await;
     let join = Join {
