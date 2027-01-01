@@ -459,9 +459,10 @@ logging:
         let enforcement_id = uuid::Uuid::now_v7();
         let mut retries = 0u32;
         let mut last_failure = None;
+        let mut alerted = false;
         loop {
             // Serialize the final decision with regrants and proxy upgrades.
-            let (grant, displace) = {
+            let (grant, cutoff) = {
                 let mut sessions = self.sessions.lock().unwrap();
                 let grant = rx.borrow_and_update().clone();
                 let session = sessions.get_mut(&key).unwrap();
@@ -474,11 +475,12 @@ logging:
                         }
                     }
                 }
-                session.displacing = session.revoke_by.is_some_and(|by| Instant::now() >= by);
-                (grant, session.displacing)
+                let cutoff = session.revoke_by.filter(|by| Instant::now() >= *by);
+                session.displacing = cutoff.is_some();
+                (grant, cutoff)
             };
             let removing = grant.is_none();
-            if displace {
+            if let Some(deadline) = cutoff {
                 let result =
                     tokio::time::timeout(Duration::from_secs(2), self.displace(&room, &identity))
                         .await;
@@ -504,7 +506,8 @@ logging:
                 let mut sessions = self.sessions.lock().unwrap();
                 let session = sessions.get_mut(&key).unwrap();
                 session.displacing = false;
-                if session.revoke_by.is_some() && !session.cutoff_failed {
+                // A full regrant followed by another revocation starts a new grace period.
+                if session.revoke_by == Some(deadline) && !session.cutoff_failed {
                     tracing::error!(
                         channel_id,
                         %enforcement_id,
@@ -514,6 +517,7 @@ logging:
                         "LiveKit voice cutoff unconfirmed; media may still flow"
                     );
                     session.cutoff_failed = true;
+                    alerted = true;
                 }
                 if rx.has_changed().unwrap() {
                     continue;
@@ -541,7 +545,7 @@ logging:
                 } else {
                     sessions.remove(&key);
                 }
-                if retries > 0 || displace {
+                if retries > 0 || alerted {
                     tracing::info!(
                         channel_id,
                         %enforcement_id,
@@ -563,7 +567,9 @@ logging:
                 );
             }
             let mut delay = Duration::from_millis(250 << retries.min(4));
-            if !displace && let Some(by) = self.sessions.lock().unwrap()[&key].revoke_by {
+            if cutoff.is_none()
+                && let Some(by) = self.sessions.lock().unwrap()[&key].revoke_by
+            {
                 delay = delay.min(by.saturating_duration_since(Instant::now()));
             }
             retries = retries.saturating_add(1);
