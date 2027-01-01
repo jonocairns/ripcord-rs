@@ -1,0 +1,28 @@
+---
+const paths = {
+  hash: 'M5 9H21 M3 15H19 M11 3L7 21 M17 3L13 21',
+  sound: 'M3 9H7L12 5V19L7 15H3Z M16 8Q20 12 16 16 M19 5Q25 12 19 19',
+  plus: 'M5 12H19 M12 5V19',
+  arrow: 'M5 19L19 5 M6 5H19V18',
+  signal: 'M3 20V17 M8 20V13 M13 20V9 M18 20V5',
+  menu: 'M3 6H21M3 12H21M3 18H21',
+  screen: 'M2 4H22V18H2ZM8 22H16M12 18V22',
+  smile: 'M22 12A10 10 0 1 1 2 12A10 10 0 1 1 22 12M8 14Q12 19 16 14M9 9H9.1M15 9H15.1',
+  mic: 'M9 5A3 3 0 0 1 15 5V12A3 3 0 0 1 9 12ZM5 11A7 7 0 0 0 19 11M12 18V22M9 22H15',
+  minus: 'M5 12H19',
+  square: 'M5 5H19V19H5Z',
+  x: 'M5 5L19 19M5 19L19 5',
+};
+
+interface Props { name: keyof typeof paths | 'logo' }
+const { name } = Astro.props;
+---
+{name === 'logo' ? (
+  <svg viewBox="0 0 100 80" class="logo" aria-hidden="true">
+    <path fill="currentColor" fill-rule="evenodd" d="M1 63 Q0 36 14 18 Q12 9 14 2 Q21 9 28 11 Q50 6 72 11 Q79 9 86 2 Q88 9 86 18 Q100 36 99 63 Q87 72 72 76 L64 64 Q71 61 76 57 Q51 68 24 57 Q29 61 36 64 L28 76 Q13 72 1 63 M19 31 Q18 48 32 49 Q39 50 42 45 Z M81 31 Q82 48 68 49 Q61 50 58 45 Z" />
+  </svg>
+) : (
+  <svg class="ic" aria-hidden="true" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="2">
+    <path d={paths[name]} />
+  </svg>
+)}

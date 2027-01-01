@@ -1,0 +1,161 @@
+---
+import Basecamp from '../components/home/Basecamp.astro';
+import Icon from '../components/home/Icon.astro';
+import '../styles/home.css';
+
+const repo = 'https://github.com/jonocairns/ripcord-rs';
+const description = 'Ripcord is open-source chat for friends. Talk, share your screen and catch up on a server one of you runs.';
+// Ripcord desktop v0.5.0, driven by voice_bench on an isolated server with 14 demo accounts.
+// An E2E peer published the ridge artwork as Ben’s screen over LiveKit.
+const screenshots = [
+  { name: 'chat', title: 'Chat in #weekend', alt: 'Maya and friends plan a camping trip around Ben’s picture of the ridge.' },
+  { name: 'call', title: 'Voice in the Lounge', alt: 'Five friends are connected. Maya is speaking and Ben’s screen is available to watch.' },
+  { name: 'share', title: 'Ben’s screen share', alt: 'Maya watches Ben share the route from the lookout to the ridge during the call.' },
+];
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Ripcord | Self-hosted chat for friends</title>
+    <meta name="description" content={description} />
+    <link rel="canonical" href="https://ripcord.here/" />
+    <link rel="icon" href="/favicon.svg" />
+    <link rel="preload" href="/fonts/figtree-black.woff2" as="font" type="font/woff2" crossorigin />
+  </head>
+  <body>
+    <header id="top" class="hero">
+      <nav class="wrap" aria-label="Main">
+        <a class="brand" href="#top"><Icon name="logo" />Ripcord</a>
+        <button class="navtoggle" aria-controls="links" aria-label="Menu" aria-expanded="false">
+          <Icon name="menu" /><Icon name="x" />
+        </button>
+        <div class="links" id="links">
+          <a href="#tour">Inside the app</a>
+          <a href="#host">Self-hosting</a>
+          <a href="/docs/">Guides</a>
+          <a href="/download">Download</a>
+        </div>
+        <a href={repo}>GitHub <Icon name="arrow" /></a>
+      </nav>
+      <div class="lead">
+        <h1>Your place to hang out.</h1>
+        <p>{description}</p>
+        <div class="choices">
+          <a class="button" href="/docs/join/">Join a community</a>
+          <a class="button secondary" href="/docs/host/">Host a server</a>
+        </div>
+      </div>
+      <div class="scene">
+        <img class="land" src="/home/cabin.svg" width="1200" height="364" alt="" />
+        <a class="question" href="#tour">
+          <span class="avatar" aria-hidden="true"></span>Anyone on tonight?
+          <span class="wave" aria-hidden="true">{[7, 15, 21, 12, 6].map(height => <i style={{ height: `${height}px` }} />)}</span>
+        </a>
+      </div>
+    </header>
+    <main>
+      <section id="tour" class="wrap">
+        <div class="tour-intro">
+          <h2>See you in voice.</h2>
+          <p>Make plans in chat. When your friends are around, hop into a voice channel, turn on your camera or share your screen.</p>
+        </div>
+        <Basecamp />
+        <section id="screenshots" aria-labelledby="screenshots-title">
+          <h3 id="screenshots-title">Desktop screenshots</h3>
+          <p class="small">Here’s the Basecamp demo server in Ripcord 0.5.0 for desktop. Open any image for a closer look.</p>
+          <div class="gallery">
+            {screenshots.map(({ name, title, alt }) => (
+              <a href={`/home/${name}.webp`}>
+                <img src={`/home/${name}.webp`} alt={alt} width="1220" height="780" loading="lazy" />
+                {title} <Icon name="arrow" />
+              </a>
+            ))}
+          </div>
+        </section>
+      </section>
+      <section id="host">
+        <div class="wrap">
+          <div class="columns">
+            <div class="copy">
+              <h2>One server for the whole group.</h2>
+              <p>Run chat, calls and screen sharing in one Docker container. Set up HTTPS, claim the first Owner account and send your friends an invite. Only the host needs Docker.</p>
+              <a class="button" href="/docs/host/">Read the self-hosting guide <Icon name="arrow" /></a>
+            </div>
+            <div class="hardware"><img class="rack" src="/home/server.svg" width="460" height="414" alt="" loading="lazy" /></div>
+          </div>
+          <div class="memory">
+            <div>
+              <h3>Room for game night.</h3>
+              <p class="small">In a Linux container test, eight simulated callers shared two 1080p screens. Here’s what the chat and media servers used together. <a href={`${repo}/blob/main/docs/memory.md`}>See the test setup</a>.</p>
+            </div>
+            <div class="stat"><strong>127.4 MB</strong><span class="small">Median resident memory during the 150-second call</span></div>
+          </div>
+        </div>
+      </section>
+      <section id="docs">
+        <div class="wrap faq">
+          <div>
+            <h2>Before you join.</h2>
+            <p>Got an invite? Ask your host for the server’s HTTPS address too.</p>
+            <a class="small" href="/docs/join/">How to install and join <Icon name="arrow" /></a>
+          </div>
+          <div>
+            <details open>
+              <summary>Do I need to host a server?</summary>
+              <p>Only one person in your group needs to run Ripcord. Everyone else connects to that server with the app. New servers require an invite by default.</p>
+            </details>
+            <details>
+              <summary>Which devices can I use?</summary>
+              <p>Only <a href="/download">Windows x64</a> has a public installer. Ripcord also has macOS, Linux and iOS apps. There’s no browser client. On Linux you can watch a screen share but can’t start one.</p>
+            </details>
+            <details>
+              <summary>Who can read my messages?</summary>
+              <p>The person running the server can read messages, including DMs, and open files. Calls are encrypted between your device and the media server. Ripcord doesn’t provide end-to-end encryption.</p>
+            </details>
+            <details>
+              <summary>What if my invite has expired?</summary>
+              <p>Ask your host for a new one. By default, an invite works once and expires after seven days. Owners can create a fresh code in Settings under Invites.</p>
+            </details>
+          </div>
+        </div>
+      </section>
+      <section class="outro">
+        <h2>Meet in the Lounge?</h2>
+        <p>Bring your invite, or start a server and be the one who asks who’s around.</p>
+        <div class="choices">
+          <a class="button" href="/docs/join/">Join a community</a>
+          <a class="button secondary" href="/docs/host/">Host a server</a>
+        </div>
+      </section>
+    </main>
+    <footer>
+      <div class="wrap">
+        <a href="#top" class="brand"><Icon name="logo" />Ripcord</a>
+        <a href="/docs/">Guides</a>
+        <a href="/download">Download</a>
+        <a href={`${repo}/releases`}>Release notes</a>
+        <a href={`${repo}/security/advisories/new`}>Report a security issue</a>
+        <a href={repo}>GitHub <Icon name="arrow" /></a>
+      </div>
+    </footer>
+    <script>
+      const menu = document.querySelector<HTMLButtonElement>('.navtoggle')!;
+      const links = document.getElementById('links')!;
+      menu.onclick = () => { menu.ariaExpanded = String(menu.ariaExpanded !== 'true'); };
+      document.addEventListener('click', event => {
+        if (!menu.contains(event.target as Node)) menu.ariaExpanded = 'false';
+      });
+      document.addEventListener('focusin', event => {
+        if (event.target !== menu && !links.contains(event.target as Node)) menu.ariaExpanded = 'false';
+      });
+      document.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && menu.ariaExpanded === 'true') {
+          menu.ariaExpanded = 'false';
+          menu.focus();
+        }
+      });
+    </script>
+  </body>
+</html>
