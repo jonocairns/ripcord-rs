@@ -8,16 +8,24 @@ SetCompressor /SOLID lzma
 !include FileFunc.nsh
 !include WordFunc.nsh
 !include x64.nsh
+!include Win\COM.nsh
 !include Win\WinNT.nsh
 !include Win\WinError.nsh
 
 !ifdef TEST_ID
     !define APP "Ripcord-Test-${TEST_ID}"
+    !define ELECTRON_KEY "Software\${APP}-Electron"
+    !define DESKTOP_DIR "$TEMP"
 !else
     !define APP "Ripcord"
+    ; electron-builder's per-user installation key for com.sharkord.desktop.
+    !define ELECTRON_KEY "Software\c34121fb-2780-5890-a83d-7710d76560a8"
+    !define DESKTOP_DIR "$DESKTOP"
 !endif
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP}"
-!define LINK "$SMPROGRAMS\${APP}.lnk"
+!define LEGACY "${APP} (Legacy)"
+!define ALTERNATE "${APP} Desktop"
+!define LINK "$SMPROGRAMS\$displayName.lnk"
 !define MARKER "ripcord-installed.txt"
 !define JOURNAL "$INSTDIR\ripcord-setup.txt"
 
@@ -38,7 +46,10 @@ Var installed
 Var newDir
 Var token
 Var pending
+Var displayName
 Var createdLink
+Var movedMenu
+Var movedDesktop
 Var updatePid
 Var restart
 
@@ -334,13 +345,15 @@ FunctionEnd
     ClearErrors
     ReadRegStr $0 HKCU "${KEY}" "InstallLocation"
     ReadRegStr $1 HKCU "${KEY}" "UninstallString"
-    ReadRegStr $2 HKCU "${KEY}" "DisplayName"
+    ReadRegStr $displayName HKCU "${KEY}" "DisplayName"
     ReadRegStr $installed HKCU "${KEY}" "DisplayVersion"
     ${If} $installed != ""
         IfErrors failed
         StrCmp $0 $INSTDIR 0 failed
         StrCmp $1 '"$INSTDIR\Uninstall.exe"' 0 failed
-        StrCmp $2 "${APP}" 0 failed
+        ; Recovery and uninstall use this name as a shortcut filename.
+        StrCmp $displayName "${APP}" +2
+        StrCmp $displayName "${ALTERNATE}" 0 failed
     ${EndIf}
     !insertmacro Probe "$INSTDIR" failed
     ${If} $0 = -1
@@ -382,7 +395,33 @@ FunctionEnd
     !insertmacro Files Backup
 !macroend
 
+; Read the stored path without resolving, launching or repairing the shortcut.
+!macro CheckElectronLink path
+    !insertmacro CheckFile "${path}" alternate
+    StrCpy $3 ""
+    !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ""
+    ${If} $0 P<> 0
+        ${IUnknown::QueryInterface} $0 '("${IID_IPersistFile}",.r1)'
+        ${If} $1 P<> 0
+            ${IPersistFile::Load} $1 '("${path}",${STGM_READ}).r2'
+            ${IUnknown::Release} $1 ""
+            ${If} $2 = 0
+                ${IShellLink::GetPath} $0 '(.r3,${NSIS_MAX_STRLEN},0,4).r2' ; SLGP_RAWPATH
+            ${EndIf}
+        ${EndIf}
+        ${IUnknown::Release} $0 ""
+    ${EndIf}
+    StrCmp $3 "$4\Ripcord.exe" 0 alternate
+!macroend
+
 Function .onInstFailed
+    ${If} $movedMenu == 1
+        Rename "$SMPROGRAMS\${LEGACY}.lnk" "$SMPROGRAMS\${APP}.lnk"
+        WriteRegStr HKCU "${ELECTRON_KEY}" "ShortcutName" "${APP}"
+    ${EndIf}
+    ${If} $movedDesktop == 1
+        Rename "${DESKTOP_DIR}\${LEGACY}.lnk" "${DESKTOP_DIR}\${APP}.lnk"
+    ${EndIf}
     Call Cleanup
 FunctionEnd
 
@@ -393,9 +432,7 @@ Section
         ; A delayed update must not resurrect a removed installation.
         StrCmp $updatePid "" 0 failed
     ${EndIf}
-    ${If} $installed == ""
-        IfFileExists "${LINK}" failed
-    ${Else}
+    ${If} $installed != ""
         ; With no directory there is no embedded file version to cross-check.
         ; Accept only the canonical numeric version this installer writes.
         ${If} $newDir == 1
@@ -432,6 +469,43 @@ Section
         IfErrors restore
         !insertmacro Files Publish
     ${EndIf}
+    ${If} $installed == ""
+        StrCpy $displayName "${APP}"
+        ; Electron's uninstaller deletes both paths by name, even after a
+        ; manual rename. Only claim that name if we can migrate its links.
+        ReadRegStr $4 HKCU "${ELECTRON_KEY}" "InstallLocation"
+        ReadRegStr $0 HKCU "${ELECTRON_KEY}" "ShortcutName"
+        ReadRegStr $1 HKCU "${ELECTRON_KEY}" "MenuDirectory"
+        ClearErrors
+        ${If} $0 == "${APP}"
+        ${AndIf} $1 == ""
+            IfFileExists "${LINK}" 0 alternate
+            StrCmp $4 "" alternate
+            IfFileExists "$4\Ripcord.exe" 0 alternate
+            IfFileExists "$SMPROGRAMS\${LEGACY}.lnk" alternate
+            IfFileExists "${DESKTOP_DIR}\${LEGACY}.lnk" alternate
+            !insertmacro CheckElectronLink "${LINK}"
+            ${If} ${FileExists} "${DESKTOP_DIR}\${APP}.lnk"
+                !insertmacro CheckElectronLink "${DESKTOP_DIR}\${APP}.lnk"
+                Rename "${DESKTOP_DIR}\${APP}.lnk" "${DESKTOP_DIR}\${LEGACY}.lnk"
+                IfErrors failed
+                StrCpy $movedDesktop 1
+            ${EndIf}
+            Rename "${LINK}" "$SMPROGRAMS\${LEGACY}.lnk"
+            IfErrors failed
+            StrCpy $movedMenu 1
+            WriteRegStr HKCU "${ELECTRON_KEY}" "ShortcutName" "${LEGACY}"
+            IfErrors failed
+        ${ElseIf} ${FileExists} "${LINK}"
+alternate:
+            ClearErrors
+            StrCpy $displayName "${ALTERNATE}"
+            ${If} ${FileExists} "${LINK}"
+                MessageBox MB_ICONSTOP "The name ${APP} is already in use. Rename the existing ${ALTERNATE} shortcut in the Start menu and retry setup." /SD IDOK
+                Abort
+            ${EndIf}
+        ${EndIf}
+    ${EndIf}
     ${If} $newDir == 1
     ${AndIfNot} ${FileExists} "${LINK}"
         ; Claim the link and HKCU key without overwriting existing entries,
@@ -450,7 +524,7 @@ Section
         StrCmp $2 0 0 unlink
         System::Call 'advapi32::RegCloseKey(p r0)'
         StrCmp $1 1 0 unlink ; REG_CREATED_NEW_KEY
-        WriteRegStr HKCU "${KEY}" "DisplayName" "${APP}"
+        WriteRegStr HKCU "${KEY}" "DisplayName" "$displayName"
         WriteRegStr HKCU "${KEY}" "DisplayIcon" "$INSTDIR\Ripcord.exe"
         WriteRegStr HKCU "${KEY}" "InstallLocation" "$INSTDIR"
         WriteRegStr HKCU "${KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
