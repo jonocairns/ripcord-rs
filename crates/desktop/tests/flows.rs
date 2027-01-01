@@ -1715,6 +1715,7 @@ impl OwnServer {
             .env("RIPCORD_HOST", "127.0.0.1")
             .env("RIPCORD_PORT", self.port.to_string())
             .env("RIPCORD_LOGIN_ATTEMPTS_PER_MINUTE", "1000")
+            .env("RUST_LOG", "info")
             .stdout(std::fs::File::create(self.data.0.join("startup")).unwrap())
             .stderr(std::fs::File::create(self.data.0.join("server.log")).unwrap())
             .spawn()
@@ -1725,6 +1726,16 @@ impl OwnServer {
         let start = Instant::now();
         while rt.block_on(auth.info()).is_err() {
             assert!(start.elapsed() < WAIT, "the server did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // /info works while the supervisor is still checking the LiveKit
+        // binary. A fast sign-in can otherwise reach the media proxy first.
+        let log = self.data.0.join("server.log");
+        while !std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("livekit-server ready")
+        {
+            assert!(start.elapsed() < WAIT, "LiveKit did not start");
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -6028,11 +6039,6 @@ fn recovery_call(outage: Outage) {
         online.send_replace(false);
         rtc.send_replace(false);
         server.run();
-        h.wait_until("LiveKit ready", |_| {
-            std::fs::read_to_string(server.data.0.join("server.log"))
-                .unwrap()
-                .contains("livekit-server ready")
-        });
         let observer = peer();
         if outage != Outage::MediaLate {
             rtc.send_replace(true);
