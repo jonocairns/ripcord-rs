@@ -83,12 +83,12 @@ final class DirectFlowTests: RipcordUITestCase {
 
         // Starting over must not send to the abandoned recipient.
         tap("newMessage")
-        tap("recipient-Sam")
+        tap("recipient-Cleo")
         tap("recipient-Ben")
         tap("confirmRecipients")
         try await waitForState(device.client) { $0.directs.count == 1 }
         let group = try XCTUnwrap(device.client.state().directs.first)
-        let members = try [device.client.state().me.id, device.userId(named: "Sam"), device.userId(named: "Ben")]
+        let members = try [device.client.state().me.id, device.userId(named: "Cleo"), device.userId(named: "Ben")]
         XCTAssertEqual(Set(group.memberIds), Set(members))
         tap("chatTitle")
         tap("Leave group")
