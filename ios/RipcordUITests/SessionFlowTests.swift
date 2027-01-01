@@ -1,5 +1,5 @@
+import CoreImage
 import CryptoKit
-import Vision
 import XCTest
 
 /// Sign-in, resuming, and signing out. Each test signs in a new user.
@@ -116,10 +116,9 @@ final class SessionFlowTests: RipcordUITestCase {
         checkSteps(current: 2)
         let qr = app.images["Authenticator QR code"]
         XCTAssertTrue(qr.isHittable)
-        let scan = VNDetectBarcodesRequest()
-        scan.symbologies = [.qr]
-        try VNImageRequestHandler(data: qr.screenshot().pngRepresentation).perform([scan])
-        let uri = try XCTUnwrap(scan.results?.first?.payloadStringValue)
+        let scanner = try XCTUnwrap(CIDetector(ofType: CIDetectorTypeQRCode, context: nil))
+        let image = try XCTUnwrap(CIImage(data: qr.screenshot().pngRepresentation))
+        let uri = try XCTUnwrap((scanner.features(in: image).first as? CIQRCodeFeature)?.messageString)
         XCTAssertTrue(uri.hasPrefix("otpauth://totp/"))
         let secret = URLComponents(string: uri)?.queryItems?.first { $0.name == "secret" }?.value
         XCTAssertTrue(secret == key.label)

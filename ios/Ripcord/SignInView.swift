@@ -164,7 +164,7 @@ struct SignInView: View {
         }
         CredentialField(title: creatingAccount ? "Password (8–128 characters)" : "Password") {
             SecureField("Password", text: $session.password, prompt: prompt("Password"))
-                .textContentType(creatingAccount ? .newPassword : .password)
+                .textContentType(.password)
                 .focused($focus, equals: .password)
                 .submitLabel(session.needsJoinPassword ? .next : .go)
                 .onSubmit {
