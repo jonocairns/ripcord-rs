@@ -181,6 +181,9 @@ jobs:
     timeout-minutes: 30
     env:
       RIPCORD_E2E_PREBUILT: "1"
+      # The native job already runs every scenario. Preview and manual
+      # regressions repeat the full container-compatible suite as well.
+      RIPCORD_DOCKER_SMOKE: ${{ github.event_name == 'pull_request' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
       - *download-e2e

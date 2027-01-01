@@ -7,7 +7,8 @@
 # and the two media ports, then runs the e2e suite against the containers,
 # with real media through the published ports. It skips the scenarios that
 # start a native server of their own or read LiveKit's loopback pprof port,
-# which the container does not publish; e2e.sh covers those.
+# which the container does not publish; e2e.sh covers those. With
+# RIPCORD_DOCKER_SMOKE=1 only run the image boundary checks used on PRs.
 #
 # RIPCORD_DOCKER_IMAGE names the image (default ripcord-server:dev), which is
 # removed on exit unless RIPCORD_DOCKER_KEEP=1. RIPCORD_DOCKER_PLATFORM
