@@ -151,6 +151,28 @@ try {
         (Get-ItemProperty $electron).ShortcutName -ne $name -or !(Test-Path "$root\$name.lnk")) {
         throw 'Failed setup did not restore Electron shortcuts'
     }
+    # Keep both links under the one name Electron will use on uninstall.
+    foreach ($locked in 'menu', 'desktop') {
+        $signal = "$root\$name-lock-$locked"
+        New-Item -ItemType File $signal | Out-Null
+        Run-Setup $first '' -Reject
+        Remove-Item $signal
+        if ((Get-ItemProperty $electron).ShortcutName -ne "$name (Legacy)" -or
+            (Get-FileHash $legacy).Hash -ne $original -or
+            (Get-FileHash "$root\$name (Legacy).lnk").Hash -ne $original -or
+            (Test-Path "$root\$name.lnk") -or (Test-Path $install)) {
+            throw "Inconsistent Electron shortcuts after blocked $locked rollback"
+        }
+        if ($locked -eq 'menu') {
+            if ($shell.CreateShortcut($shortcut).TargetPath -ne "$install\Ripcord.exe") {
+                throw 'Rollback overwrote the locked Start menu shortcut'
+            }
+            Remove-Item $shortcut
+        }
+        Move-Item $legacy $shortcut
+        Move-Item "$root\$name (Legacy).lnk" "$root\$name.lnk"
+        Set-ItemProperty $electron ShortcutName $name
+    }
     Remove-Item $registration
     Run-Setup $first ''
     Check-Install '0.9.9'

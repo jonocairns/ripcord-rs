@@ -415,13 +415,6 @@ FunctionEnd
 !macroend
 
 Function .onInstFailed
-    ${If} $movedMenu == 1
-        Rename "$SMPROGRAMS\${LEGACY}.lnk" "$SMPROGRAMS\${APP}.lnk"
-        WriteRegStr HKCU "${ELECTRON_KEY}" "ShortcutName" "${APP}"
-    ${EndIf}
-    ${If} $movedDesktop == 1
-        Rename "${DESKTOP_DIR}\${LEGACY}.lnk" "${DESKTOP_DIR}\${APP}.lnk"
-    ${EndIf}
     Call Cleanup
 FunctionEnd
 
@@ -560,6 +553,13 @@ unregister:
     StrCmp $installed "" 0 unlink
     DeleteRegKey HKCU "${KEY}"
 unlink:
+!ifdef TEST_ID
+    ; Hold a real sharing lock through rollback, without racing the test runner.
+    IfFileExists "$TEMP\${APP}-lock-menu" 0 +2
+        FileOpen $9 "${LINK}" r
+    IfFileExists "$TEMP\${APP}-lock-desktop" 0 +2
+        FileOpen $9 "${DESKTOP_DIR}\${LEGACY}.lnk" r
+!endif
     ${If} $createdLink == 1
         Delete "${LINK}"
     ${EndIf}
@@ -569,7 +569,42 @@ restore:
         Call Recover
     ${EndIf}
 failed:
+    ; Electron has one ShortcutName for both links. Restore the name last,
+    ; and put any restored links back under Legacy if a later step fails.
+    ClearErrors
+    ${If} $movedMenu == 1
+        Rename "$SMPROGRAMS\${LEGACY}.lnk" "$SMPROGRAMS\${APP}.lnk"
+        IfErrors shortcutsBlocked
+    ${EndIf}
+    ${If} $movedDesktop == 1
+        Rename "${DESKTOP_DIR}\${LEGACY}.lnk" "${DESKTOP_DIR}\${APP}.lnk"
+        IfErrors keepLegacyMenu
+    ${EndIf}
+    ${If} $movedMenu == 1
+        WriteRegStr HKCU "${ELECTRON_KEY}" "ShortcutName" "${APP}"
+        ${If} ${Errors}
+            ; The original write to Legacy may itself have failed.
+            ReadRegStr $0 HKCU "${ELECTRON_KEY}" "ShortcutName"
+            StrCmp $0 "${APP}" reportFailure
+            ${If} $movedDesktop == 1
+                Rename "${DESKTOP_DIR}\${APP}.lnk" "${DESKTOP_DIR}\${LEGACY}.lnk"
+            ${EndIf}
+            Goto keepLegacyMenu
+        ${EndIf}
+    ${EndIf}
+reportFailure:
     MessageBox MB_ICONSTOP "Cannot install ${APP} ${VERSION}. Close the app and check for a newer version or an existing installation." /SD IDOK
+    Abort
+keepLegacyMenu:
+    ${If} $movedMenu == 1
+        Rename "$SMPROGRAMS\${APP}.lnk" "$SMPROGRAMS\${LEGACY}.lnk"
+    ${EndIf}
+shortcutsBlocked:
+    StrCpy $0 "$SMPROGRAMS"
+    ${If} $movedDesktop == 1
+        StrCpy $0 "$0$\r$\n${DESKTOP_DIR}"
+    ${EndIf}
+    MessageBox MB_ICONSTOP "Setup failed and couldn't restore the old shortcuts. Check ${APP} and ${LEGACY} in:$\r$\n$\r$\n$0$\r$\n$\r$\nKeep the shortcuts to the old app. If a shortcut points to the missing file below, move that shortcut aside before retrying setup:$\r$\n$\r$\n$INSTDIR\Ripcord.exe" /SD IDOK
     Abort
 done:
 SectionEnd
