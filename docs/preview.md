@@ -6,11 +6,19 @@ The first release is `0.2.0`, starting with the mixer and diagnostics after `143
 
 When the diff contains only those version bumps and a matching changelog entry, PR CI runs the release checks without rebuilding the apps. Any other change, even a dependency edit in the same lockfile, goes through normal suite selection.
 
-Preview checks that the exact push merged the release bot’s PR from this repository. Only the owner can push to `main` or rerun delivery. The desktop binaries, iOS Rust framework and generic server image compile alongside Linux and Windows CI. These intermediate Actions artifacts are public and contain no server address. Only after both suites pass can the workflow publish the GitHub Release. Signing and delivery require its tag to resolve to that merge. Run [Apple tests](../README.md#development) before merging affected changes. Preview does not repeat them or need a personal Mac online.
+For a full release, Preview checks that the exact push merged the release bot’s PR from this repository. Only the owner can push to `main` or rerun delivery. The desktop binaries, iOS Rust framework and generic server image compile alongside Linux and Windows CI. These intermediate Actions artifacts are public and contain no server address. Only after both suites pass can the workflow publish the GitHub Release. Signing and delivery require its tag to resolve to that merge. Run [Apple tests](../README.md#development) before merging affected changes. Preview does not repeat them or need a personal Mac online.
 
 Feature merges leave the release version unchanged, so they do not interrupt delivery. Wait for that delivery to finish before merging another **release** PR. A newer version on `main` blocks the older release’s upload and transfer. Preview runs are serialized.
 
 After the builds pass, the deploy job connects to Tycho over Tailscale and streams three Actions artifacts. GitHub retains them for one day. No release mirror, registry login, SSH key or polling job is required. The image is generic. Both desktop clients include `server.txt`, so the runners encrypt them with Tycho's public certificate before uploading. The signed iOS app goes only to internal TestFlight. Never publish the decrypted downloads, archive, server address or private keys.
+
+## Upload only to internal TestFlight
+
+As the owner, open **Actions → Preview packages → Run workflow** on `main`. Leave `swift_sha` blank to build `main`, or supply the full reviewed head SHA of your open PR from this repository to `main`. Sync the branch with `main` first. The PR may only edit existing Swift files directly under `ios/Ripcord`. The workflow, signing scripts, project and Rust core always come from `main`.
+
+Review the exact source and run the selected checks before dispatch. This path skips release CI and ships no server changes, so check compatibility with the deployed server. It uses the same build numbers and signing credentials as full releases. If `main` changes before upload, start a new run on the updated base.
+
+After Apple processes the build, select the intended internal testers in [App Store Connect](https://appstoreconnect.apple.com/apps/6846299752/testflight/ios). Manual runs do not assign the Preview group, publish a release, package desktop apps or deploy to Tycho. Never retry an upload Apple has accepted.
 
 ## Prepare private HTTPS before the first deployment
 
