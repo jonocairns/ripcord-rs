@@ -582,7 +582,6 @@ fn sidebar_row(
         .role(gpui::Role::ListItem)
         .aria_selected(selected)
         .tab_index(0)
-        .relative()
         .flex_none()
         .h(size::CHANNEL_ROW)
         .type_role(Role::Navigation)
@@ -605,17 +604,6 @@ fn sidebar_row(
             el.hover(|el| el.bg(colors.hover).text_color(colors.heading))
         })
         .when(selected, |el| el.bg(colors.selected))
-        .when(unread > 0, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .left(-space::SM)
-                    .w(space::XS)
-                    .h(space::SM)
-                    .rounded_full()
-                    .bg(colors.heading),
-            )
-        })
 }
 
 fn unread_badge(unread: i64, cx: &gpui::App) -> gpui::Div {
