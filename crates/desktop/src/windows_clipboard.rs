@@ -6,21 +6,30 @@ use windows::{
         Foundation::{HANDLE, HGLOBAL},
         System::{
             DataExchange::{
-                CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
-                RegisterClipboardFormatW, SetClipboardData,
+                CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
+                OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
             },
-            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
             Ole::{CF_DIB, CF_UNICODETEXT},
         },
     },
     core::{Owned, w},
 };
 
-pub(super) fn copy_credential(window: &Window, text: &str) -> anyhow::Result<u32> {
-    // Windows checks for this format before adding a copy to history or cloud sync.
+#[derive(Clone, Copy)]
+pub(super) struct CopyMarker {
+    format: u32,
+    id: uuid::Uuid,
+}
+
+pub(super) fn copy_credential(window: &Window, text: &str) -> anyhow::Result<CopyMarker> {
+    // Windows accepts any payload for history/cloud exclusion. Tag this exact copy
+    // while locked: closing synthesizes text formats and advances the sequence,
+    // and a sequence read after close could already belong to another copy.
     let exclude =
         unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
     anyhow::ensure!(exclude != 0, "could not exclude clipboard history");
+    let id = uuid::Uuid::new_v4();
     let bytes: Vec<_> = text
         .replace('\n', "\r\n")
         .encode_utf16()
@@ -29,18 +38,41 @@ pub(super) fn copy_credential(window: &Window, text: &str) -> anyhow::Result<u32
         .collect();
     publish_pair(
         window,
-        (exclude, ClipboardData::new(&[0; 4])?),
+        (exclude, ClipboardData::new(id.as_bytes())?),
         (CF_UNICODETEXT.0.into(), ClipboardData::new(&bytes)?),
-    )
+    )?;
+    Ok(CopyMarker {
+        format: exclude,
+        id,
+    })
 }
 
-pub(super) fn clear_if_current(sequence: u32) -> bool {
+pub(super) fn clear_if_current(marker: CopyMarker) -> bool {
     // Check while locked so another program cannot copy between the check and clear.
     unsafe {
         if OpenClipboard(None).is_err() {
             return false;
         }
-        let done = GetClipboardSequenceNumber() != sequence || EmptyClipboard().is_ok();
+        let done = 'check: {
+            if IsClipboardFormatAvailable(marker.format).is_err() {
+                break 'check true;
+            }
+            let Ok(handle) = GetClipboardData(marker.format) else {
+                break 'check false;
+            };
+            let data = HGLOBAL(handle.0);
+            // Other apps can use the same format with a shorter payload.
+            if GlobalSize(data) < marker.id.as_bytes().len() {
+                break 'check true;
+            }
+            let ptr = GlobalLock(data).cast::<[u8; 16]>();
+            if ptr.is_null() {
+                break 'check false;
+            }
+            let matches = ptr.read() == *marker.id.as_bytes();
+            let _ = GlobalUnlock(data);
+            !matches || EmptyClipboard().is_ok()
+        };
         let _ = CloseClipboard();
         done
     }
@@ -74,8 +106,7 @@ pub(super) fn prepare(
     let dib = ClipboardData::new(&bmp.get_ref()[14..])?;
 
     Ok(move |window: &mut Window, _: &mut App| {
-        publish_pair(window, (format, png), (CF_DIB.0.into(), dib))?;
-        Ok(())
+        publish_pair(window, (format, png), (CF_DIB.0.into(), dib))
     })
 }
 
@@ -83,16 +114,15 @@ fn publish_pair(
     window: &Window,
     (first, a): (u32, ClipboardData),
     (second, b): (u32, ClipboardData),
-) -> anyhow::Result<u32> {
+) -> anyhow::Result<()> {
     let hwnd = crate::app::hwnd(window).ok_or_else(|| anyhow::anyhow!("no window"))?;
     unsafe {
         OpenClipboard(Some(hwnd))?;
         let result = EmptyClipboard()
             .and_then(|_| a.publish(first))
             .and_then(|_| b.publish(second));
-        let sequence = GetClipboardSequenceNumber();
         result.and(CloseClipboard())?;
-        Ok(sequence)
+        Ok(())
     }
 }
 

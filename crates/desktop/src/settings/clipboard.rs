@@ -7,11 +7,11 @@ pub(super) fn copy(text: &str, _window: &Window, cx: &mut App) -> bool {
     // The headless platform has its own clipboard. Never touch the host's in tests.
     #[cfg(windows)]
     if !cx.is_test() {
-        let Ok(sequence) = crate::windows_clipboard::copy_credential(_window, text) else {
+        let Ok(marker) = crate::windows_clipboard::copy_credential(_window, text) else {
             return false;
         };
         expire(cx, move |_| {
-            crate::windows_clipboard::clear_if_current(sequence)
+            crate::windows_clipboard::clear_if_current(marker)
         });
         return true;
     }
