@@ -1,4 +1,6 @@
+import CoreImage.CIFilterBuiltins
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct SettingsSection<Content: View>: View {
     let title: String
@@ -52,7 +54,7 @@ struct AccountSettings: View {
 
 struct TwoFactorView: View {
     private enum Stage {
-        case credentials, verify(TotpSetupOutput), recovery([String]), replacement([String])
+        case credentials, verify(TotpSetupOutput, CGImage?), recovery([String]), replacement([String])
 
         var number: Int {
             switch self {
@@ -72,6 +74,8 @@ struct TwoFactorView: View {
     @State private var stage = Stage.credentials
     @State private var busy = false
     @State private var failure: String?
+    @State private var exporting = false
+    @State private var exportFailed = false
 
     var body: some View {
         let locked = busy || stage.number == 3
@@ -108,11 +112,19 @@ struct TwoFactorView: View {
                                 .padding(.top, RipcordTheme.Space.xs)
                         }
                     }
-                    step(2, "Add the key to your authenticator") {
-                        if case .verify(let setup) = stage {
-                            Text(setup.secret).monospaced().textSelection(.enabled).privacySensitive()
+                    step(2, "Add Ripcord to your authenticator") {
+                        if case .verify(let setup, let qr) = stage {
+                            if let qr {
+                                Text("Scan this QR code with your authenticator on another device.")
+                                Image(qr, scale: 1, label: Text("Authenticator QR code"))
+                                    .interpolation(.none).resizable().scaledToFit().frame(maxWidth: 240)
+                                    .privacySensitive()
+                            }
+                            Text("On this phone, copy the setup key into your authenticator or enter it manually.")
+                            Text(setup.secret).monospaced().privacySensitive()
                                 .foregroundStyle(RipcordTheme.palette.body).accessibilityIdentifier("authenticatorKey")
-                            Text("Then enter the code it gives you.")
+                            CopyButton(title: "Copy key", text: setup.secret)
+                            Text("Enter the six-digit code from your authenticator.")
                             CredentialField(title: "Authenticator code", focused: focused) {
                                 SecureField("Authenticator code", text: $code, prompt: Text(""))
                                     .textContentType(.oneTimeCode).keyboardType(.numberPad).focused($focused)
@@ -128,7 +140,7 @@ struct TwoFactorView: View {
                                 }
                             }.disabled(code.isEmpty)
                         } else if case .credentials = stage {
-                            Text("Then enter the code it gives you.")
+                            Text("Scan a QR code or enter a setup key, then confirm with a six-digit code.")
                             consequences
                         }
                     }
@@ -192,10 +204,52 @@ struct TwoFactorView: View {
     }
 
     @ViewBuilder private func recovery(_ codes: [String]) -> some View {
+        let text = codes.joined(separator: "\n")
         Text("Each code signs you in once if you lose your authenticator. You won’t see these codes again.")
-        Text(codes.joined(separator: "\n")).monospaced().textSelection(.enabled).privacySensitive()
+        Text(text).monospaced().privacySensitive()
             .foregroundStyle(RipcordTheme.palette.body).accessibilityIdentifier("recoveryCodes")
+        CopyButton(title: "Copy all", text: text)
+        Button {
+            exporting = true
+        } label: {
+            Label("Save to Files", systemImage: "square.and.arrow.down")
+                .frame(minHeight: RipcordTheme.Size.touch)
+        }
+        .buttonStyle(.borderless)
+        .fileExporter(isPresented: $exporting, item: text, contentTypes: [.utf8PlainText],
+                      defaultFilename: "Ripcord recovery codes.txt") { result in
+            if case .failure = result { exportFailed = true }
+        }
+        .alert("Couldn’t save recovery codes", isPresented: $exportFailed) {
+            Button("OK") {}
+        } message: {
+            Text("Try saving again or copy the codes to a secure place.")
+        }
         Button("I saved my codes") { dismiss() }
+    }
+
+    private struct CopyButton: View {
+        let title: String
+        let text: String
+        @State private var copied = false
+
+        var body: some View {
+            Button {
+                UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: text]], options: [
+                    .localOnly: true, .expirationDate: Date().addingTimeInterval(60),
+                ])
+                copied = true
+            } label: {
+                Label(copied ? "Copied" : title, systemImage: copied ? "checkmark" : "doc.on.doc")
+                    .frame(minHeight: RipcordTheme.Size.touch)
+            }
+            .buttonStyle(.borderless)
+            .task(id: copied) {
+                guard copied else { return }
+                try? await Task.sleep(for: .seconds(2))
+                copied = false
+            }
+        }
     }
 
     private var manage: some View {
@@ -223,7 +277,21 @@ struct TwoFactorView: View {
 
     private func beginSetup() {
         guard !password.isEmpty else { return }
-        run { client in stage = .verify(try await client.setupTotp(password: password)) }
+        run { client in
+            let setup = try await client.setupTotp(password: password)
+            guard setup.uri.hasPrefix("otpauth://totp/") else {
+                stage = .verify(setup, nil)
+                return
+            }
+            let filter = CIFilter.qrCodeGenerator()
+            filter.message = Data(setup.uri.utf8)
+            let qr = filter.outputImage.flatMap { image in
+                // Keep a four-module white quiet zone even in dark appearance.
+                CIContext().createCGImage(image.composited(over: CIImage(color: .white)),
+                                          from: image.extent.insetBy(dx: -4, dy: -4))
+            }
+            stage = .verify(setup, qr)
+        }
     }
 
     private func run(_ action: @escaping @MainActor (Client) async throws -> Void) {
@@ -278,7 +346,7 @@ struct OwnerResetView: View {
                         .textContentType(.oneTimeCode).textInputAutocapitalization(.never)
                 }
                 Button(passwordReset ? "Reset password" : "Reset 2FA", role: .destructive) { confirming = true }
-                    .disabled(password.isEmpty || (passwordReset && !(8...128).contains(temporary.count))
+                    .disabled(password.isEmpty || (passwordReset && !SessionModel.validNewPassword(temporary))
                         || (session.state?.me.totpEnabled == true && code.isEmpty))
                     .confirmationDialog("Sign out \(member.name) on all devices?", isPresented: $confirming, titleVisibility: .visible) {
                         Button(passwordReset ? "Reset password" : "Reset 2FA", role: .destructive) { reset() }

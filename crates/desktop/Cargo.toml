@@ -26,6 +26,7 @@ gpui-kit-assets = "=0.13.0"
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit", "runtime_shaders"] }
 jiff = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+qrcode = { version = "0.14.1", default-features = false, features = ["image"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 # Voice and video: the LiveKit SDK with its prebuilt libwebrtc, and cpal for
 # audio devices.
@@ -52,6 +53,8 @@ async-io = "2"
 security-framework = "3"
 libc = "0.2"
 objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSPasteboard"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString"] }
 objc2-core-foundation = "0.3.2"
 objc2-core-video = { version = "0.3.2", features = ["CVBuffer", "CVImageBuffer", "CVPixelBuffer"] }
 

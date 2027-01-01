@@ -2791,8 +2791,11 @@ fn a_saved_session_resumes_and_survives_two_factor_enrolment() {
     // Turning on 2FA in settings renews the tokens, and the app saves them.
     let store = h.store();
     let before = store.restore().unwrap().unwrap().1;
+    h.cx.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(900.)));
     h.cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_settings(window, cx)));
     h.cx.run_until_parked();
+    h.click("account-security");
+    h.click("toggle-two-factor");
     let settings = h.cx.update(|_, cx| chat.read(cx).settings.clone()).unwrap();
     let set = |h: &mut Harness,
                input: fn(
@@ -2807,11 +2810,21 @@ fn a_saved_session_resumes_and_survives_two_factor_enrolment() {
     set(&mut h, |i| &i.totp_password, PASSWORD.clone());
     h.cx.update(|window, cx| settings.update(cx, |s, cx| s.start_totp(window, cx)));
     let s = settings.clone();
-    h.wait_until("the 2FA secret", |cx| {
-        cx.update(|_, cx| s.read(cx).totp_secret().is_some())
+    h.wait_until("the setup QR code", |cx| {
+        cx.debug_bounds("totp-qr").is_some()
     });
-    let secret =
-        h.cx.update(|_, cx| settings.read(cx).totp_secret().unwrap().to_string());
+    h.click("copy-totp-key");
+    let secret = h.cx.read_from_clipboard().unwrap().text().unwrap();
+    h.cx.executor().advance_clock(Duration::from_secs(59));
+    assert!(h.cx.read_from_clipboard().unwrap().text().as_ref() == Some(&secret));
+    h.cx.executor().advance_clock(Duration::from_secs(1));
+    h.cx.run_until_parked();
+    assert!(
+        h.cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default()
+            .is_empty()
+    );
     set(&mut h, |i| &i.totp_code, totp_code(&secret, 0));
     h.cx.update(|window, cx| settings.update(cx, |s, cx| s.confirm_totp(window, cx)));
     h.wait_until("2FA on", |cx| cx.update(|_, cx| s.read(cx).totp_enabled()));
@@ -2825,6 +2838,27 @@ fn a_saved_session_resumes_and_survives_two_factor_enrolment() {
         cx.run_until_parked();
     };
     assert!(h.cx.debug_bounds("recovery-codes").is_some());
+    assert!(h.cx.debug_bounds("totp-qr").is_none());
+    h.click("copy-codes");
+    let codes = h.cx.read_from_clipboard().unwrap().text().unwrap();
+    assert_eq!(codes.lines().count(), 8);
+    h.cx.executor().advance_clock(Duration::from_secs(30));
+    h.click("copy-codes");
+    h.cx.executor().advance_clock(Duration::from_secs(31));
+    h.cx.run_until_parked();
+    assert!(h.cx.read_from_clipboard().unwrap().text().as_ref() == Some(&codes));
+    h.cx.write_to_clipboard(gpui::ClipboardItem::new_string("later copy".into()));
+    h.cx.executor().advance_clock(Duration::from_secs(30));
+    h.cx.run_until_parked();
+    assert!(h.cx.read_from_clipboard().unwrap().text().as_deref() == Some("later copy"));
+    h.click("download-codes");
+    h.cx.simulate_new_path_selection(|_| None);
+    h.cx.run_until_parked();
+    let saved = h._dir.0.join("codes.txt");
+    h.click("download-codes");
+    h.cx.simulate_new_path_selection(|_| Some(saved.clone()));
+    h.wait_until("the recovery codes file", |_| saved.exists());
+    assert!(std::fs::read_to_string(saved).unwrap() == codes);
     click(h.cx, "page-Voice & video");
     click(h.cx, "page-My account");
     assert!(h.cx.debug_bounds("recovery-codes").is_some());
@@ -2835,6 +2869,7 @@ fn a_saved_session_resumes_and_survives_two_factor_enrolment() {
     assert!(h.cx.update(|_, cx| chat.read(cx).settings.is_some()));
     click(h.cx, "codes-saved");
     assert!(h.cx.debug_bounds("recovery-codes").is_none());
+    click(h.cx, "account-profile");
     let name = h.cx.update(|_, cx| settings.read(cx).inputs.name.clone());
     h.cx.update(|w, cx| name.update(cx, |i, cx| i.set_value("Draft", w, cx)));
     click(h.cx, "account-security");

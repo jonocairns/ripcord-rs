@@ -10,7 +10,7 @@ use gpui_component::{
 use image::{DynamicImage, ImageDecoder as _, ImageReader};
 
 #[cfg(windows)]
-mod windows_clipboard;
+use crate::windows_clipboard;
 
 #[derive(Clone)]
 pub(super) struct Attachment {

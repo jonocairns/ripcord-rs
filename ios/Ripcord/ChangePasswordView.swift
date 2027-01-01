@@ -12,7 +12,7 @@ struct ChangePasswordView: View {
 
     private var mismatch: Bool { !confirmation.isEmpty && new != confirmation }
     private var canSubmit: Bool {
-        !session.busy && !current.isEmpty && new.count >= 4 && new == confirmation
+        !session.busy && !current.isEmpty && SessionModel.validNewPassword(new) && new == confirmation
     }
 
     var body: some View {
@@ -26,7 +26,7 @@ struct ChangePasswordView: View {
                 Text(required ? "Replace your temporary password to continue." : "This ends calls and signs out your other devices.")
                     .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.secondary)
                 secure("Current password", $current, id: "currentPassword")
-                secure("New password", $new, id: "newPassword")
+                secure("New password (8–128 characters)", $new, id: "newPassword")
                 secure("Confirm new password", $confirmation, id: "confirmPassword")
                 if mismatch {
                     Text("The new passwords don't match.")

@@ -1080,7 +1080,19 @@ pub async fn moderation(env: &Env) -> Result<()> {
         .await,
         ErrorCode::BadRequest,
     )?;
-    let chosen = test_password();
+    let chosen = test_password()[..8].to_owned();
+    let short = expect_err(
+        uma.request::<ChangePassword>(ChangePasswordParams {
+            current_password: temporary.clone(),
+            new_password: chosen[..7].into(),
+        })
+        .await,
+        ErrorCode::BadRequest,
+    )?;
+    ensure(
+        short.field.as_deref() == Some("newPassword"),
+        "a short replacement names the new password field",
+    )?;
     let tokens = uma
         .request::<ChangePassword>(ChangePasswordParams {
             current_password: temporary,

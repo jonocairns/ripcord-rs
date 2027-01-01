@@ -34,12 +34,14 @@ struct SignInView: View {
     private var server: ServerInfo? {
         session.infoURL == SessionModel.normalized(session.serverURL) ? session.serverInfo : nil
     }
+    private var creatingAccount: Bool { registering && server?.separateRegistration == true }
     private var showsName: Bool { registering && server?.registrationName == true }
     private var displayName: String { editedName ?? suggestedDisplayName(identity: session.identity) }
 
     private var canSubmit: Bool {
         guard !session.busy else { return false }
         if verifying { return !session.code.trimmingCharacters(in: .whitespaces).isEmpty }
+        if creatingAccount && !SessionModel.validNewPassword(session.password) { return false }
         return !session.serverURL.isEmpty && !session.identity.isEmpty && !session.password.isEmpty
     }
 
@@ -160,7 +162,7 @@ struct SignInView: View {
                     .accessibilityIdentifier("displayName")
             }
         }
-        CredentialField(title: "Password") {
+        CredentialField(title: creatingAccount ? "Password (8–128 characters)" : "Password") {
             SecureField("Password", text: $session.password, prompt: prompt("Password"))
                 .textContentType(.password)
                 .focused($focus, equals: .password)

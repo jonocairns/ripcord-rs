@@ -24,6 +24,8 @@ pub mod theme;
 mod updates;
 pub mod voice;
 mod widgets;
+#[cfg(windows)]
+mod windows_clipboard;
 
 use gpui::App;
 pub(crate) use theme::{apply_zoom, ui, ui_px};

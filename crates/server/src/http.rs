@@ -256,6 +256,8 @@ async fn consume_invite(conn: &mut sqlx::SqliteConnection, code: Option<&str>) -
 
 /// Consume the credential, create the account and grant roles in one transaction.
 async fn register(state: &AppState, req: &LoginRequest, owner_code: Option<&str>) -> ApiResult<()> {
+    // Both explicit registration and a legacy login for an unknown name land here.
+    password::validate_new("password", &req.password)?;
     let name = req
         .display_name
         .as_deref()
@@ -370,7 +372,8 @@ async fn login(
             "Identity is required",
         ));
     }
-    if !(4..=128).contains(&req.password.chars().count()) {
+    // Existing accounts can still sign in with a four-character password.
+    if req.mode != Some(LoginMode::Register) && !(4..=128).contains(&req.password.chars().count()) {
         return Err(ApiError::field(
             ErrorCode::BadRequest,
             "password",
@@ -603,4 +606,69 @@ async fn logout(
     )?;
     tokens::logout(&state, &req.refresh_token).await?;
     Ok(Json(Empty {}))
+}
+
+#[tokio::test]
+async fn only_new_accounts_need_eight_characters() -> anyhow::Result<()> {
+    let config = crate::config::Config {
+        data_dir: std::env::temp_dir().join(format!("rc-login-{}", uuid::Uuid::now_v7())),
+        listen: "127.0.0.1:0".parse()?,
+        login_attempts_per_minute: 10,
+        idle_timeout: std::time::Duration::from_secs(60),
+        preview_test_port: None,
+        trusted_proxies: vec![],
+    };
+    std::fs::create_dir(&config.data_dir)?;
+    let db = crate::db::Db::open(&config.db_path()).await?;
+    crate::seed::seed_if_empty(&db).await?;
+    sqlx::query("UPDATE settings SET password = ?")
+        .bind(crate::db::sha256_hex("key"))
+        .execute(&db.write)
+        .await?;
+    sqlx::query(
+        "INSERT INTO invites (code, creator_id, max_uses, created_at) VALUES ('once', 1, 1, 1)",
+    )
+    .execute(&db.write)
+    .await?;
+    sqlx::query(
+        "UPDATE users SET identity = 'old', identity_folded = 'old', password = ? WHERE id = 1",
+    )
+    .bind(crate::db::sha256_hex("four"))
+    .execute(&db.write)
+    .await?;
+    let state = AppState::new(&config, db).await?;
+    let request = |mode, identity: &str, password: &str| {
+        login(
+            State(state.clone()),
+            ClientIp(std::net::Ipv4Addr::LOCALHOST.into()),
+            Body(LoginRequest {
+                mode,
+                identity: identity.into(),
+                password: password.into(),
+                invite: Some("once".into()),
+                server_password: Some("key".into()),
+                ..Default::default()
+            }),
+        )
+    };
+    // The first sign-in upgrades both legacy hashes. Neither password changes.
+    for mode in [Some(LoginMode::SignIn), None] {
+        assert!(matches!(
+            request(mode, "old", "four").await,
+            Ok(Json(LoginResponse::Ok(_)))
+        ));
+    }
+    for mode in [Some(LoginMode::Register), None] {
+        let err = request(mode, "new", "abcdefé").await.unwrap_err().0;
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert_eq!(err.field.as_deref(), Some("password"));
+    }
+    // Neither failed attempt spent the single-use invite.
+    assert!(matches!(
+        request(Some(LoginMode::Register), "new", "abcdefé8").await,
+        Ok(Json(LoginResponse::Ok(_)))
+    ));
+    state.db.close().await;
+    std::fs::remove_dir_all(config.data_dir)?;
+    Ok(())
 }

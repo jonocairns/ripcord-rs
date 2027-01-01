@@ -1673,7 +1673,7 @@ impl ChatView {
         let owner_actions = cx.new(|_| false);
         let new_password = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("New password for them")
+                .placeholder("Temporary password (8–128 characters)")
                 .masked(true)
         });
         crate::app::open_dialog(window, cx, move |dialog, _, cx| {
@@ -3409,7 +3409,10 @@ impl ChatView {
             .gap(space::LG)
             .children(reset_notices(&self.state.me.reset_notices, cx))
             .child(widgets::field("Current password", &self.current_password))
-            .child(widgets::field("New password", &self.new_password))
+            .child(widgets::field(
+                "New password (8–128 characters)",
+                &self.new_password,
+            ))
             .child(
                 v_flex()
                     .gap(space::SM)
