@@ -23,6 +23,17 @@ final class ChatExtrasTests: XCTestCase {
         XCTAssertFalse(ReactionChip.chips(reactions, me: nil).contains(where: \.reacted))
     }
 
+    func testPairReactionsAllowWithdrawalWithoutGrantingNewReactions() {
+        let mine = ReactionChip(emoji: "👍", count: 2, reacted: true)
+        let theirs = ReactionChip(emoji: "👍", count: 1, reacted: false)
+        XCTAssertEqual(mine.action(in: .peer(3), canReact: false, canRetract: true), .withdraw)
+        XCTAssertNil(theirs.action(in: .peer(3), canReact: false, canRetract: true))
+        XCTAssertNil(mine.action(in: .peer(3), canReact: false, canRetract: false))
+        XCTAssertEqual(mine.action(in: .peer(3), canReact: true, canRetract: false), .withdraw)
+        XCTAssertEqual(theirs.action(in: .peer(3), canReact: true, canRetract: false), .toggle)
+        XCTAssertEqual(mine.action(in: .group(-4), canReact: true, canRetract: false), .toggle)
+    }
+
     func testCustomEmojiChipsReadTheirNameAndDeletedOnesStayText() {
         let custom = ReactionChip(emoji: "<:party_2:31>", count: 1, reacted: false)
         XCTAssertEqual(custom.custom?.name, "party_2")
@@ -168,6 +179,56 @@ final class ChatExtrasTests: XCTestCase {
         XCTAssertNil(welcome("General text channel 2"))
         XCTAssertEqual(welcome("General text channel 2 rules"), "General text channel 2 rules")
         XCTAssertEqual(welcome("  Pictures and files  "), "Pictures and files")
+    }
+
+    func testCompactInboxKeepsUnreadAlongsideSixRecentReadConversations() {
+        var state = chatState()
+        state.directs = (1...9).map { n in
+            DirectSummary(id: -n, kind: .groupDirect, name: nil, memberIds: [1, 2],
+                          lastMessageAt: nil, createdAt: 10 - n)
+        }
+        state.readStates = [
+            ReadState(channelId: -1, lastReadMessageId: nil, unreadCount: 1),
+            ReadState(channelId: -8, lastReadMessageId: -12, unreadCount: 0),
+            ReadState(channelId: -9, lastReadMessageId: nil, unreadCount: 100),
+            ReadState(channelId: 1, lastReadMessageId: nil, unreadCount: 42),
+        ]
+        XCTAssertEqual(state.directUnread, [-1: 1, -9: 100])
+        XCTAssertEqual(state.compactInbox(unread: state.directUnread).map(\.id), [-1, -2, -3, -4, -5, -6, -7, -9])
+    }
+
+    func testLockedRecipientsCountTowardsLimitButCannotStartAGroupAlone() {
+        let state = chatState()
+        func recipients(_ picked: [Int64]) -> DirectRecipients {
+            DirectRecipients(state: state, including: Array(1...9), picked: picked, name: "")
+        }
+        let fixed = recipients([])
+        XCTAssertFalse(fixed.full)
+        XCTAssertFalse(fixed.valid)
+        let last = recipients([10])
+        XCTAssertEqual(last.selected, Set(2...10))
+        XCTAssertTrue(last.full)
+        XCTAssertTrue(last.valid)
+        XCTAssertFalse(recipients([10, 11]).valid)
+    }
+
+    func testOnlyMatchingGroupsSuggestAnOptionalName() {
+        var state = chatState()
+        state.directs = [DirectSummary(id: -1, kind: .groupDirect, name: "Planning", memberIds: [1, 2, 3],
+                                       lastMessageAt: nil, createdAt: 1)]
+        func recipients(_ picked: [Int64], name: String = "") -> DirectRecipients {
+            DirectRecipients(state: state, including: nil, picked: picked, name: name)
+        }
+        XCTAssertFalse(recipients([]).valid)
+        XCTAssertFalse(recipients([2]).group)
+        XCTAssertTrue(recipients([2]).valid)
+        XCTAssertTrue(recipients([2, 4]).group)
+        XCTAssertFalse(recipients([2, 4]).suggestName)
+        XCTAssertTrue(recipients([3, 2]).suggestName)
+        XCTAssertTrue(recipients([3, 2]).valid)
+        XCTAssertFalse(recipients([3, 2], name: "Other").suggestName)
+        XCTAssertTrue(recipients([3, 2], name: String(repeating: "a", count: 64)).valid)
+        XCTAssertFalse(recipients([3, 2], name: String(repeating: "a", count: 65)).valid)
     }
 
     func testDirectDestinationsWithoutVisibleChannels() throws {

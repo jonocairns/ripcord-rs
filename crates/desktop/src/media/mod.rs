@@ -494,6 +494,9 @@ pub struct Snapshot {
     pub problem: Option<String>,
     /// Set once LiveKit ends the session for good.
     pub ended: Option<livekit::DisconnectReason>,
+    /// Scheduled time of the last completed capture tick, for headless tests.
+    #[cfg(debug_assertions)]
+    pub capture_tick: Option<std::time::Instant>,
 }
 
 impl Snapshot {
@@ -1160,8 +1163,12 @@ impl Worker {
                     self.device_retry = Some(action);
                     self.reopen_devices(operation).await;
                 },
-                _ = tick.tick() => {
+                _tick = tick.tick() => {
                     self.check_captures().await;
+                    #[cfg(debug_assertions)]
+                    {
+                        self.shared.snapshot.lock().unwrap().capture_tick = Some(_tick.into_std());
+                    }
                     self.stats().await;
                     if self.audio.as_ref().is_some_and(Audio::filter_overloaded) {
                         // Fall back for this call without changing the saved preference.
@@ -1951,10 +1958,6 @@ impl Worker {
                     });
                 }
             }
-            RoomEvent::ActiveSpeakersChanged { speakers } => {
-                let speaking = speakers.iter().map(|p| p.identity().to_string()).collect();
-                self.shared.update(|s| s.speaking = speaking);
-            }
             RoomEvent::ParticipantPermissionChanged {
                 participant: Participant::Local(_),
                 permission: Some(permission),
@@ -2094,8 +2097,18 @@ impl Worker {
         let mut start = Vec::new();
         let mut videos = Vec::new();
         let mut muted_videos = HashSet::new();
+        // LiveKit reports changes, not the whole set of speakers. Read the
+        // current participants so a second speaker doesn't erase the first.
+        let mut speaking = HashSet::new();
+        let local = self.room.local_participant();
+        if local.is_speaking() {
+            speaking.insert(local.identity().to_string());
+        }
         let participants = self.room.remote_participants();
         for participant in participants.values() {
+            if participant.is_speaking() {
+                speaking.insert(participant.identity().to_string());
+            }
             for publication in participant.track_publications().values() {
                 if publication.kind() != TrackKind::Video {
                     continue;
@@ -2172,7 +2185,8 @@ impl Worker {
         let mut snapshot = self.shared.snapshot.lock().unwrap();
         let count = snapshot.watching.len();
         snapshot.watching.retain(|sid, _| selected(sid));
-        let changed = snapshot.videos != videos
+        let changed = snapshot.speaking != speaking
+            || snapshot.videos != videos
             || snapshot.muted_videos != muted_videos
             || count != snapshot.watching.len()
             || count != watching.len();
@@ -2193,6 +2207,7 @@ impl Worker {
                 probe
             });
         }
+        snapshot.speaking = speaking;
         snapshot.videos = videos;
         snapshot.muted_videos = muted_videos;
         drop(snapshot);
@@ -2350,15 +2365,22 @@ mod tests {
 
     #[test]
     fn bitrates_follow_v2_8s_tables() {
-        // The presets the app offers, from the tables by hand.
-        assert_eq!(bitrate_kbps(Profile::Screen, P720_30), (1500, 4000));
-        assert_eq!(bitrate_kbps(Profile::Screen, P720_60), (2500, 7000));
-        assert_eq!(bitrate_kbps(Profile::Screen, P720_120), (4000, 11000));
-        assert_eq!(bitrate_kbps(Profile::Screen, P1080_30), (2800, 8500));
-        assert_eq!(bitrate_kbps(Profile::Screen, P1080_60), (4000, 14000));
-        assert_eq!(bitrate_kbps(Profile::Screen, P1080_120), (4000, 22000));
-        assert_eq!(bitrate_kbps(Profile::Screen, P1440_30), (4000, 14000));
-        assert_eq!(bitrate_kbps(Profile::Screen, P1440_60), (4000, 24000));
+        // Resolve the saved picker choice, not just the bitrate constants.
+        for (name, size, rate, kbps) in [
+            ("720p30", (1280, 720), 30, (1500, 4000)),
+            ("720p60", (1280, 720), 60, (2500, 7000)),
+            ("720p120", (1280, 720), 120, (4000, 11000)),
+            ("1080p30", (1920, 1080), 30, (2800, 8500)),
+            ("1080p60", (1920, 1080), 60, (4000, 14000)),
+            ("1080p120", (1920, 1080), 120, (4000, 22000)),
+            ("1440p30", (2560, 1440), 30, (4000, 14000)),
+            ("1440p60", (2560, 1440), 60, (4000, 24000)),
+        ] {
+            let preset = Preset::screen(name).unwrap();
+            assert_eq!((preset.width, preset.height), size, "{name}");
+            assert_eq!(preset.fps, rate, "{name}");
+            assert_eq!(bitrate_kbps(Profile::Screen, preset), kbps, "{name}");
+        }
         assert_eq!(bitrate_kbps(Profile::Camera, CAMERA), (1400, 2500));
         // Start caps apply to screens only; tiers round up on both axes, and
         // anything bigger than the table uses its last row.

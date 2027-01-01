@@ -7,7 +7,8 @@
 # and the two media ports, then runs the e2e suite against the containers,
 # with real media through the published ports. It skips the scenarios that
 # start a native server of their own or read LiveKit's loopback pprof port,
-# which the container does not publish; e2e.sh covers those.
+# which the container does not publish; e2e.sh covers those. With
+# RIPCORD_DOCKER_SMOKE=1 only run the image boundary checks used on PRs.
 #
 # RIPCORD_DOCKER_IMAGE names the image (default ripcord-server:dev), which is
 # removed on exit unless RIPCORD_DOCKER_KEEP=1. RIPCORD_DOCKER_PLATFORM
@@ -30,9 +31,7 @@ if [ -z "${IN_NIX_SHELL:-}" ] && command -v nix >/dev/null; then
 fi
 
 cd "$rust_dir"
-source scripts/target-dir.sh
-cargo build --locked --features ripcord-client/test-loopback --bin ripcord-server --bin ripcord-e2e --bin ripcord-voice-peer
-bin="$CARGO_TARGET_DIR/debug"
+source scripts/e2e-bins.sh
 
 image="${RIPCORD_DOCKER_IMAGE:-ripcord-server:dev}"
 case "$(uname -m)" in arm64 | aarch64) arch=arm64 ;; *) arch=amd64 ;; esac

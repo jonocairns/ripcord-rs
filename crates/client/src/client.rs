@@ -93,22 +93,61 @@ impl Client {
                 *tokens = fresh
             })
             .await?;
-        let shared = Arc::new(Shared {
+        let shared = Self::shared(
             auth,
             outbox,
             instance_id,
-            tokens: Mutex::new(tokens.clone()),
+            tokens.clone(),
+            ready,
+            Some(connection),
+        );
+        let task = tokio::spawn(run(shared.clone(), events));
+        Ok(Client { shared, task })
+    }
+
+    /// Render a fixed signed-in view. RPCs fail with Closed; there is no
+    /// connection, reconnect loop or endpoint for HTTP requests.
+    #[cfg(feature = "test-snapshot")]
+    pub fn for_snapshot(ready: Ready) -> Self {
+        let shared = Self::shared(
+            Auth::new(""),
+            Outbox::default(),
+            String::new(),
+            Tokens {
+                token: String::new(),
+                refresh_token: String::new(),
+            },
+            ready,
+            None,
+        );
+        Self {
+            shared,
+            task: tokio::spawn(async {}),
+        }
+    }
+
+    fn shared(
+        auth: Auth,
+        outbox: Outbox,
+        instance_id: String,
+        tokens: Tokens,
+        ready: Ready,
+        connection: Option<Connection>,
+    ) -> Arc<Shared> {
+        Arc::new(Shared {
+            auth,
+            outbox,
+            instance_id,
+            tokens: Mutex::new(tokens),
             state: Mutex::new(Arc::new(State::new(ready))),
             status: Mutex::new(Status::Connected),
-            connection: Mutex::new(Some(connection)),
+            connection: Mutex::new(connection),
             changed: watch::Sender::new(()),
             events: broadcast::Sender::new(256),
             sounds: Mutex::default(),
             refreshing: Arc::default(),
             generation: AtomicU64::new(1),
-        });
-        let task = tokio::spawn(run(shared.clone(), events));
-        Ok(Client { shared, task })
+        })
     }
 
     /// A snapshot of the current state. It does not change once taken; read

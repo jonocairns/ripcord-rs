@@ -701,6 +701,10 @@ impl SettingsView {
                 self.delay.update(cx, ReleaseDelay::clear_error);
             }
             let listed = cx.background_spawn(async {
+                // Library tests exercise the controls without probing host devices.
+                if cfg!(test) {
+                    return Default::default();
+                }
                 let (inputs, outputs) = audio::list_devices();
                 (inputs, outputs, capture::list_cameras())
             });

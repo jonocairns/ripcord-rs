@@ -1,126 +1,31 @@
 import XCTest
 
-/// The chat: sending, live messages from another member, editing and
-/// deleting, catching up after a reconnect, and unread counts.
+/// Native scrolling, recovering an open conversation and seeing new activity.
 final class ChatFlowTests: RipcordUITestCase {
     private func unique(_ text: String) -> String {
         "\(text) \(UUID().uuidString.prefix(8).lowercased())"
     }
 
     @MainActor
-    func testSentAndLiveMessagesAppear() async throws {
-        let peer = try await Peer.connect()
+    func testReadBackToTheStartAndJumpToTheLatestMessage() async throws {
         try launchFresh()
         signIn()
-        openChannel("General Text")
 
-        let mine = unique("hello from the app")
-        let sendButton = app.buttons["sendMessage"]
-        XCTAssertFalse(sendButton.exists)
-        composer.tap()
-        composer.typeText(" ")
-        XCTAssertFalse(sendButton.exists)
-        composer.typeText(mine)
-        XCTAssertTrue(sendButton.waitForExistence(timeout: 5))
-        XCTAssertGreaterThanOrEqual(sendButton.frame.width, 44)
-        XCTAssertGreaterThanOrEqual(sendButton.frame.height, 44)
-        sendButton.tap()
-        XCTAssertTrue(message(containing: mine).waitForExistence(timeout: 10), app.debugDescription)
-        XCTAssertTrue(sendButton.waitForNonExistence(timeout: 5))
-
-        let theirs = unique("hello from Sam")
-        try await peer.send(theirs, in: "General Text")
-        let live = message(containing: theirs)
-        XCTAssertTrue(live.waitForExistence(timeout: 10), app.debugDescription)
-        XCTAssertTrue(live.label.hasPrefix("Sam,"), live.label)
-    }
-
-    @MainActor
-    func testOwnMessagesCanBeEditedAndDeleted() throws {
-        try launchFresh()
-        signIn()
-        openChannel("General Text")
-        let original = unique("typo")
-        send(original)
-        let row = message(containing: original)
-        XCTAssertTrue(row.waitForExistence(timeout: 10))
-
-        row.press(forDuration: 1)
-        let edit = app.buttons["Edit"]
-        XCTAssertTrue(edit.waitForExistence(timeout: 5), app.debugDescription)
-        edit.tap()
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
-        // The draft holds the message with the cursor at its end.
-        app.typeText(" fixed")
-        app.buttons["sendMessage"].tap()
-        let edited = message(containing: "\(original) fixed")
-        XCTAssertTrue(edited.waitForExistence(timeout: 10), app.debugDescription)
-        XCTAssertTrue(edited.label.hasSuffix("edited"), edited.label)
-
-        edited.press(forDuration: 1)
-        let delete = app.buttons["Delete"]
-        XCTAssertTrue(delete.waitForExistence(timeout: 5), app.debugDescription)
-        delete.tap()
-        XCTAssertTrue(app.staticTexts["Delete this message?"].waitForExistence(timeout: 5))
-        app.buttons["Delete"].firstMatch.tap()
-        XCTAssertTrue(edited.waitForNonExistence(timeout: 10), app.debugDescription)
-    }
-
-    /// The fixture's #history holds 120 messages, three pages. Scrolling up
-    /// loads each older page until the channel's start, with every message
-    /// once and in order.
-    @MainActor
-    func testScrollingUpLoadsOlderPagesWithoutGapsOrDuplicates() async throws {
-        try launchFresh()
-        signIn()
+        // ChatSessionTests checks all three pages in order. Exercise the channel's
+        // actual scroll trigger and jump target here.
         openChannel("history")
-        XCTAssertTrue(message(containing: "History message 120").exists)
-
+        let latest = message(containing: "History message 120")
+        XCTAssertTrue(latest.exists)
         let start = app.descendants(matching: .any)["chatStart"]
-        let history = app.scrollViews.firstMatch
         for _ in 0..<30 where !start.exists {
-            history.swipeDown(velocity: .fast)
+            app.scrollViews.firstMatch.swipeDown(velocity: .fast)
         }
         XCTAssertTrue(start.waitForExistence(timeout: 5), app.debugDescription)
-
-        // One snapshot of the whole tree, rather than a query per row.
-        var numbers: [Int] = []
-        func collect(_ element: XCUIElementSnapshot) {
-            if element.identifier.hasPrefix("message-"),
-                let match = element.label.firstMatch(of: /History message (\d+)/)
-            {
-                numbers.append(Int(match.1)!)
-            }
-            element.children.forEach(collect)
-        }
-        collect(try app.snapshot())
-        XCTAssertEqual(numbers, Array(1...120))
-
-        // Reading old history stops following the latest message.
         let jump = app.buttons["jumpToLatest"]
-        XCTAssertTrue(jump.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(jump.waitForExistence(timeout: 5))
         jump.tap()
         XCTAssertTrue(jump.waitForNonExistence(timeout: 5))
-        await waitUntil(
-            message(containing: "History message 120"), NSPredicate(format: "isHittable == true"),
-            timeout: 5)
-    }
-
-    /// Members may read #announcements but not post there.
-    @MainActor
-    func testChannelWithoutSendPermissionIsReadOnly() throws {
-        try launchFresh()
-        signIn()
-        app.buttons["channel-announcements"].tap()
-        XCTAssertTrue(
-            message(containing: "Announcements land here").waitForExistence(timeout: 10),
-            app.debugDescription)
-        XCTAssertTrue(app.descendants(matching: .any)["readOnly"].exists, app.debugDescription)
-        XCTAssertFalse(composer.exists)
-        let topic = "News from the team"
-        XCTAssertEqual(app.descendants(matching: .any)["chatTitle"].value as? String, topic)
-        app.buttons["showMembers"].tap()
-        XCTAssertTrue(app.staticTexts[topic].waitForExistence(timeout: 5))
+        await waitUntil(latest, NSPredicate(format: "isHittable == true"), timeout: 5)
     }
 
     @MainActor
@@ -168,13 +73,26 @@ final class ChatFlowTests: RipcordUITestCase {
     @MainActor
     func testOpenChannelCatchesUpAfterReconnect() async throws {
         let peer = try await Peer.connect()
+        defer { peer.client.close() }
         try launchFresh(serverURL: fixture("RIPCORD_PROXY_URL"))
         signIn()
         openChannel("General Text")
+        try await peer.signalTyping(in: "General Text")
+        let typing = app.staticTexts["typingIndicator"]
+        XCTAssertTrue(typing.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertEqual(typing.label, "Sam is typing…")
+        capture("typing")
         composer.tap()
-        composer.typeText("Draft")
+        let reply = unique("My reply")
+        composer.typeText(reply)
         let send = app.buttons["sendMessage"]
         XCTAssertTrue(send.isEnabled)
+        XCTAssertGreaterThanOrEqual(min(send.frame.width, send.frame.height), 44)
+        for _ in 0..<40 {
+            if try peer.heardOthersTyping(in: "General Text") { break }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        XCTAssertTrue(try peer.heardOthersTyping(in: "General Text"))
 
         let down = URL(fileURLWithPath: try fixture("RIPCORD_CONTROL_DIR"))
             .appendingPathComponent("proxy-down")
@@ -192,7 +110,38 @@ final class ChatFlowTests: RipcordUITestCase {
         XCTAssertTrue(message(containing: missed).waitForExistence(timeout: 30), app.debugDescription)
         XCTAssertFalse(reconnecting.exists)
         XCTAssertTrue(send.isEnabled)
+        XCTAssertEqual(composer.value as? String, reply)
         capture("reconnect-recovered")
+        send.tap()
+        let row = message(containing: reply)
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+
+        // Editing from the native menu must focus the composer at the end.
+        if app.keyboards.firstMatch.exists { app.buttons["dismissKeyboard"].tap() }
+        row.press(forDuration: 1)
+        app.buttons["Edit"].tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        app.typeText(" revised")
+        send.tap()
+        let edited = message(containing: "\(reply) revised")
+        XCTAssertTrue(edited.waitForExistence(timeout: 10))
+        let id = try XCTUnwrap(peer.client.state().channels.first { $0.name == "General Text" }?.id)
+        let history = try await peer.client.listMessages(channelId: id, before: nil, limit: nil)
+        let replies = history.messages.filter { $0.content.hasPrefix(reply) }
+        XCTAssertEqual(replies.map(\.content), ["\(reply) revised"])
+        let post = try XCTUnwrap(replies.first)
+        XCTAssertNotNil(post.updatedAt)
+
+        edited.press(forDuration: 1)
+        app.buttons["Delete"].tap()
+        XCTAssertTrue(app.staticTexts["Delete this message?"].waitForExistence(timeout: 5))
+        let pending = try await peer.client.listMessages(channelId: id, before: nil, limit: nil)
+        XCTAssertTrue(pending.messages.contains { $0.id == post.id })
+        app.buttons["Delete"].firstMatch.tap()
+        XCTAssertTrue(edited.waitForNonExistence(timeout: 10))
+        let after = try await peer.client.listMessages(channelId: id, before: nil, limit: nil)
+        XCTAssertFalse(after.messages.contains { $0.id == post.id })
+        XCTAssertTrue(after.messages.contains { $0.content == missed })
     }
 
     /// Signs in as the fixture's Owner, who also sees the private channel in
@@ -209,12 +158,9 @@ final class ChatFlowTests: RipcordUITestCase {
 
         // Opening a channel marks it read, which clears its badge.
         let general = app.buttons["channel-General Text 2"]
-        for name in ["General Text", "General Text 2"] {
-            openChannel(name)
-            app.navigationBars.buttons.element(boundBy: 0).tap()
-            await waitUntil(
-                app.buttons["channel-\(name)"], NSPredicate(format: "NOT (label CONTAINS 'unread')"))
-        }
+        openChannel("General Text 2")
+        app.navigationBars.buttons.firstMatch.tap()
+        await waitUntil(general, NSPredicate(format: "NOT (label CONTAINS 'unread')"))
         capture("channel-list")
 
         let owner = try peer.userId(named: "Olive")

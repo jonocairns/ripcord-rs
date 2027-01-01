@@ -6,6 +6,12 @@ import XCTest
 /// Signs in through the Rust core against the live server that
 /// rust/scripts/e2e-ios.sh starts and names in `RIPCORD_SERVER_URL`.
 final class SignInTests: XCTestCase {
+    func testOnlyPublicUsernamesSuggestADisplayName() {
+        XCTAssertEqual(suggestedDisplayName(identity: "021-555-0199"), "RipcordUser")
+        XCTAssertEqual(suggestedDisplayName(identity: "Tess"), "Tess")
+        XCTAssertEqual(suggestedDisplayName(identity: "Tess@example.org"), "RipcordUser")
+    }
+
     @MainActor
     func testRegistrationAndLegacyCaseCollisions() async throws {
         let session = SessionModel(store: KeychainStore(service: UUID().uuidString))

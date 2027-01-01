@@ -1,6 +1,5 @@
-//! The end-to-end suite. `scripts/e2e.sh` starts the real server twice,
-//! on a fresh data dir and on a copy of the v2.8 fixture, and runs this
-//! binary against both with these variables:
+//! The end-to-end suite. `scripts/e2e.sh` starts fresh, v2.8 fixture and
+//! idle-timeout servers and runs this binary with these variables:
 //!
 //! - `RIPCORD_E2E_URL`: the fresh server.
 //! - `RIPCORD_E2E_CONTAINER_{FRESH,FIXTURE,IDLE}`: optional Docker names for owner-code.
@@ -121,6 +120,10 @@ async fn main() -> Result<()> {
 
     let mut failures = Vec::new();
     let f = &mut failures;
+    // PRs exercise the image's entry point, logs, mounted data, HTTP and
+    // media ports. Keep application-only scenarios in the native job.
+    let image_only = std::env::var("RIPCORD_DOCKER_SMOKE").as_deref() == Ok("1")
+        && std::env::var_os("RIPCORD_E2E_CONTAINER_FRESH").is_some();
     run(
         "private diagnostics",
         f,
@@ -128,13 +131,7 @@ async fn main() -> Result<()> {
     )
     .await;
     run(
-        "never follow credential or file redirects",
-        f,
-        scenarios::reject_redirects(),
-    )
-    .await;
-    run(
-        "register and log in",
+        "register and log in, retry refresh and log out",
         f,
         scenarios::register_and_login(&env),
     )
@@ -145,117 +142,119 @@ async fn main() -> Result<()> {
         scenarios::websocket_ready(&env),
     )
     .await;
-    run(
-        "join password and invites",
-        f,
-        scenarios::join_password_and_invites(&env),
-    )
-    .await;
-    run(
-        "separate sign in and registration",
-        f,
-        scenarios::separate_sign_in_and_registration(&env),
-    )
-    .await;
-    run(
-        "refresh rotation and reuse detection",
-        f,
-        scenarios::refresh_rotation(&env),
-    )
-    .await;
-    run(
-        "login rate limits follow X-Forwarded-For only from trusted proxies",
-        f,
-        scenarios::trusted_proxy_rate_limits(&env),
-    )
-    .await;
-    run(
-        "2FA enrolment, code and recovery code login",
-        f,
-        scenarios::two_factor(&env),
-    )
-    .await;
-    run("kick and ban close codes", f, scenarios::kick_and_ban(&env)).await;
-    run(
-        "channel and role administration",
-        f,
-        admin::channel_and_role_admin(&env),
-    )
-    .await;
-    run(
-        "private channel visibility across clients",
-        f,
-        admin::private_channel_visibility(&env),
-    )
-    .await;
-    run(
-        "profile, status and presence",
-        f,
-        admin::profile_and_presence(&env),
-    )
-    .await;
-    run("owner bypass", f, admin::owner_bypass(&env)).await;
-    run(
-        "moderation: unban, reset password, reset 2FA, delete",
-        f,
-        admin::moderation(&env),
-    )
-    .await;
-    run(
-        "client stores follow each other's changes",
-        f,
-        store::two_clients(&env),
-    )
-    .await;
-    run(
-        "client reconnects to a fresh ready after a drop and a restart",
-        f,
-        store::reconnect(&env),
-    )
-    .await;
-    run(
-        "messages: send, edit and delete seen live by others",
-        f,
-        messaging::live_messages(&env),
-    )
-    .await;
-    run(
-        "link previews and image proxy",
-        f,
-        messaging::link_previews(&env),
-    )
-    .await;
-    run(
-        "direct messages: first send, privacy, reads and blocking",
-        f,
-        messaging::direct_messages(&env),
-    )
-    .await;
-    run(
-        "direct messages: chat interactions and author controls",
-        f,
-        messaging::direct_chat(&env),
-    )
-    .await;
-    run(
-        "direct messages: fresh groups, membership and leave",
-        f,
-        messaging::direct_groups(&env),
-    )
-    .await;
-    run("message history paging", f, messaging::history_paging(&env)).await;
-    run(
-        "reactions with a custom emoji",
-        f,
-        messaging::reactions_with_custom_emoji(&env),
-    )
-    .await;
-    run(
-        "read state and unread counts",
-        f,
-        messaging::read_state(&env),
-    )
-    .await;
+    if !image_only {
+        run(
+            "never follow credential or file redirects",
+            f,
+            scenarios::reject_redirects(),
+        )
+        .await;
+        run(
+            "join password and invites",
+            f,
+            scenarios::join_password_and_invites(&env),
+        )
+        .await;
+        run(
+            "separate sign in and registration",
+            f,
+            scenarios::separate_sign_in_and_registration(&env),
+        )
+        .await;
+        run(
+            "login rate limits follow X-Forwarded-For only from trusted proxies",
+            f,
+            scenarios::trusted_proxy_rate_limits(&env),
+        )
+        .await;
+        run(
+            "2FA enrolment, code and recovery code login",
+            f,
+            scenarios::two_factor(&env),
+        )
+        .await;
+        run("kick and ban close codes", f, scenarios::kick_and_ban(&env)).await;
+        run(
+            "channel and role administration",
+            f,
+            admin::channel_and_role_admin(&env),
+        )
+        .await;
+        run(
+            "private channel visibility across clients",
+            f,
+            admin::private_channel_visibility(&env),
+        )
+        .await;
+        run(
+            "profile, status and presence",
+            f,
+            admin::profile_and_presence(&env),
+        )
+        .await;
+        run("owner bypass", f, admin::owner_bypass(&env)).await;
+        run(
+            "moderation: unban, reset password, reset 2FA, delete",
+            f,
+            admin::moderation(&env),
+        )
+        .await;
+        run(
+            "client stores follow each other's changes",
+            f,
+            store::two_clients(&env),
+        )
+        .await;
+        run(
+            "client reconnects to a fresh ready after a drop and a restart",
+            f,
+            store::reconnect(&env),
+        )
+        .await;
+        run(
+            "messages: send, edit and delete seen live by others",
+            f,
+            messaging::live_messages(&env),
+        )
+        .await;
+        run(
+            "link previews and image proxy",
+            f,
+            messaging::link_previews(&env),
+        )
+        .await;
+        run(
+            "direct messages: first send, privacy, reads and blocking",
+            f,
+            messaging::direct_messages(&env),
+        )
+        .await;
+        run(
+            "direct messages: chat interactions and author controls",
+            f,
+            messaging::direct_chat(&env),
+        )
+        .await;
+        run(
+            "direct messages: fresh groups, membership and leave",
+            f,
+            messaging::direct_groups(&env),
+        )
+        .await;
+        run("message history paging", f, messaging::history_paging(&env)).await;
+        run(
+            "reactions with a custom emoji",
+            f,
+            messaging::reactions_with_custom_emoji(&env),
+        )
+        .await;
+        run(
+            "read state and unread counts",
+            f,
+            messaging::read_state(&env),
+        )
+        .await;
+    }
     run(
         "upload, attach and download with Range",
         f,
@@ -281,12 +280,6 @@ async fn main() -> Result<()> {
     )
     .await;
     run(
-        "message and voice alerts: routing and device privacy",
-        f,
-        voice::alerts::run(&env),
-    )
-    .await;
-    run(
         "voice: join with audio and a 1080p share decoded by others",
         f,
         voice::media_flows(&env),
@@ -304,48 +297,56 @@ async fn main() -> Result<()> {
         voice::listen_only(&env),
     )
     .await;
-    run(
-        "voice: revoking SHARE_SCREEN stops a live share",
-        f,
-        voice::revoke_share(&env),
-    )
-    .await;
-    run(
-        "voice: admin failures during live media",
-        f,
-        voice::enforcement::run(&env),
-    )
-    .await;
-    run(
-        "voice: video churn keeps livekit-server's heap flat",
-        f,
-        voice::video_churn_stays_flat(&env),
-    )
-    .await;
-    run(
-        "voice: the seat survives a short disconnect",
-        f,
-        voice::seat_survives_disconnect(&env),
-    )
-    .await;
-    run(
-        "voice: kick and lost visibility remove the user",
-        f,
-        voice::kick_and_visibility(&env),
-    )
-    .await;
-    run(
-        "voice: the ripcord-voice-peer binary joins and publishes",
-        f,
-        voice::voice_peer_binary(&env),
-    )
-    .await;
-    run(
-        "voice: calls recover after livekit-server restarts",
-        f,
-        voice::livekit_restart(&env),
-    )
-    .await;
+    if !image_only {
+        run(
+            "message and voice alerts: routing and device privacy",
+            f,
+            voice::alerts::run(&env),
+        )
+        .await;
+        run(
+            "voice: revoking SHARE_SCREEN stops a live share",
+            f,
+            voice::revoke_share(&env),
+        )
+        .await;
+        run(
+            "voice: admin failures during live media",
+            f,
+            voice::enforcement::run(&env),
+        )
+        .await;
+        run(
+            "voice: video churn keeps livekit-server's heap flat",
+            f,
+            voice::video_churn_stays_flat(&env),
+        )
+        .await;
+        run(
+            "voice: the seat survives a short disconnect",
+            f,
+            voice::seat_survives_disconnect(&env),
+        )
+        .await;
+        run(
+            "voice: kick and lost visibility remove the user",
+            f,
+            voice::kick_and_visibility(&env),
+        )
+        .await;
+        run(
+            "voice: the ripcord-voice-peer binary joins and publishes",
+            f,
+            voice::voice_peer_binary(&env),
+        )
+        .await;
+        run(
+            "voice: calls recover after livekit-server restarts",
+            f,
+            voice::livekit_restart(&env),
+        )
+        .await;
+    }
     run("v2.8 database adoption", f, scenarios::v28_fixture(&env)).await;
     run(
         "v2.8 HTML messages served as Markdown",

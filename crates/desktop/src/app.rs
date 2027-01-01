@@ -1,6 +1,8 @@
 //! The window's root view: sign-in until a session connects, then chat. A
 //! saved session reconnects at launch without asking again.
 
+#[cfg(test)]
+mod tests;
 #[cfg(any(windows, test))]
 pub(crate) mod updates;
 #[cfg(any(windows, test))]

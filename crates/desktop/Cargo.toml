@@ -83,6 +83,7 @@ windows = { version = "0.62.2", features = [
 embed-resource = "3"
 
 [dev-dependencies]
+ripcord-client = { workspace = true, features = ["test-snapshot"] }
 tokio = { workspace = true, features = ["test-util"] }
 ed25519-dalek = "3"
 hex = "0.4"
@@ -90,7 +91,8 @@ semver = "1"
 sha2 = "0.11"
 gpui = { package = "gpui-pre", version = "=0.3.16", features = ["test-support"] }
 totp-rs = "6"
-# Tokens and permission changes for the livekit-server in tests/media.rs.
+# Ports, tokens and permission changes for the livekit-server in tests/media.rs.
+socket2 = "0.6"
 livekit-api = { version = "0.12.1", default-features = false, features = ["services", "access-token"] }
 livekit-protocol = "0.11"
 # The synthetic voice participant the flows talk to.

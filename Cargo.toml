@@ -2,6 +2,11 @@
 resolver = "3"
 members = ["crates/protocol", "crates/server", "crates/client", "crates/e2e", "crates/ffi", "crates/desktop"]
 
+# Test servers register real accounts. Keep the production password cost
+# without running the hashing loop in an unoptimised debug build.
+[profile.dev.package.argon2]
+opt-level = 3
+
 # Remove once upstream sends mute changes in publication order. The library
 # is the crates.io 0.13.0 source with only room/participant/mod.rs patched.
 [patch.crates-io]

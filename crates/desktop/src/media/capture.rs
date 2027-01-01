@@ -160,6 +160,19 @@ pub fn list_cameras() -> Vec<Camera> {
 /// Only an explicit new capture gets a new window after expiry.
 struct CaptureWindow(Option<SystemTime>);
 
+#[cfg(debug_assertions)]
+impl super::Snapshot {
+    /// Simulate sleep in the headless call without changing the system clock
+    /// or bypassing the normal expiry checks on callbacks and recovery.
+    pub fn age_captures_for_test(&self, elapsed: Duration) {
+        for sink in [&self.camera_sink, &self.screen_sink] {
+            let sink = sink.upgrade().expect("expected a running capture");
+            let mut window = sink.window.lock().unwrap();
+            *window.0.as_mut().expect("capture already expired") -= elapsed;
+        }
+    }
+}
+
 impl CaptureWindow {
     fn check(&mut self, now: SystemTime, connected: bool) -> bool {
         const LIMIT: Duration = Duration::from_secs(120);

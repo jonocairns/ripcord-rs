@@ -96,6 +96,8 @@ For local checks, `RIPCORD_E2E_ONLY='voice alerts' scripts/e2e.sh` tests message
 
 Retry only the release merge matching `version.txt` on `main`. If a CI check failed transiently, use **Re-run failed jobs** on the Preview packages run. If the tag already exists, confirm `bash scripts/preview/release-sha.sh` prints that run’s commit. A tagged PR can resume delivery without republishing. If the bot missed a subsequent feature merge, rerun Release Please to refresh the PR.
 
+`linux-native` and `linux-docker` share binaries from `linux` that expire after one day. After expiry, rerun `linux` and its dependent jobs on a PR. If either test blocked Preview before publication, use **Re-run all jobs** on that Preview packages run to rebuild both the test binaries and the other expired build artifacts. Never rerun a successful TestFlight upload.
+
 If the release exists but labelling failed, retry the failed job. It verifies the tag and repairs the labels. Stop if the tag points elsewhere or lacks a published release. Never move a published tag.
 
 If CI cannot pass on the merge, first confirm that neither the tag nor the GitHub Release exists and no publishing job is running. To abandon that unpublished batch, the owner should revert just the release PR’s version and changelog changes through a reviewed PR, remove `autorelease: pending` from the failed release PR, then merge the fix and rerun Release Please. Check that the replacement PR includes the entire unreleased batch. Leaving a merged PR marked pending blocks the next release PR.

@@ -19,6 +19,9 @@ pub mod net;
 pub mod settings;
 mod sounds;
 pub mod store;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
 pub mod theme;
 #[cfg(any(windows, test))]
 mod updates;
@@ -27,6 +30,8 @@ mod widgets;
 #[cfg(windows)]
 mod windows_clipboard;
 
+#[cfg(test)]
+use crate as desktop;
 use gpui::App;
 pub(crate) use theme::{apply_zoom, ui, ui_px};
 

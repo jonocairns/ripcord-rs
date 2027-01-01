@@ -9,6 +9,7 @@
 
 use std::{
     collections::HashMap,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     process::{Child, Command},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -34,6 +35,7 @@ use ripcord_desktop::media::{
     Allowed, Cmd, Frame, Join, P1080_60, P1080_120, P1440_30, Preset, Session, ShareSound,
     ShareSource, audio::Devices,
 };
+use socket2::{Domain, Socket, Type};
 
 const ROOM: &str = "media-test";
 const WAIT: Duration = Duration::from_secs(20);
@@ -53,16 +55,33 @@ impl Drop for LiveKit {
     }
 }
 
-fn free_port() -> u16 {
-    loop {
-        // LiveKit binds RTC on all interfaces, even with loopback signalling.
-        // A port free on localhost may be in TIME_WAIT on another interface.
-        let tcp = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-        let port = tcp.local_addr().unwrap().port();
-        if std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok() {
-            return port;
+// Match LiveKit's dual-stack RTC sockets. An IPv4-only probe can miss
+// IPv6 connections still in TIME_WAIT after the preceding call.
+fn bind_media(kind: Type, port: u16) -> std::io::Result<Socket> {
+    if let Ok(socket) = Socket::new(Domain::IPV6, kind, None) {
+        socket.set_only_v6(false)?;
+        socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
+        return Ok(socket);
+    }
+    let socket = Socket::new(Domain::IPV4, kind, None)?;
+    socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
+    Ok(socket)
+}
+
+fn free_port(exclude: u16) -> u16 {
+    for _ in 0..50 {
+        let tcp = bind_media(Type::STREAM, 0).unwrap();
+        let port = tcp.local_addr().unwrap().as_socket().unwrap().port();
+        if port == exclude {
+            continue;
+        }
+        match bind_media(Type::DGRAM, port) {
+            Ok(_) => return port,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(e) => panic!("probing LiveKit UDP port: {e}"),
         }
     }
+    panic!("no free LiveKit port")
 }
 
 fn start_livekit(port: u16) -> LiveKit {
@@ -72,7 +91,7 @@ fn start_livekit(port: u16) -> LiveKit {
             std::env::var("HOME").unwrap()
         )
     });
-    let rtc = free_port();
+    let rtc = free_port(port);
     let config = format!(
         "port: {port}\nbind_addresses: [\"127.0.0.1\"]\nrtc:\n  tcp_port: {rtc}\n  udp_port: {rtc}\n  use_external_ip: false\n  node_ip: 127.0.0.1\nkeys:\n  devkey: {SECRET}\nlogging:\n  level: warn\n"
     );
@@ -377,7 +396,7 @@ async fn call(codec: VideoCodec, audio: TrackSource) -> (LiveKit, Viewer, Sessio
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
-    let livekit = start_livekit(free_port());
+    let livekit = start_livekit(free_port(0));
     let url = format!("ws://127.0.0.1:{}", livekit.port);
     let viewer = Viewer::join(&url, codec, audio).await;
     let join = Join {
@@ -448,53 +467,6 @@ fn orange_corners(frame: &Frame) -> [bool; 2] {
     })
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs livekit-server; run by scripts/e2e.sh"]
-async fn mic_stops_while_the_media_worker_is_stalled() {
-    let (_livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
-    wait_until("live mic", || {
-        viewer.received(TrackSource::Microphone).loud > 50
-    })
-    .await;
-    let changes = session.subscribe();
-    let mut results = Vec::new();
-    for (name, stop, resume) in [
-        ("mute", Cmd::Transmit(false), Cmd::PushToTalk(0)),
-        ("PTT release", Cmd::Transmit(false), Cmd::Transmit(true)),
-        ("deafen", Cmd::Deafen(true), Cmd::Deafen(false)),
-    ] {
-        // Stop-share always notifies the UI. Hold that notification so the
-        // worker cannot take the next command, but both audio paths run.
-        let stall = changes.borrow();
-        session.send(Cmd::Share(None));
-        assert!(loud_in_a_second(&viewer).await > 50, "silent before {name}");
-        session.send(stop);
-        results.push((name, loud_in_a_second(&viewer).await));
-        assert!(matches!(
-            viewer.publication(TrackSource::Microphone),
-            Some((_, false))
-        ));
-        drop(stall);
-        session.send(resume);
-        assert!(loud_in_a_second(&viewer).await > 50, "silent after {name}");
-        assert!(matches!(
-            viewer.publication(TrackSource::Microphone),
-            Some((_, false))
-        ));
-    }
-    let stall = changes.borrow();
-    session.send(Cmd::Share(None));
-    assert!(loud_in_a_second(&viewer).await > 50);
-    let left = tokio::spawn(session.leave());
-    results.push(("leave", loud_in_a_second(&viewer).await));
-    assert!(!left.is_finished());
-    drop(stall);
-    left.await.unwrap();
-    eprintln!("Loud mic chunks per second during stall: {results:?}");
-    assert!(results.iter().all(|(_, loud)| *loud == 0));
-    viewer.room.close().await.unwrap();
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[ignore = "needs livekit-server; run by scripts/e2e.sh"]
 async fn a_quick_mic_toggle_keeps_the_last_state() {
@@ -550,77 +522,130 @@ async fn a_quick_mic_toggle_keeps_the_last_state() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs livekit-server; run by scripts/e2e.sh"]
-async fn deafen_and_leave_stop_playback_while_the_media_worker_is_stalled() {
-    let mut results = Vec::new();
+async fn audio_controls_cut_off_live_audio_while_the_media_worker_is_stalled() {
     for source in [TrackSource::Microphone, TrackSource::ScreenshareAudio] {
         let (_livekit, viewer, session) = call(VideoCodec::H264, source).await;
         if source == TrackSource::ScreenshareAudio {
             watch(&session, &viewer).await;
         }
-        wait_until("audible remote tone", || session.fake_playback().loud > 50).await;
+        let meter = session.fake_playback_meter();
+        wait_until("audio in both directions", || {
+            meter().loud > 50 && viewer.received(TrackSource::Microphone).loud > 50
+        })
+        .await;
+        assert!(meter().mic_sent > 0);
         let changes = session.subscribe();
-        let stall = changes.borrow();
-        session.send(Cmd::Share(None));
+        // Stop-share always notifies the UI. Hold that notification so the
+        // worker cannot take the next command, but both audio paths run.
+        let stall_worker = || {
+            let stall = changes.borrow();
+            session.send(Cmd::Share(None));
+            stall
+        };
+        let mic_live = async || {
+            assert!(loud_in_a_second(&viewer).await > 50);
+            assert!(matches!(
+                viewer.publication(TrackSource::Microphone),
+                Some((_, false))
+            ));
+        };
+        // Count new sends immediately. Allow one local audio buffer to
+        // drain, and measure playback while the peer checks the mic.
+        let cutoff = async |control: &str, stop_playback: bool| {
+            let sent = meter().mic_sent;
+            let (loud, before) = tokio::join!(loud_in_a_second(&viewer), async {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                meter()
+            });
+            let after = meter();
+            let fresh = after.mic_sent - sent;
+            let played = after.nonzero - before.nonzero;
+            eprintln!(
+                "{source:?} {control}: newly sent={fresh}, loud at peer after drain={loud}, played={played}"
+            );
+            assert_eq!((fresh, loud), (0, 0), "{control}: mic cutoff");
+            assert!(after.chunks - before.chunks > 50);
+            if stop_playback {
+                assert_eq!(played, 0, "{control}: local playback");
+            } else {
+                assert!(
+                    after.loud - before.loud > 50,
+                    "{control}: lost the remote tone"
+                );
+            }
+            after
+        };
+        if source == TrackSource::Microphone {
+            for (name, resume) in [
+                ("mute", Cmd::PushToTalk(0)),
+                ("PTT release", Cmd::Transmit(true)),
+            ] {
+                let stall = stall_worker();
+                mic_live().await;
+                session.send(Cmd::Transmit(false));
+                cutoff(name, false).await;
+                assert!(matches!(
+                    viewer.publication(TrackSource::Microphone),
+                    Some((_, false))
+                ));
+                drop(stall);
+                // Once the worker resumes, the next stall's live sample
+                // proves the peer hears this press before we stop it again.
+                let sent = meter().mic_sent;
+                session.send(resume);
+                wait_until("mic resumed", || meter().mic_sent > sent).await;
+            }
+        }
+        let stall = stall_worker();
         // A stale undeafen, then a device reopen, must not restore playback
         // while the worker catches up to the latest command.
         session.send(Cmd::Deafen(false));
         session.send(Cmd::Devices(Devices::default()));
-        assert!(loud_in_a_second(&viewer).await > 50);
+        mic_live().await;
         session.send(Cmd::Deafen(true));
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let before = session.fake_playback();
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let during = session.fake_playback();
-        assert!(during.chunks - before.chunks > 50);
+        let during = cutoff("deafen", true).await;
         assert!(matches!(
             viewer.publication(TrackSource::Microphone),
             Some((_, false))
         ));
         drop(stall);
+        // The stale command can mute the publication early. A reply on
+        // the same queue proves the worker also finished reopening devices.
+        tokio::time::timeout(WAIT, session.subscribe_room())
+            .await
+            .expect("worker did not finish reopening devices")
+            .unwrap();
         wait_until("queued deafen applied", || {
             matches!(viewer.publication(TrackSource::Microphone), Some((_, true)))
         })
         .await;
         tokio::time::sleep(Duration::from_millis(250)).await;
-        let after = session.fake_playback();
+        let after = meter();
+        assert_eq!(
+            after.nonzero, during.nonzero,
+            "playback resumed during device reopen"
+        );
+        assert_eq!(
+            after.mic_sent, during.mic_sent,
+            "mic resumed during device reopen"
+        );
         session.send(Cmd::Deafen(false));
-        wait_until("remote tone after undeafen", || {
-            session.fake_playback().loud > after.loud + 30
+        wait_until("both directions after undeafen", || {
+            meter().loud > after.loud + 30 && meter().mic_sent > after.mic_sent
         })
         .await;
-        assert!(loud_in_a_second(&viewer).await > 50);
 
-        let playback = session.fake_playback_meter();
-        let stall = changes.borrow();
-        session.send(Cmd::Share(None));
-        let playing = playback();
-        wait_until("remote tone during stall", || {
-            playback().loud > playing.loud + 30
-        })
-        .await;
+        let stall = stall_worker();
+        let playing = meter();
+        mic_live().await;
+        assert!(meter().loud > playing.loud + 30);
         let left = tokio::spawn(session.leave());
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let leaving = playback();
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let stopped = playback();
-        assert!(stopped.chunks - leaving.chunks > 50);
+        cutoff("leave", true).await;
         assert!(!left.is_finished());
         drop(stall);
         left.await.unwrap();
-        results.push((
-            source,
-            during.nonzero - before.nonzero,
-            after.nonzero - during.nonzero,
-            stopped.nonzero - leaving.nonzero,
-        ));
         viewer.room.close().await.unwrap();
     }
-    eprintln!("Nonzero speaker chunks on deafen, recovery and leave: {results:?}");
-    assert!(
-        results
-            .iter()
-            .all(|(_, during, after, left)| (*during, *after, *left) == (0, 0, 0))
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -820,16 +845,14 @@ async fn advanced_noise_suppression_switches_on_the_live_mic() {
 async fn mic_mute_deafen_share_watch_and_revoke() {
     let (livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
 
-    // The mic reaches the other participant, and their speech shows as
-    // speaking.
+    // Both tones are continuous. A change to one speaker must not hide the other.
     wait_until("the desktop's mic to sound at the viewer", || {
         viewer.received(TrackSource::Microphone).loud > 50
     })
     .await;
-    wait_until("the viewer to show as speaking", || {
-        session.read(|s| s.speaking.contains("viewer"))
-    })
-    .await;
+    let both_speaking =
+        || session.read(|s| s.speaking.contains("viewer") && s.speaking.contains("desktop"));
+    wait_until("both participants speaking", both_speaking).await;
 
     // Mute and deafen both silence the mic and mute its publication.
     for (mute, unmute, deafen) in [
@@ -846,6 +869,10 @@ async fn mic_mute_deafen_share_watch_and_revoke() {
         .await;
         let before = session.fake_playback();
         assert_eq!(loud_in_a_second(&viewer).await, 0, "the mic is silent");
+        wait_until("only the viewer speaking", || {
+            session.read(|s| s.speaking.contains("viewer") && !s.speaking.contains("desktop"))
+        })
+        .await;
         let after = session.fake_playback();
         assert!(after.chunks - before.chunks > 100);
         if deafen {
@@ -877,6 +904,7 @@ async fn mic_mute_deafen_share_watch_and_revoke() {
             played > 50,
             "only {played} loud chunks after unmute/undeafen"
         );
+        wait_until("both participants speaking again", both_speaking).await;
     }
 
     // Changing devices reopens them without republishing the mic, which
@@ -938,11 +966,16 @@ async fn mic_mute_deafen_share_watch_and_revoke() {
     // a hardware-dependent minimum FPS on shared CI machines.
     let presets = [P1080_120, P1440_30].into_iter();
     #[cfg(windows)]
-    let presets = presets.chain(
-        ripcord_desktop::media::SCREEN_PRESETS
-            .into_iter()
-            .filter(|p| ![P1080_60, P1080_120, P1440_30].contains(p)),
-    );
+    let presets = {
+        use ripcord_desktop::media::{P720_30, P1440_60, SCREEN_PRESETS};
+        // Cover every size and rate plus the highest bitrate on PRs. The
+        // full Windows regression also measures every intermediate pairing.
+        let sample = std::env::var("RIPCORD_SAMPLE_PRESETS").as_deref() == Ok("1");
+        presets.chain(SCREEN_PRESETS.into_iter().filter(move |p| {
+            ![P1080_60, P1080_120, P1440_30].contains(p)
+                && (!sample || [P720_30, P1440_60].contains(p))
+        }))
+    };
     for preset in presets {
         let (old_audio, _) = viewer.publication(TrackSource::ScreenshareAudio).unwrap();
         session.send(Cmd::Share(Some((
