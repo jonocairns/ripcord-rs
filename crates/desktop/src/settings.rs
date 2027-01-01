@@ -201,6 +201,11 @@ fn input(
     })
 }
 
+struct Enrolment {
+    setup: TotpSetupOutput,
+    qr: Option<Arc<gpui::RenderImage>>,
+}
+
 pub struct SettingsView {
     #[cfg(debug_assertions)]
     library: Option<Entity<crate::library::Library>>,
@@ -229,7 +234,7 @@ pub struct SettingsView {
     /// `Me::totp_enabled` holds until the next `ready`, so enrolment here
     /// tracks its own result.
     totp_enabled: bool,
-    totp_setup: Option<TotpSetupOutput>,
+    totp_setup: Option<Enrolment>,
     /// Codes from a confirmed enrolment or a regeneration, shown in their
     /// own step until the user says they saved them.
     recovery_codes: Vec<String>,
@@ -477,6 +482,7 @@ impl SettingsView {
         })
         .detach();
         cx.on_release(|this, cx| {
+            this.clear_totp_setup(cx);
             if this.recording.is_some()
                 && let Some(voice) = this.voice(cx)
             {
@@ -1389,6 +1395,12 @@ impl SettingsView {
         }
     }
 
+    fn clear_totp_setup(&mut self, cx: &mut gpui::App) {
+        if let Some(image) = self.totp_setup.take().and_then(|s| s.qr) {
+            cx.drop_image(image, None);
+        }
+    }
+
     /// Opens a security form, or closes it. Either way the security fields
     /// start empty and an unconfirmed 2FA setup is dropped.
     fn toggle_security_form(
@@ -1406,7 +1418,7 @@ impl SettingsView {
         ] {
             input.update(cx, |i, cx| i.set_value("", window, cx));
         }
-        self.totp_setup = None;
+        self.clear_totp_setup(cx);
         self.security_form = (self.security_form != Some(form)).then_some(form);
         self.focus.focus(window, cx);
         cx.notify();
@@ -1422,16 +1434,25 @@ impl SettingsView {
             window,
             cx,
             |this, setup, window, cx| {
-                this.totp_setup = Some(setup);
+                // The URI contains a credential. Render once, outside the shared image cache.
+                let qr = setup
+                    .uri
+                    .starts_with("otpauth://totp/")
+                    .then(|| qrcode::QrCode::new(setup.uri.as_bytes()).ok())
+                    .flatten()
+                    .map(|code| {
+                        let pixels = code
+                            .render::<image::Rgba<u8>>()
+                            .min_dimensions(600, 600)
+                            .build();
+                        Arc::new(gpui::RenderImage::new([image::Frame::new(pixels)]))
+                    });
+                this.clear_totp_setup(cx);
+                this.totp_setup = Some(Enrolment { setup, qr });
                 this.clear_totp_inputs(window, cx);
                 cx.notify();
             },
         );
-    }
-
-    /// The secret of a started enrolment, for tests.
-    pub fn totp_secret(&self) -> Option<&str> {
-        self.totp_setup.as_ref().map(|s| s.secret.as_str())
     }
 
     pub fn totp_enabled(&self) -> bool {
@@ -1439,7 +1460,7 @@ impl SettingsView {
     }
 
     pub fn confirm_totp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(setup) = &self.totp_setup else {
+        let Some(Enrolment { setup, .. }) = &self.totp_setup else {
             return;
         };
         let params = TotpConfirmParams {
@@ -1450,7 +1471,7 @@ impl SettingsView {
         let codes = setup.recovery_codes.clone();
         call_renewing::<TotpConfirm, _>(&self.client, params, window, cx, |this, window, cx| {
             this.totp_enabled = true;
-            this.totp_setup = None;
+            this.clear_totp_setup(cx);
             this.recovery_codes = codes;
             this.security_form = None;
             this.clear_totp_inputs(window, cx);
@@ -1484,6 +1505,42 @@ impl SettingsView {
                 cx.notify();
             },
         );
+    }
+
+    fn download_codes(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = cx.prompt_for_new_path(
+            &std::env::home_dir().unwrap_or_default(),
+            Some("ripcord-recovery-codes.txt"),
+        );
+        let codes = self.recovery_codes.join("\n");
+        let executor = cx.background_executor().clone();
+        window
+            .spawn(cx, async move |cx| {
+                let saved = match path.await {
+                    Ok(Ok(None)) => return,
+                    Ok(Ok(Some(path))) => executor
+                        .spawn(async move {
+                            use std::io::Write as _;
+                            // Publish only a complete file, private to its owner on Unix.
+                            let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+                            file.write_all(codes.as_bytes())?;
+                            file.persist(path)?;
+                            std::io::Result::Ok(())
+                        })
+                        .await
+                        .is_ok(),
+                    _ => false,
+                };
+                let _ = cx.update(|window, cx| {
+                    let notice = if saved {
+                        Notification::success("Recovery codes saved")
+                    } else {
+                        Notification::error("Could not save recovery codes. Try another location.")
+                    };
+                    window.push_notification(notice, cx);
+                });
+            })
+            .detach();
     }
 
     // Server.
@@ -2149,21 +2206,73 @@ impl SettingsView {
                                 ),
                         ),
                 )
-        } else if let Some(setup) = &self.totp_setup {
+        } else if let Some(Enrolment { setup, qr }) = &self.totp_setup {
             v_flex()
-                .gap(space::SM)
-                .child(div().type_role(Type::Label).child(
-                    "Add this secret to your authenticator app, then enter the code it shows.",
-                ))
+                .gap(space::MD)
                 .child(
-                    div()
-                        .id("totp-secret")
-                        .aria_label("Authenticator secret")
-                        .p(space::SM)
-                        .rounded(radius::CONTROL)
-                        .bg(colors.raised)
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .child(setup.secret.clone()),
+                    h_flex()
+                        .gap(space::LG)
+                        .when(stacked, |row| row.flex_col().items_start())
+                        .when_some(qr.clone(), |row, image| {
+                            row.child(
+                                img(image)
+                                    .size(ui(192.))
+                                    .flex_none()
+                                    .debug_selector(|| "totp-qr".into())
+                                    .aria_label("Scan with your authenticator app"),
+                            )
+                        })
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .gap(space::SM)
+                                .when(!stacked, |col| col.flex_1())
+                                .child(heading(if qr.is_some() {
+                                    "Scan with your authenticator app"
+                                } else {
+                                    "Add this key to your authenticator app"
+                                }))
+                                .child(
+                                    div()
+                                        .type_role(Type::Label)
+                                        .text_color(colors.secondary)
+                                        .child(if qr.is_some() {
+                                            "Can’t scan? Enter this setup key instead."
+                                        } else {
+                                            "The QR code is unavailable. Use manual setup instead."
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .id("totp-secret")
+                                        .aria_label("Authenticator secret")
+                                        .flex_wrap()
+                                        .gap_x(space::SM)
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .children(setup.secret.as_bytes().chunks(4).map(|group| {
+                                            div().child(String::from_utf8_lossy(group).into_owned())
+                                        })),
+                                )
+                                .child(
+                                    widgets::button("copy-totp-key")
+                                        .outline()
+                                        .self_start()
+                                        .icon(IconName::Copy)
+                                        .label("Copy key")
+                                        .debug_selector(|| "copy-totp-key".into())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            if let Some(enrolment) = &this.totp_setup {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    enrolment.setup.secret.clone(),
+                                                ));
+                                                window.push_notification(
+                                                    Notification::success("Setup key copied"),
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                ),
+                        ),
                 )
                 .child(field("Authenticator code", &self.inputs.totp_code))
                 .child(
@@ -2355,7 +2464,7 @@ impl SettingsView {
                         .child(heading("Save your recovery codes")),
                 )
                 .child(div().type_role(Type::Label).child(
-                    "You'll only see these once. Save them somewhere safe. Each code signs in once if you lose your authenticator.",
+                    "Each code signs you in once if you lose your authenticator. You won’t see these again. Keep the plain text file or copied codes somewhere private.",
                 ))
                 .child(
                     h_flex()
@@ -2373,6 +2482,22 @@ impl SettingsView {
                             self.recovery_codes
                                 .iter()
                                 .map(|code| div().w(ui(150.)).child(code.clone())),
+                        ),
+                )
+                .child(
+                    h_flex().flex_wrap().gap(space::SM)
+                        .child(
+                            widgets::button("copy-codes").outline().icon(IconName::Copy)
+                                .label("Copy all").debug_selector(|| "copy-codes".into())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(this.recovery_codes.join("\n")));
+                                    window.push_notification(Notification::success("Recovery codes copied"), cx);
+                                })),
+                        )
+                        .child(
+                            widgets::button("download-codes").outline().icon(IconName::Download)
+                                .label("Download .txt").debug_selector(|| "download-codes".into())
+                                .on_click(cx.listener(|this, _, window, cx| this.download_codes(window, cx))),
                         ),
                 )
                 .child(
