@@ -33,12 +33,18 @@ app_workflow() {
 # --no-renames lists a move as both paths. No diff at all runs everything.
 paths=$(git -c core.quotePath=false diff --no-renames --name-only "$base" HEAD)
 [ -n "$paths" ] || { all_apps; website=true; }
+# A release merge still runs Linux and Windows unconditionally in CI.
+if grep -qxF version.txt <<<"$paths" &&
+    python3 "$(dirname "${BASH_SOURCE[0]}")/release-only.py" "$base" <<<"$paths"; then
+  release=true
+  paths=''
+fi
 while IFS= read -r path; do
   case "$path" in
     website/* | docs/self-hosting.md | docs/windows-updates.md | .github/workflows/website.yml) website=true ;;
     # The selector tests run on every PR, including when no suite is selected.
     scripts/suites.sh | scripts/suites-test.sh) ;;
-    release-please-config.json | .github/workflows/release-please.yml) release=true ;;
+    scripts/release-only.py | release-please-config.json | .github/workflows/release-please.yml) release=true ;;
     .github/workflows/ci.yml)
       if ! before=$(app_workflow "$base") || ! after=$(app_workflow HEAD) || [[ $before != "$after" ]]; then
         linux=true windows=true

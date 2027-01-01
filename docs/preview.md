@@ -4,6 +4,8 @@ Merge features without waiting for a deployment. Use conventional commit titles 
 
 The first release is `0.2.0`, starting with the mixer and diagnostics after `143b4b0`. There is no previous version tag. The release PR updates `version.txt`, the Release Please manifest, the Rust crates and lockfile, and both iOS Preview targets. Run `bash scripts/preview/release-test.sh` with Python 3.11+ and jq to check the versions and rehearse the release gates offline.
 
+When the diff contains only those version bumps and a matching changelog entry, PR CI runs the release checks without rebuilding the apps. Any other change, even a dependency edit in the same lockfile, goes through normal suite selection.
+
 Preview checks that the exact push merged the release bot’s PR from this repository. Only the owner can push to `main` or rerun delivery. The desktop binaries, iOS Rust framework and generic server image compile alongside Linux and Windows CI. These intermediate Actions artifacts are public and contain no server address. Only after both suites pass can the workflow publish the GitHub Release. Signing and delivery require its tag to resolve to that merge. Run [Apple tests](../README.md#development) before merging affected changes. Preview does not repeat them or need a personal Mac online.
 
 Feature merges leave the release version unchanged, so they do not interrupt delivery. Wait for that delivery to finish before merging another **release** PR. A newer version on `main` blocks the older release’s upload and transfer. Preview runs are serialized.

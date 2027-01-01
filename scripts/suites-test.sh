@@ -31,6 +31,7 @@ every='linux windows mac-desktop mac-ios'
 expect '' docs/plan.md AGENTS.md
 expect '' docs/website.md docs/preview.md
 expect '' scripts/suites.sh scripts/suites-test.sh
+expect 'release' scripts/release-only.py
 expect 'release' release-please-config.json
 expect 'release' .github/workflows/release-please.yml
 expect 'release website' release-please-config.json scripts/suites.sh website/src/pages/index.astro
@@ -54,6 +55,40 @@ expect "$every" crates/protocol/src/event.rs
 expect "$every" Cargo.lock
 expect "$every" something/new
 expect "$every" ios/Ripcord/ChatView.swift crates/desktop/src/chat.rs
+
+# Release Please bumps only workspace packages, even when a dependency has
+# the same version. Check the committed diff, not the working tree.
+git switch -qc versions main
+mkdir ios
+printf '[workspace]\nmembers = ["crates/server"]\n' >Cargo.toml
+release_files() {
+  echo "$1" >version.txt
+  printf '{".":"%s"}\n' "$1" >.release-please-manifest.json
+  printf '[package]\nname = "ripcord-server"\nversion = "%s"\n[dependencies]\nother = "1.0.0"\n' "$1" >crates/server/Cargo.toml
+  printf '[[package]]\nname = "ripcord-server"\nversion = "%s"\n\n[[package]]\nname = "other"\nversion = "1.0.0"\nsource = "registry"\n' "$1" >Cargo.lock
+  printf '        MARKETING_VERSION: %s # x-release-please-version\n' "$1" "$1" >ios/preview.yml
+}
+release_files 1.0.0
+printf '# Changelog\n\n## 1.0.0 (date)\nOld notes\n' >CHANGELOG.md
+git add . && git commit -qm versions
+git switch -qc release
+release_files 1.1.0
+printf '# Changelog\n\n## [1.1.0](link) (date)\n\nNew notes\n\n## 1.0.0 (date)\nOld notes\n' >CHANGELOG.md
+git commit -qam release
+echo 'uncommitted' >>Cargo.lock
+[ "$(bash "$script" --names HEAD^1)" = release ]
+git restore Cargo.lock
+for path in Cargo.lock crates/server/Cargo.toml ios/preview.yml CHANGELOG.md crates/server/src/moved.rs; do
+  git switch -qc mixed release
+  case "$path" in
+    Cargo.lock | */Cargo.toml) sed -i.bak 's/1\.0\.0/1.1.0/' "$path" ;;
+    CHANGELOG.md) sed -i.bak 's/1\.1\.0/1.2.0/' "$path" ;;
+    *) echo change >>"$path" ;;
+  esac
+  git commit -qam mixed
+  [ "$(bash "$script" --names versions | xargs)" = "$every" ] || { echo "Missed $path" >&2; exit 1; }
+  git switch -q release && git branch -qD mixed
+done
 
 # Editing selection must not disable checks for edits to the actual build jobs.
 git switch -qc workflow main
