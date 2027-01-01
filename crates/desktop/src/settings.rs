@@ -206,6 +206,22 @@ struct Enrolment {
     qr: Option<Arc<gpui::RenderImage>>,
 }
 
+fn copy_credential(text: &str, success: &'static str, window: &mut Window, cx: &mut gpui::App) {
+    // GPUI doesn't report failed writes, including a busy Windows clipboard.
+    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+    let notice = if cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .as_deref()
+        == Some(text)
+    {
+        Notification::success(success)
+    } else {
+        Notification::warning("Could not verify the copy. Check what you paste or try again.")
+    };
+    window.push_notification(notice, cx);
+}
+
 pub struct SettingsView {
     #[cfg(debug_assertions)]
     library: Option<Entity<crate::library::Library>>,
@@ -2262,11 +2278,10 @@ impl SettingsView {
                                         .debug_selector(|| "copy-totp-key".into())
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             if let Some(enrolment) = &this.totp_setup {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    enrolment.setup.secret.clone(),
-                                                ));
-                                                window.push_notification(
-                                                    Notification::success("Setup key copied"),
+                                                copy_credential(
+                                                    &enrolment.setup.secret,
+                                                    "Setup key copied",
+                                                    window,
                                                     cx,
                                                 );
                                             }
@@ -2485,19 +2500,33 @@ impl SettingsView {
                         ),
                 )
                 .child(
-                    h_flex().flex_wrap().gap(space::SM)
+                    h_flex()
+                        .flex_wrap()
+                        .gap(space::SM)
                         .child(
-                            widgets::button("copy-codes").outline().icon(IconName::Copy)
-                                .label("Copy all").debug_selector(|| "copy-codes".into())
+                            widgets::button("copy-codes")
+                                .outline()
+                                .icon(IconName::Copy)
+                                .label("Copy all")
+                                .debug_selector(|| "copy-codes".into())
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(this.recovery_codes.join("\n")));
-                                    window.push_notification(Notification::success("Recovery codes copied"), cx);
+                                    copy_credential(
+                                        &this.recovery_codes.join("\n"),
+                                        "Recovery codes copied",
+                                        window,
+                                        cx,
+                                    );
                                 })),
                         )
                         .child(
-                            widgets::button("download-codes").outline().icon(IconName::Download)
-                                .label("Download .txt").debug_selector(|| "download-codes".into())
-                                .on_click(cx.listener(|this, _, window, cx| this.download_codes(window, cx))),
+                            widgets::button("download-codes")
+                                .outline()
+                                .icon(IconName::Download)
+                                .label("Download .txt")
+                                .debug_selector(|| "download-codes".into())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.download_codes(window, cx)
+                                })),
                         ),
                 )
                 .child(
