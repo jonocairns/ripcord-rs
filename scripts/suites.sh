@@ -6,6 +6,7 @@
 #   windows      CI
 #   mac-desktop  scripts/check.sh and scripts/e2e.sh on the Mac
 #   mac-ios      scripts/e2e-ios.sh on the Mac
+#   release      release checks in the CI selector
 #   website      static checks in CI, production build on Pages
 # The Mac is macbook-pro-4-amp-app and runs trusted code only. For anyone
 # else's code, or when it is offline, a full regression on GitHub covers both
@@ -17,8 +18,17 @@ names=false
 [ "${1:-}" = --names ] && { names=true; shift; }
 base=$(git merge-base "${1:-main}" HEAD)
 
-linux=false windows=false mac_desktop=false mac_ios=false website=false
+linux=false windows=false mac_desktop=false mac_ios=false release=false website=false
 all_apps() { linux=true windows=true mac_desktop=true mac_ios=true; }
+
+# Compare the shared workflow outside the two non-platform jobs. Keep changes
+# to triggers, shared settings and build jobs on the Linux and Windows path.
+app_workflow() {
+  git show "$1:.github/workflows/ci.yml" 2>/dev/null | awk '
+    /^[^ #]|^  [^ ]/ { skip = /^  (select|website):$/ }
+    !skip && NF && !/^#/ { print }
+  '
+}
 
 # --no-renames lists a move as both paths. No diff at all runs everything.
 paths=$(git -c core.quotePath=false diff --no-renames --name-only "$base" HEAD)
@@ -26,6 +36,13 @@ paths=$(git -c core.quotePath=false diff --no-renames --name-only "$base" HEAD)
 while IFS= read -r path; do
   case "$path" in
     website/* | docs/self-hosting.md | docs/windows-updates.md | .github/workflows/website.yml) website=true ;;
+    # The selector tests run on every PR, including when no suite is selected.
+    scripts/suites.sh | scripts/suites-test.sh) ;;
+    release-please-config.json | .github/workflows/release-please.yml) release=true ;;
+    .github/workflows/ci.yml)
+      if ! before=$(app_workflow "$base") || ! after=$(app_workflow HEAD) || [[ $before != "$after" ]]; then
+        linux=true windows=true
+      fi ;;
     '' | docs/*.md | README.md | PRD.md | AGENTS.md) ;;
     Dockerfile | .dockerignore | scripts/docker-e2e.sh) linux=true ;;
     ios/* | scripts/e2e-ios.sh | crates/ffi/*) linux=true mac_ios=true ;;
@@ -48,4 +65,5 @@ suite $linux linux 'automatic CI'
 suite $windows windows 'automatic CI'
 suite $mac_desktop mac-desktop "scripts/check.sh && scripts/e2e.sh, RIPCORD_SKIP_DESKTOP unset, $mac"
 suite $mac_ios mac-ios "scripts/e2e-ios.sh, RIPCORD_IOS_SHARD unset, $mac"
+suite $release release 'release selection, versions and signing checks in CI'
 suite $website website 'in website/: npm ci && npm run check && npm run build && python3 check-links.py'

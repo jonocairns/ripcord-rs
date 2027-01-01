@@ -54,19 +54,21 @@ jobs:
         env:
           WINDOWS_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_only }}
         run: |
-          windows=true linux=true website=false
+          windows=true linux=true release=true website=false
           if [[ $WINDOWS_ONLY == true ]]; then
             linux=false
           elif [[ $GITHUB_EVENT_NAME == pull_request ]]; then
             suites=$(scripts/suites.sh --names HEAD^1)
             grep -qx windows <<<"$suites" || windows=false
             grep -qx linux <<<"$suites" || linux=false
+            grep -Eqx 'linux|release' <<<"$suites" || release=false
             grep -qx website <<<"$suites" && website=true
           fi
-          printf 'windows=%s\nlinux=%s\nwebsite=%s\n' "$windows" "$linux" "$website" | tee -a "$GITHUB_OUTPUT"
+          printf 'windows=%s\nlinux=%s\nrelease=%s\nwebsite=%s\n' "$windows" "$linux" "$release" "$website" | tee -a "$GITHUB_OUTPUT"
       - name: Test release selection and check package versions
-        if: github.event_name != 'workflow_dispatch' && steps.jobs.outputs.linux == 'true'
+        if: github.event_name != 'workflow_dispatch' && steps.jobs.outputs.release == 'true'
         run: |
+          jq -e '.packages["."]' release-please-config.json >/dev/null
           bash scripts/preview/release-test.sh
           bash scripts/windows/release-test.sh
 
