@@ -1958,10 +1958,6 @@ impl Worker {
                     });
                 }
             }
-            RoomEvent::ActiveSpeakersChanged { speakers } => {
-                let speaking = speakers.iter().map(|p| p.identity().to_string()).collect();
-                self.shared.update(|s| s.speaking = speaking);
-            }
             RoomEvent::ParticipantPermissionChanged {
                 participant: Participant::Local(_),
                 permission: Some(permission),
@@ -2101,8 +2097,18 @@ impl Worker {
         let mut start = Vec::new();
         let mut videos = Vec::new();
         let mut muted_videos = HashSet::new();
+        // LiveKit reports changes, not the whole set of speakers. Read the
+        // current participants so a second speaker doesn't erase the first.
+        let mut speaking = HashSet::new();
+        let local = self.room.local_participant();
+        if local.is_speaking() {
+            speaking.insert(local.identity().to_string());
+        }
         let participants = self.room.remote_participants();
         for participant in participants.values() {
+            if participant.is_speaking() {
+                speaking.insert(participant.identity().to_string());
+            }
             for publication in participant.track_publications().values() {
                 if publication.kind() != TrackKind::Video {
                     continue;
@@ -2179,7 +2185,8 @@ impl Worker {
         let mut snapshot = self.shared.snapshot.lock().unwrap();
         let count = snapshot.watching.len();
         snapshot.watching.retain(|sid, _| selected(sid));
-        let changed = snapshot.videos != videos
+        let changed = snapshot.speaking != speaking
+            || snapshot.videos != videos
             || snapshot.muted_videos != muted_videos
             || count != snapshot.watching.len()
             || count != watching.len();
@@ -2200,6 +2207,7 @@ impl Worker {
                 probe
             });
         }
+        snapshot.speaking = speaking;
         snapshot.videos = videos;
         snapshot.muted_videos = muted_videos;
         drop(snapshot);

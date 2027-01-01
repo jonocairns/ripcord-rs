@@ -851,16 +851,14 @@ async fn advanced_noise_suppression_switches_on_the_live_mic() {
 async fn mic_mute_deafen_share_watch_and_revoke() {
     let (livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
 
-    // The mic reaches the other participant, and their speech shows as
-    // speaking.
+    // Both tones are continuous. A change to one speaker must not hide the other.
     wait_until("the desktop's mic to sound at the viewer", || {
         viewer.received(TrackSource::Microphone).loud > 50
     })
     .await;
-    wait_until("the viewer to show as speaking", || {
-        session.read(|s| s.speaking.contains("viewer"))
-    })
-    .await;
+    let both_speaking =
+        || session.read(|s| s.speaking.contains("viewer") && s.speaking.contains("desktop"));
+    wait_until("both participants speaking", both_speaking).await;
 
     // Mute and deafen both silence the mic and mute its publication.
     for (mute, unmute, deafen) in [
@@ -877,6 +875,10 @@ async fn mic_mute_deafen_share_watch_and_revoke() {
         .await;
         let before = session.fake_playback();
         assert_eq!(loud_in_a_second(&viewer).await, 0, "the mic is silent");
+        wait_until("only the viewer speaking", || {
+            session.read(|s| s.speaking.contains("viewer") && !s.speaking.contains("desktop"))
+        })
+        .await;
         let after = session.fake_playback();
         assert!(after.chunks - before.chunks > 100);
         if deafen {
@@ -908,6 +910,7 @@ async fn mic_mute_deafen_share_watch_and_revoke() {
             played > 50,
             "only {played} loud chunks after unmute/undeafen"
         );
+        wait_until("both participants speaking again", both_speaking).await;
     }
 
     // Changing devices reopens them without republishing the mic, which
