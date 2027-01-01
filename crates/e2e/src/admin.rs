@@ -1119,6 +1119,21 @@ pub async fn moderation(env: &Env) -> Result<()> {
         password: password.into(),
         ..Default::default()
     };
+    // Sign in on another device. A password reset must invalidate both
+    // that session and an outstanding challenge, without disabling 2FA.
+    let LoginResponse::TwoFactorRequired { challenge_token } =
+        auth.login(&uma_login(&chosen)).await?
+    else {
+        bail!("uma needs 2FA")
+    };
+    let device = auth
+        .verify_2fa(&Verify2faRequest {
+            challenge_token,
+            code: fresh_totp_code(&setup.secret, &mut used).await?,
+            is_recovery_code: false,
+        })
+        .await?;
+    auth.connect(&device.token).await?;
     let LoginResponse::TwoFactorRequired { challenge_token } =
         auth.login(&uma_login(&chosen)).await?
     else {
@@ -1128,6 +1143,10 @@ pub async fn moderation(env: &Env) -> Result<()> {
     olive
         .request::<ResetUserPassword>(reset(&temporary))
         .await?;
+    expect_err(
+        auth.refresh(&device.refresh_token).await,
+        ErrorCode::Unauthorized,
+    )?;
     expect_err(
         auth.refresh(&tokens.refresh_token).await,
         ErrorCode::Unauthorized,

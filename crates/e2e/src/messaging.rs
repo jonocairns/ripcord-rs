@@ -1285,7 +1285,7 @@ pub async fn read_state(env: &Env) -> Result<()> {
     // refresh_tokens() renews the pair for HTTP routes such as uploads, and
     // the connection carries on. Replaying `before` here would count as a
     // lost-response retry and supersede the client's new refresh token, so
-    // the single-use rule stays covered by refresh_rotation.
+    // the single-use rule stays covered by register_and_login.
     let before = client.tokens();
     let fresh = client.refresh_tokens().await?;
     ensure(

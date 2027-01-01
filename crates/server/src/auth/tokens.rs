@@ -265,3 +265,53 @@ pub async fn rotate_credentials(
         .await?;
     Ok(version)
 }
+
+#[tokio::test]
+async fn replay_after_grace_revokes_only_the_retried_family() -> anyhow::Result<()> {
+    let config = crate::config::Config {
+        data_dir: std::env::temp_dir().join(format!("rc-refresh-{}", uuid::Uuid::now_v7())),
+        listen: "127.0.0.1:0".parse()?,
+        login_attempts_per_minute: 10,
+        idle_timeout: std::time::Duration::from_secs(60),
+        preview_test_port: None,
+        trusted_proxies: vec![],
+    };
+    std::fs::create_dir(&config.data_dir)?;
+    let db = crate::db::Db::open(&config.db_path()).await?;
+    crate::seed::seed_if_empty(&db).await?;
+    let state = AppState::new(&config, db).await?;
+    let first = issue(&state, 1, 0).await.unwrap();
+    let other_device = issue(&state, 1, 0).await.unwrap();
+    let lost = refresh(&state, &first.refresh_token).await.unwrap();
+    let retried = refresh(&state, &first.refresh_token).await.unwrap();
+    assert!(lost.refresh_token != retried.refresh_token);
+    let refused = async |token: &str| {
+        assert!(
+            matches!(refresh(&state, token).await, Err(ApiError(body)) if body.code == ErrorCode::Unauthorized)
+        );
+    };
+    refused(&lost.refresh_token).await;
+    let next = refresh(&state, &retried.refresh_token).await.unwrap();
+    let tip = refresh(&state, &next.refresh_token).await.unwrap();
+    refused(&retried.refresh_token).await;
+
+    // Age only the original rotation. Revocation must walk through the
+    // superseded response and every subsequent rotation to reach the tip.
+    let age = async |ms: i64| {
+        sqlx::query("UPDATE refresh_tokens SET revoked_at = ? WHERE token_hash = ?")
+            .bind(now_ms() - ms)
+            .bind(sha256_hex(&first.refresh_token))
+            .execute(&state.db.write)
+            .await
+    };
+    age(9_000).await?;
+    refused(&first.refresh_token).await;
+    let tip = refresh(&state, &tip.refresh_token).await.unwrap();
+    age(11_000).await?;
+    refused(&first.refresh_token).await;
+    refused(&tip.refresh_token).await;
+    refresh(&state, &other_device.refresh_token).await.unwrap();
+    state.db.close().await;
+    std::fs::remove_dir_all(config.data_dir)?;
+    Ok(())
+}

@@ -68,7 +68,7 @@ pub async fn register_and_login(env: &Env) -> Result<()> {
 
     let password = test_password();
     login(&auth, "ann", &password).await?;
-    let (_, _, ready, _) = connect(&auth, "ANN", &password).await?;
+    let (tokens, _, ready, _) = connect(&auth, "ANN", &password).await?;
     ensure(
         ready.me.identity == "ann"
             && ready
@@ -77,6 +77,21 @@ pub async fn register_and_login(env: &Env) -> Result<()> {
                 .any(|m| m.id == ready.me.id && m.name == "ann"),
         "legacy combined login preserved username and profile",
     )?;
+    // A lost response can be retried. Only the retry can renew the session.
+    let lost = auth.refresh(&tokens.refresh_token).await?;
+    let retried = auth.refresh(&tokens.refresh_token).await?;
+    expect_err(
+        auth.refresh(&lost.refresh_token).await,
+        ErrorCode::Unauthorized,
+    )?;
+    auth.connect(&retried.token).await?;
+    let renewed = auth.refresh(&retried.refresh_token).await?;
+    auth.logout(&renewed.refresh_token).await?;
+    expect_err(
+        auth.refresh(&renewed.refresh_token).await,
+        ErrorCode::Unauthorized,
+    )?;
+
     let (_, _, ready, _) = connect(&auth, "021-555-0199", &test_password()).await?;
     ensure(
         ready
@@ -540,56 +555,6 @@ pub async fn separate_sign_in_and_registration(env: &Env) -> Result<()> {
     Ok(())
 }
 
-pub async fn refresh_rotation(env: &Env) -> Result<()> {
-    let auth = Auth::new(&env.url);
-    let password = test_password();
-    let first = login(&auth, "rex", &password).await?;
-
-    // The response to this refresh is lost, so the client retries with
-    // `first` inside the 10 s grace window and gets a working pair.
-    let lost = auth.refresh(&first.refresh_token).await?;
-    let retried = auth.refresh(&first.refresh_token).await?;
-    ensure(
-        retried.refresh_token != lost.refresh_token,
-        "the retry issues a new refresh token",
-    )?;
-    expect_err(
-        auth.refresh(&lost.refresh_token).await,
-        ErrorCode::Unauthorized,
-    )?;
-    auth.connect(&retried.token).await?;
-    let second = auth.refresh(&retried.refresh_token).await?;
-    let third = auth.refresh(&second.refresh_token).await?;
-
-    // Once the replacement has been used, a retry is refused but harms nothing.
-    expect_err(
-        auth.refresh(&retried.refresh_token).await,
-        ErrorCode::Unauthorized,
-    )?;
-    let fourth = auth.refresh(&third.refresh_token).await?;
-    auth.connect(&fourth.token).await?;
-
-    // Replaying a token rotated more than 10 s ago revokes its whole family,
-    // walking through the superseded `lost` token to the live tip.
-    tokio::time::sleep(Duration::from_secs(11)).await;
-    expect_err(
-        auth.refresh(&first.refresh_token).await,
-        ErrorCode::Unauthorized,
-    )?;
-    expect_err(
-        auth.refresh(&fourth.refresh_token).await,
-        ErrorCode::Unauthorized,
-    )?;
-
-    let fresh = login(&auth, "rex", &password).await?;
-    auth.logout(&fresh.refresh_token).await?;
-    expect_err(
-        auth.refresh(&fresh.refresh_token).await,
-        ErrorCode::Unauthorized,
-    )?;
-    Ok(())
-}
-
 /// Posts a wrong password and returns the status: 401 while the
 /// caller's budget lasts (each attempt spends one), then 429.
 async fn login_status(base: &str, forwarded_for: &str) -> Result<u16> {
@@ -1004,9 +969,9 @@ pub async fn two_factor(env: &Env) -> Result<()> {
         verify(challenge().await?, totp_code(&setup.secret, 5)?, false).await,
         ErrorCode::Unauthorized,
     )?;
-    let code = fresh_totp_code(&setup.secret, &mut used_codes).await?;
-    verify(challenge().await?, code, false).await?;
 
+    // The moderation journey signs in with a fresh authenticator code.
+    // Here the device has been lost, so sign in and replace the backup codes.
     let recovery = setup.recovery_codes[0].clone();
     verify(challenge().await?, recovery.clone(), true).await?;
     expect_err(
