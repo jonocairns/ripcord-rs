@@ -122,9 +122,17 @@ impl Hub {
 
     /// Queues an event on the connections of the users `to` accepts.
     pub fn send_where(&self, mut to: impl FnMut(i64) -> bool, event: Event) {
+        self.send_each(|user| to(user).then(|| event.clone()));
+    }
+
+    /// Queue a personalized event on each matching connection in one pass.
+    pub fn send_each(&self, mut event_for: impl FnMut(i64) -> Option<Event>) {
         let conns = self.conns.lock().expect("hub lock");
-        for conn in conns.values().filter(|c| to(c.user_id)) {
-            if conn.events.try_send(event.clone()).is_err() {
+        for conn in conns.values() {
+            let Some(event) = event_for(conn.user_id) else {
+                continue;
+            };
+            if conn.events.try_send(event).is_err() {
                 conn.close
                     .send_replace(Some((close::TOO_SLOW, "Event queue overflowed".into())));
             }

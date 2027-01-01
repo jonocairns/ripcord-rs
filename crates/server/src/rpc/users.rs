@@ -141,10 +141,18 @@ async fn owner_acting_on_other(
 pub async fn delete(ctx: Ctx<'_>, p: UserIdParams) -> ApiResult<Empty> {
     let (state, session) = ctx;
     owner_acting_on_other(ctx, p.user_id, "You cannot delete your own account").await?;
+    // Serialize the cascade and replacement unread states with sends and reads.
+    let messages = state.message_updates.lock().await;
     let visibility = state.visibility.write().await;
     // The account's roles, overrides, tokens, messages, and invites go with
     // it through the foreign keys.
     let mut tx = state.db.write.begin().await?;
+    let channels: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT channel_id, MAX(id) FROM messages WHERE user_id = ? GROUP BY channel_id",
+    )
+    .bind(p.user_id)
+    .fetch_all(&mut *tx)
+    .await?;
     // Leaving a group keeps the account's posts and reactions. Capture all
     // affected groups before the cascade removes that evidence.
     let groups: Vec<i64> = sqlx::query_scalar(
@@ -177,6 +185,12 @@ pub async fn delete(ctx: Ctx<'_>, p: UserIdParams) -> ApiResult<Empty> {
         "Your account was deleted by a server owner.",
         None,
     );
+    for (channel, newest_removed) in channels {
+        if let Some(viewers) = access::channel_viewers(&state.db.read, channel).await? {
+            crate::chat::refresh_reads(state, channel, &viewers, newest_removed).await?;
+        }
+    }
+    drop(messages);
     for group in groups {
         super::directs::refresh(state, group).await?;
         super::directs::publish(

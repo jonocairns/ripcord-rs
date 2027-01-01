@@ -467,8 +467,23 @@ pub async fn direct_groups(env: &Env) -> Result<()> {
     ensure(changes.iter().any(|e| matches!(e, Event::DirectUpdated(d) if d.id == original.id && d.last_message_at == Some(marker.created_at)))
         && changes.iter().any(|e| matches!(e, Event::ChannelReadState(r) if r.channel_id == original.id && r.unread_count == 1)),
         "former member's deleted post still counted as activity or unread")?;
+    ensure(
+        changes.iter().any(|e| {
+            matches!(e, Event::ChannelReadState(r)
+            if r.channel_id == public && r.unread_count == 0 && r.preview.is_none())
+        }),
+        "the author's surviving post must not count as unread",
+    )?;
     for stream in [&mut events, &mut owner.events] {
         let changes = collect_until(stream, deleted).await?;
+        ensure(
+            changes.iter().any(|e| {
+                matches!(e, Event::ChannelReadState(r)
+                if r.channel_id == public && r.unread_count == 1
+                    && r.preview.as_ref().is_some_and(|p| p.message_id == retained.id))
+            }),
+            "account deletion did not restore the remaining unread preview",
+        )?;
         ensure(
             !changes.iter().any(|e| about(e, channel_id)),
             "nonmember received a group update",
