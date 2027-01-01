@@ -2365,15 +2365,22 @@ mod tests {
 
     #[test]
     fn bitrates_follow_v2_8s_tables() {
-        // The presets the app offers, from the tables by hand.
-        assert_eq!(bitrate_kbps(Profile::Screen, P720_30), (1500, 4000));
-        assert_eq!(bitrate_kbps(Profile::Screen, P720_60), (2500, 7000));
-        assert_eq!(bitrate_kbps(Profile::Screen, P720_120), (4000, 11000));
-        assert_eq!(bitrate_kbps(Profile::Screen, P1080_30), (2800, 8500));
-        assert_eq!(bitrate_kbps(Profile::Screen, P1080_60), (4000, 14000));
-        assert_eq!(bitrate_kbps(Profile::Screen, P1080_120), (4000, 22000));
-        assert_eq!(bitrate_kbps(Profile::Screen, P1440_30), (4000, 14000));
-        assert_eq!(bitrate_kbps(Profile::Screen, P1440_60), (4000, 24000));
+        // Resolve the saved picker choice, not just the bitrate constants.
+        for (name, size, rate, kbps) in [
+            ("720p30", (1280, 720), 30, (1500, 4000)),
+            ("720p60", (1280, 720), 60, (2500, 7000)),
+            ("720p120", (1280, 720), 120, (4000, 11000)),
+            ("1080p30", (1920, 1080), 30, (2800, 8500)),
+            ("1080p60", (1920, 1080), 60, (4000, 14000)),
+            ("1080p120", (1920, 1080), 120, (4000, 22000)),
+            ("1440p30", (2560, 1440), 30, (4000, 14000)),
+            ("1440p60", (2560, 1440), 60, (4000, 24000)),
+        ] {
+            let preset = Preset::screen(name).unwrap();
+            assert_eq!((preset.width, preset.height), size, "{name}");
+            assert_eq!(preset.fps, rate, "{name}");
+            assert_eq!(bitrate_kbps(Profile::Screen, preset), kbps, "{name}");
+        }
         assert_eq!(bitrate_kbps(Profile::Camera, CAMERA), (1400, 2500));
         // Start caps apply to screens only; tiers round up on both axes, and
         // anything bigger than the table uses its last row.

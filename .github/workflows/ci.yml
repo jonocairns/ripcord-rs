@@ -88,6 +88,10 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         id: rust-cache
+        with:
+          # A PR's cache is private to that PR. Restore the shared build
+          # without spending minutes packing a second copy on a partial hit.
+          save-if: ${{ github.event_name != 'pull_request' }}
       # A partial restore can leave empty lib directories and a cached build
       # script result. Sherpa treats the directory alone as a complete download.
       - name: Refresh Sherpa native libraries after a partial cache restore
@@ -104,6 +108,7 @@ jobs:
       - name: Test desktop media against LiveKit 1.14.0
         env:
           RIPCORD_FAKE_AUDIO: "1"
+          RIPCORD_SAMPLE_PRESETS: ${{ github.event_name == 'pull_request' && '1' || '0' }}
           RUST_LOG: ripcord_desktop::stats=debug
         run: |
           $zip = Join-Path $env:RUNNER_TEMP livekit.zip
