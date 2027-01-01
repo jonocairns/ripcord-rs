@@ -1,5 +1,28 @@
 import SwiftUI
 
+struct DirectRecipients {
+    let original: Set<Int64>
+    let selected: Set<Int64>
+    let group: Bool
+    let tooLong: Bool
+    let valid: Bool
+    let suggestName: Bool
+    var full: Bool { selected.count >= 9 }
+
+    init(state: ClientState, including: [Int64]?, picked: [Int64], name: String) {
+        original = Set(including ?? []).subtracting([state.me.id])
+        let selected = original.union(picked)
+        self.selected = selected
+        group = including != nil || selected.count > 1
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        tooLong = group && trimmed.unicodeScalars.count > 64
+        valid = !tooLong && !picked.isEmpty && (!group || selected.count >= 2) && selected.count <= 9
+        suggestName = group && !picked.isEmpty && trimmed.isEmpty && state.directs.contains {
+            $0.kind == .groupDirect && selected.union([state.me.id]) == Set($0.memberIds)
+        }
+    }
+}
+
 /// Existing participants are fixed when starting a group from a conversation.
 /// Only new picks can be removed, in the list or from the recipient strip.
 struct DirectPicker: View {
@@ -19,17 +42,16 @@ struct DirectPicker: View {
 
     var body: some View {
         if let state = session.state, state.supportsDirects {
-            let original = Set(including ?? []).subtracting([state.me.id])
-            let selected = original.union(picked)
+            let recipients = DirectRecipients(state: state, including: including, picked: picked, name: name)
             VStack(spacing: 0) {
                 MemberSearch(text: $search).focused($searching)
-                results(state, original: original, full: selected.count >= 9)
+                results(state, original: recipients.original, full: recipients.full)
                 if dynamicTypeSize.isAccessibilitySize || verticalSizeClass == .compact {
-                    ScrollView { actions(state, selected: selected) }
+                    ScrollView { actions(state, recipients) }
                         .scrollBounceBehavior(.basedOnSize)
                         .scrollDismissesKeyboard(.interactively)
                 } else {
-                    actions(state, selected: selected)
+                    actions(state, recipients)
                 }
             }
             .background(RipcordTheme.palette.navigation)
@@ -142,17 +164,11 @@ struct DirectPicker: View {
         .accessibilityIdentifier("recipient-\(member.name)")
     }
 
-    private func actions(_ state: ClientState, selected: Set<Int64>) -> some View {
-        let group = including != nil || selected.count > 1
+    private func actions(_ state: ClientState, _ recipients: DirectRecipients) -> some View {
+        let group = recipients.group
+        let selected = recipients.selected
         let canSend = session.client?.hasPermission(permission: .sendMessages) == true
         let eligible = selected.allSatisfy { session.client?.canSendDirect(peerId: $0) == true }
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let tooLong = group && trimmed.unicodeScalars.count > 64
-        let ready = eligible && !tooLong && !picked.isEmpty && (!group || selected.count >= 2)
-            && selected.count <= 9 && session.status == .connected
-        let duplicate = group && !picked.isEmpty && state.directs.contains {
-            $0.kind == .groupDirect && selected.union([state.me.id]) == Set($0.memberIds)
-        }
         let layout = dynamicTypeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: RipcordTheme.Space.xs))
             : AnyLayout(HStackLayout(spacing: RipcordTheme.Space.sm))
@@ -176,7 +192,7 @@ struct DirectPicker: View {
                 )
                 .memberFieldStyle().submitLabel(.done)
                 .accessibilityIdentifier("groupName")
-                if duplicate && trimmed.isEmpty && eligible {
+                if recipients.suggestName && eligible {
                     Text("You already have a group with these people. A name can help tell them apart.")
                         .font(RipcordTheme.Typography.caption).foregroundStyle(RipcordTheme.palette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -190,7 +206,7 @@ struct DirectPicker: View {
                     Text("Unblock the selected member to include them.")
                 } else if !eligible {
                     Text("A selected member is unavailable.")
-                } else if tooLong {
+                } else if recipients.tooLong {
                     Text("Use up to 64 characters for the group name.")
                 } else if let failure {
                     Text(failure)
@@ -210,7 +226,7 @@ struct DirectPicker: View {
                 }
             }
             .buttonStyle(PrimaryButtonStyle())
-            .disabled(!ready)
+            .disabled(!recipients.valid || !eligible || session.status != .connected)
             .accessibilityIdentifier("confirmRecipients")
         }
         .font(RipcordTheme.Typography.label)

@@ -6,6 +6,17 @@ enum HomeRoute: Hashable {
 }
 
 extension ClientState {
+    /// Follow the core's activity order. Unread conversations don't use a recent slot.
+    func compactInbox(unread: [Int64: Int64]) -> [DirectSummary] {
+        var remaining = 6
+        return directs.filter { direct in
+            if unread[direct.id] != nil { return true }
+            guard remaining > 0 else { return false }
+            remaining -= 1
+            return true
+        }
+    }
+
     /// The server already filters text channels by read access. Voice also needs Join.
     func channelSections(canJoin: (Int64) -> Bool) -> [(category: Category?, channels: [Channel])] {
         let available = channels.filter { $0.kind == .text || ($0.kind == .voice && canJoin($0.id)) }
@@ -300,10 +311,8 @@ struct ChannelListView: View {
 
     private func inbox(_ state: ClientState) -> some View {
         let unread = state.directUnread
-        // The core orders the inbox by activity. Unread rows never use a recent slot.
-        let read = state.directs.filter { unread[$0.id] == nil }
-        let recent = Set(read.prefix(6).map(\.id))
-        let rows = showAll ? state.directs : state.directs.filter { unread[$0.id] != nil || recent.contains($0.id) }
+        let compact = state.compactInbox(unread: unread)
+        let rows = showAll ? state.directs : compact
         return VStack(spacing: 0) {
             if state.directs.isEmpty || !canSend {
                 VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
@@ -321,7 +330,7 @@ struct ChannelListView: View {
             ForEach(rows, id: \.id) { direct in
                 directRow(direct, state: state, unread: unread[direct.id] ?? 0)
             }
-            if read.count > recent.count {
+            if compact.count < state.directs.count {
                 Button { showAll.toggle() } label: {
                     Text(showAll ? "Show less" : "Show all (\(state.directs.count))")
                         .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.accent)

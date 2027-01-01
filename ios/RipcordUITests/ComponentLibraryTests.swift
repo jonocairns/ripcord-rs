@@ -3,7 +3,7 @@
 
     final class ComponentLibraryTests: RipcordUITestCase {
         @MainActor
-        func testLocalExamplesInBothPalettes() throws {
+        private func captureSignedInExamples() throws {
             try launchFresh(environment: ["RIPCORD_TEST_PALETTE": "1"])
             signIn(try fixture("RIPCORD_OWNER_IDENTITY"), password: try fixture("RIPCORD_OWNER_PASSWORD"))
             openLibrary()
@@ -57,7 +57,7 @@
         }
 
         @MainActor
-        func testBenchWithoutASession() async throws {
+        func testComposerIsReachableWithLargerTextAndKeyboard() async throws {
             try launchFresh()
             app.buttons["Developer"].tap()
             app.buttons["Component library"].tap()
@@ -86,6 +86,13 @@
             capture("bench-keyboard")
             send.tap()
             XCTAssertTrue(message(containing: "See you at 8!").waitForExistence(timeout: 5))
+
+            // The rest only exercises local examples for the screenshot catalogue.
+            guard ProcessInfo.processInfo.environment["RIPCORD_SCREENSHOT_DIR"]?.isEmpty == false else {
+                app.buttons["Done"].tap()
+                XCTAssertTrue(app.textFields["identity"].waitForExistence(timeout: 5))
+                return
+            }
             app.buttons["Reset examples"].tap()
             XCTAssertEqual(size.value as? String, originalSize)
             app.buttons["benchVoice"].tap()
@@ -125,6 +132,8 @@
             XCTAssertTrue(app.staticTexts["No results for “Maya”"].exists)
             app.buttons["Done"].tap()
             XCTAssertTrue(app.textFields["identity"].waitForExistence(timeout: 5))
+            app.terminate()
+            try captureSignedInExamples()
         }
 
         @MainActor

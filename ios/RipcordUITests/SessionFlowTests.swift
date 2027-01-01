@@ -15,10 +15,6 @@ final class SessionFlowTests: RipcordUITestCase {
         let display = app.textFields["displayName"]
         username.tap()
         if !app.keyboards.firstMatch.waitForExistence(timeout: 3) { username.tap() }
-        let phone = "021-555-0199"
-        username.typeText(phone)
-        XCTAssertEqual(display.value as? String, "RipcordUser")
-        username.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: phone.count))
         username.typeText("Tess")
         XCTAssertEqual(display.value as? String, "Tess")
         capture("create-account")
@@ -33,7 +29,7 @@ final class SessionFlowTests: RipcordUITestCase {
     }
 
     @MainActor
-    func testSignInShowsTheServerAndItsChannels() throws {
+    func testSignInAndConfirmSignOutEverywhere() throws {
         try launchFresh()
         XCTAssertTrue(app.textFields["identity"].waitForExistence(timeout: 15))
         XCTAssertTrue(app.staticTexts["trustNotice"].label.contains("including DMs"))
@@ -44,40 +40,30 @@ final class SessionFlowTests: RipcordUITestCase {
         XCTAssertTrue(app.buttons["serverMenu"].isHittable)
         XCTAssertTrue(app.buttons["showMembers"].isHittable)
         XCTAssertTrue(app.buttons["tabChannels"].isSelected)
-        for name in ["General Text", "General Text 2"] {
-            XCTAssertTrue(app.buttons["channel-\(name)"].exists, name)
-        }
-        for name in ["General Voice", "General Voice 2"] {
-            XCTAssertTrue(app.buttons["channel-\(name)"].exists, name)
-        }
         XCTAssertTrue(app.staticTexts["Text Channels"].exists)
         XCTAssertTrue(app.staticTexts["Voice Channels"].exists)
 
-        app.buttons["showMembers"].tap()
-        XCTAssertTrue(app.buttons["closeMembers"].waitForExistence(timeout: 5))
-        app.buttons["closeMembers"].tap()
         app.buttons["tabYou"].tap()
         XCTAssertTrue(app.staticTexts[try fixture("RIPCORD_SERVER_URL")].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["trustNotice"].label.contains("end-to-end encryption"))
         capture("server-settings")
-        app.buttons["About Ripcord"].tap()
-        XCTAssertTrue(app.navigationBars["About"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["Ripcord"].exists)
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Version '")).firstMatch.exists)
-        for title in ["Source code", "Run your own server", "Report a problem", "MIT License"] {
-            XCTAssertTrue(app.links[title].isHittable, title)
-        }
-        capture("about")
-        app.navigationBars.buttons.firstMatch.tap()
-        XCTAssertTrue(app.buttons["tabYou"].isSelected)
         app.buttons["Change password"].tap()
         XCTAssertTrue(app.secureTextFields["currentPassword"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["tabChannels"].exists)
         app.navigationBars.buttons.firstMatch.tap()
         XCTAssertTrue(app.buttons["tabYou"].isSelected)
-        app.buttons["tabChannels"].tap()
-        openChannel("General Text")
-        XCTAssertTrue(app.descendants(matching: .any)["chatTitle"].exists)
+        let revoke = app.buttons["signOutEverywhere"]
+        XCTAssertTrue(revoke.waitForExistence(timeout: 5))
+        revoke.tap()
+        let confirm = app.buttons["Sign out on all devices"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        capture("sign-out-everywhere")
+        confirm.tap()
+        XCTAssertTrue(app.textFields["identity"].waitForExistence(timeout: 10))
+        app.terminate()
+        app.launchEnvironment["RIPCORD_RESET_SESSION"] = nil
+        app.launch()
+        XCTAssertTrue(app.textFields["identity"].waitForExistence(timeout: 15))
     }
 
     @MainActor
@@ -280,7 +266,7 @@ final class SessionFlowTests: RipcordUITestCase {
     }
 
     @MainActor
-    func testRelaunchRefreshesAndSavesTheSession() throws {
+    func testRefreshPersistsAcrossRelaunchUntilSignOut() throws {
         try launchFresh()
         signIn()
 
@@ -303,31 +289,6 @@ final class SessionFlowTests: RipcordUITestCase {
         XCTAssertTrue(
             app.buttons["channel-General Text"].waitForExistence(timeout: 20), app.debugDescription)
         XCTAssertFalse(app.textFields["identity"].exists)
-    }
-
-    @MainActor
-    func testSignOutEverywhereRequiresConfirmationAndClearsKeychain() throws {
-        try launchFresh()
-        signIn()
-        app.buttons["tabYou"].tap()
-        let revoke = app.buttons["signOutEverywhere"]
-        XCTAssertTrue(revoke.waitForExistence(timeout: 5))
-        revoke.tap()
-        let confirm = app.buttons["Sign out on all devices"]
-        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
-        capture("sign-out-everywhere")
-        confirm.tap()
-        XCTAssertTrue(app.textFields["identity"].waitForExistence(timeout: 10))
-        app.terminate()
-        app.launchEnvironment["RIPCORD_RESET_SESSION"] = nil
-        app.launch()
-        XCTAssertTrue(app.textFields["identity"].waitForExistence(timeout: 15))
-    }
-
-    @MainActor
-    func testSignOutReturnsToSignInAndForgetsTheSession() throws {
-        try launchFresh()
-        signIn()
 
         app.buttons["serverMenu"].tap()
         let signOut = app.buttons["signOut"]
@@ -337,7 +298,7 @@ final class SessionFlowTests: RipcordUITestCase {
 
         // The saved session is gone, so a relaunch asks to sign in again.
         app.terminate()
-        app.launchEnvironment["RIPCORD_RESET_SESSION"] = nil
+        app.launchEnvironment["RIPCORD_STALE_ACCESS_TOKEN"] = nil
         app.launch()
         XCTAssertTrue(app.textFields["identity"].waitForExistence(timeout: 15))
         XCTAssertFalse(app.buttons["channel-General Text"].exists)

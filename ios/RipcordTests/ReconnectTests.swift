@@ -131,6 +131,43 @@ final class ReconnectTests: XCTestCase {
     }
 
     @MainActor
+    func testTapsRespectMentionModeAndCurrentGroupMembership() async throws {
+        let (session, client, _) = try await signInThroughProxy()
+        let state = try XCTUnwrap(session.state)
+        let text = try XCTUnwrap(state.channels.first { $0.kind == .text }?.id)
+        let ids = state.members.filter { ["Ava", "Ben"].contains($0.name) }.map(\.id)
+        let group = try await client.createGroup(userIds: ids, name: nil)
+        let notifications = PushNotifications()
+        let settings = PushSettings(enabled: true, eligibleVoiceChannelIds: [], eligibleTextChannelIds: [text],
+                                    preferences: PushPreferences(directMessages: true, defaultText: .mentions,
+                                                                 textOverrides: [], voiceChannelIds: []))
+        func route(_ kind: String, _ channel: Int64) async throws -> ChatDestination? {
+            let tap = try XCTUnwrap(PushNotifications.Destination([
+                "kind": kind, "serverId": state.server.id, "userId": state.me.id,
+                "channelId": channel, "messageId": channel < 0 ? -1 : 1,
+            ]))
+            await withCheckedContinuation { done in notifications.receive(tap) { done.resume() } }
+            XCTAssertEqual(notifications.destination, tap)
+            let destination = await notifications.consumeTap(session) { _, _ in settings }
+            XCTAssertNil(notifications.destination)
+            return destination
+        }
+        let message = try await route("channel-message", text)
+        XCTAssertNil(message)
+        let mention = try await route("mention", text)
+        XCTAssertEqual(mention, .channel(text))
+        let joined = try await route("direct-message", group.id)
+        XCTAssertEqual(joined, .group(group.id))
+        try await client.leaveGroup(channelId: group.id)
+        for _ in 0..<100 where session.state?.directs.isEmpty != true {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(session.state?.directs, [])
+        let left = try await route("direct-message", group.id)
+        XCTAssertNil(left)
+    }
+
+    @MainActor
     func testQuickRecoveryCancelsTheWarningAndDisconnectCue() async throws {
         let (session, client, down) = try await signInThroughProxy()
         let generation = client.generation()

@@ -8,42 +8,42 @@ final class ChatFlowTests: RipcordUITestCase {
     }
 
     @MainActor
-    func testSentAndLiveMessagesAppear() async throws {
+    func testLiveConversationAndCorrectingMyReply() async throws {
         let peer = try await Peer.connect()
         try launchFresh()
         signIn()
         openChannel("General Text")
-
-        let mine = unique("hello from the app")
-        let sendButton = app.buttons["sendMessage"]
-        XCTAssertFalse(sendButton.exists)
-        composer.tap()
-        composer.typeText(" ")
-        XCTAssertFalse(sendButton.exists)
-        composer.typeText(mine)
-        XCTAssertTrue(sendButton.waitForExistence(timeout: 5))
-        XCTAssertGreaterThanOrEqual(sendButton.frame.width, 44)
-        XCTAssertGreaterThanOrEqual(sendButton.frame.height, 44)
-        sendButton.tap()
-        XCTAssertTrue(message(containing: mine).waitForExistence(timeout: 10), app.debugDescription)
-        XCTAssertTrue(sendButton.waitForNonExistence(timeout: 5))
 
         let theirs = unique("hello from Sam")
         try await peer.send(theirs, in: "General Text")
         let live = message(containing: theirs)
         XCTAssertTrue(live.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(live.label.hasPrefix("Sam,"), live.label)
-    }
+        try await peer.signalTyping(in: "General Text")
+        let typing = app.staticTexts["typingIndicator"]
+        XCTAssertTrue(typing.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertEqual(typing.label, "Sam is typing…")
+        capture("typing")
 
-    @MainActor
-    func testOwnMessagesCanBeEditedAndDeleted() throws {
-        try launchFresh()
-        signIn()
-        openChannel("General Text")
         let original = unique("typo")
-        send(original)
+        let sendButton = app.buttons["sendMessage"]
+        XCTAssertFalse(sendButton.exists)
+        composer.tap()
+        composer.typeText(" ")
+        XCTAssertFalse(sendButton.exists)
+        composer.typeText(original)
+        XCTAssertTrue(sendButton.waitForExistence(timeout: 5))
+        XCTAssertGreaterThanOrEqual(sendButton.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(sendButton.frame.height, 44)
+        for _ in 0..<40 {
+            if try peer.heardOthersTyping(in: "General Text") { break }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        XCTAssertTrue(try peer.heardOthersTyping(in: "General Text"), "Sam heard no typing from the app")
+        sendButton.tap()
         let row = message(containing: original)
         XCTAssertTrue(row.waitForExistence(timeout: 10))
+        XCTAssertTrue(sendButton.waitForNonExistence(timeout: 5))
 
         row.press(forDuration: 1)
         let edit = app.buttons["Edit"]
@@ -56,6 +56,7 @@ final class ChatFlowTests: RipcordUITestCase {
         let edited = message(containing: "\(original) fixed")
         XCTAssertTrue(edited.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(edited.label.hasSuffix("edited"), edited.label)
+        XCTAssertTrue(typing.waitForNonExistence(timeout: 15), app.debugDescription)
 
         edited.press(forDuration: 1)
         let delete = app.buttons["Delete"]
@@ -66,49 +67,11 @@ final class ChatFlowTests: RipcordUITestCase {
         XCTAssertTrue(edited.waitForNonExistence(timeout: 10), app.debugDescription)
     }
 
-    /// The fixture's #history holds 120 messages, three pages. Scrolling up
-    /// loads each older page until the channel's start, with every message
-    /// once and in order.
-    @MainActor
-    func testScrollingUpLoadsOlderPagesWithoutGapsOrDuplicates() async throws {
-        try launchFresh()
-        signIn()
-        openChannel("history")
-        XCTAssertTrue(message(containing: "History message 120").exists)
-
-        let start = app.descendants(matching: .any)["chatStart"]
-        let history = app.scrollViews.firstMatch
-        for _ in 0..<30 where !start.exists {
-            history.swipeDown(velocity: .fast)
-        }
-        XCTAssertTrue(start.waitForExistence(timeout: 5), app.debugDescription)
-
-        // One snapshot of the whole tree, rather than a query per row.
-        var numbers: [Int] = []
-        func collect(_ element: XCUIElementSnapshot) {
-            if element.identifier.hasPrefix("message-"),
-                let match = element.label.firstMatch(of: /History message (\d+)/)
-            {
-                numbers.append(Int(match.1)!)
-            }
-            element.children.forEach(collect)
-        }
-        collect(try app.snapshot())
-        XCTAssertEqual(numbers, Array(1...120))
-
-        // Reading old history stops following the latest message.
-        let jump = app.buttons["jumpToLatest"]
-        XCTAssertTrue(jump.waitForExistence(timeout: 5), app.debugDescription)
-        jump.tap()
-        XCTAssertTrue(jump.waitForNonExistence(timeout: 5))
-        await waitUntil(
-            message(containing: "History message 120"), NSPredicate(format: "isHittable == true"),
-            timeout: 5)
-    }
-
     /// Members may read #announcements but not post there.
     @MainActor
-    func testChannelWithoutSendPermissionIsReadOnly() throws {
+    func testBrowsingChannelsShowsMembersAndLoadsOlderHistory() async throws {
+        let peer = try await Peer.connect()
+        defer { peer.client.close() }
         try launchFresh()
         signIn()
         app.buttons["channel-announcements"].tap()
@@ -121,6 +84,37 @@ final class ChatFlowTests: RipcordUITestCase {
         XCTAssertEqual(app.descendants(matching: .any)["chatTitle"].value as? String, topic)
         app.buttons["showMembers"].tap()
         XCTAssertTrue(app.staticTexts[topic].waitForExistence(timeout: 5))
+        func member(_ name: String) -> XCUIElement {
+            app.descendants(matching: .any).matching(identifier: "member-\(name)").firstMatch
+        }
+        XCTAssertTrue(member("Sam").waitForExistence(timeout: 10))
+        XCTAssertEqual(member("Sam").label, "Sam, online")
+        XCTAssertEqual(member("Tone").label, "Tone, away")
+        XCTAssertEqual(member("Ava").label, "Ava, offline")
+        for heading in ["Online — ", "Away — ", "Offline — "] {
+            XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", heading))
+                .firstMatch.exists, heading)
+        }
+        capture("members")
+        app.buttons["closeMembers"].tap()
+        XCTAssertTrue(member("Sam").waitForNonExistence(timeout: 5))
+        app.navigationBars.buttons.firstMatch.tap()
+
+        // ChatSessionTests checks all three pages in order. Exercise the channel's
+        // actual scroll trigger and jump target here.
+        openChannel("history")
+        let latest = message(containing: "History message 120")
+        XCTAssertTrue(latest.exists)
+        let start = app.descendants(matching: .any)["chatStart"]
+        for _ in 0..<30 where !start.exists {
+            app.scrollViews.firstMatch.swipeDown(velocity: .fast)
+        }
+        XCTAssertTrue(start.waitForExistence(timeout: 5), app.debugDescription)
+        let jump = app.buttons["jumpToLatest"]
+        XCTAssertTrue(jump.waitForExistence(timeout: 5))
+        jump.tap()
+        XCTAssertTrue(jump.waitForNonExistence(timeout: 5))
+        await waitUntil(latest, NSPredicate(format: "isHittable == true"), timeout: 5)
     }
 
     @MainActor
