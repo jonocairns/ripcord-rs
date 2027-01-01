@@ -54,10 +54,21 @@ final class VoiceAudioTests: XCTestCase {
         let session = try await signedIn()
         let voice = try XCTUnwrap(session.voice)
         let channel = try XCTUnwrap(session.state?.channels.first { $0.name == "General Voice" })
-        await voice.join(channel.id)
+        #if DEBUG
+            voice.beforeMicEnable = { _ in XCTFail("A muted join must never open the mic") }
+        #endif
+        await voice.join(channel.id, muted: true)
         XCTAssertEqual(voice.channelId, channel.id)
 
         let mixer = AudioManager.shared.mixer
+        XCTAssertEqual(mixer.micVolume, 0)
+        XCTAssertFalse(voice.publishing)
+        let joined = try XCTUnwrap(session.client?.state().voice.first { $0.userId == voice.myId })
+        XCTAssertTrue(joined.state.micMuted)
+        #if DEBUG
+            voice.beforeMicEnable = nil
+        #endif
+        voice.toggleMute()
         let open = try await nextSample(from: voice, above: 30)
         voice.toggleMute()
         XCTAssertTrue(voice.micMuted)
@@ -88,6 +99,13 @@ final class VoiceAudioTests: XCTestCase {
         let seat = try XCTUnwrap(session.state?.voice.first { $0.userId == voice.myId })
         XCTAssertFalse(seat.state.micMuted || seat.state.soundMuted)
         XCTAssertNil(voice.errorMessage)
+        voice.toggleDeafen()
+        await voice.leave()
+        await voice.join(channel.id, muted: true)
+        XCTAssertEqual(voice.channelId, channel.id)
+        XCTAssertTrue(voice.micMuted)
+        XCTAssertFalse(voice.deafened)
+        XCTAssertEqual(mixer.outputVolume, 1)
         print("Peer loud frames: open=\(open), muted=\(muted)/\(stillMuted), reopened=\(reopened)")
     }
 

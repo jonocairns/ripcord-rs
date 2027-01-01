@@ -48,6 +48,9 @@ final class VoiceModel {
     /// Users heard in the last half second. While deafened nothing is
     /// heard, so it shows who LiveKit says is speaking instead.
     private(set) var speaking: Set<Int64> = []
+    /// Only affects playout in this signed-in session, never the server seat.
+    private(set) var mutedForMe: Set<Int64> = []
+    private let playoutQueue = DispatchQueue(label: "nz.ripcord.playout", qos: .userInitiated)
     let camera = CallCamera()
     let screen = CallScreen()
     /// One person can publish both a camera and a screen.
@@ -127,10 +130,17 @@ final class VoiceModel {
 
     /// Takes a seat in `channelId` and connects its media, leaving any other
     /// call first.
-    func join(_ channelId: Int64) async {
+    func join(_ channelId: Int64, muted: Bool? = nil) async {
         guard !signingOut, joiningChannel == nil, self.channelId != channelId else { return }
+        let switching = self.channelId != nil
         clearCall()
         let previous = dropMedia()
+        // Set intent before requesting a seat or opening input, never by
+        // toggling an already live mic. Only a muted switch keeps deafen.
+        if let muted {
+            muteIntent = muted
+            if !switching || !muted { deafened = false }
+        }
         let id = callID
         joiningChannel = channelId
         defer { if id == callID { joiningChannel = nil } }
@@ -219,6 +229,22 @@ final class VoiceModel {
         deafened.toggle()
         changedAudio(.deafen, silenced: deafened)
         InteractionSounds.play(deafened ? .deafen : .undeafen, changingMicrophone: wasMuted != micMuted)
+    }
+
+    func toggleMuteForMe(_ userId: Int64) {
+        guard let channelId, userId != myId,
+              client.state().voice.contains(where: { $0.channelId == channelId && $0.userId == userId }) else { return }
+        if !mutedForMe.insert(userId).inserted { mutedForMe.remove(userId) }
+        for entry in meters.values where entry.userId == userId {
+            setPlayout(entry.track, for: userId)
+        }
+    }
+
+    // LiveKit's volume setter waits for WebRTC's signalling thread. Order
+    // rapid toggles off the main actor. Screen-share audio is independent.
+    private func setPlayout(_ track: RemoteAudioTrack, for userId: Int64) {
+        let muted = mutedForMe.contains(userId)
+        playoutQueue.async { track.volume = muted ? 0 : 1 }
     }
 
     func refreshAudioRoute() {
@@ -968,6 +994,7 @@ final class VoiceModel {
             meters[sid] = nil
         }
         for (sid, mic) in microphones where meters[sid] == nil {
+            if mutedForMe.contains(mic.userId) { setPlayout(mic.track, for: mic.userId) }
             let meter = LevelMeter()
             mic.track.add(audioRenderer: meter)
             meters[sid] = (mic.userId, mic.track, meter)

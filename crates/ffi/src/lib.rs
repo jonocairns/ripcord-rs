@@ -26,8 +26,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use ripcord_client::protocol::{
     Category, Channel, ChannelAccess, ChannelKind, ChannelPermission, DirectSummary, Emoji, Empty,
     ErrorCode, Event, FileRef, LinkPreview, Me, Member, Message, MessagePage, Method, Permission,
-    PresenceStatus, Reaction, ReadState, Role, ServerInfo, TempFile, Tokens, VoiceMember,
-    VoiceSource, VoiceState,
+    PresenceStatus, Reaction, ReadState, Role, ServerInfo, TempFile, Tokens, UnreadPreview,
+    VoiceMember, VoiceSource, VoiceState,
     http::{LoginMode, LoginRequest, LoginResponse, Verify2faRequest},
     methods::{
         ChangePassword, ChangePasswordParams, CreateGroup, CreateGroupParams, DeleteMessage,
@@ -397,7 +397,7 @@ impl Client {
             blocked_user_ids: state.blocked_user_ids.iter().copied().collect(),
             channel_permissions: state.channel_permissions.clone(),
             emojis: state.emojis.values().cloned().collect(),
-            read_states: state.read_states.values().copied().collect(),
+            read_states: state.read_states.values().cloned().collect(),
             voice: state.voice.values().copied().collect(),
         }
     }
@@ -1082,6 +1082,15 @@ pub struct ReadState {
     pub channel_id: i64,
     pub last_read_message_id: Option<i64>,
     pub unread_count: i64,
+    #[uniffi(default)]
+    pub preview: Option<UnreadPreview>,
+}
+
+#[uniffi::remote(Record)]
+pub struct UnreadPreview {
+    pub message_id: i64,
+    pub user_id: i64,
+    pub content: String,
 }
 
 #[uniffi::remote(Enum)]

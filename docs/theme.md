@@ -9,7 +9,7 @@ The theme defines colours, typography and spacing by purpose. Components decide 
 | Platform | Theme and scale | Component library in a debug build |
 | --- | --- | --- |
 | Desktop | [theme.rs](../crates/desktop/src/theme.rs): `palette(cx)`, `type_role`, `space`, `radius`, `size` | [Developer → Component library](../crates/desktop/src/library.rs) on the connection screen or in Settings |
-| iOS | [RipcordTheme.swift](../ios/Ripcord/RipcordTheme.swift): `palette`, `Typography`, `Space`, `Radius`, `Size` | [Developer → Component library](../ios/Ripcord/ComponentLibrary.swift) on the sign-in screen or in You |
+| iOS | [RipcordTheme.swift](../ios/Ripcord/RipcordTheme.swift): `palette`, `Typography`, `Space`, `Radius`, `Size` | [Developer → Component library](../ios/Ripcord/ComponentLibrary.swift) on the sign-in screen or in Settings |
 
 Reuse the components behind these examples. The libraries use local data so you can try states without sending messages or changing a call. Show new shared states there. Keep exact values in the theme files and update this guide when a design rule changes.
 
@@ -34,7 +34,7 @@ Make the effect clear before someone acts. If live and draft controls share a pa
 | Situation | Pattern |
 | --- | --- |
 | Reading and replying | Reuse [message rows and reactions](../crates/desktop/src/messages.rs) and the [composer](../crates/desktop/src/composer.rs). On iOS start with [MessageContent](../ios/Ripcord/MessageParts.swift) and [ChatComposer](../ios/Ripcord/ChatComposer.swift). |
-| Moving around on iOS | Channels, Messages and You share a [Dusk header](../ios/Ripcord/HomeHeader.swift), rounded list surface and [floating dock](../ios/Ripcord/HomeDock.swift). The call row sits above the tabs so they stay put. Hide the tabs on pushed screens and keep the call controls below the composer, above the keyboard. |
+| Moving around on iOS | Channels, Messages and Settings share a [Dusk header](../ios/Ripcord/HomeHeader.swift), rounded list surface and [floating dock](../ios/Ripcord/HomeDock.swift). The call row sits above the tabs so they stay put. Hide the tabs on pushed screens and keep the call controls below the composer, above the keyboard. |
 | In a call | Keep mic, deafen and sharing states visible without hover. Reuse the [desktop call panel](../crates/desktop/src/chat.rs), [in-call controls](../crates/desktop/src/chat/call.rs) or [iOS voice bar](../ios/Ripcord/VoiceBar.swift). |
 | Independent preference | Use a flat [settings row](../crates/desktop/src/settings.rs) with a label, short consequence and trailing control. A device change applies immediately. Stack wide controls below the label when space runs out. |
 | Related changes | Put labels above inputs and previews beside drafts. End with quiet Cancel and a specific action such as Save profile. Keep both shortcuts and the [release delay](../crates/desktop/src/settings/delay.rs) together so people can swap keys before saving. |
@@ -44,7 +44,9 @@ Try the [desktop settings controls](../crates/desktop/src/settings/controls.rs) 
 
 Use sentence case and short verbs. Explain correctable errors beside the field and preserve the rest of the draft. Give icon buttons accessible names. Keep keyboard focus visible and respect reduced motion.
 
-On iOS use the native bold `home` title on all three tabs. Keep names as entered, the server chevron tappable and the account’s avatar and status visible. Crop the left ridge of [desktop’s Dusk artwork](../crates/desktop/src/dusk.png) behind the header and top safe area only. Keep the sun out of view, shade the title side and switch to the plain tint for Increase Contrast. Keep the Ripcord mark off the headers. Centre it while a saved session connects and use it for **You → About Ripcord**, separate from sign-out. Try the headers, connecting screen and About in the DEBUG library.
+On iOS use the native bold `home` title and dark Dusk artwork in both appearances. Keep names as entered, the server chevron tappable and the account’s avatar and status inside Settings. Crop the left ridge of [desktop’s Dusk artwork](../crates/desktop/src/dusk.png) behind the header and top safe area only. Keep the sun out of view, shade the title side and switch to the plain tint for Increase Contrast. Keep the Ripcord mark off the headers. Centre it while a saved session connects and use it for **Settings → About Ripcord**, separate from sign-out. Try the headers, connecting screen and About in the DEBUG library.
+
+In [Channels](../ios/Ripcord/ChannelListView.swift), open Members from the online strip. Keep channel order and show the latest unread author and message on one line with the count, without a dot or time. Keep every voice seat visible under its room. Use a speaking ring, one audio state (deafened takes precedence over muted), a separate local mute, and camera and display icons for live media. Offer a muted join by default.
 
 In [Members](../ios/Ripcord/MembersView.swift), keep messaging one tap away. Put blocking and owner actions in the member sheet. A block prevents messaging, not the owner’s access to account recovery. For [two-factor setup](../ios/Ripcord/AccountSettings.swift), show all three steps up front and keep the sign-out warning beside the action that ends other sessions.
 

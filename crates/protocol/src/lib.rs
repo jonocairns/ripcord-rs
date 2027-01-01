@@ -27,7 +27,7 @@ pub use error::{ErrorBody, ErrorCode};
 pub use event::{ChannelPermissionsUpdate, Deleted, Event, PresenceUpdate};
 pub use messaging::{
     Emoji, FileAccessChanged, FileRef, LinkPreview, Message, MessageDeleted, MessagePage, Reaction,
-    ReadState, StorageOverflowAction, StorageSettings, TempFile, Typing,
+    ReadState, StorageOverflowAction, StorageSettings, TempFile, Typing, UnreadPreview,
 };
 pub use method::{Empty, Method};
 pub use model::{

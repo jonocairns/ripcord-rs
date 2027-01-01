@@ -6,7 +6,7 @@ use std::{
 use ripcord_protocol::{
     Category, Channel, ChannelAccess, ChannelKind, ChannelPermission, DirectSummary, Emoji, Event,
     Me, Member, MemberGrants, Message, OWNER_ROLE_ID, Permission, ReadState, Ready, Role,
-    ServerInfo, VoiceMember, can_use_channel,
+    ServerInfo, UnreadPreview, VoiceMember, can_use_channel,
 };
 
 /// What the client knows about the server: the `ready` snapshot with every
@@ -89,6 +89,17 @@ impl State {
             Event::UserDeleted(deleted) => {
                 self.voice.remove(&deleted.id);
                 self.blocked_user_ids.remove(&deleted.id);
+                // Server-channel posts cascade with the account, without
+                // individual message.deleted events.
+                for read in self.read_states.values_mut() {
+                    if read
+                        .preview
+                        .as_ref()
+                        .is_some_and(|p| p.user_id == deleted.id)
+                    {
+                        read.preview = None;
+                    }
+                }
                 self.directs.retain(|id, direct| {
                     if !direct.member_ids.contains(&deleted.id) {
                         return true;
@@ -148,6 +159,9 @@ impl State {
             }
             Event::ChannelReadState(read_state) => {
                 let id = read_state.channel_id;
+                if id >= 0 && !self.channels.contains_key(&id) {
+                    return false;
+                }
                 if id < 0
                     && (!self.directs.contains_key(&id)
                         || self.direct_cursor(id) > read_state.last_read_message_id)
@@ -176,17 +190,60 @@ impl State {
                         channel_id: message.channel_id,
                         last_read_message_id: None,
                         unread_count: 0,
+                        preview: None,
                     });
                 read_state.unread_count += 1;
+                if self
+                    .channels
+                    .get(&message.channel_id)
+                    .is_some_and(|c| c.kind == ChannelKind::Text)
+                    && read_state
+                        .preview
+                        .as_ref()
+                        .is_none_or(|p| message.id > p.message_id)
+                {
+                    read_state.preview = Some(UnreadPreview::new(
+                        message.id,
+                        message.user_id,
+                        &message.content,
+                    ));
+                }
+            }
+            Event::MessageUpdated(message) => {
+                let Some(preview) = self
+                    .read_states
+                    .get_mut(&message.channel_id)
+                    .and_then(|r| r.preview.as_mut())
+                    .filter(|p| p.message_id == message.id)
+                else {
+                    return false;
+                };
+                let updated = UnreadPreview::new(message.id, message.user_id, &message.content);
+                if *preview == updated {
+                    return false;
+                }
+                *preview = updated;
+            }
+            Event::MessageDeleted(deleted) => {
+                let Some(read) = self.read_states.get_mut(&deleted.channel_id) else {
+                    return false;
+                };
+                if read
+                    .preview
+                    .as_ref()
+                    .is_none_or(|p| p.message_id != deleted.id)
+                {
+                    return false;
+                }
+                read.preview = None;
+                read.unread_count -= 1;
             }
             Event::EmojiCreated(emoji) | Event::EmojiUpdated(emoji) => {
                 self.emojis.insert(emoji.id, emoji);
             }
             Event::EmojiDeleted(deleted) => return self.emojis.remove(&deleted.id).is_some(),
             // Message history and attachment links live outside `State`.
-            Event::MessageUpdated(_)
-            | Event::MessageDeleted(_)
-            | Event::MessageTyping(_)
+            Event::MessageTyping(_)
             | Event::DirectHistoryChanged(_)
             | Event::ChannelFileAccess(_)
             | Event::VoiceWatcher(_)
@@ -479,6 +536,7 @@ mod tests {
             channel_id: -3,
             last_read_message_id: Some(-6),
             unread_count: 2,
+            preview: None,
         });
         let mut state = State::new(snapshot.clone());
         assert_eq!(state.read_states[&-3].unread_count, 2);
@@ -515,12 +573,13 @@ mod tests {
             channel_id: -3,
             last_read_message_id: Some(-3),
             unread_count: 0,
+            preview: None,
         };
-        assert!(state.apply(Event::ChannelReadState(seen)));
+        assert!(state.apply(Event::ChannelReadState(seen.clone())));
         assert!(!state.apply(Event::ChannelReadState(ReadState {
             last_read_message_id: Some(-4),
             unread_count: 1,
-            ..seen
+            ..seen.clone()
         })));
         let late = message(8, -3, -3, 3);
         assert_eq!(state.sound(&late), None);
@@ -547,7 +606,7 @@ mod tests {
         group.last_message_at = Some(2);
         state.apply(Event::DirectUpdated(group.clone()));
         assert_eq!(state.directs[&-1].name.as_deref(), Some("later"));
-        let read = state.read_states[&-1];
+        let read = state.read_states[&-1].clone();
         assert_eq!(read.unread_count, 1);
         assert!(!state.apply(Event::VoiceJoined(VoiceMember {
             channel_id: -1,
@@ -637,16 +696,33 @@ mod tests {
     #[test]
     fn others_messages_count_as_unread_until_a_read_state_arrives() {
         let mut state = state(vec![MEMBER_ROLE]);
-        let message = |user_id, channel_id| message(user_id, channel_id, 1, 1);
-        assert!(state.apply(message(8, 10)));
-        assert!(state.apply(message(8, 10)));
-        assert!(!state.apply(message(ME, 10)));
-        assert!(!state.apply(message(8, 404)));
+        assert!(state.apply(message(8, 10, 1, 1)));
+        assert!(state.apply(message(8, 10, 2, 2)));
+        assert!(!state.apply(message(ME, 10, 3, 3)));
+        assert!(!state.apply(message(8, 404, 4, 4)));
         assert_eq!(state.read_states[&10].unread_count, 2);
+        let Event::MessageCreated(mut edit) = message(8, 10, 2, 2) else {
+            unreachable!()
+        };
+        edit.content = "🦉".repeat(121);
+        assert!(state.apply(Event::MessageUpdated(edit)));
+        assert_eq!(
+            state.read_states[&10].preview.as_ref().unwrap().content,
+            "🦉".repeat(120)
+        );
+        assert!(
+            state.apply(Event::MessageDeleted(ripcord_protocol::MessageDeleted {
+                id: 2,
+                channel_id: 10
+            }))
+        );
+        assert!(state.read_states[&10].preview.is_none());
+        assert_eq!(state.read_states[&10].unread_count, 1);
         assert!(state.apply(Event::ChannelReadState(ReadState {
             channel_id: 10,
-            last_read_message_id: Some(1),
+            last_read_message_id: Some(3),
             unread_count: 0,
+            preview: None,
         })));
         assert_eq!(state.read_states[&10].unread_count, 0);
         assert!(state.apply(Event::ChannelDeleted(Deleted { id: 10 })));

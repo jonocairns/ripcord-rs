@@ -153,7 +153,7 @@ pub struct Emoji {
 ///
 /// A `message.created` from another member adds one unread in that channel;
 /// `channel.readState` replaces the entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadState {
     pub channel_id: i64,
@@ -161,6 +161,28 @@ pub struct ReadState {
     pub last_read_message_id: Option<i64>,
     /// Messages from other members after the last read one.
     pub unread_count: i64,
+    /// Newest unread text-channel message. Absent on older servers and in DMs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<UnreadPreview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnreadPreview {
+    pub message_id: i64,
+    pub user_id: i64,
+    /// Bounded Markdown. Empty for an attachment without a caption.
+    pub content: String,
+}
+
+impl UnreadPreview {
+    pub fn new(message_id: i64, user_id: i64, content: &str) -> Self {
+        Self {
+            message_id,
+            user_id,
+            content: content.trim().chars().take(120).collect(),
+        }
+    }
 }
 
 /// A legacy channel key was rotated. Readers still need current access.

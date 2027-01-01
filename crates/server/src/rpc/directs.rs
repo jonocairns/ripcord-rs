@@ -69,6 +69,7 @@ async fn reads(pool: &SqlitePool, user: i64, only: Option<i64>) -> sqlx::Result<
                 channel_id,
                 last_read_message_id,
                 unread_count,
+                preview: None,
             },
         )
         .collect())
@@ -375,6 +376,8 @@ pub async fn mark_read((state, session): Ctx<'_>, p: MarkDirectReadParams) -> Ap
         .await?
         .pop()
         .ok_or_else(unavailable)?;
-    state.hub.send_to_user(user, Event::ChannelReadState(read));
+    state
+        .hub
+        .send_to_user(user, Event::ChannelReadState(read.clone()));
     Ok(read)
 }

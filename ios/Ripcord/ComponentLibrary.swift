@@ -347,12 +347,12 @@
                 sample(.dock) {
                     VStack(spacing: 0) {
                         HomeHeader(tab: tab, server: "Game night", avatar: avatar, reconnecting: reconnecting, canSend: true,
-                                   serverMenu: { showMembers = true }, members: { showMembers = true },
+                                   serverMenu: { showMembers = true },
                                    newMessage: { section = .messages; selection = .composer; composing = true }, inline: true)
                             .popover(isPresented: $showMembers) {
                                 Text("Game night: Ben, Maya and River").padding().presentationCompactAdaptation(.popover)
                             }
-                        HomeDock(selection: $tab, avatar: avatar, reconnecting: reconnecting, channelUnread: unread,
+                        HomeDock(selection: $tab, reconnecting: reconnecting, channelUnread: unread,
                                  directUnread: 103, call: inCall ? previewCall : nil)
                             .padding(RipcordTheme.Space.md).background(p.navigation)
                     }
@@ -360,13 +360,21 @@
                 }
                 sample(.channels) {
                     VStack(alignment: .leading, spacing: 0) {
-                        Text("Text Channels").font(RipcordTheme.Typography.section).foregroundStyle(p.secondary)
+                        Text("Text Channels").font(RipcordTheme.Typography.section).foregroundStyle(p.heading)
                             .padding(RipcordTheme.Space.sm).accessibilityAddTraits(.isHeader)
                         ChannelRow(name: "General Text", kind: .text)
                             .background(p.selected, in: RoundedRectangle(cornerRadius: RipcordTheme.Radius.control))
                             .accessibilityAddTraits(.isSelected)
                         ChannelRow(name: "game-night", kind: .text, isPrivate: true)
-                        ChannelRow(name: "screenshots", kind: .text, unread: unread)
+                        ChannelRow(name: "screenshots", kind: .text, unread: unread,
+                                   preview: (MemberAvatar(name: "Maya", userId: 1, diameter: RipcordTheme.Size.previewAvatar),
+                                             "That last shot was so close!"))
+                        ChannelRow(name: "Lounge", kind: inCall ? .currentVoice : .voice)
+                        VStack(spacing: 0) {
+                            VoiceRosterRow(face: VoiceFace(id: 5, name: "Mara", audio: inCall ? .speaking : .quiet, cameraOn: true))
+                            VoiceRosterRow(face: VoiceFace(id: 6, name: "Tess", audio: .muted, sharingAs: "Tess", mutedForMe: inCall))
+                        }
+                        .padding(.leading, RipcordTheme.Size.avatar)
                     }
                 }
                 NavigationLink { ConnectingView() } label: {

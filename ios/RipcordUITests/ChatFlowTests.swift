@@ -172,7 +172,15 @@ final class ChatFlowTests: RipcordUITestCase {
             try await peer.send(text, in: "General Text 2")
         }
         await waitUntil(general, NSPredicate(format: "label CONTAINS '3 unread'"))
+        XCTAssertTrue(general.label.contains("@Olive could you look at it"))
         capture("channel-list-unread")
+        let appearance = XCUIDevice.shared.appearance
+        XCUIDevice.shared.appearance = appearance == .dark ? .light : .dark
+        // UIKit changes the status bar before it crossfades the app's surfaces.
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertTrue(app.buttons["serverMenu"].isHittable)
+        capture("channel-list-unread-alternate")
+        XCUIDevice.shared.appearance = appearance
 
         openChannel("General Text 2")
         send("Yes, Friday works. ~~Thursday~~ was too tight.")

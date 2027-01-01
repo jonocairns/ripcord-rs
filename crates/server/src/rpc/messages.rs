@@ -143,6 +143,9 @@ pub async fn send(ctx: Ctx<'_>, p: SendMessageParams) -> ApiResult<Message> {
     // Promoted files whose message never gets written are orphans, which
     // the cleanup job deletes.
     let file_ids = files::promote(state, user_id, &p.files).await?;
+    // A deletion's replacement read state must not count this message
+    // before clients receive its message.created (and count it again).
+    let _guard = state.message_updates.lock().await;
     let now = now_ms();
     let mut tx = state.db.write.begin().await?;
     let id: i64 = sqlx::query_scalar(
@@ -487,6 +490,9 @@ pub async fn typing((state, session): Ctx<'_>, p: TypingParams) -> ApiResult<Emp
 }
 
 pub async fn mark_read((state, session): Ctx<'_>, p: MarkReadParams) -> ApiResult<ReadState> {
+    // Don't let an older snapshot from a deletion overtake a new read.
+    let _guard = state.message_updates.lock().await;
+    let _visibility = state.visibility.read().await;
     let user_id = session.user_id;
     access::require_channel(
         &state.db.read,
@@ -516,7 +522,7 @@ pub async fn mark_read((state, session): Ctx<'_>, p: MarkReadParams) -> ApiResul
     let read_state = chat::read_state(&state.db.read, user_id, p.channel_id).await?;
     state
         .hub
-        .send_to_user(user_id, Event::ChannelReadState(read_state));
+        .send_to_user(user_id, Event::ChannelReadState(read_state.clone()));
     Ok(read_state)
 }
 
