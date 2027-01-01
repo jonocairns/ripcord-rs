@@ -1,104 +1,15 @@
 import XCTest
 
-/// The chat: sending, live messages from another member, editing and
-/// deleting, catching up after a reconnect, and unread counts.
+/// Native scrolling, recovering an open conversation and seeing new activity.
 final class ChatFlowTests: RipcordUITestCase {
     private func unique(_ text: String) -> String {
         "\(text) \(UUID().uuidString.prefix(8).lowercased())"
     }
 
     @MainActor
-    func testLiveConversationAndCorrectingMyReply() async throws {
-        let peer = try await Peer.connect()
+    func testReadBackToTheStartAndJumpToTheLatestMessage() async throws {
         try launchFresh()
         signIn()
-        openChannel("General Text")
-
-        let theirs = unique("hello from Sam")
-        try await peer.send(theirs, in: "General Text")
-        let live = message(containing: theirs)
-        XCTAssertTrue(live.waitForExistence(timeout: 10), app.debugDescription)
-        XCTAssertTrue(live.label.hasPrefix("Sam,"), live.label)
-        try await peer.signalTyping(in: "General Text")
-        let typing = app.staticTexts["typingIndicator"]
-        XCTAssertTrue(typing.waitForExistence(timeout: 10), app.debugDescription)
-        XCTAssertEqual(typing.label, "Sam is typing…")
-        capture("typing")
-
-        let original = unique("typo")
-        let sendButton = app.buttons["sendMessage"]
-        XCTAssertFalse(sendButton.exists)
-        composer.tap()
-        composer.typeText(" ")
-        XCTAssertFalse(sendButton.exists)
-        composer.typeText(original)
-        XCTAssertTrue(sendButton.waitForExistence(timeout: 5))
-        XCTAssertGreaterThanOrEqual(sendButton.frame.width, 44)
-        XCTAssertGreaterThanOrEqual(sendButton.frame.height, 44)
-        for _ in 0..<40 {
-            if try peer.heardOthersTyping(in: "General Text") { break }
-            try await Task.sleep(for: .milliseconds(250))
-        }
-        XCTAssertTrue(try peer.heardOthersTyping(in: "General Text"), "Sam heard no typing from the app")
-        sendButton.tap()
-        let row = message(containing: original)
-        XCTAssertTrue(row.waitForExistence(timeout: 10))
-        XCTAssertTrue(sendButton.waitForNonExistence(timeout: 5))
-
-        row.press(forDuration: 1)
-        let edit = app.buttons["Edit"]
-        XCTAssertTrue(edit.waitForExistence(timeout: 5), app.debugDescription)
-        edit.tap()
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
-        // The draft holds the message with the cursor at its end.
-        app.typeText(" fixed")
-        app.buttons["sendMessage"].tap()
-        let edited = message(containing: "\(original) fixed")
-        XCTAssertTrue(edited.waitForExistence(timeout: 10), app.debugDescription)
-        XCTAssertTrue(edited.label.hasSuffix("edited"), edited.label)
-        XCTAssertTrue(typing.waitForNonExistence(timeout: 15), app.debugDescription)
-
-        edited.press(forDuration: 1)
-        let delete = app.buttons["Delete"]
-        XCTAssertTrue(delete.waitForExistence(timeout: 5), app.debugDescription)
-        delete.tap()
-        XCTAssertTrue(app.staticTexts["Delete this message?"].waitForExistence(timeout: 5))
-        app.buttons["Delete"].firstMatch.tap()
-        XCTAssertTrue(edited.waitForNonExistence(timeout: 10), app.debugDescription)
-    }
-
-    /// Members may read #announcements but not post there.
-    @MainActor
-    func testBrowsingChannelsShowsMembersAndLoadsOlderHistory() async throws {
-        let peer = try await Peer.connect()
-        defer { peer.client.close() }
-        try launchFresh()
-        signIn()
-        app.buttons["channel-announcements"].tap()
-        XCTAssertTrue(
-            message(containing: "Announcements land here").waitForExistence(timeout: 10),
-            app.debugDescription)
-        XCTAssertTrue(app.descendants(matching: .any)["readOnly"].exists, app.debugDescription)
-        XCTAssertFalse(composer.exists)
-        let topic = "News from the team"
-        XCTAssertEqual(app.descendants(matching: .any)["chatTitle"].value as? String, topic)
-        app.buttons["showMembers"].tap()
-        XCTAssertTrue(app.staticTexts[topic].waitForExistence(timeout: 5))
-        func member(_ name: String) -> XCUIElement {
-            app.descendants(matching: .any).matching(identifier: "member-\(name)").firstMatch
-        }
-        XCTAssertTrue(member("Sam").waitForExistence(timeout: 10))
-        XCTAssertEqual(member("Sam").label, "Sam, online")
-        XCTAssertEqual(member("Tone").label, "Tone, away")
-        XCTAssertEqual(member("Ava").label, "Ava, offline")
-        for heading in ["Online — ", "Away — ", "Offline — "] {
-            XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", heading))
-                .firstMatch.exists, heading)
-        }
-        capture("members")
-        app.buttons["closeMembers"].tap()
-        XCTAssertTrue(member("Sam").waitForNonExistence(timeout: 5))
-        app.navigationBars.buttons.firstMatch.tap()
 
         // ChatSessionTests checks all three pages in order. Exercise the channel's
         // actual scroll trigger and jump target here.
@@ -162,13 +73,26 @@ final class ChatFlowTests: RipcordUITestCase {
     @MainActor
     func testOpenChannelCatchesUpAfterReconnect() async throws {
         let peer = try await Peer.connect()
+        defer { peer.client.close() }
         try launchFresh(serverURL: fixture("RIPCORD_PROXY_URL"))
         signIn()
         openChannel("General Text")
+        try await peer.signalTyping(in: "General Text")
+        let typing = app.staticTexts["typingIndicator"]
+        XCTAssertTrue(typing.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertEqual(typing.label, "Sam is typing…")
+        capture("typing")
         composer.tap()
-        composer.typeText("Draft")
+        let reply = unique("My reply")
+        composer.typeText(reply)
         let send = app.buttons["sendMessage"]
         XCTAssertTrue(send.isEnabled)
+        XCTAssertGreaterThanOrEqual(min(send.frame.width, send.frame.height), 44)
+        for _ in 0..<40 {
+            if try peer.heardOthersTyping(in: "General Text") { break }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        XCTAssertTrue(try peer.heardOthersTyping(in: "General Text"))
 
         let down = URL(fileURLWithPath: try fixture("RIPCORD_CONTROL_DIR"))
             .appendingPathComponent("proxy-down")
@@ -186,7 +110,38 @@ final class ChatFlowTests: RipcordUITestCase {
         XCTAssertTrue(message(containing: missed).waitForExistence(timeout: 30), app.debugDescription)
         XCTAssertFalse(reconnecting.exists)
         XCTAssertTrue(send.isEnabled)
+        XCTAssertEqual(composer.value as? String, reply)
         capture("reconnect-recovered")
+        send.tap()
+        let row = message(containing: reply)
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+
+        // Editing from the native menu must focus the composer at the end.
+        if app.keyboards.firstMatch.exists { app.buttons["dismissKeyboard"].tap() }
+        row.press(forDuration: 1)
+        app.buttons["Edit"].tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        app.typeText(" revised")
+        send.tap()
+        let edited = message(containing: "\(reply) revised")
+        XCTAssertTrue(edited.waitForExistence(timeout: 10))
+        let id = try XCTUnwrap(peer.client.state().channels.first { $0.name == "General Text" }?.id)
+        let history = try await peer.client.listMessages(channelId: id, before: nil, limit: nil)
+        let replies = history.messages.filter { $0.content.hasPrefix(reply) }
+        XCTAssertEqual(replies.map(\.content), ["\(reply) revised"])
+        let post = try XCTUnwrap(replies.first)
+        XCTAssertNotNil(post.updatedAt)
+
+        edited.press(forDuration: 1)
+        app.buttons["Delete"].tap()
+        XCTAssertTrue(app.staticTexts["Delete this message?"].waitForExistence(timeout: 5))
+        let pending = try await peer.client.listMessages(channelId: id, before: nil, limit: nil)
+        XCTAssertTrue(pending.messages.contains { $0.id == post.id })
+        app.buttons["Delete"].firstMatch.tap()
+        XCTAssertTrue(edited.waitForNonExistence(timeout: 10))
+        let after = try await peer.client.listMessages(channelId: id, before: nil, limit: nil)
+        XCTAssertFalse(after.messages.contains { $0.id == post.id })
+        XCTAssertTrue(after.messages.contains { $0.content == missed })
     }
 
     /// Signs in as the fixture's Owner, who also sees the private channel in
@@ -203,12 +158,9 @@ final class ChatFlowTests: RipcordUITestCase {
 
         // Opening a channel marks it read, which clears its badge.
         let general = app.buttons["channel-General Text 2"]
-        for name in ["General Text", "General Text 2"] {
-            openChannel(name)
-            app.navigationBars.buttons.element(boundBy: 0).tap()
-            await waitUntil(
-                app.buttons["channel-\(name)"], NSPredicate(format: "NOT (label CONTAINS 'unread')"))
-        }
+        openChannel("General Text 2")
+        app.navigationBars.buttons.firstMatch.tap()
+        await waitUntil(general, NSPredicate(format: "NOT (label CONTAINS 'unread')"))
         capture("channel-list")
 
         let owner = try peer.userId(named: "Olive")

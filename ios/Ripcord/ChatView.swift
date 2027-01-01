@@ -666,15 +666,14 @@ struct ChatView: View {
     private func reaction(
         _ chip: ReactionChip, message: Message, directory: Directory, canReact: Bool
     ) -> some View {
-        let removeOnly = chip.reacted && destination.isDirect && !destination.isGroup
-        let enabled = canReact
-            || (removeOnly && session.client?.canRetractPairReaction(channelId: message.channelId) == true)
+        let action = chip.action(in: destination, canReact: canReact,
+                                 canRetract: session.client?.canRetractPairReaction(channelId: message.channelId) == true)
         let imageURL = chip.custom.flatMap { directory.emojis[$0.id] }.flatMap { session.url(of: $0.file) }
         return ReactionButton(chip: chip, imageURL: imageURL) {
-            Task { await chat?.changeReaction(message.id, emoji: chip.emoji, removeOnly: removeOnly) }
+            Task { await chat?.changeReaction(message.id, emoji: chip.emoji, removeOnly: action == .withdraw) }
         }
         // The server refuses reactions with a deleted custom emoji.
-        .disabled(!enabled || chip.deleted(emojis: directory.emojis))
+        .disabled(action == nil || chip.deleted(emojis: directory.emojis))
     }
 
     @ViewBuilder private func menu(

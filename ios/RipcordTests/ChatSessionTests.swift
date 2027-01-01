@@ -34,6 +34,52 @@ final class ChatSessionTests: XCTestCase {
         XCTAssertEqual(chat.list.messages.map(\.content), (1...120).map { "History message \($0)" })
     }
 
+    func testBlocksAllowReactionWithdrawalWithoutDisclosingWhoBlocked() async throws {
+        let (_, peer) = try await signedIn()
+        let (session, client) = try await signedIn()
+        let me = client.state().me.id
+        let other = peer.state().me.id
+        let post = try await peer.sendDirect(peerId: me, content: "Meet at ten?")
+        try await waitFor { session.state?.directs.first?.id == post.channelId }
+        let chat = try XCTUnwrap(session.openChat(.peer(other)))
+        await chat.reload()
+
+        _ = try await peer.toggleReaction(messageId: post.id, emoji: "👍")
+        await chat.changeReaction(post.id, emoji: "👍")
+        try await waitFor { chat.list.messages.first?.reactions.count == 2 }
+        try await client.setDirectBlock(userId: other, blocked: true)
+        try await waitFor { !session.can(.reactToMessages, in: post.channelId) }
+        XCTAssertTrue(client.canRetractPairReaction(channelId: post.channelId))
+        await chat.changeReaction(post.id, emoji: "👍", removeOnly: true)
+        XCTAssertEqual(chat.list.messages.first?.reactions.map(\.userId), [other])
+
+        // A block in the other direction must never be disclosed to this account.
+        try await client.setDirectBlock(userId: other, blocked: false)
+        try await waitFor { session.can(.reactToMessages, in: post.channelId) }
+        await chat.changeReaction(post.id, emoji: "👍")
+        try await waitFor { chat.list.messages.first?.reactions.count == 2 }
+        try await peer.setDirectBlock(userId: me, blocked: true)
+        await chat.changeReaction(post.id, emoji: "👍", removeOnly: true)
+        XCTAssertNil(chat.draft.errorMessage)
+        await chat.changeReaction(post.id, emoji: "👍")
+        XCTAssertEqual(chat.draft.errorMessage, "This conversation is unavailable.")
+        let history = try await peer.listMessages(channelId: post.channelId, before: nil, limit: nil)
+        XCTAssertEqual(history.messages.first?.reactions.map(\.userId), [other])
+    }
+
+    func testMemberCanReadButNotWriteAnnouncements() async throws {
+        let (session, client) = try await signedIn()
+        let channels = client.state().channels
+        let announcements = try XCTUnwrap(channels.first { $0.name == "announcements" })
+        XCTAssertFalse(session.can(.sendMessages, in: announcements.id))
+        XCTAssertFalse(channels.contains { $0.name == "moderators" })
+        let id = try XCTUnwrap(channels.first { $0.name == "General Text" }?.id)
+        XCTAssertTrue(session.can(.sendMessages, in: id))
+        let chat = try XCTUnwrap(session.openChat(.channel(announcements.id)))
+        await chat.reload()
+        XCTAssertTrue(chat.list.messages.contains { $0.content.contains("Announcements land here") })
+    }
+
     func testCancellingFailedEditRestoresDraftWithoutRetry() async throws {
         let (_, peer) = try await signedIn()
         let (session, client) = try await signedIn()

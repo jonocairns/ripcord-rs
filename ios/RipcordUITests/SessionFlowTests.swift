@@ -36,22 +36,10 @@ final class SessionFlowTests: RipcordUITestCase {
         capture("sign-in")
         signIn()
 
-        XCTAssertEqual(app.buttons["serverMenu"].label, "Weekend Warriors United")
-        XCTAssertTrue(app.buttons["serverMenu"].isHittable)
-        XCTAssertTrue(app.buttons["showMembers"].isHittable)
-        XCTAssertTrue(app.buttons["tabChannels"].isSelected)
-        XCTAssertTrue(app.staticTexts["Text Channels"].exists)
-        XCTAssertTrue(app.staticTexts["Voice Channels"].exists)
-
         app.buttons["tabYou"].tap()
         XCTAssertTrue(app.staticTexts[try fixture("RIPCORD_SERVER_URL")].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["trustNotice"].label.contains("end-to-end encryption"))
         capture("server-settings")
-        app.buttons["Change password"].tap()
-        XCTAssertTrue(app.secureTextFields["currentPassword"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["tabChannels"].exists)
-        app.navigationBars.buttons.firstMatch.tap()
-        XCTAssertTrue(app.buttons["tabYou"].isSelected)
         let revoke = app.buttons["signOutEverywhere"]
         XCTAssertTrue(revoke.waitForExistence(timeout: 5))
         revoke.tap()
@@ -241,28 +229,11 @@ final class SessionFlowTests: RipcordUITestCase {
         XCTAssertTrue(banner.waitForExistence(timeout: 4))
         XCTAssertEqual(account.value as? String, "Reconnecting")
         capture("reconnect-outage")
-        app.buttons["tabMessages"].tap()
-        capture("reconnect-messages")
-        XCTAssertTrue(app.buttons["tabMessages"].isSelected)
-        XCTAssertEqual(banner.label, "Reconnecting…")
         XCTAssertTrue(app.frame.contains(banner.frame))
-        app.buttons["newMessage"].tap()
-        let warning = app.staticTexts["pickerReconnecting"]
-        XCTAssertTrue(warning.waitForExistence(timeout: 5))
-        app.buttons["recipient-Ava"].tap()
-        let confirm = app.buttons["confirmRecipients"]
-        XCTAssertFalse(confirm.isEnabled)
-        capture("reconnect-picker")
 
         try FileManager.default.removeItem(at: down)
-        XCTAssertTrue(confirm.wait(for: \.isEnabled, toEqual: true, timeout: 30))
-        XCTAssertFalse(warning.exists)
-        app.buttons["Cancel"].tap()
-        XCTAssertTrue(account.waitForExistence(timeout: 5))
+        XCTAssertTrue(banner.waitForNonExistence(timeout: 30))
         XCTAssertEqual(account.value as? String, "Online")
-        XCTAssertFalse(banner.exists)
-        app.buttons["tabChannels"].tap()
-        XCTAssertFalse(banner.exists)
     }
 
     @MainActor

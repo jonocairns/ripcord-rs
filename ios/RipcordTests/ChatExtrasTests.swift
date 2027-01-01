@@ -23,6 +23,17 @@ final class ChatExtrasTests: XCTestCase {
         XCTAssertFalse(ReactionChip.chips(reactions, me: nil).contains(where: \.reacted))
     }
 
+    func testPairReactionsAllowWithdrawalWithoutGrantingNewReactions() {
+        let mine = ReactionChip(emoji: "👍", count: 2, reacted: true)
+        let theirs = ReactionChip(emoji: "👍", count: 1, reacted: false)
+        XCTAssertEqual(mine.action(in: .peer(3), canReact: false, canRetract: true), .withdraw)
+        XCTAssertNil(theirs.action(in: .peer(3), canReact: false, canRetract: true))
+        XCTAssertNil(mine.action(in: .peer(3), canReact: false, canRetract: false))
+        XCTAssertEqual(mine.action(in: .peer(3), canReact: true, canRetract: false), .withdraw)
+        XCTAssertEqual(theirs.action(in: .peer(3), canReact: true, canRetract: false), .toggle)
+        XCTAssertEqual(mine.action(in: .group(-4), canReact: true, canRetract: false), .toggle)
+    }
+
     func testCustomEmojiChipsReadTheirNameAndDeletedOnesStayText() {
         let custom = ReactionChip(emoji: "<:party_2:31>", count: 1, reacted: false)
         XCTAssertEqual(custom.custom?.name, "party_2")

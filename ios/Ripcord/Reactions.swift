@@ -9,6 +9,17 @@ struct ReactionChip: Equatable {
     /// Whether the signed-in user is one of them.
     let reacted: Bool
 
+    enum Action { case toggle, withdraw }
+
+    /// In a pair a stale tap on my reaction must never add it back, even
+    /// when the other person's block is private and I appear able to react.
+    func action(in destination: ChatDestination, canReact: Bool, canRetract: @autoclosure () -> Bool) -> Action? {
+        if reacted, case .peer = destination {
+            return canReact || canRetract() ? .withdraw : nil
+        }
+        return canReact ? .toggle : nil
+    }
+
     /// A message's reactions grouped by emoji, in the order each emoji was
     /// first used, as desktop shows them.
     static func chips(_ reactions: [Reaction], me: Int64?) -> [ReactionChip] {
