@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.6.0](https://github.com/jonocairns/ripcord-rs/compare/v0.5.0...v0.6.0) (2027-01-01)
+
+
+### Features
+
+* **auth:** strengthen account security and simplify two-factor setup ([#136](https://github.com/jonocairns/ripcord-rs/issues/136)) ([c326415](https://github.com/jonocairns/ripcord-rs/commit/c3264156e761a9123a40f87f452150b399f99159))
+
+
+### Bug Fixes
+
+* **macos:** reserve filesystem space when building disk images ([485bf91](https://github.com/jonocairns/ripcord-rs/commit/485bf91a75c534f15060684db72da1bfcc32dc2e))
+* **windows:** install Ripcord alongside the Electron app ([#135](https://github.com/jonocairns/ripcord-rs/issues/135)) ([3d15668](https://github.com/jonocairns/ripcord-rs/commit/3d1566856c6558d34ee54ec0af03a9f29c712b1b))
+
 ## [0.5.0](https://github.com/jonocairns/ripcord-rs/compare/v0.4.0...v0.5.0) (2026-12-31)
 
 

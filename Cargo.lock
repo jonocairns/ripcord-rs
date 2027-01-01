@@ -7608,7 +7608,7 @@ dependencies = [
 
 [[package]]
 name = "ripcord-client"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "futures-util",
  "reqwest 0.13.5",
@@ -7624,7 +7624,7 @@ dependencies = [
 
 [[package]]
 name = "ripcord-desktop"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-io",
@@ -7677,7 +7677,7 @@ dependencies = [
 
 [[package]]
 name = "ripcord-e2e"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -7698,7 +7698,7 @@ dependencies = [
 
 [[package]]
 name = "ripcord-ffi"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-compat",
  "ripcord-client",
@@ -7709,7 +7709,7 @@ dependencies = [
 
 [[package]]
 name = "ripcord-protocol"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
@@ -7719,7 +7719,7 @@ dependencies = [
 
 [[package]]
 name = "ripcord-server"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
