@@ -2,6 +2,11 @@ name: Release Please
 on:
   push:
     branches: [main]
+    # Also exclude these commits from the next app release in release-please-config.json.
+    paths-ignore:
+      - 'website/**'
+      - 'docs/**'
+      - '.github/workflows/website.yml'
   # Catch up on feature merges that arrived while the release was pending a tag.
   workflow_call:
     secrets:

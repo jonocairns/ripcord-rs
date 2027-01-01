@@ -1,0 +1,24 @@
+<div class="brand">
+  <a href="/" translate="no">Ripcord</a>
+  <a href="/docs/">Docs</a>
+</div>
+
+<style>
+  .brand, a { display: flex; align-items: center; }
+  a { color: var(--sl-color-gray-3); font-size: 1.25rem; text-decoration: none; }
+  a:hover { color: var(--sl-color-text-accent); }
+  a:first-child { font-size: 1.56rem; font-weight: 900; color: var(--sl-color-white); letter-spacing: -.05em; }
+  a:first-child::before {
+    content: '';
+    mask: url('/favicon.svg') center / contain no-repeat;
+    background: var(--sl-color-text-accent);
+    width: 1.4em;
+    height: 1.12em;
+    margin-inline-end: .35em;
+  }
+  a + a::before { content: ''; height: 1.1em; margin-inline: .6em; border-inline-start: 1px solid var(--line); }
+  @media (max-width: 26rem) {
+    a { font-size: 1rem; }
+    a:first-child { font-size: 1.25rem; }
+  }
+</style>

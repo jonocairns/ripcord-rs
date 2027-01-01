@@ -1,0 +1,174 @@
+---
+import Icon from './Icon.astro';
+
+const views = [
+  { id: 'chat', icon: 'hash', title: 'Chat', caption: 'A weekend plan takes shape in Basecamp. Share photos in a channel or message a friend directly.' },
+  { id: 'voice', icon: 'sound', title: 'Voice', caption: 'Turn down a friend’s stream without turning down their voice. The desktop mixer changes only what you hear.' },
+  { id: 'share', icon: 'screen', title: 'Screen sharing', caption: 'Follow Ben’s route together. On desktop, pin a screen or pop it out onto another monitor without leaving the call.' },
+] as const;
+
+// Rows of the 4 × 4 portrait sheet, starting at the top left.
+const portraits = ['Maya', 'Ben', 'Nina', 'Sam', 'Jay', 'Ari', 'Eli', 'Cleo', 'Finn', 'Tess', 'Ria', 'Kit', 'Dev', 'Ollie'];
+const avatar = (name: string) => {
+  const index = portraits.indexOf(name);
+  return { backgroundPosition: `${index % 4 * 100 / 3}% ${Math.floor(index / 4) * 100 / 3}%` };
+};
+const online = portraits.slice(0, 10).sort();
+const offline = portraits.slice(10).sort();
+const lounge = portraits.slice(0, 5);
+const tileColors = ['#306a60', '#295181', '#8c4939', '#67508d', '#804459'];
+const channels = ['general', 'weekend', 'photos', 'game-night', 'now-playing', 'gear-talk', 'off-topic'];
+const rooms = [
+  { name: 'Lounge', members: lounge },
+  { name: 'Co-op', members: ['Ari', 'Eli'] },
+  { name: 'Quiet room', members: [] },
+];
+const messages = [
+  { name: 'Maya', minute: 42, body: 'Anyone on tonight?' },
+  { name: 'Sam', minute: 43, body: 'Nina and I are in the Lounge. Picking a spot for Saturday.' },
+  { name: 'Ben', minute: 44, body: 'Yep. Think I found our next campsite.', photo: true },
+  { name: 'Nina', minute: 45, body: 'That’s the track behind the hut! I’ll bring the stove.' },
+  { name: 'Jay', minute: 46, body: 'Show me the route? I’ll jump on voice.' },
+];
+---
+<figure class="basecamp">
+  <figcaption class="small">Illustrated tour · <a href="#screenshots">See desktop screenshots</a></figcaption>
+  <div class="tabs" role="group" aria-label="Basecamp scenes">
+    {views.map(({ id, icon, title }) => (
+      <button aria-pressed={id === 'chat'} aria-controls="basecamp" data-view={id}>
+        <Icon name={icon} />{title}
+      </button>
+    ))}
+  </div>
+  <div class="preview">
+    <div class="statusbar" aria-hidden="true">
+      <span>7:46</span><span class="island"></span>
+      <svg viewBox="0 0 69 14" fill="currentColor">
+        <rect x="0" y="8" width="3.2" height="5" rx=".8" /><rect x="4.5" y="6" width="3.2" height="7" rx=".8" />
+        <rect x="9" y="3.5" width="3.2" height="9.5" rx=".8" /><rect x="13.5" y="1" width="3.2" height="12" rx=".8" />
+        <path d="M21 4.2Q29.7 -3.3 38.4 4.2L36.5 6.2Q29.7 .5 22.9 6.2ZM24 7.5Q29.7 2.6 35.4 7.5L33.5 9.4Q29.7 6.3 25.9 9.4ZM27.1 10.7Q29.7 8.3 32.3 10.7L29.7 13.5Z" />
+        <rect x="42.5" y="1" width="23" height="12" rx="3.4" fill="none" stroke="currentColor" stroke-opacity=".5" />
+        <rect x="44" y="2.5" width="19" height="9" rx="2" /><path d="M67 4.6Q70.1 7 67 9.4Z" opacity=".7" />
+      </svg>
+    </div>
+    <div id="basecamp" class="demo" data-view="chat" role="group" aria-label="Illustrated Basecamp community">
+      <div class="roster-toggle">
+        <button aria-expanded="false" aria-controls="rooms" aria-label="Basecamp channels">
+          <Icon name="menu" /><Icon name="logo" /> Basecamp
+        </button>
+        <button aria-expanded="false" aria-controls="members" aria-label={`${online.length} online, members`}>
+          <span class="mini">{online.length} online</span>
+        </button>
+      </div>
+      <div class="side" id="rooms">
+        <div class="head"><Icon name="logo" />Basecamp</div>
+        <div class="label">Direct Messages</div>
+        {['Ben', 'Nina'].map(name => <div class="contact"><span class="avatar" style={avatar(name)}></span>{name}</div>)}
+        <div class="label">Text Channels</div>
+        {channels.map(name => (
+          <div class:list={['channel', { weekend: name === 'weekend' }]}>
+            <Icon name="hash" />{name}{name === 'game-night' && <span class="unread">3</span>}
+          </div>
+        ))}
+        <div class="label">Voice Channels</div>
+        {rooms.map(room => (
+          <>
+            <div class:list={['channel', { lounge: room.name === 'Lounge' }]}><Icon name="sound" />{room.name}</div>
+            {room.members.map(name => (
+              <div class="person" data-person={name}>
+                <span class="avatar" style={avatar(name)}></span>{name}
+                {(name === 'Maya' || name === 'Ben') && <span class="live">LIVE</span>}
+              </div>
+            ))}
+          </>
+        ))}
+        <div class="connected"><Icon name="signal" /> Voice connected</div>
+        <div class="me"><span class="avatar" style={avatar('Jay')}></span><b>Jay</b><Icon name="mic" /></div>
+      </div>
+      <div class="conversation" data-scene="chat">
+        <div class="head"><Icon name="hash" />weekend <span class="mini">{online.length} online</span></div>
+        <div class="today">Today</div>
+        {messages.map(({ name, minute, body, photo }) => (
+          <div class="msg">
+            <span class="avatar" style={avatar(name)}></span>
+            <div>
+              <strong>{name}</strong><time datetime={`19:${minute}`}>7:{minute} pm</time><br />{body}
+              {photo && <>
+                <img src="/home/ridge.webp" width="1106" height="592" alt="A lake at sunset seen from the ridge" loading="lazy" />
+                <span class="react"><span>♥</span> 5</span>
+              </>}
+            </div>
+          </div>
+        ))}
+        <div class="input"><Icon name="plus" /> Message #weekend<Icon name="smile" /></div>
+      </div>
+      {['voice', 'share'].map(scene => (
+        <div class="stage" data-scene={scene} hidden>
+          <div class="head"><Icon name="sound" /> Lounge <span class="voice-count">{lounge.length} connected</span></div>
+          {scene === 'share' && <>
+            <div class="screen-bar"><Icon name="screen" /> Ben’s screen <span class="live">LIVE</span></div>
+            <div class="shared"><img src="/home/ridge.webp" width="1106" height="592" alt="Ben shares the lookout and ridge route with the Lounge" loading="lazy" /></div>
+          </>}
+          <div class={scene === 'voice' ? 'tiles' : 'strip'}>
+            {lounge.map((name, i) => (
+              <div class="tile" data-person={name} style={{ '--tile': tileColors[i] }}>
+                <span class="avatar" style={avatar(name)}></span><b>{name}</b>
+                {scene === 'voice' && name === 'Maya' && <span class="live">LIVE</span>}
+              </div>
+            ))}
+          </div>
+          {scene === 'voice' && <img class="mixer" src="/home/mixer.webp" width="427" height="293" alt="Desktop mixer with separate controls for Maya’s voice and stream" loading="lazy" />}
+        </div>
+      ))}
+      <div class="people" id="members">
+        <div class="head"><Icon name="minus" /><Icon name="square" /><Icon name="x" /></div>
+        {[online, offline].map(group => (
+          <>
+            <div class="label">{group === online ? 'Online' : 'Offline'} · {group.length}</div>
+            {group.map(name => (
+              <div class:list={['contact', { offline: group === offline, away: name === 'Finn' }]}>
+                <span class="avatar" style={avatar(name)}></span>{name}
+              </div>
+            ))}
+          </>
+        ))}
+      </div>
+    </div>
+  </div>
+  <p class="demo-info" aria-live="polite">
+    {views.map(({ id, caption }) => <span data-scene={id} hidden={id !== 'chat'}>{caption}</span>)}
+  </p>
+</figure>
+
+<script>
+  const demo = document.getElementById('basecamp')!;
+  const views = document.querySelectorAll<HTMLButtonElement>('.tabs button');
+  const drawers = demo.querySelectorAll<HTMLButtonElement>('.roster-toggle button');
+
+  function showDrawer(button?: HTMLButtonElement) {
+    if (button) demo.dataset.drawer = button.getAttribute('aria-controls')!;
+    else delete demo.dataset.drawer;
+    for (const item of drawers) item.ariaExpanded = String(item === button);
+  }
+
+  for (const button of drawers) {
+    button.onclick = () => showDrawer(button.ariaExpanded === 'true' ? undefined : button);
+  }
+  demo.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && demo.dataset.drawer) {
+      demo.querySelector<HTMLButtonElement>('[aria-expanded="true"]')?.focus();
+      showDrawer();
+    }
+  });
+  matchMedia('(max-width: 690px)').addEventListener('change', () => showDrawer());
+  for (const button of views) {
+    button.onclick = () => {
+      showDrawer();
+      demo.dataset.view = button.dataset.view;
+      for (const item of views) item.ariaPressed = String(item === button);
+      for (const scene of document.querySelectorAll<HTMLElement>('[data-scene]')) {
+        scene.hidden = scene.dataset.scene !== demo.dataset.view;
+      }
+    };
+  }
+</script>

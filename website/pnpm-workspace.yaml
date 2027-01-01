@@ -1,0 +1,13 @@
+minimumReleaseAge: 10080 # seven days, including transitive dependencies
+minimumReleaseAgeStrict: true
+minimumReleaseAgeIgnoreMissingTime: false
+ignoreScripts: true
+ignorePnpmfile: true
+verifyDepsBeforeRun: error
+
+overrides:
+  # MDX 8.2 requires Sätteri 0.5, but Starlight 0.43.4 supplies 0.4.
+  '@astrojs/starlight@0.43.4>@astrojs/mdx': ~8.1.6
+  # Remove once SVGO accepts the patched css-what and domutils dependency chain.
+  'svgo@4.1.0>css-select': ^7.0.0
+  'svgo@4.1.0>css-what': ^8.1.0

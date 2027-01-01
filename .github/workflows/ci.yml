@@ -1,7 +1,8 @@
 name: CI
 
-# Automatic CI runs Linux and selects Windows by path. Apple tests run on
-# the development Mac before merge or in a manual full regression here.
+# Always report the selector on PRs, even when every build skips. Filtering
+# the workflow itself can leave a required check pending. Apple tests run
+# on the development Mac before merge or in a manual full regression here.
 
 on:
   pull_request:
@@ -37,17 +38,13 @@ jobs:
     outputs:
       windows: ${{ steps.jobs.outputs.windows }}
       linux: ${{ steps.jobs.outputs.linux }}
+      website: ${{ steps.jobs.outputs.website }}
     steps:
       - uses: actions/checkout@v4
         if: github.event_name != 'workflow_dispatch'
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Test release selection and check package versions
-        if: github.event_name != 'workflow_dispatch'
-        run: |
-          bash scripts/preview/release-test.sh
-          bash scripts/windows/release-test.sh
       - name: Test suite selection and check the text rules
         if: github.event_name != 'workflow_dispatch'
         run: |
@@ -57,15 +54,28 @@ jobs:
         env:
           WINDOWS_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_only }}
         run: |
-          windows=true linux=true
+          windows=true linux=true release=true website=false
           if [[ $WINDOWS_ONLY == true ]]; then
             linux=false
           elif [[ $GITHUB_EVENT_NAME == pull_request ]]; then
             suites=$(scripts/suites.sh --names HEAD^1)
             grep -qx windows <<<"$suites" || windows=false
             grep -qx linux <<<"$suites" || linux=false
+            grep -Eqx 'linux|release' <<<"$suites" || release=false
+            grep -qx website <<<"$suites" && website=true
           fi
-          printf 'windows=%s\nlinux=%s\n' "$windows" "$linux" | tee -a "$GITHUB_OUTPUT"
+          printf 'windows=%s\nlinux=%s\nrelease=%s\nwebsite=%s\n' "$windows" "$linux" "$release" "$website" | tee -a "$GITHUB_OUTPUT"
+      - name: Test release selection and check package versions
+        if: github.event_name != 'workflow_dispatch' && steps.jobs.outputs.release == 'true'
+        run: |
+          jq -e '.packages["."]' release-please-config.json >/dev/null
+          bash scripts/preview/release-test.sh
+          bash scripts/windows/release-test.sh
+
+  website:
+    needs: select
+    if: needs.select.outputs.website == 'true'
+    uses: ./.github/workflows/website.yml
 
   windows:
     needs: select

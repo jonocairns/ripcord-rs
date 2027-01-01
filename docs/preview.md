@@ -86,6 +86,10 @@ To rotate, add the new key file and change `key-id`. To disable delivery on the 
 
 Check [notification preferences](self-hosting.md#optional-ios-notifications) on a physical TestFlight device. With Ripcord in the background, send a DM and a mention from another account. Check the banners, tap destinations and a muted channel. Keep the same chat open in the foreground and check that it stays quiet.
 
+The [local iOS project](../ios/screen.yml) declares development push alongside the screen-sharing App Group. It does not provision or sign the app. The default project omits push. TestFlight Preview uses production push and a different bundle ID.
+
+For local checks, `RIPCORD_E2E_ONLY='voice alerts' scripts/e2e.sh` tests message and voice delivery against an isolated loopback HTTP/2 receiver. `RIPCORD_IOS_SHARD=push scripts/e2e-ios.sh` exercises synthetic permission, token and tap flows and discards pushes. Neither check requires Apple credentials or registers a device with Apple.
+
 ## Recover a failed deployment
 
 Retry only the release merge matching `version.txt` on `main`. If a CI check failed transiently, use **Re-run failed jobs** on the Preview packages run. If the tag already exists, confirm `bash scripts/preview/release-sha.sh` prints that run’s commit. A tagged PR can resume delivery without republishing. If the bot missed a subsequent feature merge, rerun Release Please to refresh the PR.
