@@ -83,6 +83,7 @@ windows = { version = "0.62.2", features = [
 embed-resource = "3"
 
 [dev-dependencies]
+ripcord-client = { workspace = true, features = ["test-snapshot"] }
 tokio = { workspace = true, features = ["test-util"] }
 ed25519-dalek = "3"
 hex = "0.4"

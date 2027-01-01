@@ -1,10 +1,7 @@
-#[path = "../../tests/support/vault.rs"]
-mod vault;
-
 use std::{fs, sync::atomic::Ordering::Relaxed};
 
 use super::*;
-use vault::TestVault;
+use crate::support::TestVault;
 
 const SERVER: &str = "https://credentials.invalid";
 

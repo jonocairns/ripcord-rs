@@ -8,6 +8,8 @@ publish.workspace = true
 [features]
 # Selected explicitly by the isolated e2e builds, never by a dependency.
 test-loopback = []
+# Desktop view tests can render a fixed ready snapshot without a transport.
+test-snapshot = []
 
 [dependencies]
 ripcord-protocol.workspace = true
