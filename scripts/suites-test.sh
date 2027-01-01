@@ -40,7 +40,7 @@ expect 'website' docs/self-hosting.md
 expect 'website' docs/windows-updates.md docs/theme.md
 expect 'linux mac-desktop mac-ios website' crates/server/src/files.rs website/src/pages/index.astro
 expect 'linux website' Dockerfile docs/self-hosting.md
-expect "$every website" Cargo.lock website/package-lock.json
+expect "$every website" Cargo.lock website/pnpm-lock.yaml
 expect 'linux' Dockerfile
 expect 'linux mac-ios' ios/Ripcord/ChatView.swift docs/theme.md
 expect 'linux mac-ios' crates/ffi/src/lib.rs

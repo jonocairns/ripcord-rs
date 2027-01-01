@@ -26,7 +26,7 @@ root = Path(__file__).resolve().parent / "dist"
 pages = {file: Page(file) for file in root.rglob("*.html")}
 errors = []
 if not (root / "pagefind/pagefind.js").is_file():
-    errors.append("Missing Pagefind index. Run npm run build first.")
+    errors.append("Missing Pagefind index. Run corepack pnpm run build first.")
 
 for file, page in pages.items():
     route = "/" + file.relative_to(root).as_posix().removesuffix("index.html")

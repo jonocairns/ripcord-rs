@@ -18,8 +18,6 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: website/package-lock.json
-      - run: npm ci
+      - run: corepack pnpm install --frozen-lockfile --ignore-scripts
       # Pages builds and checks links in the preview. Don't build it twice.
-      - run: npm run check
+      - run: corepack pnpm run check

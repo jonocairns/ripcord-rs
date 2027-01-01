@@ -66,4 +66,4 @@ suite $windows windows 'automatic CI'
 suite $mac_desktop mac-desktop "scripts/check.sh && scripts/e2e.sh, RIPCORD_SKIP_DESKTOP unset, $mac"
 suite $mac_ios mac-ios "scripts/e2e-ios.sh, RIPCORD_IOS_SHARD unset, $mac"
 suite $release release 'release selection, versions and signing checks in CI'
-suite $website website 'in website/: npm ci && npm run check && npm run build && python3 check-links.py'
+suite $website website 'in website/: corepack pnpm install --frozen-lockfile --ignore-scripts && corepack pnpm run check && corepack pnpm run build && python3 check-links.py'
