@@ -7,6 +7,9 @@ $name = "Ripcord-Test-$id"
 $install = "$env:LOCALAPPDATA\Programs\$name"
 $registration = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$name"
 $shortcut = "$([Environment]::GetFolderPath('Programs'))\$name.lnk"
+$alternate = "$([Environment]::GetFolderPath('Programs'))\$name Desktop.lnk"
+$legacy = "$([Environment]::GetFolderPath('Programs'))\$name (Legacy).lnk"
+$electron = "HKCU:\Software\$name-Electron"
 $root = Join-Path ([IO.Path]::GetTempPath()) "Ripcord test $id"
 $out = "$root\target\release"
 $package = "$root\scripts\desktop-windows.ps1"
@@ -68,7 +71,7 @@ function Run-Setup($path, $options, [switch]$Reject) {
 }
 
 $backup = "$install.setup-00ACD123"
-$disposable = $registration, $shortcut, $install, $backup, $root
+$disposable = $registration, $shortcut, $alternate, $legacy, $electron, $install, $backup, $root
 if (Test-Path -LiteralPath $disposable | Where-Object { $_ }) { throw 'Test identity collision' }
 New-Item -ItemType Directory $out | Out-Null
 Push-Location $root
@@ -106,6 +109,83 @@ try {
     if ((Get-Content "$install\Ripcord.exe") -ne 'other install') { throw 'Overwrote another install' }
     Remove-Item "$install\Ripcord.exe"
     Remove-Item $install
+
+    # A matching executable name alone doesn't make a shortcut Electron's.
+    New-Item $electron | Out-Null
+    Set-ItemProperty $electron ShortcutName $name
+    Set-ItemProperty $electron InstallLocation "$root\0.10.0\Ripcord"
+    $shell = New-Object -ComObject WScript.Shell
+    $other = $shell.CreateShortcut($shortcut)
+    $other.TargetPath = "$root\0.9.9\Ripcord\Ripcord.exe"
+    $other.Save()
+    $original = (Get-FileHash $shortcut).Hash
+    Copy-Item $shortcut $alternate
+    Run-Setup $first '' -Reject
+    if ((Test-Path $registration) -or (Test-Path $install) -or
+        (Get-FileHash $alternate).Hash -ne $original) { throw 'Claimed an occupied shortcut' }
+    Remove-Item $alternate
+
+    Run-Setup $first ''
+    Run-Setup $next ''
+    if ((Get-ItemProperty $registration).DisplayName -ne "$name Desktop" -or
+        $shell.CreateShortcut($alternate).TargetPath -ne "$install\Ripcord.exe" -or
+        (Get-FileHash $shortcut).Hash -ne $original) { throw 'Wrong shortcut after side-by-side upgrade' }
+    Start-Process "$install\Uninstall.exe" '/S' -Wait
+    if ((Test-Path $alternate) -or (Test-Path $registration) -or (Test-Path $install) -or
+        (Get-FileHash $shortcut).Hash -ne $original) { throw 'Removed the wrong shortcut on uninstall' }
+
+    # Electron's uninstaller builds both shortcut paths from ShortcutName.
+    Set-ItemProperty $electron InstallLocation "$root\0.9.9\Ripcord"
+    Move-Item $shortcut $legacy # Manual rename leaves Electron claiming the old name.
+    Run-Setup $first ''
+    if ((Test-Path $shortcut) -or !(Test-Path $alternate) -or (Get-FileHash $legacy).Hash -ne $original) {
+        throw 'Claimed a shortcut still reserved by Electron'
+    }
+    Start-Process "$install\Uninstall.exe" '/S' -Wait
+    Move-Item $legacy $shortcut
+
+    Copy-Item $shortcut "$root\$name.lnk"
+    New-Item $registration | Out-Null # Force failure after creating the new shortcut.
+    Run-Setup $first '' -Reject
+    if ((Get-FileHash $shortcut).Hash -ne $original -or (Test-Path $legacy) -or
+        (Get-ItemProperty $electron).ShortcutName -ne $name -or !(Test-Path "$root\$name.lnk")) {
+        throw 'Failed setup did not restore Electron shortcuts'
+    }
+    # Keep both links under the one name Electron will use on uninstall.
+    foreach ($locked in 'menu', 'desktop') {
+        $signal = "$root\$name-lock-$locked"
+        New-Item -ItemType File $signal | Out-Null
+        Run-Setup $first '' -Reject
+        Remove-Item $signal
+        if ((Get-ItemProperty $electron).ShortcutName -ne "$name (Legacy)" -or
+            (Get-FileHash $legacy).Hash -ne $original -or
+            (Get-FileHash "$root\$name (Legacy).lnk").Hash -ne $original -or
+            (Test-Path "$root\$name.lnk") -or (Test-Path $install)) {
+            throw "Inconsistent Electron shortcuts after blocked $locked rollback"
+        }
+        if ($locked -eq 'menu') {
+            if ($shell.CreateShortcut($shortcut).TargetPath -ne "$install\Ripcord.exe") {
+                throw 'Rollback overwrote the locked Start menu shortcut'
+            }
+            Remove-Item $shortcut
+        }
+        Move-Item $legacy $shortcut
+        Move-Item "$root\$name (Legacy).lnk" "$root\$name.lnk"
+        Set-ItemProperty $electron ShortcutName $name
+    }
+    Remove-Item $registration
+    Run-Setup $first ''
+    Check-Install '0.9.9'
+    Run-Setup $next ''
+    if ((Get-ItemProperty $registration).DisplayName -ne $name -or
+        $shell.CreateShortcut($shortcut).TargetPath -ne "$install\Ripcord.exe" -or
+        (Get-ItemProperty $electron).ShortcutName -ne "$name (Legacy)" -or
+        (Get-FileHash "$root\$name (Legacy).lnk").Hash -ne $original -or
+        (Get-FileHash $legacy).Hash -ne $original) { throw 'Incorrect Electron migration' }
+    Start-Process "$install\Uninstall.exe" '/S' -Wait
+    if ((Test-Path $shortcut) -or (Get-FileHash $legacy).Hash -ne $original) {
+        throw 'Uninstall did not preserve Electron'
+    }
 
     Run-Setup $first '/RESTART' -Reject
     Run-Setup $first ''

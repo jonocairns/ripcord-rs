@@ -17,7 +17,13 @@ The hash for **0.5.0 only** must match `7f94777f5d8abf915232a7e99a73b8a5d654b47e
 
 If SmartScreen shows **Windows protected your PC**, choose **More info → Run anyway** only after verifying the hash. If Smart App Control or your organisation blocks setup, stop. Don't disable security protections to install Ripcord.
 
-Setup installs for the current user in `%LOCALAPPDATA%\Programs\Ripcord`, adds a Start menu shortcut and registers an uninstaller. It doesn't need administrator access. Close Ripcord before upgrading manually. If an older Electron installation owns the same location or shortcut, resolve that conflict first. Setup won't replace an unknown installation.
+Setup installs for the current user in `%LOCALAPPDATA%\Programs\Ripcord`, adds a Start menu shortcut and registers an uninstaller. It doesn't need administrator access. Close Ripcord before upgrading manually. Setup won't replace another app in the same installation folder.
+
+### If you already have the Electron app
+
+The **0.3.0 and 0.5.0 installers** stop if the older app already has a **Ripcord** Start menu shortcut. Press **Win+R**, enter `shell:programs`, and rename the older app's shortcut to **Ripcord (Legacy)** before running setup. After a manual rename, uninstalling Electron may remove the new shortcut. You can still open `%LOCALAPPDATA%\Programs\Ripcord\Ripcord.exe`.
+
+Installers with automatic shortcut migration keep **Ripcord** for the new app and rename verified Electron shortcuts in the Start menu and on the desktop to **Ripcord (Legacy)**. If setup can't verify ownership or would overwrite a shortcut, it leaves existing shortcuts alone and tries **Ripcord Desktop** for the new app. A later Electron update can reclaim the original shortcut name.
 
 ## Connect to your community
 
