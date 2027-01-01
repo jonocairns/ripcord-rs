@@ -101,6 +101,11 @@ final class SessionModel {
         serverInfo?.hasPassword == true && infoURL == Self.normalized(serverURL)
     }
 
+    // Match Rust's chars().count(), including combining marks.
+    static func validNewPassword(_ password: String) -> Bool {
+        (8...128).contains(password.unicodeScalars.count)
+    }
+
     /// The server's details for the URL in the form, for its name and whether
     /// it has a join password.
     func loadServerInfo() async {

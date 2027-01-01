@@ -195,7 +195,7 @@ pub async fn delete(ctx: Ctx<'_>, p: UserIdParams) -> ApiResult<Empty> {
 }
 
 pub async fn reset_password(ctx: Ctx<'_>, p: ResetPasswordParams) -> ApiResult<Empty> {
-    check_len("newPassword", &p.new_password, 8, 128)?;
+    password::validate_new("newPassword", &p.new_password)?;
     reset(ctx, p.target, Some(p.new_password)).await
 }
 

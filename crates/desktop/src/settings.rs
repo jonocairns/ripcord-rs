@@ -2466,7 +2466,10 @@ impl SettingsView {
                         "Current password",
                         &self.inputs.current_password,
                     ))
-                    .child(inline_field("New password", &self.inputs.new_password)),
+                    .child(inline_field(
+                        "New password (8–128 characters)",
+                        &self.inputs.new_password,
+                    )),
             )
             .child(
                 widgets::button("change-password")

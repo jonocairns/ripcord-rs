@@ -567,7 +567,14 @@ impl ConnectView {
             .when(registering && info.registration_name, |form| {
                 form.child(field("Public display name", &self.display_name))
             })
-            .child(field("Password", &self.password))
+            .child(field(
+                if registering {
+                    "Password (8–128 characters)"
+                } else {
+                    "Password"
+                },
+                &self.password,
+            ))
             .when(info.has_password, |form| {
                 form.child(field("Server password", &self.server_password))
             })

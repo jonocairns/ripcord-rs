@@ -7,8 +7,24 @@ use argon2::{
     Argon2,
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
+use ripcord_protocol::ErrorCode;
+
+use crate::error::{ApiError, ApiResult};
 
 const PREFIX: &str = "argon2$";
+
+/// Only when choosing an account password, never for sign-in, hash upgrades
+/// or the shared server password.
+pub fn validate_new(field: &str, password: &str) -> ApiResult<()> {
+    if !(8..=128).contains(&password.chars().count()) {
+        return Err(ApiError::field(
+            ErrorCode::BadRequest,
+            field,
+            "Use an account password of 8 to 128 characters.",
+        ));
+    }
+    Ok(())
+}
 
 /// Hashes with argon2id at the crate's default (OWASP) cost. The old server
 /// verifies these, since the PHC string carries its own parameters.

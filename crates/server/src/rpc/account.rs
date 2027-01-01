@@ -93,13 +93,7 @@ pub async fn change_password(ctx: Ctx<'_>, p: ChangePasswordParams) -> ApiResult
             "Choose a different password",
         ));
     }
-    if !(4..=128).contains(&p.new_password.chars().count()) {
-        return Err(ApiError::field(
-            ErrorCode::BadRequest,
-            "newPassword",
-            "Password must be 4 to 128 characters",
-        ));
-    }
+    password::validate_new("newPassword", &p.new_password)?;
     let hash = password::hash(p.new_password).await?;
     let _visibility = state.visibility.write().await;
     require_current(ctx).await?;

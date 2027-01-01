@@ -278,7 +278,7 @@ struct OwnerResetView: View {
                         .textContentType(.oneTimeCode).textInputAutocapitalization(.never)
                 }
                 Button(passwordReset ? "Reset password" : "Reset 2FA", role: .destructive) { confirming = true }
-                    .disabled(password.isEmpty || (passwordReset && !(8...128).contains(temporary.count))
+                    .disabled(password.isEmpty || (passwordReset && !SessionModel.validNewPassword(temporary))
                         || (session.state?.me.totpEnabled == true && code.isEmpty))
                     .confirmationDialog("Sign out \(member.name) on all devices?", isPresented: $confirming, titleVisibility: .visible) {
                         Button(passwordReset ? "Reset password" : "Reset 2FA", role: .destructive) { reset() }
