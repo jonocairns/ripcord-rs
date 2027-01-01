@@ -58,12 +58,13 @@ a { text-underline-offset: .16em; }
 .sidebar-content, .right-sidebar-panel { padding-top: 1.8rem; }
 .top-level .group-label .large { font-size: 1rem; }
 .top-level > li + li { margin-top: 1.1rem; }
-.top-level a { padding: .4rem .75rem; color: var(--sl-color-gray-3); font-size: .925rem; }
+.top-level ul li { border: 0; margin: 0; padding: 0; }
+.top-level a { padding: .55rem .75rem; border-radius: .5rem; color: var(--sl-color-gray-3); font-size: .925rem; }
 .top-level a.large { font-size: .875rem; font-weight: 400; }
 .top-level a[aria-current='page'] {
   color: var(--sl-color-text-accent);
   background: var(--sl-color-accent-low);
-  font-weight: 700;
+  font-weight: 400;
 }
 .right-sidebar { border: 0; }
 .right-sidebar-panel .sl-container { max-width: none; }
@@ -100,15 +101,8 @@ a { text-underline-offset: .16em; }
 }
 .sl-markdown-content a[href$='.exe']:hover { text-decoration: underline; }
 
-/* Keep technical pages compact; only the two onboarding guides are sequential. */
-:root:has(.illustrated) {
-  --sl-text-h2: clamp(1.45rem, 2vw, 1.8rem);
-  --sl-content-width: 49rem;
-}
-body:has(.illustrated) .top-level ul li { border: 0; margin: 0; padding: 0; }
-body:has(.illustrated) .top-level a { border-radius: .5rem; padding-block: .55rem; }
-main:has(.illustrated) .sl-markdown-content { counter-reset: step; font-size: 1.06rem; }
-main:has(.illustrated) .sl-markdown-content > p:first-child { font-size: 1.22rem; line-height: 1.45; }
+/* Only the two onboarding guides are sequential. */
+main:has(.illustrated) .sl-markdown-content { counter-reset: step; }
 main:has(.illustrated) .sl-markdown-content .level-h2 {
   border: 0;
   position: relative;

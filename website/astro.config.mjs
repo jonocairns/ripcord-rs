@@ -9,6 +9,10 @@ export default defineConfig({
     starlight({
       title: 'Ripcord Docs',
       favicon: '/favicon.svg',
+      head: ['regular', 'bold', 'black'].map(weight => ({
+        tag: 'link',
+        attrs: { rel: 'preload', href: `/fonts/figtree-${weight}.woff2`, as: 'font', type: 'font/woff2', crossorigin: 'anonymous' },
+      })),
       social: [{ icon: 'github', label: 'GitHub', href: repo }],
       markdown: { processedDirs: ['../docs'] },
       expressiveCode: {
