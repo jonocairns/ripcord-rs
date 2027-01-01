@@ -1,4 +1,4 @@
-//! GPUI publishes only PNG and hides write failures. Bitmap-only readers also need CF_DIB.
+//! Publish paired Windows formats together under one clipboard lock.
 use gpui::{App, Window};
 use image::{DynamicImage, GenericImageView as _, Pixel as _};
 use windows::{
@@ -6,16 +6,47 @@ use windows::{
         Foundation::{HANDLE, HGLOBAL},
         System::{
             DataExchange::{
-                CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW,
-                SetClipboardData,
+                CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
+                RegisterClipboardFormatW, SetClipboardData,
             },
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
-            Ole::CF_DIB,
+            Ole::{CF_DIB, CF_UNICODETEXT},
         },
     },
     core::{Owned, w},
 };
 
+pub(super) fn copy_credential(window: &Window, text: &str) -> anyhow::Result<u32> {
+    // Windows checks for this format before adding a copy to history or cloud sync.
+    let exclude =
+        unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
+    anyhow::ensure!(exclude != 0, "could not exclude clipboard history");
+    let bytes: Vec<_> = text
+        .replace('\n', "\r\n")
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    publish_pair(
+        window,
+        (exclude, ClipboardData::new(&[0; 4])?),
+        (CF_UNICODETEXT.0.into(), ClipboardData::new(&bytes)?),
+    )
+}
+
+pub(super) fn clear_if_current(sequence: u32) -> bool {
+    // Check while locked so another program cannot copy between the check and clear.
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return false;
+        }
+        let done = GetClipboardSequenceNumber() != sequence || EmptyClipboard().is_ok();
+        let _ = CloseClipboard();
+        done
+    }
+}
+
+// GPUI publishes only PNG. Bitmap-only readers also need CF_DIB.
 pub(super) fn prepare(
     image: DynamicImage,
     bytes: Vec<u8>,
@@ -43,16 +74,26 @@ pub(super) fn prepare(
     let dib = ClipboardData::new(&bmp.get_ref()[14..])?;
 
     Ok(move |window: &mut Window, _: &mut App| {
-        let hwnd = crate::app::hwnd(window).ok_or_else(|| anyhow::anyhow!("no window"))?;
-        unsafe {
-            OpenClipboard(Some(hwnd))?;
-            let result = EmptyClipboard()
-                .and_then(|_| png.publish(format))
-                .and_then(|_| dib.publish(CF_DIB.0.into()));
-            result.and(CloseClipboard())?;
-        }
+        publish_pair(window, (format, png), (CF_DIB.0.into(), dib))?;
         Ok(())
     })
+}
+
+fn publish_pair(
+    window: &Window,
+    (first, a): (u32, ClipboardData),
+    (second, b): (u32, ClipboardData),
+) -> anyhow::Result<u32> {
+    let hwnd = crate::app::hwnd(window).ok_or_else(|| anyhow::anyhow!("no window"))?;
+    unsafe {
+        OpenClipboard(Some(hwnd))?;
+        let result = EmptyClipboard()
+            .and_then(|_| a.publish(first))
+            .and_then(|_| b.publish(second));
+        let sequence = GetClipboardSequenceNumber();
+        result.and(CloseClipboard())?;
+        Ok(sequence)
+    }
 }
 
 struct ClipboardData(Owned<HGLOBAL>);

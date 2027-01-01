@@ -10,6 +10,7 @@ use std::{collections::HashMap, sync::Arc};
 mod admin;
 mod appearance;
 pub(crate) mod avatar;
+mod clipboard;
 pub(crate) mod controls;
 mod delay;
 mod overrides;
@@ -207,14 +208,7 @@ struct Enrolment {
 }
 
 fn copy_credential(text: &str, success: &'static str, window: &mut Window, cx: &mut gpui::App) {
-    // GPUI doesn't report failed writes, including a busy Windows clipboard.
-    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-    let notice = if cx
-        .read_from_clipboard()
-        .and_then(|item| item.text())
-        .as_deref()
-        == Some(text)
-    {
+    let notice = if clipboard::copy(text, window, cx) {
         Notification::success(success)
     } else {
         Notification::warning("Could not verify the copy. Check what you paste or try again.")

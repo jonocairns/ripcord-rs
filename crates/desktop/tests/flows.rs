@@ -2815,6 +2815,16 @@ fn a_saved_session_resumes_and_survives_two_factor_enrolment() {
     });
     h.click("copy-totp-key");
     let secret = h.cx.read_from_clipboard().unwrap().text().unwrap();
+    h.cx.executor().advance_clock(Duration::from_secs(59));
+    assert!(h.cx.read_from_clipboard().unwrap().text().as_ref() == Some(&secret));
+    h.cx.executor().advance_clock(Duration::from_secs(1));
+    h.cx.run_until_parked();
+    assert!(
+        h.cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default()
+            .is_empty()
+    );
     set(&mut h, |i| &i.totp_code, totp_code(&secret, 0));
     h.cx.update(|window, cx| settings.update(cx, |s, cx| s.confirm_totp(window, cx)));
     h.wait_until("2FA on", |cx| cx.update(|_, cx| s.read(cx).totp_enabled()));
@@ -2832,6 +2842,15 @@ fn a_saved_session_resumes_and_survives_two_factor_enrolment() {
     h.click("copy-codes");
     let codes = h.cx.read_from_clipboard().unwrap().text().unwrap();
     assert_eq!(codes.lines().count(), 8);
+    h.cx.executor().advance_clock(Duration::from_secs(30));
+    h.click("copy-codes");
+    h.cx.executor().advance_clock(Duration::from_secs(31));
+    h.cx.run_until_parked();
+    assert!(h.cx.read_from_clipboard().unwrap().text().as_ref() == Some(&codes));
+    h.cx.write_to_clipboard(gpui::ClipboardItem::new_string("later copy".into()));
+    h.cx.executor().advance_clock(Duration::from_secs(30));
+    h.cx.run_until_parked();
+    assert!(h.cx.read_from_clipboard().unwrap().text().as_deref() == Some("later copy"));
     h.click("download-codes");
     h.cx.simulate_new_path_selection(|_| None);
     h.cx.run_until_parked();
