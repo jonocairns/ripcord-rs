@@ -38,12 +38,13 @@ services:
       - "40000:40000/udp"
       - "40000:40000/tcp"
     environment:
+      RIPCORD_DATA_DIR: /data
       # The public address clients reach this host on (an IP or a hostname).
       RIPCORD_RTC_IP: "203.0.113.10"
       # Your reverse proxy, so rate limits see real client addresses.
       # RIPCORD_TRUSTED_PROXIES: "172.18.0.0/16"
     volumes:
-      - ripcord_data:/root/.config/sharkord
+      - ripcord_data:/data
 
 volumes:
   ripcord_data:
@@ -233,7 +234,9 @@ Ripcord then takes the client address from `X-Forwarded-For`, reading it from th
 
 ## Keep the data volume and back it up
 
-Everything Ripcord keeps is in the volume at `/root/.config/sharkord`: the database (`db.sqlite` with its `-wal` and `-shm` files), uploaded files (`uploads/` and `public/`), and unfinished uploads (`tmp/`). A volume from v2.8 also holds `mediasoup/`, `interface/`, `drizzle/`, `logs/` and `plugins/`; Ripcord ignores them, and v2.8 needs them if you roll back.
+The [Compose example](#configure-docker-compose) mounts the data volume at `/data` and sets `RIPCORD_DATA_DIR` to match. **On existing servers, keep the original mount and settings.** Check the container paths with `docker inspect --format '{{range .Mounts}}{{println .Destination}}{{end}}' ripcord` and use the data volume’s destination for `data_dir` below.
+
+Back up the entire volume: the database (`db.sqlite` with its `-wal` and `-shm` files), uploaded files (`uploads/` and `public/`), and unfinished uploads (`tmp/`). A volume from v2.8 also holds `mediasoup/`, `interface/`, `drizzle/`, `logs/` and `plugins/`; Ripcord ignores them, and v2.8 needs them if you roll back.
 
 ## Encrypt a stopped snapshot
 
@@ -246,12 +249,14 @@ From the Compose directory with Ripcord running, stop writes briefly and stream 
   set -euo pipefail
   umask 077
   archive="ripcord-$(date -u +%Y%m%dT%H%M%SZ).tar.gz.age"
+  data_dir=/data  # Use the existing container's data mount destination.
   source_id=$(docker compose ps -q ripcord)
   test -n "$source_id"
   docker compose stop ripcord
   trap 'docker compose start ripcord || exit 1' EXIT
   docker run --rm --network none --volumes-from "$source_id:ro" debian:trixie-slim \
-    tar czf - -C /root/.config/sharkord . | age -R ripcord.recipient -o "$archive.partial"
+    sh -c 'cd "$1" && test -s db.sqlite && tar czf - .' sh "$data_dir" \
+    | age -R ripcord.recipient -o "$archive.partial"
   mv "$archive.partial" "$archive"
   echo "$archive"
 )
@@ -328,7 +333,7 @@ Ripcord preserves existing accounts, registration settings and invites. Old owne
 
 1. Stop v2.8 and keep its container. Follow [the encrypted backup steps](#encrypt-a-stopped-snapshot), using `source_id=ripcord` for the stopped v2.8 container instead of the `docker compose ps` lookup. Omit the `stop` and `trap` lines so it stays stopped. Verify the archive before continuing.
 2. **Set `RIPCORD_RTC_IP` before you swap the image, or voice breaks.** v2.8 found its public IP by itself, and its Compose file set no address; Ripcord does not look it up, and without the setting announces the container's private address. See [Set the announced address](#set-the-announced-address-or-voice-will-not-connect).
-3. Check your other settings. Ripcord reads `SHARKORD_PORT`, `SHARKORD_WEBRTC_PORT`, `SHARKORD_WEBRTC_IPV4_ANNOUNCED_ADDRESS` (and the older `SHARKORD_WEBRTC_ANNOUNCED_ADDRESS`), and `port` under `[server]` in `config.ini`. It does not read the `[webRtc]` section of `config.ini`, so move a media port or address set there into the environment. v2.8 trusted any private-range proxy by default when `SHARKORD_TRUST_PROXY` was on; Ripcord trusts only what `RIPCORD_TRUSTED_PROXIES` lists. `RIPCORD_CLIENT_IP_HEADER` is not supported.
+3. Check your other settings. Use `RIPCORD_PORT` for HTTP and `RIPCORD_RTC_PORT` for media. Ripcord still accepts the v2.8 port and announced address variables and `port` under `[server]` in `config.ini`. It ignores `[webRtc]`, so move any media settings from there into the environment. Unlike v2.8’s private-range proxy setting, Ripcord trusts only what `RIPCORD_TRUSTED_PROXIES` lists. `RIPCORD_CLIENT_IP_HEADER` is not supported.
 4. Change `image:` to `ripcord-server` and add `RIPCORD_RTC_IP` and `RIPCORD_TRUSTED_PROXIES` under `environment:`. Keep the volume and media ports. Restrict the HTTP port to the [HTTPS proxy](#put-a-reverse-proxy-with-tls-in-front), then run `docker compose up -d`. Check that `docker logs ripcord` shows no `RIPCORD_RTC_IP is not set` warning.
 5. If user 1 still had the old default password, startup replaces it, discards the replacement and revokes its sessions. Use [Owner recovery](#recover-a-locked-out-sole-owner) if you used that account. [Check who can join](#set-up-the-first-owner): previously open servers stay open until you close registration.
 

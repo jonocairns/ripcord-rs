@@ -97,7 +97,7 @@ Locked console, window not drawing (from earlier in the spike, synthetic shares)
 
 ### Electron comparison
 
-The check asks for the Electron client in the same call. That can't be done directly: the old client only talks to the old server and its mediasoup SFU. Instead, the 2.8.0 release ran on this Mac: the server binary `sharkord-macos-arm64` with an empty data dir, and the client `Ripcord-2.8.0-arm64.dmg`. Each had its own home and user-data dir and was driven over the DevTools protocol. Memory is summed over all eight Electron processes.
+The check asks for the Electron client in the same call. That can't be done directly: the old client only talks to the old server and its mediasoup SFU. Instead, the 2.8.0 release ran on this Mac: the macOS arm64 server binary with an empty data dir, and the client `Ripcord-2.8.0-arm64.dmg`. Each had its own home and user-data dir and was driven over the DevTools protocol. Memory is summed over all eight Electron processes.
 
 | Unlocked, window drawing | Footprint | RSS |
 |---|---|---|

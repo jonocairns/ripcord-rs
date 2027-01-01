@@ -328,7 +328,7 @@ compatibility with shipped clients.
 ## 6. Voice and media
 
 - **SFU.** mediasoup 3.19 runs as **one worker** with one `WebRtcServer` on a single UDP/TCP port
-  (`SHARKORD_WEBRTC_PORT`) and IPv4/IPv6 listen infos with announced addresses
+  and IPv4/IPv6 listen infos with announced addresses
   (`apps/server/src/utils/mediasoup.ts`). There is one `Router` per voice channel
   (`apps/server/src/runtimes/voice.ts`). No TURN server is configured.
 - **Codecs** (`defaultRouterOptions`, `runtimes/voice.ts`):
@@ -442,7 +442,7 @@ compatibility with shipped clients.
 ## 9. Secondary subsystems and port judgement
 
 **Plugins** (`apps/server/src/plugins/index.ts`, `packages/shared/src/plugins.ts`). Server-side JS
-plugins are loaded from `PLUGINS_PATH`, each with a `package.json` `sharkord.entry`. They receive a
+plugins load from `PLUGINS_PATH`. Each declares its entry point in `package.json`. They receive a
 context with a key/value store, logging, event-bus hooks (`message:created/updated/deleted`,
 `user:joined`, `voice:runtime_initialized/closed`), voice actions (`getRouter` and `createStream`
 for external audio and video over a PlainTransport), slash-style commands with typed arguments, and
