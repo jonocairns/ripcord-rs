@@ -40,7 +40,7 @@ nav a:hover, footer a:hover { color: var(--accent); }
 .choices, .tabs { justify-content: center; gap: .8em; flex-wrap: wrap; }
 .button { min-height: 50px; justify-content: center; gap: .6em; padding: .9em 1.65em; line-height: 1.25; border-radius: 50px; color: #1a1936; background: var(--text); text-decoration: none; }
 .button.secondary { border: 1px solid #ccc2f7; background: #27234cbd; color: var(--text); }
-.button:hover { background: #d8cdff; color: var(--ink); }
+.button:not(:disabled):hover { background: #d8cdff; color: var(--ink); }
 .button:focus-visible, .tabs button:focus-visible { outline-color: white; }
 
 /* The illustration extends behind the headline, down to the waterline. */
@@ -60,6 +60,15 @@ nav a:hover, footer a:hover { color: var(--accent); }
 .wave { display: flex; align-items: center; gap: 3px; }
 .wave i { width: 3px; border-radius: 3px; background: #56dea2; }
 .avatar { width: 2.3em; height: 2.3em; border-radius: 50%; flex: none; position: relative; background: url('/home/portraits.webp') 0 0 / 400% 400% no-repeat; }
+
+/* Client downloads */
+#download { max-width: 1040px; padding-block: clamp(36px, 4vw, 64px); text-align: center; border-bottom: 1px solid var(--line); }
+#download h2 { font-size: clamp(32px, 3vw, 46px); }
+.clients { display: grid; grid-template-columns: repeat(4, 1fr); gap: .8em; margin-top: 1.5em; }
+.clients .button { border-radius: 1em; padding: 1em .5em; text-align: left; }
+.clients .ic { width: 1.5em; height: 1.5em; }
+.clients small { display: block; font-weight: 400; margin-top: .15em; }
+.clients :disabled { color: var(--muted); border-color: var(--line); background: none; cursor: not-allowed; }
 
 /* Basecamp illustration */
 #tour { padding: clamp(48px, 6vw, 95px) 0 clamp(70px, 8.5vw, 148px); text-align: center; }
@@ -188,7 +197,8 @@ footer a:hover { text-decoration: underline; }
 }
 
 @media (max-width: 890px) {
-  nav .links { gap: 1.25em; }
+  nav, nav .links { gap: 1em; }
+  .clients { grid-template-columns: repeat(2, 1fr); max-width: 490px; margin-inline: auto; }
   .columns, .memory, .faq { grid-template-columns: 1fr 1fr; gap: 4%; }
   .demo, .demo:not([data-view=chat]) { font-size: 1.65cqw; grid-template-columns: 28% 72%; }
   .people { display: none; }
@@ -219,6 +229,8 @@ footer a:hover { text-decoration: underline; }
   .question { right: 6%; bottom: 40%; font-size: 13px; }
   .button { padding: .92em 1.22em; }
   .choices { gap: 10px; }
+  .clients { gap: 10px; }
+  .clients .button { flex-direction: column; text-align: center; }
   #tour { padding-top: 46px; }
   .tabs { max-width: 374px; gap: 0; justify-content: space-between; margin-bottom: 30px; }
   .tabs button { font-size: 14px; padding: .8em 1em; }

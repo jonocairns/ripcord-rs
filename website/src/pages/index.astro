@@ -4,6 +4,7 @@ import Icon from '../components/home/Icon.astro';
 import '../styles/home.css';
 
 const repo = 'https://github.com/jonocairns/ripcord-rs';
+const packaging = `${repo}/blob/main/docs/c4-desktop-packaging.md`;
 const description = 'Ripcord is open-source chat for friends. Talk, share your screen and catch up on a server one of you runs.';
 // Ripcord desktop v0.5.0, driven by voice_bench on an isolated server with 14 demo accounts.
 // An E2E peer published the ridge artwork as Ben’s screen over LiveKit.
@@ -35,7 +36,7 @@ const screenshots = [
           <a href="#tour">Inside the app</a>
           <a href="#host">Self-hosting</a>
           <a href="/docs/">Guides</a>
-          <a href="/download">Download</a>
+          <a href="#download"><Icon name="download" /> Download</a>
         </div>
         <a href={repo}>GitHub <Icon name="arrow" /></a>
       </nav>
@@ -56,6 +57,23 @@ const screenshots = [
       </div>
     </header>
     <main>
+      <section id="download" class="wrap" aria-labelledby="download-title">
+        <h2 id="download-title">Download Ripcord</h2>
+        <div class="clients">
+          <a class="button" href="/download/">
+            <Icon name="download" /><span>Windows<small>x64 installer</small></span>
+          </a>
+          <a class="button secondary" href={`${packaging}#macos-an-ad-hoc-signed-ripcordapp-in-a-dmg`}>
+            <Icon name="laptop" /><span>macOS<small>Build from source</small></span>
+          </a>
+          <a class="button secondary" href={`${packaging}#linux-an-arm64-tarball-built-and-run-in-docker`}>
+            <Icon name="terminal" /><span>Linux<small>Build from source</small></span>
+          </a>
+          <button class="button secondary" disabled>
+            <Icon name="phone" /><span>iOS TestFlight<small>Coming soon</small></span>
+          </button>
+        </div>
+      </section>
       <section id="tour" class="wrap">
         <div class="tour-intro">
           <h2>See you in voice.</h2>
@@ -134,7 +152,7 @@ const screenshots = [
       <div class="wrap">
         <a href="#top" class="brand"><Icon name="logo" />Ripcord</a>
         <a href="/docs/">Guides</a>
-        <a href="/download">Download</a>
+        <a href="#download">Download</a>
         <a href={`${repo}/releases`}>Release notes</a>
         <a href={`${repo}/security/advisories/new`}>Report a security issue</a>
         <a href={repo}>GitHub <Icon name="arrow" /></a>
