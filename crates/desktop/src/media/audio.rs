@@ -257,6 +257,8 @@ pub struct Playback {
     pub chunks: u64,
     pub nonzero: u64,
     pub loud: u64,
+    /// Fake microphone chunks handed to WebRTC, before network and playout buffering.
+    pub mic_sent: u64,
 }
 
 #[derive(Clone)]
@@ -438,6 +440,7 @@ impl Audio {
             };
             self.filter_failed = advanced && filter.is_none();
             let local = self.flags.effects.clone();
+            let fake = self.fake.clone();
             mic::start(
                 self.gate.clone(),
                 rx,
@@ -446,7 +449,11 @@ impl Audio {
                 move |chunk| {
                     match &target {
                         MicTarget::Call(sender) => {
-                            let _ = sender.send(chunk);
+                            if sender.send(chunk).is_ok()
+                                && let Some(meter) = &fake
+                            {
+                                meter.lock().unwrap().mic_sent += 1;
+                            }
                         }
                         MicTarget::Monitor => {
                             // A test owns a private effects queue, mixed at master volume.

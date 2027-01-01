@@ -457,6 +457,15 @@ async fn mic_stops_while_the_media_worker_is_stalled() {
     })
     .await;
     let changes = session.subscribe();
+    let meter = session.fake_playback_meter();
+    assert!(meter().mic_sent > 0);
+    // Sample the sender just after each stop, including
+    // the half-second the peer allows for audio already in flight.
+    let observe = async |name| {
+        let sent = meter().mic_sent;
+        let loud = loud_in_a_second(&viewer).await;
+        (name, meter().mic_sent - sent, loud)
+    };
     let mut results = Vec::new();
     for (name, stop, resume) in [
         ("mute", Cmd::Transmit(false), Cmd::PushToTalk(0)),
@@ -469,7 +478,7 @@ async fn mic_stops_while_the_media_worker_is_stalled() {
         session.send(Cmd::Share(None));
         assert!(loud_in_a_second(&viewer).await > 50, "silent before {name}");
         session.send(stop);
-        results.push((name, loud_in_a_second(&viewer).await));
+        results.push(observe(name).await);
         assert!(matches!(
             viewer.publication(TrackSource::Microphone),
             Some((_, false))
@@ -486,12 +495,15 @@ async fn mic_stops_while_the_media_worker_is_stalled() {
     session.send(Cmd::Share(None));
     assert!(loud_in_a_second(&viewer).await > 50);
     let left = tokio::spawn(session.leave());
-    results.push(("leave", loud_in_a_second(&viewer).await));
+    results.push(observe("leave").await);
     assert!(!left.is_finished());
     drop(stall);
     left.await.unwrap();
-    eprintln!("Loud mic chunks per second during stall: {results:?}");
-    assert!(results.iter().all(|(_, loud)| *loud == 0));
+    eprintln!(
+        "Mic chunks during stall (control, newly sent, loud at peer after drain): {results:?}"
+    );
+    assert!(results.iter().all(|(_, sent, _)| *sent == 0));
+    assert!(results.iter().all(|(_, _, loud)| *loud == 0));
     viewer.room.close().await.unwrap();
 }
 
