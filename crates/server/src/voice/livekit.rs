@@ -455,6 +455,8 @@ logging:
         let (channel_id, user_id) = key;
         let room = super::room(channel_id);
         let identity = super::identity(user_id);
+        // Correlate concurrent cutoffs in one channel without logging participant IDs.
+        let enforcement_id = uuid::Uuid::now_v7();
         let mut retries = 0u32;
         let mut last_failure = None;
         loop {
@@ -492,6 +494,7 @@ logging:
                     self.sessions.lock().unwrap().remove(&key);
                     tracing::warn!(
                         channel_id,
+                        %enforcement_id,
                         removing,
                         retries,
                         "LiveKit voice session displaced"
@@ -504,8 +507,10 @@ logging:
                 if session.revoke_by.is_some() && !session.cutoff_failed {
                     tracing::error!(
                         channel_id,
+                        %enforcement_id,
                         removing,
-                        code = "livekit_error",
+                        retries,
+                        code = "livekit_cutoff_unconfirmed",
                         "LiveKit voice cutoff unconfirmed; media may still flow"
                     );
                     session.cutoff_failed = true;
@@ -536,9 +541,10 @@ logging:
                 } else {
                     sessions.remove(&key);
                 }
-                if retries > 0 {
+                if retries > 0 || displace {
                     tracing::info!(
                         channel_id,
+                        %enforcement_id,
                         removing,
                         retries,
                         "LiveKit voice enforcement recovered"
@@ -550,6 +556,7 @@ logging:
                 last_failure = Some(removing);
                 tracing::warn!(
                     channel_id,
+                    %enforcement_id,
                     removing,
                     code = "livekit_error",
                     "retrying LiveKit voice enforcement"

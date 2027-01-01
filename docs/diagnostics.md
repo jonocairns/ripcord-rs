@@ -41,11 +41,19 @@ The API accepts up to 8 KiB per batch and 20 batches per five seconds per accoun
 
 ## When calls fail
 
-`retrying LiveKit voice enforcement` means LiveKit has not confirmed a change to publishing rights or a removal (`removing: true`). Media may still flow. Look for `LiveKit voice enforcement recovered` and the retry count in that channel.
+`retrying LiveKit voice enforcement` means LiveKit has not confirmed a change to publishing rights or a removal (`removing: true`). Media may still flow. The warning uses the general `livekit_error` code.
 
 If a revocation or removal is still outstanding after eight seconds, Ripcord finishes the current admin request (up to five seconds) and tries to disconnect just that participant through local signalling (two-second timeout). `LiveKit voice session displaced` means LiveKit accepted a temporary connection with the same identity and no media rights. Ripcord removes the displaced seat from the call roster even if the client never sends `voice.leave`. The user can rejoin with current permissions. An already reserved replacement seat survives. This does not restart LiveKit. Granting more rights alone never triggers a disconnect.
 
-**`LiveKit voice cutoff unconfirmed; media may still flow`** means both the admin request and the signalling fallback failed. Ripcord keeps retrying. Check loopback connectivity to the supervised child and whether an HTTP proxy is intercepting local requests. If immediate isolation is essential, stop the affected server instance. This interrupts everyone on it.
+**Alert on the first `ERROR` with `fields.code` equal to `livekit_cutoff_unconfirmed`.** Both the admin request and the signalling fallback failed. Ripcord keeps retrying without repeating the error while the same cutoff remains outstanding. On older servers, match the message `LiveKit voice cutoff unconfirmed; media may still flow` instead.
+
+If immediate isolation is essential, stop the affected server instance. This interrupts everyone on it. Otherwise, check loopback connectivity to the supervised child and whether an HTTP proxy is intercepting local requests. To review recent enforcement attempts:
+
+```sh
+docker logs --since 15m ripcord 2>&1 | jq -c 'select(.fields.enforcement_id) | {timestamp,level} + (.fields | {enforcement_id,channel_id,removing,retries,code,message})'
+```
+
+Match the server instance and `enforcement_id`, since several participants can lose access in the same channel. Look for `LiveKit voice session displaced` or `LiveKit voice enforcement recovered` (logged at `INFO`). Recovery means LiveKit confirmed the latest permissions or removal, or the participant was absent. Permissions may have changed again. Neither silence nor a rejected reconnect proves an existing stream stopped.
 
 Signalling rejects obsolete seats and tokens with revoked publishing rights with `401`. A replacement waits up to five seconds for an outstanding cutoff in the same room before getting `503` or a client timeout. If both control paths failed, other rooms can also return `503` for that account until the previous session clears.
 

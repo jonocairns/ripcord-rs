@@ -6,7 +6,7 @@ A self-hosted, Discord-like chat app with voice, video and screen share, built f
 - **Desktop:** a native GPUI app. macOS and [Windows](docs/windows-capture.md) support webcam and screen sharing with audio. Windows still needs hardware testing. Linux can watch but cannot capture yet.
 - **iOS:** a SwiftUI app over a shared Rust core.
 
-To run a server, see [docs/self-hosting.md](docs/self-hosting.md). For the design and its reasons, see [docs/plan.md](docs/plan.md) and [docs/stack-decision.md](docs/stack-decision.md).
+To run a server, see [docs/self-hosting.md](docs/self-hosting.md). Set up [alerts for unconfirmed voice cutoffs](docs/diagnostics.md#when-calls-fail). For the design and its reasons, see [docs/plan.md](docs/plan.md) and [docs/stack-decision.md](docs/stack-decision.md).
 
 You can [report a security issue privately](https://github.com/jonocairns/ripcord-rs/security/advisories/new). Leave out private server addresses, credentials and message content.
 
