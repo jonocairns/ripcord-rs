@@ -95,9 +95,9 @@ For a native install, run `ripcord-server owner-code` with the same `RIPCORD_DAT
 
 Owner codes work only in the desktop app's **Create account** form. The iOS invite field accepts ordinary invitations. On desktop, check the server's HTTPS address, choose a new username and password and paste the entire code into the invite or Owner code field. Leave the shared server password blank. The code cannot sign in to or promote an existing account.
 
-Windows 0.3.0 has no display-name field during sign-up. Choose a username you’re comfortable sharing, then check **Settings → My account → Profile** after joining. On newer builds, check the suggested public name before submitting the form.
+Check the suggested **Public display name** before submitting the form. Other members will see it when you join.
 
-Keep registration invite-only. On Windows 0.3.0, turn off **Settings → Overview → Access → Registration without an invite**. On desktop 0.5.0, select **Settings → Access → Who can join → Invite only**.
+Keep registration invite-only. In the desktop app, select **Settings → Access → Who can join → Invite only**.
 
 [Invite one member](#invite-a-member) to test on another device, then [back up the volume](#encrypt-a-stopped-snapshot).
 
@@ -108,7 +108,7 @@ An invite lets someone make an account. Roles and channel permissions control wh
 
 ## Invite a member
 
-1. Open **Settings → Invites**. On Windows 0.3.0, choose **Create invite** to copy a new code. On desktop 0.5.0, choose **Create invite**, then **Create and copy**. The default code works once within seven days. A maximum of 0 allows unlimited uses until expiry. **Revoke** stops further use without removing existing members.
+1. Open **Settings → Invites**. Choose **Create invite**, then **Create and copy**. The default code works once within seven days. A maximum of 0 allows unlimited uses until expiry. **Revoke** stops further use without removing existing members.
 2. Send the person the final HTTPS address, their code and a way to reach you if they can’t sign in. Send any shared server password separately. Never share an Owner code.
 3. Ask them to [join on a second device](https://ripcord.here/docs/join/). If the invite has expired or been used, create a new one. [Keep registration invite-only](#set-up-the-first-owner). Open registration lets anyone with the address and any required server password register.
 
@@ -116,12 +116,9 @@ An invite lets someone make an account. Roles and channel permissions control wh
 
 Open **Settings → Channels**, select a channel and open **Access**. Turn on **Private channel** before sharing anything sensitive. Making a channel public exposes its history to everyone on the server, even if it has overrides.
 
-> **Check the person before granting access.** Windows 0.3.0 lists people by display name alone. Two members can both appear as `RipcordUser`. If names match, ask them to choose distinct names and confirm privately which is theirs. Never guess: selecting someone in 0.3.0 immediately grants all channel permissions, including access to history.
+> **Check the person before granting access.** If two names match, confirm privately which account to add. If you still use Windows 0.3.0, [upgrade first](https://ripcord.here/download/). That version lists only display names and grants all channel permissions, including access to history, as soon as you select someone.
 
-Under **Permission overrides**, follow the steps for your desktop version:
-
-- Windows 0.3.0: use an empty channel to set up restricted access. Choose **Add**, select a role or person, then turn off permissions they don’t need. For read-only access, keep only **View**.
-- Desktop 0.5.0: choose **Add override**, select a role or person and review the permissions before saving. For read-only access, keep only **View channel**. Choose **Add override** to save.
+Under **Permission overrides**, choose **Add override**, select a role or person and review the permissions before saving. For read-only access, keep only **View channel**. Choose **Add override** to save.
 
 Owners can see every private channel. Otherwise a person’s override replaces their role overrides for that channel. Without one, any of their roles can grant access. Server-wide permissions still apply. Manage those under **Settings → Roles**, then assign roles under **Manage member**.
 
@@ -143,7 +140,7 @@ Owners should verify the member’s identity first, then use **Manage member →
 ## Recover a locked-out sole Owner
 
 1. Verify the Owner's identity outside Ripcord. [Issue a new Owner code](#set-up-the-first-owner) and create a temporary Owner under a different username. Give it a distinct display name under **My account**. Keep registration closed.
-2. If the shared server password is lost, change it under **Settings → Overview → Access** on Windows 0.3.0 or **Settings → Access → Server password** on desktop 0.5.0. On the original account, choose **Manage member → Account access → Reset password**. Confirm with the temporary Owner’s own password and, if enabled, an authenticator or recovery code. Use **Reset 2FA** separately only if the original Owner also lost their authenticator and recovery codes.
+2. If the shared server password is lost, change it under **Settings → Access → Server password**. On the original account, choose **Manage member → Account access → Reset password**. Confirm with the temporary Owner’s own password and, if enabled, an authenticator or recovery code. Use **Reset 2FA** separately only if the original Owner also lost their authenticator and recovery codes.
 3. Sign in as the original Owner with the temporary password and set a new password when prompted. Check that the account still has its history and Owner access. From that account, select the temporary Owner and choose **Manage member → Account access → Delete user**. A used code expires immediately, but the account it created stays an Owner until removed. Send new invites from the restored account.
 
 ## Lost devices
