@@ -494,6 +494,9 @@ pub struct Snapshot {
     pub problem: Option<String>,
     /// Set once LiveKit ends the session for good.
     pub ended: Option<livekit::DisconnectReason>,
+    /// Scheduled time of the last completed capture tick, for headless tests.
+    #[cfg(debug_assertions)]
+    pub capture_tick: Option<std::time::Instant>,
 }
 
 impl Snapshot {
@@ -1160,8 +1163,12 @@ impl Worker {
                     self.device_retry = Some(action);
                     self.reopen_devices(operation).await;
                 },
-                _ = tick.tick() => {
+                _tick = tick.tick() => {
                     self.check_captures().await;
+                    #[cfg(debug_assertions)]
+                    {
+                        self.shared.snapshot.lock().unwrap().capture_tick = Some(_tick.into_std());
+                    }
                     self.stats().await;
                     if self.audio.as_ref().is_some_and(Audio::filter_overloaded) {
                         // Fall back for this call without changing the saved preference.

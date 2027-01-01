@@ -870,7 +870,7 @@ impl Voice {
     /// Restore the seat or renew the token for a lost LiveKit room.
     fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Allow for LiveKit's 30 s install retry and 10 s startup wait.
-        let deadline = Instant::now() + Duration::from_secs(45);
+        let deadline = cx.background_executor().now() + Duration::from_secs(45);
         self.restore_until(deadline, Duration::from_secs(1), window, cx);
     }
 
@@ -906,6 +906,7 @@ impl Voice {
                 .request_with::<VoiceRestoreOrJoin>(params, &request)
                 .await
         });
+        let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
             let restored = restored.await;
             let Ok(Some(media)) = this.update_in(cx, |this, window, cx| {
@@ -969,16 +970,8 @@ impl Voice {
                 .as_ref()
                 .is_err_and(|e| e.is::<media::RetryableConnect>());
             if retry {
-                let wake = deadline.min(Instant::now() + delay);
-                let Ok(wait) = cx.update(|_, cx| {
-                    net::spawn(
-                        cx,
-                        async move { tokio::time::sleep_until(wake.into()).await },
-                    )
-                }) else {
-                    return;
-                };
-                wait.await;
+                let remaining = deadline.saturating_duration_since(executor.now());
+                executor.timer(delay.min(remaining)).await;
             }
             this.update_in(cx, |this, window, cx| {
                 if this.call_id != call_id || this.end_if_removed(cx) {
@@ -992,7 +985,7 @@ impl Voice {
                 if this.client.status() != Status::Connected {
                     return;
                 }
-                if retry && Instant::now() < deadline {
+                if retry && executor.now() < deadline {
                     // The previous grant confirmed a seat. Its disappearance
                     // now means removal. A same-channel transfer looks identical
                     // locally, so request a fresh grant rather than reuse a token.

@@ -6935,6 +6935,18 @@ fn voice_releases_a_new_seat_when_the_old_room_reports_removal() {
     }
 }
 
+// Advance only GPUI's backoff clock. The grant requests, failed LiveKit
+// connections and diagnostics still run on the network runtime.
+fn wait_for_replacement_retry(h: &mut Harness, server: &OwnServer) {
+    h.wait_until("backoff after a failed retry", |cx| {
+        if failed_replacements(server) >= 2 {
+            return true;
+        }
+        cx.executor().advance_clock(Duration::from_millis(50));
+        false
+    });
+}
+
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn voice_recovers_a_timeout_and_leaves_after_exhausting_replacement_retries() {
@@ -6962,20 +6974,24 @@ fn voice_recovers_a_timeout_and_leaves_after_exhausting_replacement_retries() {
         })
     });
     assert_eq!(restores(&server), 1);
-    let start = Instant::now();
     rtc.send_replace(false);
-    // Only exhaustion needs to outlast the 45 s replacement window.
-    while client.state().my_voice().is_some()
-        || h.cx.update(|_, cx| voice.read(cx).channel_id.is_some())
-    {
-        h.cx.run_until_parked();
-        assert!(
-            start.elapsed() < Duration::from_secs(55),
-            "seat not released"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(start.elapsed() >= Duration::from_secs(45));
+    h.wait_until("first failed replacement", |_| {
+        failed_replacements(&server) > 0
+    });
+    let clock = h.cx.executor();
+    let start = clock.now();
+    wait_for_replacement_retry(&mut h, &server);
+    clock.advance_clock(start + Duration::from_secs(44) - clock.now());
+    h.wait_until("another failed replacement", |_| {
+        failed_replacements(&server) >= 3
+    });
+    assert!(client.state().my_voice().is_some());
+    assert!(h.cx.update(|_, cx| voice.read(cx).joining));
+    clock.advance_clock(Duration::from_secs(1));
+    h.wait_until("seat released at 45 seconds", |cx| {
+        client.state().my_voice().is_none()
+            && cx.update(|_, cx| voice.read(cx).channel_id.is_none())
+    });
     assert!(restores(&server) > 2);
     assert_eq!(voice_requests(&server, "voice.leave"), 1);
     assert_eq!(client.generation(), generation);
@@ -7017,9 +7033,7 @@ fn voice_retries_cannot_undo_leave_removal_or_transfer() {
         h.wait_until("original mic", |_| mic().loud > 30);
         let original = mic().sid;
         rtc.send_replace(false);
-        h.wait_until("backoff after a failed retry", |_| {
-            failed_replacements(&server) >= 2
-        });
+        wait_for_replacement_retry(&mut h, &server);
         let attempts = restores(&server);
         assert!(attempts >= 2 && client.state().my_voice().is_some());
         assert!(h.cx.update(|_, cx| voice.read(cx).joining));
@@ -7033,6 +7047,10 @@ fn voice_retries_cannot_undo_leave_removal_or_transfer() {
                 // Remove the seat behind the UI, with no permission block
                 // to prevent an erroneous restore from taking it right back.
                 rt.block_on(client.request::<VoiceLeave>(Empty {})).unwrap();
+                // The reply can arrive before the client applies VoiceLeft.
+                h.wait_until("removal received during backoff", |_| {
+                    client.state().my_voice().is_none()
+                });
                 None
             }
             End::Transferred => {
@@ -7059,6 +7077,8 @@ fn voice_retries_cannot_undo_leave_removal_or_transfer() {
         let before = mic();
         let history = peer.log().len();
         rtc.send_replace(true);
+        h.cx.executor().advance_clock(Duration::from_secs(3));
+        // Observe real media after the retry would have fired.
         let start = Instant::now();
         h.wait_until("past the next retry", |_| {
             start.elapsed() >= Duration::from_secs(3)
@@ -7135,33 +7155,50 @@ fn voice_waits_for_signalling_after_timeout_but_not_after_removal_or_move() {
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn voice_recovers_after_signalling_loss_and_server_restart() {
-    recovery_call(3, Duration::ZERO);
+    recovery_call(Outage::Restart);
 }
 
 #[test]
 #[ignore = "needs a server; run by scripts/e2e.sh"]
 fn voice_recovers_when_chat_restarts_before_media() {
-    recovery_call(3, Duration::from_secs(10));
+    recovery_call(Outage::MediaLate);
 }
 
 #[test]
-#[ignore = "needs a server and waits out the 60 s seat grace period"]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
 fn voice_recovers_after_seat_expiry() {
-    recovery_call(65, Duration::ZERO);
+    recovery_call(Outage::SeatExpired);
 }
 
 #[test]
-#[ignore = "needs a server and waits out the two-minute capture limit"]
+#[ignore = "needs a server; run by scripts/e2e.sh"]
 fn voice_requires_new_capture_after_two_minutes_offline() {
-    recovery_call(123, Duration::ZERO);
+    recovery_call(Outage::CaptureExpired);
 }
 
-fn recovery_call(outage_secs: u64, rtc_delay: Duration) {
+#[derive(PartialEq)]
+enum Outage {
+    Restart,
+    MediaLate,
+    SeatExpired,
+    CaptureExpired,
+}
+
+fn recovery_call(outage: Outage) {
+    use livekit::DisconnectReason::{ConnectionTimeout, UnknownReason};
+    use ripcord_client::protocol::{Empty, voice::VoiceLeave};
+
     assert_eq!(std::env::var("RIPCORD_FAKE_AUDIO").as_deref(), Ok("1"));
     let mut server = OwnServer::start();
     let rt = tokio();
     let (rtc, media) = tokio::sync::watch::channel(true);
-    let (url, online) = rt.block_on(proxy_with_media(server.port, Some(media), None, None));
+    // Exhausting the SDK's retries after signalling EOF preserves UnknownReason.
+    let disconnect = match outage {
+        Outage::SeatExpired => Some(UnknownReason),
+        Outage::CaptureExpired => Some(ConnectionTimeout),
+        _ => None,
+    };
+    let (url, online) = rt.block_on(proxy_with_media(server.port, Some(media), disconnect, None));
     let mut h = open_app();
     h.sign_in_at(&url, &unique("vera"));
     let chat = h.chat_view();
@@ -7202,7 +7239,7 @@ fn recovery_call(outage_secs: u64, rtc_delay: Duration) {
             .unwrap();
         (peer, conn, events)
     };
-    let (walt, conn, events) = peer();
+    let (walt, conn, mut events) = peer();
     h.wait_until("remote share listed", |cx| {
         cx.update(|_, cx| {
             voice
@@ -7303,6 +7340,7 @@ fn recovery_call(outage_secs: u64, rtc_delay: Duration) {
     };
     let restored = |h: &mut Harness| {
         h.wait_until("seat restored", |cx| {
+            cx.executor().advance_clock(Duration::from_millis(100));
             cx.update(|_, cx| {
                 let v = voice.read(cx);
                 assert_eq!(
@@ -7315,29 +7353,111 @@ fn recovery_call(outage_secs: u64, rtc_delay: Duration) {
         });
     };
     let generation = client.generation();
-    online.send_replace(false);
-    rtc.send_replace(false);
-    h.wait_until("desktop disconnected", |_| {
-        client.status() != Status::Connected
-    });
-    std::thread::sleep(Duration::from_secs(outage_secs));
     let before = walt.log().len();
+    let original = [
+        TrackSource::Microphone,
+        TrackSource::Camera,
+        TrackSource::Screenshare,
+        TrackSource::ScreenshareAudio,
+    ]
+    .map(|source| (source, walt.received(me, source).sid.unwrap()));
+    online.send_replace(false);
+    h.wait_until("desktop disconnected", |_| {
+        client.status() == Status::Reconnecting
+    });
+    if let Some(reason) = disconnect {
+        // End the old room before removing its seat, as in a long outage.
+        // A second connection can release a grace seat but not an open one.
+        rtc.send_replace(false);
+        h.wait_until("media disconnected and seat in grace", |cx| {
+            cx.update(|_, cx| {
+                let v = voice.read(cx);
+                assert_eq!(v.channel_id, Some(channel), "{reason:?} ended the call");
+                v.read(|s| s.ended) == Some(Some(reason))
+            }) && std::fs::read_to_string(server.data.0.join("server.log"))
+                .unwrap()
+                .contains("voice seat waiting for a reconnect")
+        });
+        rt.block_on(async {
+            let (device, _, _events) = auth.connect(&client.tokens().token).await.unwrap();
+            device.request::<VoiceLeave>(Empty {}).await.unwrap();
+            tokio::time::timeout(WAIT, async {
+                loop {
+                    if let Event::VoiceLeft(left) = events.next().await.unwrap().event
+                        && left.user_id == me
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("the peer never saw the old seat disappear");
+        });
+        #[cfg(debug_assertions)]
+        {
+            let age = |h: &mut Harness, seconds| {
+                h.cx.update(|_, cx| {
+                    voice
+                        .read(cx)
+                        .read(|s| s.age_captures_for_test(Duration::from_secs(seconds)))
+                        .unwrap();
+                });
+            };
+            age(&mut h, 65);
+            if outage == Outage::CaptureExpired {
+                // Neither gap alone expires capture. A worker that mistakenly
+                // renews while offline would resume both sources on recovery.
+                let aged = Instant::now();
+                h.wait_until("offline worker checked capture", |cx| {
+                    cx.update(|_, cx| {
+                        voice
+                            .read(cx)
+                            .read(|s| s.capture_tick.is_some_and(|tick| tick >= aged))
+                            == Some(true)
+                    })
+                });
+                age(&mut h, 58);
+            }
+        }
+    } else {
+        let room =
+            h.cx.update(|_, cx| voice.read(cx).session.as_ref().unwrap().subscribe_room());
+        rt.block_on(async {
+            tokio::time::timeout(WAIT, async {
+                let mut room = room.await.unwrap();
+                rtc.send_replace(false);
+                // Reconnecting fires *before* resume. Only a full restart
+                // after the failed resume drops the still-connected peer.
+                while !matches!(
+                    room.recv().await.unwrap(),
+                    livekit::RoomEvent::ParticipantDisconnected(_)
+                ) {}
+            })
+            .await
+            .expect("LiveKit did not escalate from resume to full reconnect");
+        });
+    }
     rtc.send_replace(true);
     online.send_replace(true);
     reconnect(&mut h, generation);
     restored(&mut h);
-    if outage_secs >= 120 {
-        // The original observer stays connected throughout. Even a brief
-        // subscription to a stale share would show up in its event log.
+    if outage == Outage::CaptureExpired {
+        // Observe the entire outage through fresh microphone playback. A
+        // stale publication can disappear before a subscription even starts.
         rt.block_on(walt.wait_more_frames(me, TrackSource::Microphone, 100, WAIT))
             .unwrap();
+        let log = walt.log();
+        assert!(
+            !log[before..].iter().any(|e| e == "reconnecting"
+                || (e.starts_with("remote published") && !e.contains("Microphone"))),
+            "{log:?}"
+        );
         assert!(h.cx.update(|_, cx| {
             voice
                 .read(cx)
                 .read(|s| s.camera.is_none() && s.sharing.is_none())
                 .unwrap()
         }));
-        let log = walt.log();
         for source in [1, 3, 4] {
             assert!(
                 !log[before..]
@@ -7354,8 +7474,14 @@ fn recovery_call(outage_secs: u64, rtc_delay: Duration) {
             })
         });
     }
+    h.wait_until("peer subscribed to four new publications", |_| {
+        original.iter().all(|(source, sid)| {
+            let now = walt.received(me, *source);
+            now.live && now.sid.as_ref().is_some_and(|new| new != sid)
+        })
+    });
     check(&mut h, &walt);
-    if outage_secs >= 60 {
+    if disconnect.is_some() {
         h.cx.update(|_, cx| voice.update(cx, |v, cx| drop(v.leave(cx))));
         h.wait_until("seat released", |_| client.state().my_voice().is_none());
         assert!(h.cx.debug_bounds("camera-preview").is_none());
@@ -7382,7 +7508,7 @@ fn recovery_call(outage_secs: u64, rtc_delay: Duration) {
                 .contains("livekit-server ready")
         });
         let observer = peer();
-        if rtc_delay.is_zero() {
+        if outage != Outage::MediaLate {
             rtc.send_replace(true);
         }
         online.send_replace(true);
@@ -7394,20 +7520,22 @@ fn recovery_call(outage_secs: u64, rtc_delay: Duration) {
         }))
         .unwrap();
         h.wait_until("desktop requested its seat", |_| restores(server) > 0);
+        if outage == Outage::MediaLate {
+            wait_for_replacement_retry(h, server);
+        }
         observer
     };
     let heal = |server: &OwnServer, h: &mut Harness| {
-        if !rtc_delay.is_zero() {
-            let start = Instant::now();
-            h.wait_until("chat up while /rtc is down", |_| {
-                start.elapsed() >= rtc_delay
+        if outage == Outage::MediaLate {
+            h.cx.executor().advance_clock(Duration::from_secs(10));
+            h.wait_until("still retrying while media is down", |_| {
+                failed_replacements(server) >= 3
             });
             assert_eq!(
                 voice_requests(server, "voice.leave"),
                 0,
                 "left before /rtc recovered"
             );
-            assert!(failed_replacements(server) >= 2);
             assert!(client.state().my_voice().is_some());
             rtc.send_replace(true);
         }
@@ -7445,11 +7573,7 @@ fn recovery_call(outage_secs: u64, rtc_delay: Duration) {
     drop((conn, events));
     server.stop();
     h.wait_until("server offline", |_| client.status() != Status::Connected);
-    let observer = (!rtc_delay.is_zero()).then(|| {
-        let observer = restart(&mut server, &mut h);
-        h.wait_until("replacement retry", |_| failed_replacements(&server) >= 2);
-        observer
-    });
+    let observer = (outage == Outage::MediaLate).then(|| restart(&mut server, &mut h));
     h.cx.update(|_, cx| {
         voice.update(cx, |v, cx| {
             v.stop_sharing(cx);
