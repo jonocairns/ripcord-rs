@@ -30,9 +30,7 @@ if [ -z "${IN_NIX_SHELL:-}" ] && command -v nix >/dev/null; then
 fi
 
 cd "$rust_dir"
-source scripts/target-dir.sh
-cargo build --locked --features ripcord-client/test-loopback --bin ripcord-server --bin ripcord-e2e --bin ripcord-voice-peer
-bin="$CARGO_TARGET_DIR/debug"
+source scripts/e2e-bins.sh
 
 image="${RIPCORD_DOCKER_IMAGE:-ripcord-server:dev}"
 case "$(uname -m)" in arm64 | aarch64) arch=arm64 ;; *) arch=amd64 ;; esac

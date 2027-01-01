@@ -119,6 +119,8 @@ jobs:
     if: needs.select.outputs.linux == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     env:
       RIPCORD_SKIP_DESKTOP: "1"
       CC: clang-21
@@ -140,7 +142,50 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: scripts/check.sh
-      - run: scripts/e2e.sh --docker
+      # Only transfer the three executables, preserving their modes. Build and
+      # test the image on one runner while the native scenarios run on another.
+      - name: Build Linux E2E binaries
+        run: |
+          source scripts/e2e-bins.sh
+          tar -cf linux-e2e.tar -C "$bin" ripcord-server ripcord-e2e ripcord-voice-peer
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-e2e-${{ github.run_attempt }}
+          path: linux-e2e.tar
+          compression-level: 1
+          retention-days: 1
+          if-no-files-found: error
+
+  linux-native:
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RIPCORD_SKIP_DESKTOP: "1"
+      RIPCORD_E2E_PREBUILT: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - &download-e2e
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.linux.outputs.artifact }}
+          merge-multiple: true
+      - &unpack-e2e
+        run: mkdir -p target/debug && tar -xf linux-e2e.tar -C target/debug
+      - run: scripts/e2e.sh
+
+  linux-docker:
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RIPCORD_E2E_PREBUILT: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - *download-e2e
+      - *unpack-e2e
+      - run: scripts/docker-e2e.sh
 
   macos:
     if: github.event_name == 'workflow_dispatch' && !inputs.windows_only
@@ -230,10 +275,10 @@ jobs:
         if: always()
         run: df -h /
 
-  # A reusable workflow can succeed with skipped jobs. Require both for a release.
+  # A reusable workflow can succeed with skipped jobs. Require every release check.
   preview-checks:
     permissions: {}
-    needs: [select, windows, linux]
+    needs: [select, windows, linux, linux-native, linux-docker]
     if: ${{ !cancelled() && github.event_name == 'push' }}
     runs-on: ubuntu-24.04
     outputs:
@@ -243,5 +288,7 @@ jobs:
         run: |
           test '${{ needs.select.result }}' = success
           test '${{ needs.linux.result }}' = success
+          test '${{ needs.linux-native.result }}' = success
+          test '${{ needs.linux-docker.result }}' = success
           test '${{ needs.windows.result }}' = success
           echo 'passed=true' >> "$GITHUB_OUTPUT"

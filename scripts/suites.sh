@@ -67,7 +67,7 @@ suite() {
   if $names; then echo "$2"; else printf '%-12s %s\n' "$2" "$3"; fi
 }
 mac='on macbook-pro-4-amp-app (trusted code only)'
-suite $linux linux 'automatic CI'
+suite $linux linux 'automatic CI: linux, linux-native and linux-docker must all pass'
 suite $windows windows 'automatic CI'
 suite $mac_desktop mac-desktop "scripts/check.sh && scripts/e2e.sh, RIPCORD_SKIP_DESKTOP unset, $mac"
 suite $mac_ios mac-ios "scripts/e2e-ios.sh, RIPCORD_IOS_SHARD unset, $mac"

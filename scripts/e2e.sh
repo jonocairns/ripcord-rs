@@ -31,15 +31,13 @@ cd "$rust_dir"
 # Never inherit an operator's APNs credentials. Only the isolated alert
 # scenario enables delivery, to its own loopback receiver.
 unset RIPCORD_APNS_TEAM_ID RIPCORD_APNS_KEY_ID RIPCORD_APNS_KEY_PATH RIPCORD_E2E_APNS_PORT
-source scripts/target-dir.sh
-cargo build --locked --features ripcord-client/test-loopback --bin ripcord-server --bin ripcord-e2e --bin ripcord-voice-peer
+source scripts/e2e-bins.sh
 
 # Every server supervises its own livekit-server. Share one verified copy of
 # the pinned binary across runs, and give each server free media ports.
 export RIPCORD_LIVEKIT_BIN="${RIPCORD_LIVEKIT_BIN:-$HOME/.cache/rc-livekit/livekit-server-1.14.0}"
 export RIPCORD_RTC_PORT=0
 
-bin="$CARGO_TARGET_DIR/debug"
 fixture="$rust_dir/crates/e2e/fixtures/v2.8"
 work="$(mktemp -d)"
 pids=()
