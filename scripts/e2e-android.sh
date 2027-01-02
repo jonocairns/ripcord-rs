@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Start a disposable server for the debug app on a running emulator. Set
-# ANDROID_SERIAL to wait for a specific emulator, RIPCORD_ANDROID_PORT to
-# change its port (default 4991). Ctrl-C removes the reverse mapping, passwords
+# ANDROID_SERIAL to wait for a specific emulator. Instrumentation connects to
+# port 4991 on that device. Ctrl-C removes the reverse mapping, passwords
 # and data. RIPCORD_ANDROID_BIN_DIR can point at trusted debug binaries built
 # with the command below from this checkout.
 #
@@ -21,8 +21,7 @@ fi
 command -v adb >/dev/null || { echo 'Add Android SDK platform-tools to PATH' >&2; exit 1; }
 serial=${ANDROID_SERIAL:-$(adb -e get-serialno)}
 [[ $serial == emulator-* ]] || { echo 'Select a running Android emulator with ANDROID_SERIAL' >&2; exit 1; }
-device_port=${RIPCORD_ANDROID_PORT:-4991}
-[[ $device_port =~ ^[1-9][0-9]{0,4}$ && $device_port -le 65535 ]] || { echo 'Invalid Android port' >&2; exit 1; }
+device_port=4991
 if [ -z "$bin" ]; then
   source scripts/target-dir.sh
   cargo build --locked --features ripcord-client/test-loopback \
