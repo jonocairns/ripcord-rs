@@ -632,6 +632,7 @@ final class VoiceFlowTests: RipcordUITestCase {
         XCTAssertEqual(channels.frame.minY, tabsY, accuracy: 1)
         XCTAssertLessThan(microphone.frame.maxY, tabsY)
         app.buttons["tabYou"].tap()
+        app.swipeUp()
         XCTAssertTrue(app.buttons["signOutEverywhere"].waitForExistence(timeout: 5))
         app.buttons["About Ripcord"].tap()
         XCTAssertTrue(app.navigationBars["About"].waitForExistence(timeout: 5))
