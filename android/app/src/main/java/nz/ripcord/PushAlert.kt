@@ -2,6 +2,7 @@ package nz.ripcord
 
 import uniffi.ripcord.ChannelKind
 import uniffi.ripcord.ClientState
+import uniffi.ripcord.ConnectionStatus
 import uniffi.ripcord.PushSettings
 import uniffi.ripcord.TextAlertMode
 
@@ -36,7 +37,18 @@ internal class PushAlert private constructor(
     fun matches(state: ClientState) = state.server.id == server && state.me.id == user &&
         !state.me.mustChangePassword
 
-    fun allowed(state: ClientState, settings: PushSettings, canJoin: (Long) -> Boolean): Boolean {
+    // The live socket already plays the message cue when connected.
+    fun foregroundSound(status: ConnectionStatus?, effectsEnabled: Boolean) =
+        effectsEnabled && (kind == Kind.VOICE || status == ConnectionStatus.Reconnecting)
+
+    fun canOpen(state: ClientState, latest: PushSettings, canJoin: (Long) -> Boolean): Boolean {
+        // Only a tap has a fresh eligibility list. A newly granted channel can
+        // already be visible in the live snapshot when the first alert arrives.
+        if ((kind == Kind.MENTION || kind == Kind.MESSAGE) && channel !in latest.eligibleTextChannelIds) return false
+        return canPresent(state, latest, canJoin)
+    }
+
+    fun canPresent(state: ClientState, settings: PushSettings, canJoin: (Long) -> Boolean): Boolean {
         if (!matches(state) || !settings.enabled) return false
         val prefs = settings.preferences ?: return false
         return when (kind) {
@@ -53,7 +65,6 @@ internal class PushAlert private constructor(
             Kind.MENTION, Kind.MESSAGE -> {
                 val mode = prefs.textOverrides.find { it.channelId == channel }?.mode ?: prefs.defaultText
                 (mode == TextAlertMode.ALL || (mode == TextAlertMode.MENTIONS && kind == Kind.MENTION)) &&
-                    channel in settings.eligibleTextChannelIds &&
                     state.channels.any { it.id == channel && it.kind == ChannelKind.TEXT }
             }
         }
