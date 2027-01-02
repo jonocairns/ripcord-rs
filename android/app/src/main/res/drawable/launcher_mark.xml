@@ -1,0 +1,7 @@
+<!-- Fit the original 553:410 mark inside the 66dp safe circle of a 108dp adaptive icon. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@drawable/ripcord_mark"
+    android:insetLeft="26%"
+    android:insetRight="26%"
+    android:insetTop="32.2%"
+    android:insetBottom="32.2%" />
