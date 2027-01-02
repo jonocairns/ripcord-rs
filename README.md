@@ -12,7 +12,7 @@ You can [report a security issue privately](https://github.com/jonocairns/ripcor
 
 See [Ripcord v2.9 feature parity](docs/feature-parity.md) for the ranked gaps and what to test before switching from Electron.
 
-For Windows x64, [check and install the signed setup](docs/windows-updates.md#installing-and-upgrading) to get automatic updates. Ask your host privately for the server address. Preview stays private. Upgrade Preview, portable ZIPs, macOS and Linux manually.
+For Windows x64, [download and install Ripcord](docs/windows-updates.md#installing-and-upgrading) to get automatic updates. Ask your host privately for the server address. Preview stays private. Upgrade Preview, portable ZIPs, macOS and Linux manually.
 
 ## Development
 

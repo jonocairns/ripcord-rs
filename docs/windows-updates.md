@@ -1,15 +1,22 @@
 <!-- page: download -->
 # Download Ripcord
 
-Windows x64 is the only platform with a public installer. Newer [release notes](https://github.com/jonocairns/ripcord-rs/releases) don’t always come with a download. There’s no browser client.
+Already installed? [Check for updates](#automatic-updates).
 
 ## Installing and upgrading
 
 [Download Ripcord for Windows x64](https://github.com/jonocairns/ripcord-rs/releases/download/windows-stable/Ripcord-windows-x64-setup.exe)
 
-[Download the SHA-256 checksum](https://github.com/jonocairns/ripcord-rs/releases/download/windows-stable/Ripcord-windows-x64-setup.exe.sha256) from the same GitHub release. It detects a damaged or mismatched download, but it can't verify the publisher. If you already have Ripcord, use its [signed automatic updates](#automatic-updates) instead.
+Double-click `Ripcord-windows-x64-setup.exe` to install Ripcord. You don't need administrator access.
 
-**Check the installer before opening it.** Save both files in an empty folder so your browser keeps the original filenames. Open PowerShell there and run:
+<details>
+<summary>Verify the download with SHA-256 (optional)</summary>
+
+The checksum detects damaged downloads. It can't verify the publisher.
+
+Before opening the installer, save it and the [SHA-256 checksum](https://github.com/jonocairns/ripcord-rs/releases/download/windows-stable/Ripcord-windows-x64-setup.exe.sha256) in a new, empty folder. Keep the original filenames.
+
+Open that folder in File Explorer. Type `powershell` in the address bar and press **Enter**. Paste these lines and press **Enter**:
 
 ```powershell
 $file = '.\Ripcord-windows-x64-setup.exe'
@@ -17,30 +24,36 @@ $hash = (Get-FileHash $file -Algorithm SHA256).Hash
 $hash -and $hash -eq ((Get-Content "$file.sha256") -split ' ')[0]
 ```
 
-If you see `False` or an error, don't run the installer. Download both files again into an empty folder and retry. If the result is `True` and you trust the source, open only `Ripcord-windows-x64-setup.exe` from that folder.
+`True` means the files match. If you see `False` or an error, **don't run the installer**. Download both files again into a new folder and repeat the check.
 
-Ripcord uses a self-signed certificate, so Windows may show **Unknown publisher**. If SmartScreen shows **Windows protected your PC**, choose **More info → Run anyway** only if you trust the source and the checksum matches. If Smart App Control or your organisation blocks setup, stop. Don't disable security protections or install a certificate into your trusted roots.
+</details>
 
-Setup installs for the current user in `%LOCALAPPDATA%\Programs\Ripcord`, adds a Start menu shortcut and registers an uninstaller. It doesn't need administrator access. Close Ripcord before upgrading manually. Setup won't replace another app in the same installation folder.
+<details>
+<summary>Windows says “Unknown publisher” or “Windows protected your PC”</summary>
 
-### If you already have the Electron app
+Ripcord uses a self-signed certificate, so Windows can't confirm the publisher. Only choose **More info → Run anyway** in SmartScreen if you trust the source. If Smart App Control or your organisation blocks setup, stop. Don't disable protections or install a certificate into your trusted roots.
 
-The **0.3.0 and 0.5.0 installers** stop if the older app already has a **Ripcord** Start menu shortcut. Press **Win+R**, enter `shell:programs`, and rename the older app's shortcut to **Ripcord (Legacy)** before running setup. After a manual rename, uninstalling Electron may remove the new shortcut. You can still open `%LOCALAPPDATA%\Programs\Ripcord\Ripcord.exe`.
-
-Installers with automatic shortcut migration keep **Ripcord** for the new app and rename verified Electron shortcuts in the Start menu and on the desktop to **Ripcord (Legacy)**. If setup can't verify ownership or would overwrite a shortcut, it leaves existing shortcuts alone and tries **Ripcord Desktop** for the new app. A later Electron update can reclaim the original shortcut name.
+</details>
 
 ## Connect to your community
 
-Open Ripcord from the Start menu. The installer has no preset server. Enter the HTTPS address your host sent you privately and choose **Continue**. [Join with an invite](https://ripcord.here/docs/join/#create-your-account) or sign in to your existing account.
+Open **Ripcord** from the Start menu. If you see both **Ripcord** and **Ripcord Desktop**, open **Ripcord Desktop**.
+
+Enter your host's server address, including `https://`, and choose **Continue**. Check the server name and address, then [join with an invite](https://ripcord.here/docs/join/#create-your-account) or **Sign in**.
+
+<details>
+<summary>I already have the old Electron app</summary>
+
+Setup renames the old shortcut to **Ripcord (Legacy)** when it can identify it safely. If the new shortcut is missing, open `%LOCALAPPDATA%\Programs\Ripcord\Ripcord.exe`.
+
+If the 0.3.0 or 0.5.0 installer stops at a shortcut conflict, press **Win+R**, enter `shell:programs` and rename the old shortcut to **Ripcord (Legacy)** before retrying.
+
+</details>
 
 ## Automatic updates
 
-Ripcord keeps settings and session metadata in `%APPDATA%\Ripcord` and credentials in the Windows vault. Upgrades and uninstall leave them alone. Sign out first to remove a saved session. Portable and development builds require manual upgrades.
+Ripcord for Windows checks for signed updates automatically. To check now, open **Settings → Desktop updates**. When an update is ready, choose **Restart now** or **Later** to install when you quit.
 
-Installed stable x64 builds with a trusted key check on startup and every six hours. Ripcord downloads newer verified versions in the background and retries temporary failures after 15, 30 and 45 seconds.
+If you see **Update blocked**, Ripcord couldn't verify the update. Don't install it from another link. Contact the release owner.
 
-Hover over or tab to the update icon beside Settings (in the title bar when signed out) to see download progress or read the release notes. Open **Settings → Desktop updates** for the full notes or to check manually. When the icon shows a check mark, select it and choose **Restart now** to install immediately. **Later** keeps Ripcord running and installs on normal quit without reopening. Closing a pop-out isn't quitting.
-
-After upgrading, check your saved sign-in and settings, then open a conversation and a private attachment. If prompted, sign in again with your password and two-factor code.
-
-An ordinary download failure lets you retry or open the verified release's installer link. **Update blocked** means Ripcord couldn't verify the update. Don't install a copy from another link. Check with the release owner. If setup fails, check for another running copy and enough disk space, then reopen Ripcord and check again.
+Preview, portable and development builds need manual upgrades. Quit Ripcord before running setup. Upgrading or uninstalling keeps your settings and saved sign-in. To remove a saved session, sign out first.
