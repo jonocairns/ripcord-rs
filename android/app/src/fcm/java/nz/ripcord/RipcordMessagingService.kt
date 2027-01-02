@@ -1,7 +1,6 @@
 package nz.ripcord
 
 import android.Manifest
-import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -74,7 +73,7 @@ class RipcordMessagingService : FirebaseMessagingService() {
                 .setSmallIcon(android.R.drawable.stat_notify_chat)
                 .setContentTitle("Ripcord")
                 .setContentText(alert.kind.body)
-                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setContentIntent(pending)
                 .setAutoCancel(true)
             if (Push.foreground) {
