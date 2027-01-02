@@ -9,7 +9,9 @@ final class NotificationFlowTests: RipcordUITestCase {
         let you = app.buttons["tabYou"]
         XCTAssertTrue(you.waitForExistence(timeout: 20))
         you.tap()
-        app.buttons["Notifications"].tap()
+        let notifications = app.buttons["Notifications"]
+        if !notifications.exists { app.swipeUp() }
+        notifications.tap()
     }
 
     @MainActor private func enable() async throws {

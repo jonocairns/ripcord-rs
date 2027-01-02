@@ -3,19 +3,39 @@ import LiveKit
 
 @MainActor
 enum InteractionSounds {
+    nonisolated static let enabledKey = "soundEffects"
+    nonisolated static var enabled: Bool { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true }
+
     private static let players = CuePlayers()
+    private static var rooms: Set<ObjectIdentifier> = []
     static var onPlay: ((Sound) -> Void)?
     static var onFinish: (@MainActor @Sendable (Sound, Bool) -> Void)?
 
-    static func warmJoin() { players.warmJoin() }
+    static func warmJoin() {
+        if enabled { players.warmJoin() }
+    }
+
+    static func stop() { players.stop() }
+
+    // Drain queued ambient changes before LiveKit can take the session. A
+    // previous room can still be disconnecting when the next one starts.
+    static func willConnect(_ room: Room) async {
+        rooms.insert(ObjectIdentifier(room))
+        await players.drain()
+    }
+
+    static func disconnected(_ room: Room) {
+        rooms.remove(ObjectIdentifier(room))
+    }
 
     #if DEBUG
         static func isPlaying(_ sound: Sound) -> Bool { players.isPlaying(sound) }
     #endif
 
     static func play(_ sound: Sound, changingMicrophone: Bool = false) {
+        guard enabled else { return }
         onPlay?(sound)
-        players.play(sound, changingMicrophone: changingMicrophone, completion: onFinish)
+        players.play(sound, outsideCall: rooms.isEmpty, changingMicrophone: changingMicrophone, completion: onFinish)
     }
 }
 
@@ -28,6 +48,7 @@ nonisolated private final class CuePlayers: NSObject, AVAudioPlayerDelegate, @un
     private var active: [ObjectIdentifier: (Sound, AVAudioPlayer, Completion?)] = [:]
     private var playbackSession: SessionRequirementHandle?
     private var callSession: SessionRequirementHandle?
+    private var restoreAmbientWhenIdle = false
 
     override init() {
         super.init()
@@ -39,8 +60,24 @@ nonisolated private final class CuePlayers: NSObject, AVAudioPlayerDelegate, @un
     @objc private func interrupted(_ note: Notification) {
         let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
         guard type == AVAudioSession.InterruptionType.began.rawValue else { return }
+        stop()
+    }
+
+    func stop() {
         queue.async { [self] in
-            for id in active.keys { finish(id, false) }
+            for (id, (_, player, _)) in active {
+                player.stop()
+                finish(id, false)
+            }
+        }
+    }
+
+    func drain() async {
+        await withCheckedContinuation { done in
+            queue.async { [self] in
+                restoreAmbientWhenIdle = false
+                done.resume()
+            }
         }
     }
 
@@ -62,16 +99,52 @@ nonisolated private final class CuePlayers: NSObject, AVAudioPlayerDelegate, @un
         return player
     }
 
-    func play(_ sound: Sound, changingMicrophone: Bool, completion: Completion?) {
+    // LiveKit deactivates its session but leaves the category behind. A
+    // rapid Leave can also overlap a cue that still holds a call requirement.
+    private func restoreAmbient() -> Bool {
+        restoreAmbientWhenIdle = false
+        guard !AudioManager.shared.isEngineRunning else { return false }
+        playbackSession = nil
+        callSession = nil
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.ambient, mode: .default)
+            return true
+        } catch { return false }
+    }
+
+    func play(_ sound: Sound, outsideCall: Bool, changingMicrophone: Bool, completion: Completion?) {
         queue.async { [self] in
-            guard let player = idle.removeValue(forKey: sound) ?? makePlayer(sound) else { return }
+            guard InteractionSounds.enabled, let player = idle.removeValue(forKey: sound) ?? makePlayer(sound) else { return }
+            if outsideCall {
+                let session = AVAudioSession.sharedInstance()
+                if session.category != .ambient {
+                    let callRoute = session.currentRoute.outputs.contains {
+                        $0.portType == .builtInReceiver || $0.portType == .bluetoothHFP
+                    }
+                    // Don't move the tail of a private call cue onto speaker.
+                    // A new room cancels the deferred change in drain().
+                    if callRoute, !active.isEmpty {
+                        restoreAmbientWhenIdle = true
+                        return
+                    }
+                    guard restoreAmbient() else { return }
+                    // An inactive call route can persist until we change the
+                    // category. Only play this transition on a headset.
+                    if callRoute {
+                        guard player.prepareToPlay() else { return }
+                        let outputs = session.currentRoute.outputs.map(\.portType)
+                        let headphones: [AVAudioSession.Port] = [.headphones, .bluetoothA2DP, .bluetoothLE]
+                        guard !outputs.isEmpty, outputs.allSatisfy(headphones.contains) else { return }
+                    }
+                }
+            }
             // Playback alone lets LiveKit switch categories mid-clip when the
             // engine stops. Keep the call category even if Join is still playing.
             // This configures the session without keeping the mic input open.
-            if changingMicrophone, callSession == nil {
+            if !outsideCall, changingMicrophone, callSession == nil {
                 callSession = try? AudioManager.shared.acquireSessionRequirement(.playbackAndRecording)
             }
-            if callSession == nil, playbackSession == nil,
+            if !outsideCall, callSession == nil, playbackSession == nil,
                 [.join, .leave, .mute, .unmute, .deafen, .undeafen].contains(sound)
             {
                 playbackSession = try? AudioManager.shared.acquireSessionRequirement(.playbackOnly)
@@ -104,6 +177,7 @@ nonisolated private final class CuePlayers: NSObject, AVAudioPlayerDelegate, @un
         if active.isEmpty {
             playbackSession = nil
             callSession = nil
+            if restoreAmbientWhenIdle { _ = restoreAmbient() }
         }
         if let completion {
             Task { @MainActor in completion(sound, success) }

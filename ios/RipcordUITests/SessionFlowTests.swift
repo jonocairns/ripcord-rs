@@ -5,6 +5,37 @@ import XCTest
 /// Sign-in, resuming, and signing out. Each test signs in a new user.
 final class SessionFlowTests: RipcordUITestCase {
     @MainActor
+    func testSoundEffectsSurviveRelaunchWithoutEnablingNotifications() async throws {
+        try launchFresh(environment: ["RIPCORD_SYNTHETIC_ALERTS": "deny"])
+        signIn()
+        app.buttons["tabYou"].tap()
+        let effects = app.switches["soundEffects"].firstMatch
+        XCTAssertTrue(effects.waitForExistence(timeout: 5))
+        XCTAssertEqual(effects.value as? String, "1")
+        capture("effects-on")
+        effects.coordinate(withNormalizedOffset: CGVector(dx: 0.87, dy: 0.5)).tap()
+        await waitUntil(effects, NSPredicate(format: "value == '0'"))
+        app.terminate()
+        app.launchEnvironment["RIPCORD_RESET_SESSION"] = nil
+        app.launch()
+        XCTAssertTrue(app.buttons["tabYou"].waitForExistence(timeout: 20))
+        app.buttons["tabYou"].tap()
+        XCTAssertTrue(effects.waitForExistence(timeout: 5))
+        XCTAssertEqual(effects.value as? String, "0")
+        capture("effects-off")
+        effects.coordinate(withNormalizedOffset: CGVector(dx: 0.87, dy: 0.5)).tap()
+        await waitUntil(effects, NSPredicate(format: "value == '1'"))
+        app.terminate()
+        app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityM"]
+        app.launch()
+        XCTAssertTrue(app.buttons["tabYou"].waitForExistence(timeout: 20))
+        app.buttons["tabYou"].tap()
+        XCTAssertTrue(effects.waitForExistence(timeout: 5))
+        XCTAssertEqual(effects.value as? String, "1")
+        capture("effects-large")
+    }
+
+    @MainActor
     func testPublicNameFollowsUsernameUntilEdited() throws {
         try launchFresh()
         let create = app.segmentedControls.buttons["Create account"]
