@@ -34,4 +34,4 @@ For a **full regression** on GitHub, choose **Actions → CI → Run workflow**,
 
 ## Preview
 
-Merge features into `main` as they pass review. Release Please collects them in one version and changelog PR. **Merge the release PR to publish a tag and start [Preview](docs/preview.md)**, including internal TestFlight and the private desktop packages and server on Tycho. You can keep merging features while it builds. Pull requests and manual CI runs never deploy.
+Merge features into `main` as they pass review. Release Please collects them in one version and changelog PR. **Merge the release PR to publish a tag and start [Preview](docs/preview.md)**, including Ripcord on TestFlight and the private desktop packages and server on Tycho. Choose builds for external testers separately in App Store Connect. You can keep merging features while it builds. Pull requests and manual CI runs never deploy.

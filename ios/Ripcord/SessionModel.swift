@@ -81,11 +81,11 @@ final class SessionModel {
 
     init(store: KeychainStore = .app) {
         self.store = store
-        let environment = ProcessInfo.processInfo.environment
         let last = UserDefaults.standard.string(forKey: "serverURL")
-        serverURL = last.flatMap(Self.normalized) ?? Self.initialServer ?? last ?? ""
+        serverURL = last.flatMap(Self.normalized) ?? last ?? ""
         #if DEBUG
             // The UI tests start from a known server and no saved session.
+            let environment = ProcessInfo.processInfo.environment
             if let url = environment["RIPCORD_SERVER_URL"] { serverURL = url }
             if environment["RIPCORD_RESET_SESSION"] == "1" { try? store.clear() }
             // Makes the next resume refresh, as after the access token expires.
@@ -121,9 +121,9 @@ final class SessionModel {
     /// Connects with the saved session, if there is one.
     func resume() async {
         guard phase == .signedOut, let saved = loadSaved() else { return }
-        // Do not spend the old tokens, even if Preview supplies a new address.
+        // Never spend saved tokens against a different server.
         guard let url = Self.normalized(saved.serverURL) else {
-            serverURL = Self.initialServer ?? saved.serverURL
+            serverURL = saved.serverURL
             errorMessage = Self.addressError
             return
         }
@@ -458,10 +458,6 @@ final class SessionModel {
     }
 
     private static let addressError = "Enter the server’s HTTPS address without a path. Ask the operator for the new address if you used HTTP."
-
-    private static var initialServer: String? {
-        (Bundle.main.object(forInfoDictionaryKey: "RipcordInitialServer") as? String).flatMap(normalized)
-    }
 
     nonisolated static func normalized(_ text: String) -> String? {
         serverOrigin(address: text)

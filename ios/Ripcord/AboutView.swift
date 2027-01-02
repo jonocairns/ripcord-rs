@@ -34,15 +34,13 @@ struct AboutView: View {
                     Divider()
                     link("Report a problem", to: repository.appending(path: "issues"))
                     Divider()
+                    link("Privacy policy", to: URL(string: "https://ripcord.here/privacy/")!)
+                    Divider()
                     link("MIT License", to: repository.appending(path: "blob/main/LICENSE"))
                 }
                 .padding(.horizontal, RipcordTheme.Space.lg + RipcordTheme.Space.xs)
                 .background(p.raised, in: RoundedRectangle(cornerRadius: RipcordTheme.Radius.home))
                 .padding(.top, 2 * RipcordTheme.Space.lg)
-                Text("Links open on GitHub.").font(RipcordTheme.Typography.caption).foregroundStyle(p.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, RipcordTheme.Space.lg + RipcordTheme.Space.xs)
-                    .padding(.top, RipcordTheme.Space.sm)
             }
             .font(RipcordTheme.Typography.navigation).foregroundStyle(p.body)
             .padding(.horizontal, RipcordTheme.Space.lg).padding(.vertical, RipcordTheme.Space.xl)

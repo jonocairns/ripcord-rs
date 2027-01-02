@@ -2,7 +2,7 @@
 
 Merge features without waiting for a deployment. Use conventional commit titles (`feat:`, `fix:`) on `main`. Release Please maintains one PR with the next version and changelog. Check that it includes the changes you want and that its CI passed, then merge it as the owner. **That merge publishes public release notes and a tag, and authorizes private Preview delivery.** Keep private details out of commit titles and release notes.
 
-The first release is `0.2.0`, starting with the mixer and diagnostics after `143b4b0`. There is no previous version tag. The release PR updates `version.txt`, the Release Please manifest, the Rust crates and lockfile, and both iOS Preview targets. Run `bash scripts/preview/release-test.sh` with Python 3.11+ and jq to check the versions and rehearse the release gates offline.
+The release PR updates `version.txt`, the Release Please manifest, the Rust crates and lockfile, and both iOS targets. Run `bash scripts/preview/release-test.sh` with Python 3.11+ and jq to check the versions and rehearse the release gates offline.
 
 When the diff contains only those version bumps and a matching changelog entry, PR CI runs the release checks without rebuilding the apps. Any other change, even a dependency edit in the same lockfile, goes through normal suite selection.
 
@@ -10,7 +10,7 @@ For a full release, Preview checks that the exact push merged the release bot’
 
 Feature merges leave the release version unchanged, so they do not interrupt delivery. Wait for that delivery to finish before merging another **release** PR. A newer version on `main` blocks the older release’s upload and transfer. Preview runs are serialized.
 
-After the builds pass, the deploy job connects to Tycho over Tailscale and streams three Actions artifacts. GitHub retains them for one day. No release mirror, registry login, SSH key or polling job is required. The image is generic. Both desktop clients include `server.txt`, so the runners encrypt them with Tycho's public certificate before uploading. The signed iOS app goes only to internal TestFlight. Never publish the decrypted downloads, archive, server address or private keys.
+After the builds pass, the deploy job connects to Tycho over Tailscale and streams three Actions artifacts. GitHub retains them for one day. No release mirror, registry login, SSH key or polling job is required. The image is generic. Both desktop clients include `server.txt`, so the runners encrypt them with Tycho's public certificate before uploading. The signed iOS app goes to [Ripcord in TestFlight](https://appstoreconnect.apple.com/apps/6845740878/testflight/ios) without a preset server. Never publish the decrypted downloads, archive, server address or private keys.
 
 ## Upload only to internal TestFlight
 
@@ -18,7 +18,7 @@ As the owner, open **Actions → Preview packages → Run workflow** on `main`. 
 
 Review the exact source and run the selected checks before dispatch. This path skips release CI and ships no server changes, so check compatibility with the deployed server. It uses the same build numbers and signing credentials as full releases. If `main` changes before upload, start a new run on the updated base.
 
-After Apple processes the build, select the intended internal testers in [App Store Connect](https://appstoreconnect.apple.com/apps/6846299752/testflight/ios). Manual runs do not assign the Preview group, publish a release, package desktop apps or deploy to Tycho. Never retry an upload Apple has accepted.
+The internal Rippers group has automatic access to all builds, including manual runs. Manual builds cannot go to external testers. These runs do not publish a release, package desktop apps or deploy to Tycho. Never retry an upload Apple has accepted.
 
 ## Prepare private HTTPS before the first deployment
 
@@ -45,24 +45,26 @@ Before merging the first release PR, install the reviewed `release-sha.sh` and u
 
 Restrict the `preview` environment to the `main` branch. Set secret `RIPCORD_PREVIEW_URL` to the exact private HTTPS origin (lowercase DNS name, no port, path or trailing slash), variable `PREVIEW_RECIPIENT` to the PEM certificate from Tycho, and variable `APPLE_TEAM_ID` to the signing team ID.
 
-For TestFlight, add environment secrets `ASC_PRIVATE_KEY` (the complete .p8 file), `ASC_KEY_ID` and `ASC_ISSUER_ID` for an App Store Connect team key with upload and tester group access. Apple team keys apply across apps. The key authenticates uploads. It does not sign the app.
+For TestFlight, add environment secrets `ASC_PRIVATE_KEY` (the complete .p8 file), `ASC_KEY_ID` and `ASC_ISSUER_ID` for an App Store Connect team key with upload and build read access. Apple team keys apply across apps. The key authenticates uploads. It does not sign the app.
 
-Use one reusable **Apple Distribution** identity for both targets. In [Apple Developer](https://developer.apple.com/account/resources/certificates/list), use an existing certificate whose private key you hold, or create one using a CSR from Keychain Access. Export the identity with its private key as a password-protected `.p12`. Create two **App Store Connect** provisioning profiles with that same certificate, one for `io.github.jonocairns.ripcord.preview` and one for `io.github.jonocairns.ripcord.preview.VoiceWidget`. Register the explicit widget ID first if missing.
+Use one reusable **Apple Distribution** identity for both targets. In [Apple Developer](https://developer.apple.com/account/resources/certificates/list), use an existing certificate whose private key you hold, or create one using a CSR from Keychain Access. Export the identity with its private key as a password-protected `.p12`. Create two **App Store Connect** provisioning profiles with that same certificate, one for `io.github.jonocairns.ripcord` and one for `io.github.jonocairns.ripcord.VoiceWidget`. Register the explicit widget ID first if missing.
 
-**Before releasing the first push-capable build**, enable Push Notifications on the app ID and regenerate the app profile with `aps-environment` set to `production`. Replace `APP_PROFILE_BASE64` below. The widget does not need push. The archive check requires the entitlement even if the server has not enabled delivery yet.
+Enable Push Notifications on the app ID before generating the app profile. The archive check requires `aps-environment` set to `production` even if the server has not enabled delivery yet. The widget does not need push. When migrating from Ripcord Preview, keep the existing distribution identity and add only the two new profile secrets.
 
 From the repo on a trusted Mac, use your own paths outside the checkout. Enter the export password at the hidden prompt. Keep the files and password out of Git, artifacts and logs.
 
 ```sh
 gh secret set -e preview DISTRIBUTION_P12_PASSWORD
 base64 -i ~/Downloads/Distribution.p12 | gh secret set -e preview DISTRIBUTION_P12_BASE64
-base64 -i ~/Downloads/Preview.mobileprovision | gh secret set -e preview APP_PROFILE_BASE64
-base64 -i ~/Downloads/VoiceWidget.mobileprovision | gh secret set -e preview WIDGET_PROFILE_BASE64
+base64 -i ~/Downloads/Ripcord.mobileprovision | gh secret set -e preview RIPCORD_APP_PROFILE_BASE64
+base64 -i ~/Downloads/VoiceWidget.mobileprovision | gh secret set -e preview RIPCORD_WIDGET_PROFILE_BASE64
 ```
 
 The hosted runner imports the identity into a temporary keychain and selects each profile by UUID for archive and export. Refresh the profiles before expiry and replace both when changing certificates. No project edits are needed for rotation. With no Apple secrets the workflow verifies an unsigned device archive and warns. A partial configuration fails before archiving.
 
-The `ios` job uploads only `io.github.jonocairns.ripcord.preview` for internal testing, using the workflow run number as the build number. The separate `testflight` job waits up to 30 minutes for [Apple to process that build](https://appstoreconnect.apple.com/apps/6846299752/testflight/ios) and adds it to the existing Ripcord Preview group. If processing takes longer, rerun only `testflight`. Do not repeat an upload Apple already accepted.
+The `ios` job uploads `io.github.jonocairns.ripcord` using the workflow run number as the build number. The separate `testflight` job waits up to 30 minutes for Apple to process that release build and checks that it can be selected for external testing. If processing takes longer, rerun only `testflight`. Do not repeat an upload Apple already accepted.
+
+The workflow never invites testers or submits a build for review. In App Store Connect, resolve export compliance, select the release build for Friends or Public Beta, and provide Apple with a working reviewer account and server instructions. Enable a public link only after Beta App Review. A TestFlight invitation does not grant server access.
 
 ## Give the deploy job access to one port
 
@@ -88,15 +90,17 @@ The private ZIP, DMG and `revision` are in `/mnt/cache/appdata/ripcord-preview-d
 
 ### Enable Preview notifications on Tycho
 
-Install the reviewed [swap script](../scripts/preview/tycho.sh) on Tycho before configuring push. **Keep the APNs key on Tycho**, separate from the App Store Connect upload key, GitHub secrets, downloads and database backups. Use a production APNs signing key restricted to `io.github.jonocairns.ripcord.preview`. Allow outbound HTTPS to `api.push.apple.com` on port 443.
+The server sends to one APNs topic at a time. When moving from Ripcord Preview, test a push to regular Ripcord on a separate instance first. Preserve the installed receiver's paths and rollback configuration when applying the [swap script](../scripts/preview/tycho.sh) changes. Switching the topic stops notifications for Preview. Keep Preview available until sign-in and push work on the replacement.
 
-Create a root-only directory at `/mnt/cache/appdata/ripcord-preview-deploy/apns` with three files: `AuthKey_<key-id>.p8` (the private key, mode 600), `team-id` and `key-id` (each a single ten-character ID). The next swap mounts just the key read-only and sets the Preview topic. A missing directory leaves push off on a new installation. An incomplete configuration blocks the swap.
+**Keep the APNs key on Tycho**, separate from the App Store Connect upload key, GitHub secrets, downloads and database backups. Use a production APNs signing key authorized for `io.github.jonocairns.ripcord`. Allow outbound HTTPS to `api.push.apple.com` on port 443.
+
+Create a root-only directory at `/mnt/cache/appdata/ripcord-preview-deploy/apns` with three files: `AuthKey_<key-id>.p8` (the private key, mode 600), `team-id` and `key-id` (each a single ten-character ID). The next swap mounts just the key read-only and sets the Ripcord topic. A missing directory leaves push off on a new installation. An incomplete configuration blocks the swap.
 
 To rotate, add the new key file and change `key-id`. To disable delivery on the next swap, create an empty file named `disabled` in that directory. Remove the marker to re-enable. Keep the old key file in place until neither the current nor previous container references it. Docker needs the original file to restart a container during rollback.
 
 Check [notification preferences](self-hosting.md#optional-ios-notifications) on a physical TestFlight device. With Ripcord in the background, send a DM and a mention from another account. Check the banners, tap destinations and a muted channel. Keep the same chat open in the foreground and check that it stays quiet.
 
-The [local iOS project](../ios/screen.yml) declares development push alongside the screen-sharing App Group. It does not provision or sign the app. The default project omits push. TestFlight Preview uses production push and a different bundle ID.
+The [local iOS project](../ios/screen.yml) declares development push alongside the screen-sharing App Group. It does not provision or sign the app. The default project omits push. [TestFlight](../ios/preview.yml) uses production push and a different bundle ID.
 
 For local checks, `RIPCORD_E2E_ONLY='voice alerts' scripts/e2e.sh` tests message and voice delivery against an isolated loopback HTTP/2 receiver. `RIPCORD_IOS_SHARD=push scripts/e2e-ios.sh` exercises synthetic permission, token and tap flows and discards pushes. Neither check requires Apple credentials or registers a device with Apple.
 

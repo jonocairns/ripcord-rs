@@ -63,6 +63,9 @@ curl() {
     */contents/version.txt?ref=main) jq -nc --arg v "${current:-0.2.0}" '{content:((($v + "\n") | @base64) + "\n")}' ;;
     */releases/tags/v0.2.0) echo '{"tag_name":"v0.2.0","draft":false,"prerelease":false}' ;;
     */git/ref/tags/v0.2.0) jq -nc --arg sha "${target:-$GITHUB_SHA}" '{object:{type:"commit",sha:$sha}}' ;;
+    'https://api.appstoreconnect.apple.com/v1/builds?filter[app]=6845740878&filter[preReleaseVersion.platform]=IOS&filter[preReleaseVersion.version]=0.7.0&filter[version]=57')
+      jq -nc --arg audience "${audience:-APP_STORE_ELIGIBLE}" --argjson expired "${expired:-false}" \
+        '{data:[{id:"test",attributes:{processingState:"VALID",buildAudienceType:$audience,expired:$expired}}]}' ;;
     *) return 22 ;;
   esac
 }
@@ -71,6 +74,17 @@ test "$(bash scripts/preview/release-sha.sh)" = "$GITHUB_SHA"
 if current=0.3.0 bash scripts/preview/release-sha.sh; then exit 1; fi
 GITHUB_EVENT_NAME=push bash scripts/preview/ios-authorized.sh
 if GITHUB_EVENT_NAME=push target=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bash scripts/preview/ios-authorized.sh; then exit 1; fi
+
+# Release checks must read the exact Ripcord build without distributing it.
+xcrun() { echo eyJtest; }
+export -f xcrun
+(
+  export RUNNER_TEMP=$work ASC_KEY_ID=test ASC_ISSUER_ID=test ASC_PRIVATE_KEY=test
+  export APP_VERSION=0.7.0 GITHUB_RUN_NUMBER=57
+  bash scripts/preview/testflight.sh
+  if audience=INTERNAL_ONLY bash scripts/preview/testflight.sh; then exit 1; fi
+  if expired=true bash scripts/preview/testflight.sh; then exit 1; fi
+)
 
 # Exercise the manual path with real Git trees but no network or signing credentials.
 (

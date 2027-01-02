@@ -35,7 +35,7 @@ if [[ -d $apns && ! -f $apns/disabled ]]; then
   [[ $team =~ ^[A-Z0-9]{10}$ && $kid =~ ^[A-Z0-9]{10}$ ]]
   [[ -s $apns/AuthKey_$kid.p8 && -f $apns/AuthKey_$kid.p8 ]]
   push_env=("RIPCORD_APNS_TEAM_ID=$team" "RIPCORD_APNS_KEY_ID=$kid" "RIPCORD_APNS_KEY_PATH=$key"
-            RIPCORD_APNS_TOPIC=io.github.jonocairns.ripcord.preview)
+            RIPCORD_APNS_TOPIC=io.github.jonocairns.ripcord)
   push=(-v "$apns/AuthKey_$kid.p8:$key:ro")
   for setting in "${push_env[@]}"; do push+=(-e "$setting"); done
 fi

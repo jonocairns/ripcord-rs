@@ -76,7 +76,7 @@ test "$(docker inspect -f '{{.Image}}' "$name")" = "$image"
 docker inspect "$current" | jq -e '.[0] |
   any(.Mounts[]; .Destination == "/run/secrets/ripcord-apns.p8" and .RW == false) and
   (.Config.Env | contains(["RIPCORD_APNS_TEAM_ID=TESTTEAM01", "RIPCORD_APNS_KEY_ID=TESTKEY001",
-    "RIPCORD_APNS_KEY_PATH=/run/secrets/ripcord-apns.p8", "RIPCORD_APNS_TOPIC=io.github.jonocairns.ripcord.preview"]))' >/dev/null
+    "RIPCORD_APNS_KEY_PATH=/run/secrets/ripcord-apns.p8", "RIPCORD_APNS_TOPIC=io.github.jonocairns.ripcord"]))' >/dev/null
 proxy_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$name-proxy")
 docker inspect "$current" | jq -e --arg proxy "$proxy_ip" '
   .[0] | (.HostConfig.PortBindings["4991/tcp"] == null) and
