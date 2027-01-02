@@ -48,6 +48,8 @@ expect 'linux mac-ios' crates/ffi/src/lib.rs
 expect 'linux mac-desktop mac-ios' crates/server/src/files.rs
 expect 'linux windows mac-desktop' crates/desktop/src/chat.rs
 expect 'linux windows' crates/desktop/src/media/capture/windows/audio.rs
+expect 'linux windows' scripts/cargo-windows.ps1
+expect "$every" scripts/cargo-windows.ps1 crates/server/src/files.rs
 expect 'linux windows' .github/workflows/ci.yml
 expect 'linux windows' .github/workflows/preview.yml
 expect "$every" crates/client/src/connection.rs

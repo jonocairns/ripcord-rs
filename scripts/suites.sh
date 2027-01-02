@@ -56,7 +56,7 @@ while IFS= read -r path; do
     crates/server/*) linux=true mac_desktop=true mac_ios=true ;;
     .github/* | scripts/preview/* | scripts/windows/* | scripts/test-windows-installer.ps1 | \
       scripts/desktop-windows.ps1 | scripts/desktop-windows.nsi | scripts/desktop-linux.sh | \
-      crates/desktop/src/media/capture/windows*) linux=true windows=true ;;
+      scripts/cargo-windows.ps1 | crates/desktop/src/media/capture/windows*) linux=true windows=true ;;
     crates/desktop/* | scripts/desktop-app.sh) linux=true windows=true mac_desktop=true ;;
     *) all_apps ;;
   esac
