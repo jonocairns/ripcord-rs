@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.7.0](https://github.com/jonocairns/ripcord-rs/compare/v0.6.0...v0.7.0) (2027-01-02)
+
+
+### Features
+
+* **ios:** add a per-device Sound effects switch ([#145](https://github.com/jonocairns/ripcord-rs/issues/145)) ([9a901d3](https://github.com/jonocairns/ripcord-rs/commit/9a901d33877ccf819ccc05390d2e55abe163a50e))
+* **ios:** show unread previews and voice rosters in Channels ([#141](https://github.com/jonocairns/ripcord-rs/issues/141)) ([59beeb4](https://github.com/jonocairns/ripcord-rs/commit/59beeb46b5f2c2310da2f38f3eb95a670898844a))
+
+
+### Bug Fixes
+
+* **desktop:** remove the duplicate unread marker ([#140](https://github.com/jonocairns/ripcord-rs/issues/140)) ([7c218ab](https://github.com/jonocairns/ripcord-rs/commit/7c218ab864828a0fef5b3dc3fe5faaabafccadfc))
+* **ios:** use native microphone mute to keep voice cues from cutting out ([#143](https://github.com/jonocairns/ripcord-rs/issues/143)) ([c62397b](https://github.com/jonocairns/ripcord-rs/commit/c62397b0864eb2eaf2ed00a716077b62f6ce7ed6))
+
 ## [0.6.0](https://github.com/jonocairns/ripcord-rs/compare/v0.5.0...v0.6.0) (2027-01-01)
 
 
