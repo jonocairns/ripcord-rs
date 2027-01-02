@@ -28,9 +28,10 @@ if [ -z "${IN_NIX_SHELL:-}" ] && command -v nix >/dev/null; then
 fi
 
 cd "$rust_dir"
-# Never inherit an operator's APNs credentials. Only the isolated alert
+# Never inherit an operator's push credentials. Only the isolated alert
 # scenario enables delivery, to its own loopback receiver.
 unset RIPCORD_APNS_TEAM_ID RIPCORD_APNS_KEY_ID RIPCORD_APNS_KEY_PATH RIPCORD_E2E_APNS_PORT
+unset RIPCORD_FCM_KEY_PATH RIPCORD_E2E_FCM_PORT
 source scripts/e2e-bins.sh
 
 # Every server supervises its own livekit-server. Share one verified copy of

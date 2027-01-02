@@ -19,6 +19,7 @@
 
 pub mod alerts;
 mod apns;
+mod fcm;
 pub mod livekit;
 
 use std::{

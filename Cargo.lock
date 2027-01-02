@@ -7702,7 +7702,9 @@ name = "ripcord-ffi"
 version = "0.7.0"
 dependencies = [
  "async-compat",
+ "jni 0.22.4",
  "ripcord-client",
+ "rustls-platform-verifier",
  "thiserror 2.0.21",
  "tokio",
  "uniffi",
@@ -7743,6 +7745,7 @@ dependencies = [
  "md-5 0.11.0",
  "mime_guess",
  "p256",
+ "pkcs8",
  "prost",
  "rand 0.10.5",
  "reqwest 0.13.5",

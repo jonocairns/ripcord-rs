@@ -1,21 +1,24 @@
-//! UniFFI bindings of `ripcord-client` for the iOS app.
+//! UniFFI bindings of `ripcord-client` for iOS and Android.
 //!
-//! Swift signs in with [`Auth`], then calls [`Auth::connect`] with the tokens
-//! and a [`ChangeListener`]. The [`Client`] it returns stays connected; Swift
+//! The app signs in with [`Auth`], then calls [`Auth::connect`] with the tokens
+//! and a [`ChangeListener`]. The [`Client`] it returns stays connected; the app
 //! reads [`Client::state`] and [`Client::status`] again whenever the listener
-//! fires. Message history is not part of the state: Swift loads it with
+//! fires. Message history is not part of the state: the app loads it with
 //! [`Client::list_messages`] and applies the [`MessageEvent`]s the listener
 //! hears. Each request is its own typed method; there is no generic request.
 //! Voice seats are part of the state (`ClientState::voice`); the media goes
-//! through the LiveKit Swift SDK with the token [`Client::voice_join`]
+//! through the platform's LiveKit SDK with the token [`Client::voice_join`]
 //! returns. Attachments go up over HTTP with [`Client::upload`], and the
 //! temporary files it returns ride along with [`Client::send_message`].
 //! Protocol types cross as records and enums with the same fields, and every
 //! failure is a [`RipcordError`].
 //!
 //! `ios/build-xcframework.sh` builds this crate as a static library and
-//! generates the Swift bindings.
+//! generates the Swift bindings. `android/build-native.sh` builds a shared
+//! library and generates the Kotlin bindings.
 
+#[cfg(target_os = "android")]
+mod android;
 mod diagnostics;
 mod files;
 

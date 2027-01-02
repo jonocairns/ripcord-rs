@@ -83,7 +83,7 @@ impl AppState {
             voice_alerts: RateLimiter::new(15, minute),
         };
         let (previews, jobs) = crate::preview::Previews::new(config.preview_test_port)?;
-        let (alerts, joins) = crate::voice::alerts::Alerts::load(config.listen.ip().is_loopback());
+        let alerts = crate::voice::alerts::Alerts::load(config.listen.ip().is_loopback());
         let state = Arc::new(AppState {
             db,
             auth_secret,
@@ -100,8 +100,8 @@ impl AppState {
             alerts,
         });
         tokio::spawn(crate::preview::run(Arc::downgrade(&state), jobs));
-        if state.alerts.is_some() {
-            tokio::spawn(crate::voice::alerts::run(Arc::downgrade(&state), joins));
+        if let Some(alerts) = &state.alerts {
+            alerts.start(Arc::downgrade(&state));
         }
         Ok(state)
     }

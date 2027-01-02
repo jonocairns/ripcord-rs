@@ -1,4 +1,4 @@
-//! Real RPCs and HTTP/2 posts to a loopback-only stand-in. No Apple credentials.
+//! Real RPCs and posts to loopback-only APNs and FCM stand-ins. No credentials.
 
 use super::*;
 use crate::messaging::send;
@@ -96,6 +96,16 @@ pub async fn run(env: &Env) -> Result<()> {
         !defaults.enabled && defaults.eligible_channel_ids.is_empty(),
         "APNs disabled by default",
     )?;
+    let android = VoiceAlertDevice {
+        device_id: format!("fcm:{}", device(1).device_id),
+    };
+    ensure(
+        !normal
+            .request::<GetPushSettings>(android.clone())
+            .await?
+            .enabled,
+        "FCM disabled by default",
+    )?;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let mock_port = listener.local_addr()?.port().to_string();
@@ -146,6 +156,38 @@ pub async fn run(env: &Env) -> Result<()> {
             },
         ),
     );
+    let (fcm_tx, mut fcm_rx) = tokio::sync::mpsc::channel(8);
+    let fcm_release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let fcm_gate = fcm_release.clone();
+    let router = router.route(
+        "/v1/projects/test/messages:send",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let tx = fcm_tx.clone();
+            let gate = fcm_gate.clone();
+            async move {
+                let message = &body["message"];
+                let ttl = message["android"]["ttl"]
+                    .as_str()
+                    .and_then(|v| v.strip_suffix('s'))
+                    .and_then(|s| s.parse::<u64>().ok());
+                let lifetime = if message["data"]["kind"] == "voice-activity" {
+                    60
+                } else {
+                    86_400
+                };
+                let valid = headers["authorization"] == "Bearer synthetic"
+                    && ttl.is_some_and(|s| s.abs_diff(lifetime) <= 10)
+                    && message["android"]["priority"] == "HIGH"
+                    && message["notification"].is_null()
+                    && message["token"] == "Token:Android_Case-1";
+                let _ = tx.send((valid, message["data"].clone())).await;
+                if message["data"]["kind"] == "direct-message" {
+                    let _ = gate.acquire().await;
+                }
+                StatusCode::OK
+            }
+        }),
+    );
     let mut mock = tokio::task::JoinSet::new();
     mock.spawn(async move { axum::serve(listener, router).await });
     let data = env.work_dir.join("alerts");
@@ -158,7 +200,10 @@ pub async fn run(env: &Env) -> Result<()> {
         &data,
         port,
         &log,
-        &[("RIPCORD_E2E_APNS_PORT", &mock_port)],
+        &[
+            ("RIPCORD_E2E_APNS_PORT", &mock_port),
+            ("RIPCORD_E2E_FCM_PORT", &mock_port),
+        ],
     )
     .await?;
     let auth = Auth::new(&format!("http://127.0.0.1:{port}"));
@@ -225,6 +270,20 @@ pub async fn run(env: &Env) -> Result<()> {
         b.request::<GetVoiceAlerts>(device(4)).await?.channel_ids == both,
         "switching accounts must preserve the previous choices",
     )?;
+    let android_prefs = PushPreferences {
+        direct_messages: true,
+        default_text: TextAlertMode::Off,
+        voice_channel_ids: vec![public],
+        text_overrides: vec![],
+    };
+    let mut registration = push(1, "Token:Android_Case-1", &renewed, &android_prefs);
+    registration.device_id.clone_from(&android.device_id);
+    b.request::<SetPushSettings>(registration).await?;
+    let settings = b.request::<GetPushSettings>(android.clone()).await?;
+    ensure(
+        settings.enabled && settings.preferences == Some(android_prefs),
+        "Android preferences",
+    )?;
 
     a.request::<VoiceRestoreOrJoin>(VoiceJoinParams {
         channel_id: public,
@@ -263,6 +322,39 @@ pub async fn run(env: &Env) -> Result<()> {
     }
     phones.sort();
     ensure(phones == ["abcd", "beef"], "only the two live phones")?;
+    let (valid, data) = timeout(Duration::from_secs(5), fcm_rx.recv())
+        .await?
+        .context("Android voice alert")?;
+    ensure(
+        valid
+            && data
+                == json!({"kind":"voice-activity", "serverId":ready.server.id,
+        "userId": member.me.id.to_string(), "channelId":public.to_string()}),
+        "private FCM voice payload",
+    )?;
+    let dm = a
+        .request::<SendDirect>(SendDirectParams {
+            peer_id: member.me.id,
+            content: "private-body-canary".into(),
+            files: vec![],
+        })
+        .await?;
+    let (valid, data) = timeout(Duration::from_secs(5), fcm_rx.recv())
+        .await?
+        .context("Android DM alert")?;
+    ensure(
+        valid
+            && data
+                == json!({"kind":"direct-message", "serverId":ready.server.id,
+        "userId": member.me.id.to_string(), "channelId":dm.channel_id.to_string(), "messageId":dm.id.to_string()}),
+        "private FCM DM payload",
+    )?;
+    b.request::<SetPushSettings>(SetPushSettingsParams {
+        device_id: android.device_id,
+        registration: None,
+    })
+    .await?;
+    send(&a, dm.channel_id, "after opting out").await?;
     a.request::<VoiceLeave>(Empty {}).await?;
     join(&a, public).await?; // Cooldown, even after the room empties.
     set_override(&a, private, member.me.id, &[ViewChannel]).await?;
@@ -282,9 +374,11 @@ pub async fn run(env: &Env) -> Result<()> {
     a.request::<VoiceLeave>(Empty {}).await?;
     set_override(&a, private, member.me.id, &[ViewChannel, Join]).await?;
     join(&a, private).await?;
-    let (token, body, _) = timeout(Duration::from_secs(5), rx.recv())
-        .await?
+    let (token, body, _) = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .context("a held FCM response stalled APNs")?
         .context("private push")?;
+    fcm_release.close();
     ensure(
         token == "abcd"
             && body
@@ -299,6 +393,10 @@ pub async fn run(env: &Env) -> Result<()> {
             .await
             .is_err(),
         "410 device still active",
+    )?;
+    ensure(
+        fcm_rx.try_recv().is_err(),
+        "opted out Android device alerted",
     )?;
     let legacy = b.request::<GetPushSettings>(device(1)).await?;
     ensure(

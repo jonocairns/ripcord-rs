@@ -6,11 +6,12 @@
 #   windows      CI
 #   mac-desktop  scripts/check.sh and scripts/e2e.sh on the Mac
 #   mac-ios      scripts/e2e-ios.sh on the Mac
+#   android      native build, Gradle tests and emulator on the Mac
 #   release      release checks in the CI selector
 #   website      static checks in CI, production build on Pages
 # The Mac is macbook-pro-4-amp-app and runs trusted code only. For anyone
-# else's code, or when it is offline, a full regression on GitHub covers both
-# Mac suites: gh workflow run ci.yml --ref BRANCH
+# else's code, or when it is offline, a full regression on GitHub covers the
+# Apple suites only: gh workflow run ci.yml --ref BRANCH
 # --names prints only the names.
 set -euo pipefail
 
@@ -18,8 +19,8 @@ names=false
 [ "${1:-}" = --names ] && { names=true; shift; }
 base=$(git merge-base "${1:-main}" HEAD)
 
-linux=false windows=false mac_desktop=false mac_ios=false release=false website=false
-all_apps() { linux=true windows=true mac_desktop=true mac_ios=true; }
+linux=false windows=false mac_desktop=false mac_ios=false android=false release=false website=false
+all_apps() { linux=true windows=true mac_desktop=true mac_ios=true android=true; }
 
 # Compare the shared workflow outside the two non-platform jobs. Keep changes
 # to triggers, shared settings and build jobs on the Linux and Windows path.
@@ -51,9 +52,10 @@ while IFS= read -r path; do
       fi ;;
     '' | docs/*.md | README.md | PRD.md | AGENTS.md) ;;
     Dockerfile | .dockerignore | scripts/docker-e2e.sh) linux=true ;;
-    ios/* | scripts/e2e-ios.sh | crates/ffi/*) linux=true mac_ios=true ;;
-    # Both Apple clients run against the server.
-    crates/server/*) linux=true mac_desktop=true mac_ios=true ;;
+    android/* | scripts/e2e-android.sh) android=true ;;
+    ios/* | scripts/e2e-ios.sh) linux=true mac_ios=true ;;
+    crates/ffi/*) linux=true mac_ios=true android=true ;;
+    crates/server/*) linux=true mac_desktop=true mac_ios=true android=true ;;
     .github/* | scripts/preview/* | scripts/windows/* | scripts/test-windows-installer.ps1 | \
       scripts/desktop-windows.ps1 | scripts/desktop-windows.nsi | scripts/desktop-linux.sh | \
       scripts/cargo-windows.ps1 | crates/desktop/src/media/capture/windows*) linux=true windows=true ;;
@@ -71,5 +73,6 @@ suite $linux linux 'automatic CI: linux, linux-native and linux-docker must all 
 suite $windows windows 'automatic CI'
 suite $mac_desktop mac-desktop "scripts/check.sh && scripts/e2e.sh, RIPCORD_SKIP_DESKTOP unset, $mac"
 suite $mac_ios mac-ios "scripts/e2e-ios.sh, RIPCORD_IOS_SHARD unset, $mac"
+suite $android android "in android/: ./build-native.sh && ./gradlew :app:testDebugUnitTest :app:assembleDebug; repeat Gradle with -PenableFcm=true, then run emulator checks (see android/README.md), $mac"
 suite $release release 'release selection, versions and signing checks in CI'
 suite $website website 'in website/: corepack pnpm install --frozen-lockfile --ignore-scripts && corepack pnpm run check && corepack pnpm run build && python3 check-links.py'

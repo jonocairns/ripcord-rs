@@ -13,7 +13,7 @@ The WebSocket protocol is new and has no event replay: a reconnecting client tak
 
 ## Left out
 
-The served browser client, threads, expiring attachment links, plugins, IPTV, server self-update, Sentry, and the activity-log viewer. The server still writes the activity log. [iOS notifications](self-hosting.md#optional-ios-notifications) were added after v1 and are optional.
+The served browser client, threads, expiring attachment links, plugins, IPTV, server self-update, Sentry, and the activity-log viewer. The server still writes the activity log. [Mobile notifications](self-hosting.md#mobile-notifications) were added after v1 and are optional.
 
 ## Memory budgets
 
