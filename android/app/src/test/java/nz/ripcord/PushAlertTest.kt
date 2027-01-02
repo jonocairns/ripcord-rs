@@ -45,7 +45,7 @@ class PushAlertTest {
         val mention = PushAlert.parse(data)!!
         val message = PushAlert.parse(data + ("kind" to "channel-message"))!!
         fun allows(alert: PushAlert, live: ClientState = state, latest: PushSettings = settings) =
-            alert.allowed(live, latest) { false }
+            alert.canOpen(live, latest) { false }
         fun override(mode: TextAlertMode) = settings.copy(
             preferences = prefs.copy(textOverrides = listOf(TextAlertOverride(81, mode))),
         )
@@ -57,14 +57,38 @@ class PushAlertTest {
         assertFalse(allows(mention, state.copy(me = state.me.copy(id = 25))))
         assertFalse(allows(mention, state.copy(me = state.me.copy(mustChangePassword = true))))
         assertFalse(allows(mention, state.copy(channels = listOf())))
-        assertFalse(allows(mention, latest = settings.copy(eligibleTextChannelIds = listOf())))
         assertFalse(allows(mention, latest = settings.copy(enabled = false)))
         assertFalse(allows(mention, latest = settings.copy(preferences = null)))
     }
 
+    @Test fun newTextChannelCanPresentBeforeSettingsRefreshButTapRequiresFreshEligibility() {
+        val stale = settings.copy(eligibleTextChannelIds = listOf(80))
+        val mention = PushAlert.parse(data)!!
+        val message = PushAlert.parse(data + ("kind" to "channel-message"))!!
+        assertTrue(mention.canPresent(state, stale) { false })
+        assertFalse(mention.canPresent(state.copy(channels = listOf()), stale) { false })
+        assertFalse(mention.canOpen(state, stale) { false })
+        assertFalse(message.canPresent(state, stale) { false })
+        val all = stale.copy(preferences = prefs.copy(defaultText = TextAlertMode.ALL))
+        assertTrue(message.canPresent(state, all) { false })
+        assertFalse(message.canOpen(state, all) { false })
+        assertTrue(message.canOpen(state, all.copy(eligibleTextChannelIds = listOf(81))) { false })
+    }
+
+    @Test fun foregroundSoundsRespectEffectsAndAvoidDuplicatingTheLiveMessageCue() {
+        val call = PushAlert.parse(voice)!!
+        val mention = PushAlert.parse(data)!!
+        assertTrue(call.foregroundSound(ConnectionStatus.Connected, true))
+        assertFalse(mention.foregroundSound(ConnectionStatus.Connected, true))
+        assertTrue(mention.foregroundSound(ConnectionStatus.Reconnecting, true))
+        assertFalse(call.foregroundSound(ConnectionStatus.Connected, false))
+        assertFalse(call.foregroundSound(ConnectionStatus.Reconnecting, false))
+        assertFalse(mention.foregroundSound(ConnectionStatus.Reconnecting, false))
+    }
+
     @Test fun directRequiresMembershipAndAnUnblockedPeerForPairs() {
         val alert = PushAlert.parse(direct)!!
-        fun allows(live: ClientState) = alert.allowed(live, settings) { false }
+        fun allows(live: ClientState) = alert.canOpen(live, settings) { false }
         assertTrue(allows(state))
         assertFalse(allows(state.copy(blockedUserIds = listOf(25))))
         assertFalse(allows(state.copy(members = listOf(peer.copy(banned = true)))))
@@ -72,14 +96,14 @@ class PushAlertTest {
         val group = pair.copy(kind = ChannelKind.GROUP_DIRECT, memberIds = listOf(24, 25, 26))
         assertTrue(allows(state.copy(directs = listOf(group))))
         assertFalse(allows(state.copy(directs = listOf(group.copy(memberIds = listOf(25, 26))))))
-        assertFalse(alert.allowed(state, settings.copy(preferences = prefs.copy(directMessages = false))) { true })
+        assertFalse(alert.canOpen(state, settings.copy(preferences = prefs.copy(directMessages = false))) { true })
     }
 
     @Test fun voiceNeedsSelectionEligibilityAndLivePermission() {
         val alert = PushAlert.parse(voice)!!
-        assertTrue(alert.allowed(state, settings) { it == 90L })
-        assertFalse(alert.allowed(state, settings) { false })
-        assertFalse(alert.allowed(state, settings.copy(eligibleVoiceChannelIds = listOf())) { true })
-        assertFalse(alert.allowed(state, settings.copy(preferences = prefs.copy(voiceChannelIds = listOf()))) { true })
+        assertTrue(alert.canOpen(state, settings) { it == 90L })
+        assertFalse(alert.canOpen(state, settings) { false })
+        assertFalse(alert.canOpen(state, settings.copy(eligibleVoiceChannelIds = listOf())) { true })
+        assertFalse(alert.canOpen(state, settings.copy(preferences = prefs.copy(voiceChannelIds = listOf()))) { true })
     }
 }

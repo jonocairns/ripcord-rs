@@ -13,7 +13,6 @@ import com.google.firebase.messaging.RemoteMessage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import uniffi.ripcord.ConnectionStatus
 
 private const val OPEN = "nz.ripcord.OPEN_ALERT"
 private val fields = listOf("kind", "serverId", "userId", "channelId", "messageId")
@@ -49,7 +48,7 @@ class RipcordMessagingService : FirebaseMessagingService() {
                 if (Push.current !== active || !alert.matches(active.session.state.value)) return@runBlocking
                 if (Push.foreground && active.session.visibleChannel.value == alert.channel) return@runBlocking
                 val settings = active.settings
-                if (settings != null && !alert.allowed(active.session.state.value, settings, active::canJoin)) {
+                if (settings != null && !alert.canPresent(active.session.state.value, settings, active::canJoin)) {
                     return@runBlocking
                 }
             }
@@ -78,8 +77,10 @@ class RipcordMessagingService : FirebaseMessagingService() {
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setContentIntent(pending)
                 .setAutoCancel(true)
-            if (Push.foreground && active?.session?.status?.value == ConnectionStatus.Connected &&
-                alert.kind != PushAlert.Kind.VOICE) builder.setSilent(true)
+            if (Push.foreground) {
+                val effects = getSharedPreferences("ripcord", MODE_PRIVATE).getBoolean("soundEffects", true)
+                builder.setSilent(!alert.foregroundSound(active?.session?.status?.value, effects))
+            }
             Push.manager.notify("push:${alert.channel}", 1, builder.build())
         }
     }

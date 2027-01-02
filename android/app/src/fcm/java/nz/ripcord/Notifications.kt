@@ -198,7 +198,7 @@ internal class Registration(val session: Session) {
             settings = local
             if (tap != null && Push.tap === tap) {
                 Push.tap = null
-                if (Push.permitted() && tap.allowed(session.state.value, local, ::canJoin)) {
+                if (Push.permitted() && tap.canOpen(session.state.value, local, ::canJoin)) {
                     session.openChannel(tap.channel)
                 }
             }
