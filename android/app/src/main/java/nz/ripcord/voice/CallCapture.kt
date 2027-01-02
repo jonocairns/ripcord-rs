@@ -1,7 +1,12 @@
 package nz.ripcord.voice
 
 import android.app.Application
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.os.PowerManager
 import io.livekit.android.room.Room
 import io.livekit.android.room.participant.VideoTrackPublishOptions
 import io.livekit.android.room.track.CameraPosition
@@ -71,6 +76,7 @@ internal class CallCapture(
     private var job: Job? = null
     private var action: VoiceTrace? = null
     private var lens: Boolean? = null
+    private var screenOff: BroadcastReceiver? = null
 
     fun camera(front: Boolean, trace: VoiceTrace?) {
         val position = if (front) CameraPosition.FRONT else CameraPosition.BACK
@@ -114,6 +120,18 @@ internal class CallCapture(
     }
 
     fun screen(consent: Intent, foreground: CallForeground, trace: VoiceTrace?) {
+        if (app.getSystemService(KeyguardManager::class.java).isKeyguardLocked ||
+            !app.getSystemService(PowerManager::class.java).isInteractive) {
+            trace?.record(VoiceStep.DENIED)
+            changed(CameraState(), null, ScreenState(notice = "Unlock your phone to share your screen."))
+            return
+        }
+        // Android ends a projection on lock only from 15 QPR1. Sharing again
+        // after the screen turns off always takes fresh consent.
+        screenOff = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) { if (screenOff === this) stop(interrupted = true) }
+        }
+        app.registerReceiver(screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), Context.RECEIVER_NOT_EXPORTED)
         changed(CameraState(), null, ScreenState(ScreenState.Phase.STARTING))
         start(trace) {
             val screen = room.localParticipant.createScreencastTrack(mediaProjectionPermissionResultData = consent) { ended ->
@@ -190,6 +208,8 @@ internal class CallCapture(
         job?.cancel()
         job = null
         lens = null
+        screenOff?.let(app::unregisterReceiver)
+        screenOff = null
         val local = gate.stop()
         if (source == Track.Source.SCREEN_SHARE && local != null) {
             changed(CameraState(), null, ScreenState(ScreenState.Phase.STOPPING))

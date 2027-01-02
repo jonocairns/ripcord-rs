@@ -1,14 +1,13 @@
 package nz.ripcord.voice
 
 import android.Manifest
+import android.app.Activity
 import android.app.Application
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioManager
+import android.os.Bundle
 import android.os.SystemClock.elapsedRealtime
-import androidx.lifecycle.DefaultLifecycleObserver
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.ProcessLifecycleOwner
 import io.livekit.android.ConnectOptions
 import io.livekit.android.events.DisconnectReason
 import io.livekit.android.events.RoomEvent
@@ -95,10 +94,28 @@ class VoiceCall(
     private val me = state.value.me.id
     private val audio = app.getSystemService(AudioManager::class.java)
     private val route = CallRoute(app) { current = current.copy(speakerOn = it) }
-    private val lifecycle = object : DefaultLifecycleObserver {
-        override fun onStop(owner: LifecycleOwner) { camera?.stop(interrupted = true) }
-        override fun onStart(owner: LifecycleOwner) { foreground?.refresh() }
+    // ProcessLifecycleOwner reports a stop 700 ms late and not at all after a
+    // quick return, so the camera and a pending microphone follow the activity.
+    private val activities = object : Application.ActivityLifecycleCallbacks {
+        // Counted from the join. The activity that started the join is not
+        // counted, so its stop still reads as the last one.
+        var started = 0
+        override fun onActivityStarted(activity: Activity) {
+            started++
+            foreground?.refresh()
+        }
+        override fun onActivityStopped(activity: Activity) {
+            started = maxOf(0, started - 1)
+            if (started == 0 && !activity.isChangingConfigurations) backgrounded()
+        }
+        override fun onActivityCreated(activity: Activity, saved: Bundle?) = Unit
+        override fun onActivityResumed(activity: Activity) = Unit
+        override fun onActivityPaused(activity: Activity) = Unit
+        override fun onActivitySaveInstanceState(activity: Activity, out: Bundle) = Unit
+        override fun onActivityDestroyed(activity: Activity) = Unit
     }
+    /** Until this join first opens the microphone or settles muted. */
+    private var micPending = false
     private var foreground: CallForeground? = null
     private var signingOut = false
     private var seat: VoiceSeat? = null
@@ -148,7 +165,9 @@ class VoiceCall(
         current = current.copy(joiningChannel = channelId, muteIntent = muted || !maySpeak || !micPermissionGranted(), deafened = deafened)
         val service = CallForeground(this, app, channelId, maySpeak)
         foreground = service
-        ProcessLifecycleOwner.get().lifecycle.addObserver(lifecycle)
+        micPending = true
+        activities.started = 0
+        app.registerActivityLifecycleCallbacks(activities)
         try {
             service.start()
         } catch (_: RuntimeException) {
@@ -346,7 +365,8 @@ class VoiceCall(
         observing?.cancel()
         ticker?.cancel()
         pendingWatch.publisher = null
-        ProcessLifecycleOwner.get().lifecycle.removeObserver(lifecycle)
+        app.unregisterActivityLifecycleCallbacks(activities)
+        micPending = false
         dropMedia()
         route.stop()
         foreground?.stop()
@@ -436,6 +456,25 @@ class VoiceCall(
         trace?.record(VoiceStep.CONNECTED)
         playback?.connected(trace)
         sync()
+        // The SDK drops permission events while it is not connected, and this
+        // call drops them until the join completes, but the value stays current.
+        val grant = room?.localParticipant?.permissions
+        if (grant != null) permissionsChanged(grant)
+        else {
+            applyMicrophone()
+            reportState()
+            updateNotice()
+        }
+        if (current.micMuted) micPending = false
+    }
+
+    /** The app left the screen. A microphone the user has not yet seen open
+     * must not open behind the lock screen; an established call is untouched. */
+    private fun backgrounded() {
+        camera?.stop(interrupted = true)
+        if (!micPending || current.muteIntent) return
+        micPending = false
+        current = current.copy(muteIntent = true)
         applyMicrophone()
         reportState()
         updateNotice()
@@ -576,6 +615,7 @@ class VoiceCall(
             return
         }
         if (action == MicAction.RESUME) {
+            micPending = false
             owner.record(true)
             pub?.muted = false
             return
@@ -583,6 +623,7 @@ class VoiceCall(
         publishingMic = scope.launch {
             if (owner !== media || current.micMuted) return@launch
             val trace = client.beginVoice(VoiceOperation.MICROPHONE, current.channelId)
+            micPending = false
             owner.record(true)
             val success = runCatching { local.setMicrophoneEnabled(true) }.getOrDefault(false)
             if (owner !== media) return@launch

@@ -16,11 +16,12 @@ import androidx.core.app.Person
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ProcessLifecycleOwner
 import kotlinx.coroutines.CompletableDeferred
+import nz.ripcord.R
 import java.util.UUID
 
 internal const val CALL_NOTIFICATION = 4910
 private const val CHANNEL = "voice-call"
-private const val CALL_ICON = android.R.drawable.stat_sys_phone_call
+private val CALL_ICON = R.drawable.ripcord_mark
 private const val LEAVE = "Leave"
 private const val MUTE = "Mute"
 private const val UNMUTE = "Unmute"
@@ -68,9 +69,11 @@ internal data class CallNotice(
     val reconnecting: Boolean,
     val canSpeak: Boolean,
     val canRecord: Boolean,
+    /** Before the call connects, [muted] is what the join asked for. */
+    val joining: Boolean = false,
 ) {
     val text: String get() = listOfNotNull(
-        "Reconnecting".takeIf { reconnecting }, if (muted) "Muted" else "Mic on",
+        "Joining".takeIf { joining }, "Reconnecting".takeIf { reconnecting }, if (muted) "Muted" else "Mic on",
     ).joinToString(" · ")
     val action: String? get() = when {
         !canSpeak -> null
@@ -135,9 +138,12 @@ internal class CallForeground(
 
     private fun notice(types: Int): CallNotice {
         val state = voice.call.value
-        return CallNotice(voice.channelName(channel), state.micMuted, state.reconnecting,
-            state.canSpeak && state.channelId != null,
-            types and FOREGROUND_SERVICE_TYPE_MICROPHONE != 0 && voice.micPermissionGranted())
+        // The token's sources arrive with the connection, so until then the
+        // microphone reads as muted whatever the join asked for.
+        val joining = state.channelId == null
+        return CallNotice(voice.channelName(channel), if (joining) state.muteIntent || state.deafened else state.micMuted,
+            state.reconnecting, state.canSpeak && !joining,
+            types and FOREGROUND_SERVICE_TYPE_MICROPHONE != 0 && voice.micPermissionGranted(), joining)
     }
 
     private fun post(next: Int, useStandard: Boolean = standard): Boolean {

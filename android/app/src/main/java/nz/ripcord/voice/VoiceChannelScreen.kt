@@ -111,7 +111,7 @@ internal fun VoiceChannelContent(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
                                     color = Dusk.heading, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                Text("Live", Modifier.background(Dusk.liveBadge, RoundedCornerShape(12.dp))
+                                Text(if (info.frames > 0) "Live" else "Starting…", Modifier.background(Dusk.liveBadge, RoundedCornerShape(12.dp))
                                     .padding(horizontal = 8.dp, vertical = 4.dp), color = Dusk.liveScreen,
                                     style = MaterialTheme.typography.labelLarge)
                                 IconButton(onStopWatching) { Icon(Icons.Default.Close, "Stop watching") }
