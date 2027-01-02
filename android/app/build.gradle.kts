@@ -47,10 +47,20 @@ android {
             kotlin.directories.add(if (enableFcm) "src/fcm/java" else "src/noFcm/java")
         }
         for (variant in listOf("debug", "release")) {
+            val profile = if (variant == "debug" && testLoopback) "debug" else "release"
+            val libs = "../build/$profile/jniLibs"
             getByName(variant) {
-                val profile = if (variant == "debug" && testLoopback) "debug" else "release"
-                jniLibs.directories.add("../build/$profile/jniLibs")
+                jniLibs.directories.add(libs)
                 if (enableFcm) manifest.srcFile("src/fcm/AndroidManifest.xml")
+            }
+            // AGP silently skips absent JNI source directories. Require the profile
+            // selected above for APKs and bundles, but not for host-only tests.
+            val library = file("$libs/arm64-v8a/libripcord_ffi.so")
+            val merge = "merge${variant.replaceFirstChar { it.uppercase() }}NativeLibs"
+            tasks.matching { it.name == merge }.configureEach {
+                doFirst {
+                    check(library.isFile) { "Missing $library. Run ./build-native.sh --$profile from android/ first." }
+                }
             }
         }
     }
