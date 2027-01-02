@@ -27,7 +27,7 @@ expect() {
   git switch -q main && git branch -qD change
   [ "$got" = "$want" ] || { echo "$*: expected '$want', got '$got'" >&2; exit 1; }
 }
-every='linux windows mac-desktop mac-ios'
+every='linux windows mac-desktop mac-ios android'
 expect '' docs/plan.md AGENTS.md
 expect '' docs/website.md docs/preview.md
 expect '' scripts/suites.sh scripts/suites-test.sh
@@ -39,13 +39,15 @@ expect 'website' website/src/pages/index.astro
 expect 'website' .github/workflows/website.yml
 expect 'website' docs/self-hosting.md
 expect 'website' docs/windows-updates.md docs/theme.md
-expect 'linux mac-desktop mac-ios website' crates/server/src/files.rs website/src/pages/index.astro
+expect 'linux mac-desktop mac-ios android website' crates/server/src/files.rs website/src/pages/index.astro
 expect 'linux website' Dockerfile docs/self-hosting.md
 expect "$every website" Cargo.lock website/pnpm-lock.yaml
 expect 'linux' Dockerfile
 expect 'linux mac-ios' ios/Ripcord/ChatView.swift docs/theme.md
-expect 'linux mac-ios' crates/ffi/src/lib.rs
-expect 'linux mac-desktop mac-ios' crates/server/src/files.rs
+expect 'android' android/app/build.gradle.kts
+expect 'android' scripts/e2e-android.sh
+expect 'linux mac-ios android' crates/ffi/src/lib.rs
+expect 'linux mac-desktop mac-ios android' crates/server/src/files.rs
 expect 'linux windows mac-desktop' crates/desktop/src/chat.rs
 expect 'linux windows' crates/desktop/src/media/capture/windows/audio.rs
 expect 'linux windows' scripts/cargo-windows.ps1
@@ -56,7 +58,7 @@ expect "$every" crates/client/src/connection.rs
 expect "$every" crates/protocol/src/event.rs
 expect "$every" Cargo.lock
 expect "$every" something/new
-expect "$every" ios/Ripcord/ChatView.swift crates/desktop/src/chat.rs
+expect 'linux windows mac-desktop mac-ios' ios/Ripcord/ChatView.swift crates/desktop/src/chat.rs
 
 # Release Please bumps only workspace packages, even when a dependency has
 # the same version. Check the committed diff, not the working tree.
@@ -112,9 +114,9 @@ git switch -qc change
 mkdir docs
 git mv crates/server/src/moved.rs docs/moved.md
 git commit -qm move
-[ "$(bash "$script" --names | xargs)" = 'linux mac-desktop mac-ios' ]
+[ "$(bash "$script" --names | xargs)" = 'linux mac-desktop mac-ios android' ]
 mkdir website
 git mv docs/moved.md website/moved.md
 git commit -qm 'move to website'
-[ "$(bash "$script" --names | xargs)" = 'linux mac-desktop mac-ios website' ]
+[ "$(bash "$script" --names | xargs)" = 'linux mac-desktop mac-ios android website' ]
 echo 'Suite selection checks passed'

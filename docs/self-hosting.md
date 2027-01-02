@@ -345,7 +345,7 @@ Stop Ripcord, set `image:` back to your v2.8 tag, and start it. Everything writt
 
 ## Optional Android notifications
 
-1. Register your build's Android application ID in Firebase and enable the Firebase Cloud Messaging (FCM) HTTP v1 API. Put the **client** `google-services.json` in `android/app/` and build from `android/` with `./gradlew -PenableFcm=true :app:assembleDebug`. A default build needs no Firebase configuration.
+1. Register the Android application ID (`nz.ripcord` by default) in Firebase and enable the Firebase Cloud Messaging (FCM) HTTP v1 API. Put the **client** `google-services.json` in `android/app/`. From `android/`, run `./build-native.sh --release` to generate the Rust library and Kotlin bindings, then `./gradlew -PenableFcm=true :app:assembleDebug`. A default build needs no Firebase configuration.
 2. Give a dedicated service account permission to send FCM messages in the same project. Mount its **private service account JSON** read-only outside the data volume. Set `RIPCORD_FCM_KEY_PATH` to the file path **inside the container**. Never put this key in the app, image, repository or logs.
 3. Allow outbound HTTPS to `oauth2.googleapis.com` and `fcm.googleapis.com` on port 443. Restart the server after changing the file or setting. Remove the setting and restart to disable Android delivery without affecting Apple devices.
 4. On a device with Google Play services, open **Settings → Notifications**, enable alerts and grant notification permission. Test with a direct message from another account while the app is in the background. Tap the alert and check that it opens the right conversation.

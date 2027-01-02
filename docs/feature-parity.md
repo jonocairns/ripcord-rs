@@ -93,6 +93,7 @@ These capabilities are implemented. Hardware and release checks remain separate 
 | Channel chat | History, Markdown, edits, deletion, uploads, reactions, custom emoji, mentions, typing, unread counts, reconnect and [link preview cards](../crates/desktop/src/messages.rs). |
 | Desktop calls | Join, leave, mute, deafen, listen-only, speaking indicators, reconnect, device selection, call and watcher sounds, and [DPDFNet 8 HR](c3-desktop-voice.md). Windows and macOS also have global voice shortcuts with release delay, cameras and sharing with audio. |
 | iOS | Saved sign-in, channel chat, photo uploads, reactions, editing, 2FA setup, Live Activities and [notifications](self-hosting.md#optional-ios-notifications) for DMs, mentions, channel messages and voice. Calls support listen-only, the iPhone speaker switch, camera sharing and watching cameras or screens with audio. The [local project](#ios-device-checks-and-signing) adds cross-app screen broadcasts. |
+| [Android](../android/README.md) | Saved sign-in, 2FA, channels, direct and group messages, reactions, editing, attachments and optional [FCM notifications](self-hosting.md#optional-android-notifications). Calls have an ongoing notification, listen-only mode, camera and screen sharing. You can hear a shared screen’s audio, but Android sends video only when sharing your screen. |
 | Beyond v2.9 | One-to-one and group DMs, blocking, OS credential storage on desktop, sign out everywhere and current-access checks on attachment downloads. |
 
 ## Deliberate differences

@@ -10,12 +10,15 @@ The theme defines colours, typography and spacing by purpose. Components decide 
 | --- | --- | --- |
 | Desktop | [theme.rs](../crates/desktop/src/theme.rs): `palette(cx)`, `type_role`, `space`, `radius`, `size` | [Developer → Component library](../crates/desktop/src/library.rs) on the connection screen or in Settings |
 | iOS | [RipcordTheme.swift](../ios/Ripcord/RipcordTheme.swift): `palette`, `Typography`, `Space`, `Radius`, `Size` | [Developer → Component library](../ios/Ripcord/ComponentLibrary.swift) on the sign-in screen or in Settings |
+| Android | [RipcordTheme.kt](../android/app/src/main/java/nz/ripcord/RipcordTheme.kt): `Dusk` and Material 3 typography | Run the [emulator flows](../android/README.md) against the disposable server. |
 
 Reuse the components behind these examples. The libraries use local data so you can try states without sending messages or changing a call. Show new shared states there. Keep exact values in the theme files and update this guide when a design rule changes.
 
 On desktop, **try base controls in the component library first**. Look for a working example before building one. If a button, input, picker or other control is missing a state, add it to [widgets](../crates/desktop/src/widgets.rs) and exercise it in [the library](../crates/desktop/src/library.rs) with local data. Check hover, keyboard focus, disabled states and narrow layouts there, then use the same control in the feature. Keep real actions and data in the feature, out of the example.
 
 On iOS, choose Messages, Navigation, Voice or Controls. Select a component and use the bottom panel to change its state, appearance and text size. Check the same example with larger text before resetting it.
+
+On Android, keep the iOS colour roles and artwork. Use Compose controls with at least 48 dp touch targets and respect system font size and contrast. Check [home navigation](../android/app/src/main/java/nz/ripcord/SignedInRoot.kt) on both sides of 600 dp: the bottom bar becomes a navigation rail. System Back should close the topmost sheet or detail view without losing the reader’s place.
 
 ## Give each visual cue one job
 
