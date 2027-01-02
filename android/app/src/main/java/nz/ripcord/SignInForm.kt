@@ -65,6 +65,7 @@ internal class SignInForm(address: String = "", identity: String = "") {
     val verifying get() = challenge != null
     var error by mutableStateOf<String?>(null)
     var busy by mutableStateOf(false)
+    var needsLocalAccess by mutableStateOf(false)
 
     val canSubmit get() = !busy && if (verifying) code.isNotBlank() else {
         address.isNotBlank() && identity.isNotBlank() && password.isNotEmpty() &&
@@ -75,6 +76,7 @@ internal class SignInForm(address: String = "", identity: String = "") {
         if (busy || address == value) return
         address = value
         server = null
+        needsLocalAccess = false
         registering = false
         editedName = null
         password = ""
