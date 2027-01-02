@@ -10,6 +10,8 @@
 //!     [--camera 1280x720] [--tone 440]
 //! ```
 //!
+//! Set `RIPCORD_VOICE_PEER_PASSWORD` instead of `--password` to keep the
+//! password out of the process list.
 //! Video publishes without simulcast, as the clients do. `--camera` adds a
 //! generated camera; there is none by default.
 //!
@@ -86,6 +88,7 @@ fn parse() -> Result<Args> {
             other => bail!("unknown argument {other}"),
         }
     }
+    let password = password.or_else(|| std::env::var("RIPCORD_VOICE_PEER_PASSWORD").ok());
     let (Some(url), Some(identity), Some(password)) = (url, identity, password) else {
         usage()
     };
