@@ -16,4 +16,15 @@ if ! grep -Fxq "$file" <<<"$assets"; then
 fi
 gh release download "$tag" --pattern "$file" --output - | cmp - "dist/$file"
 test "$(bash scripts/preview/release-sha.sh)" = "$SHA"
+
+# The static download page follows Windows promotions, not Preview tags.
+# Keep the updater on the versioned installer and switch its feed last.
+stable=Ripcord-windows-x64-setup.exe
+cp "dist/$file" "dist/$stable"
+(cd dist && sha256sum "$stable" > "$stable.sha256")
+gh release upload windows-stable "dist/$stable" "dist/$stable.sha256" --clobber
+for asset in "$stable" "$stable.sha256"; do
+  gh release download windows-stable --pattern "$asset" --output - | cmp - "dist/$asset"
+done
+test "$(bash scripts/preview/release-sha.sh)" = "$SHA"
 gh release upload windows-stable dist/windows-x64.json --clobber

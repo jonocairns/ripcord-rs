@@ -5,17 +5,21 @@ Windows x64 is the only platform with a public installer. Newer [release notes](
 
 ## Installing and upgrading
 
-[Download Ripcord 0.7.0 for Windows x64](https://github.com/jonocairns/ripcord-rs/releases/download/v0.7.0/Ripcord-0.7.0-windows-x64-setup.exe)
+[Download Ripcord for Windows x64](https://github.com/jonocairns/ripcord-rs/releases/download/windows-stable/Ripcord-windows-x64-setup.exe)
 
-**Verify the download before opening it.** Ripcord signs the app and setup with a self-signed certificate, so Windows may show **Unknown publisher**. Open PowerShell in the download folder and run:
+[Download the SHA-256 checksum](https://github.com/jonocairns/ripcord-rs/releases/download/windows-stable/Ripcord-windows-x64-setup.exe.sha256) from the same GitHub release. It detects a damaged or mismatched download, but it can't verify the publisher. If you already have Ripcord, use its [signed automatic updates](#automatic-updates) instead.
+
+**Check the installer before opening it.** Save both files in an empty folder so your browser keeps the original filenames. Open PowerShell there and run:
 
 ```powershell
-Get-FileHash .\Ripcord-0.7.0-windows-x64-setup.exe -Algorithm SHA256
+$file = '.\Ripcord-windows-x64-setup.exe'
+$hash = (Get-FileHash $file -Algorithm SHA256).Hash
+$hash -and $hash -eq ((Get-Content "$file.sha256") -split ' ')[0]
 ```
 
-The hash for **0.7.0 only** must match `2f5d3fe96f63d9bc6806ad8a9a4149bdeecbcc1c74ef1b53d538efa7db93709c` (ignore letter case). If it differs, don't run the file. Don't install a certificate into your trusted roots.
+If you see `False` or an error, don't run the installer. Download both files again into an empty folder and retry. If the result is `True` and you trust the source, open only `Ripcord-windows-x64-setup.exe` from that folder.
 
-If SmartScreen shows **Windows protected your PC**, choose **More info → Run anyway** only after verifying the hash. If Smart App Control or your organisation blocks setup, stop. Don't disable security protections to install Ripcord.
+Ripcord uses a self-signed certificate, so Windows may show **Unknown publisher**. If SmartScreen shows **Windows protected your PC**, choose **More info → Run anyway** only if you trust the source and the checksum matches. If Smart App Control or your organisation blocks setup, stop. Don't disable security protections or install a certificate into your trusted roots.
 
 Setup installs for the current user in `%LOCALAPPDATA%\Programs\Ripcord`, adds a Start menu shortcut and registers an uninstaller. It doesn't need administrator access. Close Ripcord before upgrading manually. Setup won't replace another app in the same installation folder.
 
