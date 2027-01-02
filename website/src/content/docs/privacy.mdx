@@ -1,0 +1,42 @@
+---
+title: Privacy policy
+description: What Ripcord for iOS shares with your server and Apple, what stays on your device and how to request deletion.
+prev: false
+next: false
+---
+
+Ripcord for iOS connects to a server you choose. **The person who runs that server can read your direct messages and open your files.** Choose a host you trust. Each server manages its own accounts, so keep a way to contact your host outside the app.
+
+## What your server receives
+
+Your server sees your IP address when you connect. It uses your sign-in details to check your identity and stores your account, profile and sessions. Other members can see your display name, avatar and activity, such as when you join a call. Anyone who can reach the server and has your avatar’s URL can view it without signing in. Browsers and proxies can cache it for up to a year.
+
+The server stores messages, reactions and uploads so members with access can see them. **Selecting a photo for a channel uploads it before you send the message.** If you abandon the draft, a temporary copy can remain on the server until it expires.
+
+If you post a link, the server may request the page and its images to show a preview. The destination site can see that request, including any private code in the link.
+
+Calls go through your host’s LiveKit server. Other participants can hear your microphone when you unmute and see your video when you turn on the camera. HTTPS protects chat in transit and WebRTC encrypts calls between your device and the media server. Ripcord doesn’t provide end-to-end encryption.
+
+## What stays on your device
+
+Ripcord saves your session in the iOS Keychain so you can return without signing in again. It remembers your last server address and app preferences on your device. You can change microphone and camera permissions in iOS Settings.
+
+## Notifications and TestFlight
+
+Ripcord creates a random identifier for this installation and saves it on your device. It sends the same identifier to each server when checking your notification settings, even before you enable alerts.
+
+If you enable notifications, your server stores a device token and your alert choices. To deliver alerts, Apple receives the token, alert text and identifiers for the server, recipient, channel and, where relevant, message. Message alerts omit message content and names. Public voice alerts include the caller and channel names. Private voice alerts omit both.
+
+In Ripcord, open **Settings → Notifications** and turn off notifications to clear your choices for that device. Disabling alerts in iOS Settings keeps your choices. Apple may still deliver alerts already queued.
+
+If you install the beta through TestFlight, Apple shares usage and crash information with the developer to help fix problems. If you join by email invitation, the developer can see your name and email address. Joining through a public link keeps those details private unless you share them. Apple and the developer receive feedback you submit in TestFlight, which can include screenshots and device details. Remove private content before sending. Read [Apple’s TestFlight privacy information](https://www.apple.com/legal/privacy/data/en/test-flight/).
+
+## Retention and account deletion
+
+Your host decides how long to keep server data, logs and backups. Ask them about retention before joining. Signing out or deleting the app leaves your account and history on the server.
+
+To request a copy, correction or deletion of your data, contact the Owner of each server you joined. When an Owner deletes your account, your channel and group posts disappear, and one-to-one conversations involving you disappear for both people. Deletion can’t recall screenshots, downloads or existing backups. See [account removal](/docs/recovery/#abuse-reports-and-account-removal) for details.
+
+## Questions and reports
+
+Contact your server Owner privately about abuse or data on their server. For questions about the iOS beta, open TestFlight, select Ripcord and choose **Send Beta Feedback**. Never include passwords, invite codes or recovery codes.
