@@ -35,13 +35,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,18 +62,20 @@ import kotlinx.coroutines.withContext
 import uniffi.ripcord.Client
 import uniffi.ripcord.FileRef
 
+// A thumbnail requires downloading the original. Larger images wait for an explicit tap.
+internal val FileRef.canAutoPreviewImage: Boolean
+    get() = mimeType.startsWith("image/") && size in 1L..(8L * 1024 * 1024)
+
 @Composable
-fun ChatAttachment(client: Client, file: FileRef, onError: (String) -> Unit, onCovered: (Boolean) -> Unit) {
+fun ChatAttachment(client: Client, file: FileRef, onOpen: () -> Unit) {
     key(client, file) {
-        var viewing by remember { mutableStateOf(false) }
-        val image = file.mimeType.startsWith("image/")
         val playable = file.mimeType in playableAttachments
         val shape = MaterialTheme.shapes.medium
         val name = attachmentName(file.originalName)
         val card = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp, maxWidth = 260.dp)
             .clip(shape).background(Dusk.raised)
-            .clickable(role = Role.Button, onClickLabel = if (playable) "Play" else "Open") { viewing = true }
-        if (image) {
+            .clickable(role = Role.Button, onClickLabel = if (playable) "Play" else "Open", onClick = onOpen)
+        if (file.canAutoPreviewImage) {
             Box(card.sizeIn(maxHeight = 220.dp), contentAlignment = Alignment.Center) {
                 AttachmentImage(client, file, name, fullScreen = false)
             }
@@ -94,31 +94,31 @@ fun ChatAttachment(client: Client, file: FileRef, onError: (String) -> Unit, onC
                 }
             }
         }
-        if (viewing) {
-            val covered by rememberUpdatedState(onCovered)
-            DisposableEffect(Unit) {
-                covered(true)
-                onDispose { covered(false) }
-            }
-            val close = { viewing = false }
-            Dialog(onDismissRequest = close, properties = DialogProperties(
-                usePlatformDefaultWidth = false, decorFitsSystemWindows = false,
-            )) {
-                var failed by remember { mutableStateOf(false) }
-                Column(Modifier.fillMaxSize().background(Dusk.mediaBackdrop).safeDrawingPadding()) {
-                    AttachmentActions(client, file, name, close) { message ->
-                        close()
-                        onError(message)
-                    }
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        when {
-                            image -> AttachmentImage(client, file, name, fullScreen = true)
-                            failed -> Text("Couldn’t play this file.", color = Dusk.mediaInk)
-                            playable -> AttachmentPlayer(client, file) { failed = true }
-                            file.mimeType == "text/plain" && file.size in 1..65536L -> AttachmentText(client, file)
-                            else -> Text("Open in another app or save to Downloads.",
-                                Modifier.padding(24.dp), color = Dusk.mediaInk)
-                        }
+    }
+}
+
+// Keep playback and file transfers alive independently of the lazy message row.
+@Composable
+fun AttachmentViewer(client: Client, file: FileRef, close: () -> Unit, onError: (String) -> Unit) {
+    key(client, file) {
+        val name = attachmentName(file.originalName)
+        Dialog(onDismissRequest = close, properties = DialogProperties(
+            usePlatformDefaultWidth = false, decorFitsSystemWindows = false,
+        )) {
+            var failed by remember { mutableStateOf(false) }
+            Column(Modifier.fillMaxSize().background(Dusk.mediaBackdrop).safeDrawingPadding()) {
+                AttachmentActions(client, file, name, close) { message ->
+                    close()
+                    onError(message)
+                }
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    when {
+                        file.mimeType.startsWith("image/") -> AttachmentImage(client, file, name, fullScreen = true)
+                        failed -> Text("Couldn’t play this file.", color = Dusk.mediaInk)
+                        file.mimeType in playableAttachments -> AttachmentPlayer(client, file) { failed = true }
+                        file.mimeType == "text/plain" && file.size in 1..65536L -> AttachmentText(client, file)
+                        else -> Text("Open in another app or save to Downloads.",
+                            Modifier.padding(24.dp), color = Dusk.mediaInk)
                     }
                 }
             }

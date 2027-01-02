@@ -2,6 +2,7 @@ package nz.ripcord
 
 import android.graphics.Bitmap
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.TextRange
@@ -12,7 +13,7 @@ import uniffi.ripcord.TempFile
 
 /** The session keeps drafts, never the history or its attachment credentials. */
 class ChatDrafts {
-    private val values = mutableMapOf<ChatDestination, ChatDraft>()
+    private val values = mutableStateMapOf<ChatDestination, ChatDraft>()
 
     internal operator fun get(destination: ChatDestination) = values.getOrPut(destination) { ChatDraft() }
 

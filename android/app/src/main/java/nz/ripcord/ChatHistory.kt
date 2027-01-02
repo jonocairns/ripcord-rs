@@ -38,6 +38,22 @@ internal class ChatHistory {
         private set
     var loaded by mutableStateOf(false)
         private set
+    var readGeneration by mutableStateOf<ULong?>(null)
+        private set
+
+    // Channel posts and reactions cascade on account deletion without per-post events.
+    // A stale page or reaction response must not restore them.
+    private val deleted = mutableSetOf<Long>()
+
+    fun removeUsers(users: Set<Long>) {
+        if (deleted.addAll(users)) messages = messages.mapNotNull(::retained)
+    }
+
+    private fun retained(message: Message): Message? {
+        if (message.userId in deleted) return null
+        if (message.reactions.none { it.userId in deleted }) return message
+        return message.copy(reactions = message.reactions.filterNot { it.userId in deleted })
+    }
 
     // A page may already be stale by the time it reaches us. Replay even edits and deletions
     // of rows that were not yet loaded when their events arrived.
@@ -47,10 +63,12 @@ internal class ChatHistory {
         messages = emptyList()
         cursor = null
         loaded = false
+        readGeneration = null
         duringLoad = null
     }
 
-    fun begin() {
+    fun begin(older: Boolean = false) {
+        if (!older) readGeneration = null
         duringLoad = mutableListOf()
     }
 
@@ -58,7 +76,7 @@ internal class ChatHistory {
         duringLoad = null
     }
 
-    fun merge(page: MessagePage, older: Boolean = false) {
+    fun merge(page: MessagePage, older: Boolean = false, generation: ULong? = null) {
         if (older) {
             val oldest = messages.lastOrNull()?.id
             messages = messages + page.messages.filter { oldest == null || it.id < oldest }
@@ -74,7 +92,9 @@ internal class ChatHistory {
                 cursor = if (oldest != null) page.nextCursor else null
             }
             loaded = true
+            readGeneration = generation
         }
+        if (deleted.isNotEmpty()) messages = messages.mapNotNull(::retained)
         val events = duringLoad
         duringLoad = null
         events?.forEach(::apply)
@@ -84,14 +104,16 @@ internal class ChatHistory {
         duringLoad?.add(event)
         when (event) {
             is MessageEvent.Created -> {
-                val index = messages.binarySearch { event.message.id.compareTo(it.id) }
+                val message = retained(event.message) ?: return
+                val index = messages.binarySearch { message.id.compareTo(it.id) }
                 // The send result can arrive after the live event and its preview or reactions.
                 if (index >= 0 || (cursor != null && messages.isNotEmpty() && -index - 1 == messages.size)) return
-                messages = messages.toMutableList().apply { add(-index - 1, event.message) }
+                messages = messages.toMutableList().apply { add(-index - 1, message) }
             }
             is MessageEvent.Updated -> {
-                val index = messages.indexOfFirst { it.id == event.message.id }
-                if (index >= 0) messages = messages.toMutableList().apply { set(index, event.message) }
+                val message = retained(event.message) ?: return
+                val index = messages.indexOfFirst { it.id == message.id }
+                if (index >= 0) messages = messages.toMutableList().apply { set(index, message) }
             }
             is MessageEvent.Deleted -> messages = messages.filterNot { it.id == event.id }
             else -> Unit

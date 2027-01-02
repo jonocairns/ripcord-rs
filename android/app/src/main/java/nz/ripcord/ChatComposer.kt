@@ -50,6 +50,7 @@ internal fun ChatComposer(
     participants: List<Member>,
     connected: Boolean,
     canAttach: Boolean,
+    covered: Boolean,
 ) {
     val draft = chat.draft
     val editing = draft.editing != null
@@ -60,8 +61,8 @@ internal fun ChatComposer(
     var focused by remember { mutableStateOf(false) }
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    LaunchedEffect(draft.editing) {
-        if (editing) {
+    LaunchedEffect(draft.editing, covered) {
+        if (editing && !covered) {
             focus.requestFocus()
             keyboard?.show()
         }
@@ -132,6 +133,7 @@ internal fun ChatComposer(
         }
         BasicTextField(
             value = input,
+            enabled = !covered,
             onValueChange = {
                 val changed = draft.input.text != it.text
                 draft.input = it

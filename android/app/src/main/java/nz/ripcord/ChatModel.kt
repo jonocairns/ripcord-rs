@@ -15,6 +15,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.ripcord.ConnectionStatus
@@ -60,6 +62,14 @@ internal class ChatModel(
             history.merge(MessagePage(emptyList(), null))
             return@coroutineScope
         }
+        if (!destination.isDirect) launch(start = CoroutineStart.UNDISPATCHED) {
+            var previous = emptySet<Long>()
+            session.state.map { it.members }.distinctUntilChanged().collect { members ->
+                val current = members.mapTo(mutableSetOf()) { it.id }
+                history.removeUsers(previous - current)
+                previous = current
+            }
+        }
         // Subscribe before the first request so events racing the snapshot are replayed.
         launch(start = CoroutineStart.UNDISPATCHED) {
             session.events.collect { event ->
@@ -98,12 +108,13 @@ internal class ChatModel(
         loadingOlder = older
         loadError = null
         if (reset || (!older && destination is ChatDestination.Group)) history.clear()
-        history.begin()
+        val generation = session.generation.value
+        history.begin(older)
         page = screen.launch {
             try {
                 val result = client.listMessages(channelId, before, 50u)
                 ensureActive()
-                history.merge(result, older)
+                history.merge(result, older, generation)
             } catch (error: RipcordException) {
                 ensureActive()
                 history.failed()
@@ -139,7 +150,7 @@ internal class ChatModel(
     }
 
     suspend fun markRead(through: Long?) {
-        if (channelId == null) return
+        if (channelId == null || history.readGeneration != client.generation()) return
         try {
             if (destination.isDirect) client.markDirectRead(channelId, through ?: return)
             else client.markRead(channelId)

@@ -31,6 +31,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.ripcord.ClientState
 import uniffi.ripcord.ConnectionStatus
+import uniffi.ripcord.FileRef
 import uniffi.ripcord.Permission
 
 @Composable
@@ -45,7 +46,8 @@ fun ChatScreen(
     covered: Boolean = false,
 ) {
     if (!destination.available(state)) return
-    key(session, destination) {
+    // A revoke and regrant while stopped can leave the same channel ID but a new draft.
+    key(session, destination, session.chatDrafts[destination]) {
         val id = destination.channelId(state)
         val scope = rememberCoroutineScope()
         val chat = remember(id) { ChatModel(session, destination, id, scope) }
@@ -54,8 +56,9 @@ fun ChatScreen(
         val warning by session.reconnectWarning.collectAsStateWithLifecycle()
         val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
         var rowCovered by remember { mutableStateOf(false) }
+        var viewer by remember(chat, covered) { mutableStateOf<FileRef?>(null) }
         val error = chat.draft.error
-        val visible = !covered && !rowCovered && error == null && lifecycle == Lifecycle.State.RESUMED &&
+        val visible = !covered && !rowCovered && viewer == null && error == null && lifecycle == Lifecycle.State.RESUMED &&
             LocalWindowInfo.current.isWindowFocused
         DisposableEffect(visible, id) {
             if (visible) session.visibleChannel.value = id
@@ -85,7 +88,8 @@ fun ChatScreen(
                 DirectAvatar(session, directory, members, state.me.id, group != null, size = 36.dp)
             }
             ChatTimeline(session, state, chat, directory, title, topic, canSend, visible && connected,
-                onCovered = { rowCovered = it }, modifier = Modifier.weight(1f))
+                onCovered = if (covered) null else { value -> rowCovered = value },
+                onOpen = { viewer = it }, modifier = Modifier.weight(1f))
             if (warning) {
                 Row(Modifier.fillMaxWidth().background(Dusk.dangerSurface).padding(12.dp, 8.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
@@ -102,7 +106,8 @@ fun ChatScreen(
                 val upload = remember(state, id) {
                     !destination.isDirect && id != null && session.client.hasChannelPermission(id, Permission.UPLOAD_FILES)
                 }
-                ChatComposer(chat, title, members.filter { it != state.me.id }.mapNotNull(directory.byId::get), connected, upload)
+                ChatComposer(chat, title, members.filter { it != state.me.id }.mapNotNull(directory.byId::get),
+                    connected, upload, covered)
             } else {
                 val blocked = peer != null && peer.id in state.blockedUserIds
                 val reason = when {
@@ -120,7 +125,15 @@ fun ChatScreen(
                 }
             }
         }
-        if (error != null) {
+        viewer?.let { file ->
+            if (chat.history.messages.any { file in it.files }) {
+                AttachmentViewer(session.client, file, close = { viewer = null }, onError = { chat.draft.error = it })
+            } else {
+                // The post was deleted or the server rotated the file reference.
+                SideEffect { viewer = null }
+            }
+        }
+        if (!covered && error != null) {
             AlertDialog(onDismissRequest = { chat.draft.error = null }, title = { Text("Something went wrong") },
                 text = { Text(error) }, confirmButton = {
                     TextButton(onClick = { chat.draft.error = null }) { Text("OK") }
@@ -164,7 +177,7 @@ private fun ChatHeader(
 private fun ChatTimeline(
     session: Session, state: ClientState, chat: ChatModel, directory: MemberDirectory,
     title: String, topic: String?, canSend: Boolean, visible: Boolean,
-    onCovered: (Boolean) -> Unit, modifier: Modifier,
+    onCovered: ((Boolean) -> Unit)?, onOpen: (FileRef) -> Unit, modifier: Modifier,
 ) {
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -191,7 +204,8 @@ private fun ChatTimeline(
         }.collect { if (it != null) chat.load(older = true) }
     }
 
-    if (visible && history.loaded && id != null) {
+    val generation by session.generation.collectAsStateWithLifecycle()
+    if (visible && history.readGeneration == generation && id != null) {
         val read = state.readStates.firstOrNull { it.channelId == id }
         if (destination.isDirect && read != null && read.unreadCount > 0) {
             // Reverse layout measures offsets from the bottom. A tall row counts when its
@@ -204,7 +218,7 @@ private fun ChatTimeline(
                     }
                 }
             }
-            LaunchedEffect(chat, through, read.lastReadMessageId) {
+            LaunchedEffect(chat, generation, through, read.lastReadMessageId) {
                 val seen = through ?: return@LaunchedEffect
                 if (seen > (read.lastReadMessageId ?: Long.MIN_VALUE)) {
                     delay(250)
@@ -212,7 +226,7 @@ private fun ChatTimeline(
                 }
             }
         } else if (!destination.isDirect) {
-            LaunchedEffect(chat, read?.unreadCount) {
+            LaunchedEffect(chat, generation, read?.unreadCount) {
                 if ((read?.unreadCount ?: 0) > 0) {
                     delay(500)
                     chat.markRead(null)
@@ -231,7 +245,7 @@ private fun ChatTimeline(
                     onReact = { emoji, removeOnly -> chat.react(message.id, emoji, removeOnly) },
                     onCovered = onCovered,
                 ) { file ->
-                    ChatAttachment(session.client, file, { chat.draft.error = it }, onCovered)
+                    ChatAttachment(session.client, file) { onOpen(file) }
                 }
             }
             item(key = "start") {
