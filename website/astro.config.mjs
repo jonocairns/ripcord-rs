@@ -37,6 +37,7 @@ export default defineConfig({
         { label: 'Getting started', items: ['docs/join', { slug: 'download', label: 'Install on Windows' }] },
         { label: 'Self-hosting', items: ['docs/host', 'docs/access', 'docs/recovery'] },
         { label: 'Reference', items: ['docs/network', 'docs/backups', 'docs/upgrades', 'docs/notifications'] },
+        'privacy',
         { label: 'Release notes ↗', link: `${repo}/releases` },
         { label: 'Report a security issue ↗', link: `${repo}/security/advisories/new` },
       ],
