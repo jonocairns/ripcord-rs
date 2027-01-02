@@ -8,6 +8,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import uniffi.ripcord.AndroidVerifier
 
@@ -19,7 +20,6 @@ class RipcordApplication : Application() {
         super.onCreate()
         AndroidVerifier.init(this)
         startNotifications()
-        manager.resume()
     }
 }
 
@@ -29,6 +29,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // A data-only push can start the process without opening Ripcord.
+        app.manager.resume()
         if (savedInstanceState == null) openNotification(intent)
         setContent {
             val session by app.session.collectAsStateWithLifecycle()
@@ -39,6 +41,10 @@ class MainActivity : ComponentActivity() {
                     if (active == null) {
                         SignInScreen(app.manager)
                     } else {
+                        LifecycleResumeEffect(active) {
+                            active.foreground = true
+                            onPauseOrDispose { active.foreground = false }
+                        }
                         val state by active.state.collectAsStateWithLifecycle()
                         if (state.me.mustChangePassword) {
                             // Only the server's updated snapshot can dismiss this gate.

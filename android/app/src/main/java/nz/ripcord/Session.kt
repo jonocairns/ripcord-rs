@@ -51,6 +51,7 @@ class Session internal constructor(
 ) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val chatDrafts = ChatDrafts()
+    internal var foreground = false
     val visibleChannel = MutableStateFlow<Long?>(null)
     private val pending = MutableStateFlow<Long?>(null)
     val pendingChannel: StateFlow<Long?> = pending
@@ -101,6 +102,8 @@ class Session internal constructor(
                 // Rust queues cues independently of state snapshots. The warning
                 // timer above owns disconnects, so short outages stay silent.
                 for (sound in client.takeSounds(voice.channelId.value)) {
+                    // Background messages follow Android notification preferences.
+                    if (sound == Sound.MESSAGE && !foreground) continue
                     if (sound != Sound.DISCONNECT) playSound(sound)
                 }
                 val current = client.status()
