@@ -1,0 +1,11 @@
+[bindings.kotlin]
+package_name = "uniffi.ripcord"
+cdylib_name = "ripcord_ffi"
+android = true
+
+# UniFFI generates AutoCloseable.close and overrides Throwable.message.
+[bindings.kotlin.rename]
+"Client.close" = "disconnect"
+"RipcordError.Api.message" = "detail"
+"RipcordError.Network.message" = "detail"
+"RipcordError.Protocol.message" = "detail"
