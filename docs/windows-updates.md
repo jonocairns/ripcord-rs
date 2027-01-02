@@ -5,15 +5,15 @@ Windows x64 is the only platform with a public installer. Newer [release notes](
 
 ## Installing and upgrading
 
-[Download Ripcord 0.5.0 for Windows x64](https://github.com/jonocairns/ripcord-rs/releases/download/v0.5.0/Ripcord-0.5.0-windows-x64-setup.exe)
+[Download Ripcord 0.7.0 for Windows x64](https://github.com/jonocairns/ripcord-rs/releases/download/v0.7.0/Ripcord-0.7.0-windows-x64-setup.exe)
 
 **Verify the download before opening it.** Ripcord signs the app and setup with a self-signed certificate, so Windows may show **Unknown publisher**. Open PowerShell in the download folder and run:
 
 ```powershell
-Get-FileHash .\Ripcord-0.5.0-windows-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Ripcord-0.7.0-windows-x64-setup.exe -Algorithm SHA256
 ```
 
-The hash for **0.5.0 only** must match `7f94777f5d8abf915232a7e99a73b8a5d654b47e4b3849f3f16b6a24c4400fb4` (ignore letter case). If it differs, don't run the file. Don't install a certificate into your trusted roots.
+The hash for **0.7.0 only** must match `2f5d3fe96f63d9bc6806ad8a9a4149bdeecbcc1c74ef1b53d538efa7db93709c` (ignore letter case). If it differs, don't run the file. Don't install a certificate into your trusted roots.
 
 If SmartScreen shows **Windows protected your PC**, choose **More info → Run anyway** only after verifying the hash. If Smart App Control or your organisation blocks setup, stop. Don't disable security protections to install Ripcord.
 
