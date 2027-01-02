@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.8.0](https://github.com/jonocairns/ripcord-rs/compare/v0.7.0...v0.8.0) (2027-01-02)
+
+
+### Features
+
+* **desktop:** redesign screen sharing and show live connection stats ([#157](https://github.com/jonocairns/ripcord-rs/issues/157)) ([5d2b1bd](https://github.com/jonocairns/ripcord-rs/commit/5d2b1bdb9ae192b6a567f272921d21a1283e9b3f))
+
+
+### Bug Fixes
+
+* **windows:** keep GPUI selectors available in release tests ([#146](https://github.com/jonocairns/ripcord-rs/issues/146)) ([33a20e2](https://github.com/jonocairns/ripcord-rs/commit/33a20e208fd689d4f7ab769d765b82bc7ec573fb))
+
 ## [0.7.0](https://github.com/jonocairns/ripcord-rs/compare/v0.6.0...v0.7.0) (2027-01-02)
 
 
