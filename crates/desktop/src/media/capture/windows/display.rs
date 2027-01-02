@@ -42,14 +42,33 @@ pub fn list_sources() -> Option<Sources> {
 
 pub(super) fn run(worker: &mut Worker, target: &picker::Target, preset: Preset) -> Result<()> {
     let _apartment = Apartment::enter()?;
-    target.check_open()?;
+    let mut gpu = gpu::Readback::new()?;
+    while !worker.stopped() {
+        target.check_open()?;
+        if worker.sink.video_paused() {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        // A static display may send no more frames. Start a fresh pool on the
+        // original item after the picker closes, without replacing the track.
+        capture_frames(worker, target, preset, &mut gpu)?;
+    }
+    Ok(())
+}
+
+fn capture_frames(
+    worker: &mut Worker,
+    target: &picker::Target,
+    preset: Preset,
+    gpu: &mut gpu::Readback,
+) -> Result<()> {
+    let opened = Instant::now();
     let mut size = target.item.Size()?;
     ensure!(
         size.Width > 0 && size.Height > 0,
         "Source has no capture area"
     );
 
-    let mut gpu = gpu::Readback::new()?;
     let format = DirectXPixelFormat::B8G8R8A8UIntNormalized;
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&gpu.device, format, 2, size)?;
     let session = pool.CreateCaptureSession(&target.item)?;
@@ -76,7 +95,13 @@ pub(super) fn run(worker: &mut Worker, target: &picker::Target, preset: Preset) 
         let interval = Duration::from_secs_f64(1.0 / f64::from(preset.fps));
         let mut due = started;
         let mut latest = None;
-        while !worker.stopped() {
+        // Even a picker that opened and closed during a slow readback
+        // invalidates every frame queued in this pool.
+        let stale = |worker: &Worker| {
+            let (open, resume) = *worker.sink.pickers.lock().unwrap();
+            open > 0 || resume > opened
+        };
+        while !worker.stopped() && !stale(worker) {
             target.check_open()?;
             ensure!(
                 ready || started.elapsed() < Duration::from_secs(5),
@@ -128,20 +153,22 @@ pub(super) fn run(worker: &mut Worker, target: &picker::Target, preset: Preset) 
             };
             due = (due + interval).max(now + interval / 2);
             drop(frame);
-            if worker.stopped() {
+            if worker.stopped() || stale(worker) {
                 break;
             }
             target.check_open()?;
-            if !ready {
+            if worker.started.is_some() {
                 worker.ready()?;
-                ready = true;
             }
+            ready = true;
             worker.video(buffer);
         }
         Ok(())
     })();
     // Silence loopback before waiting on the graphics driver to close.
-    worker.end();
+    if result.is_err() {
+        worker.end();
+    }
     let _ = pool.RemoveFrameArrived(arrived);
     // Explicitly stop WGC before releasing the device, also on startup errors.
     let _ = session.Close();
