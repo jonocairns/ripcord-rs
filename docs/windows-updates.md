@@ -5,7 +5,9 @@ Windows x64 is the only platform with a public installer. Newer [release notes](
 
 ## Installing and upgrading
 
-[Download Ripcord for Windows x64](https://github.com/jonocairns/ripcord-rs/releases/download/windows-stable/Ripcord-windows-x64-setup.exe) · [Download SHA-256 checksum](https://github.com/jonocairns/ripcord-rs/releases/download/windows-stable/Ripcord-windows-x64-setup.exe.sha256)
+[Download Ripcord for Windows x64](https://github.com/jonocairns/ripcord-rs/releases/download/windows-stable/Ripcord-windows-x64-setup.exe)
+
+[Download the SHA-256 checksum](https://github.com/jonocairns/ripcord-rs/releases/download/windows-stable/Ripcord-windows-x64-setup.exe.sha256) from the same GitHub release. It detects a damaged or mismatched download, but it can't verify the publisher. If you already have Ripcord, use its [signed automatic updates](#automatic-updates) instead.
 
 **Check the installer before opening it.** Save both files in an empty folder so your browser keeps the original filenames. Open PowerShell there and run:
 
@@ -15,7 +17,7 @@ $hash = (Get-FileHash $file -Algorithm SHA256).Hash
 $hash -and $hash -eq ((Get-Content "$file.sha256") -split ' ')[0]
 ```
 
-If the result is `True`, open only `Ripcord-windows-x64-setup.exe` from that folder. If you see `False` or an error, don't run the installer. Download both files again into an empty folder and retry. The checksum detects a damaged or mismatched download. It doesn't verify the publisher.
+If you see `False` or an error, don't run the installer. Download both files again into an empty folder and retry. If the result is `True` and you trust the source, open only `Ripcord-windows-x64-setup.exe` from that folder.
 
 Ripcord uses a self-signed certificate, so Windows may show **Unknown publisher**. If SmartScreen shows **Windows protected your PC**, choose **More info → Run anyway** only if you trust the source and the checksum matches. If Smart App Control or your organisation blocks setup, stop. Don't disable security protections or install a certificate into your trusted roots.
 
