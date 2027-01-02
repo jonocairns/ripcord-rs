@@ -28,6 +28,38 @@ class ChatTest {
         assertEquals("oldest", history.cursor)
     }
 
+    @Test fun accountDeletionSurvivesStalePagesAndReactionUpdates() {
+        val history = ChatHistory()
+        val reaction = Reaction(3, "💡", 1)
+        val original = post(4).copy(reactions = listOf(reaction, Reaction(7, "🔥", 2)))
+        val stale = MessagePage(listOf(original, post(3).copy(userId = 7)), null)
+        history.merge(stale)
+        history.begin()
+        history.removeUsers(setOf(7L))
+        assertEquals(listOf(reaction), history.messages.single().reactions)
+        history.apply(MessageEvent.Created(post(5).copy(userId = 7)))
+        history.merge(stale)
+        history.apply(MessageEvent.Updated(original.copy(content = "edited")))
+        assertEquals(original.copy(content = "edited", reactions = listOf(reaction)), history.messages.single())
+    }
+
+    @Test fun onlySuccessfulNewestPageReenablesReadMarkersAfterRefresh() {
+        val history = ChatHistory()
+        history.merge(page(3, 2, next = "older"), generation = 1uL)
+        history.begin(older = true)
+        assertEquals(1uL, history.readGeneration)
+        history.merge(page(1), older = true, generation = 2uL)
+        assertEquals(1uL, history.readGeneration)
+        history.begin()
+        assertNull(history.readGeneration)
+        history.failed()
+        assertTrue(history.loaded)
+        assertNull(history.readGeneration)
+        history.begin()
+        history.merge(page(4, 3), generation = 2uL)
+        assertEquals(2uL, history.readGeneration)
+    }
+
     @Test fun gapsInvalidationAndEmptyPagesDiscardStaleRowsAndCursors() {
         val history = ChatHistory()
         history.merge(page(3, 2, 1, next = "stale"))

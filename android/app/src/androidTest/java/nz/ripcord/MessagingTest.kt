@@ -8,6 +8,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inspector.WindowInspector
 import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.result.ActivityResultRegistry
 import androidx.activity.result.ActivityResultRegistryOwner
@@ -47,6 +48,8 @@ class MessagingTest {
     private fun capture(name: String) {
         if (args.getString("screenshots") != "true") return
         ui.waitForIdle()
+        // Wait for system keyboard and window animations, outside Compose's clock.
+        InstrumentationRegistry.getInstrumentation().uiAutomation.waitForIdle(350, 5_000)
         val image = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
         ui.activity.cacheDir.resolve("chat-$name.png").outputStream().use {
             image.compress(Bitmap.CompressFormat.PNG, 100, it)
@@ -109,6 +112,7 @@ class MessagingTest {
                 }
             }
         }
+        ui.runOnIdle { ui.activity.enableEdgeToEdge() }
         ui.setContent {
             val state by session.state.collectAsState()
             RipcordTheme {
@@ -196,6 +200,14 @@ class MessagingTest {
         val general = channel("General Text")
         destination = general
         icon("Attach a photo")
+        // Simulate the session seeing a revoke and regrant between two UI snapshots.
+        find(hasSetTextAction()).performTextInput("discard me")
+        ui.runOnIdle {
+            val state = session.state.value
+            session.chatDrafts.retain(state.copy(channels = state.channels.filterNot { it.id == general.id }))
+            session.chatDrafts.retain(state)
+        }
+        ui.onNodeWithText("discard me").assertDoesNotExist()
         val bitmap = Bitmap.createBitmap(480, 300, Bitmap.Config.ARGB_8888)
         bitmap.eraseColor(android.graphics.Color.GREEN)
         try {
@@ -211,9 +223,21 @@ class MessagingTest {
                 val file = uploaded.files.single()
                 check(file.originalName == "photo.jpg")
                 check(peer.readAttachmentRange(file, 0, 2u).contentEquals(byteArrayOf(-1, -40)))
+                icon("photo.jpg").performClick()
+                icon("Close")
+                // The viewer outlives the lazy row, but not the actual post.
+                val tall = peer.sendMessage(general.id, "Incoming message\n".repeat(90), emptyList())
+                try {
+                    text("Incoming message")
+                    ui.waitUntil(5_000) { ui.onAllNodesWithContentDescription("photo.jpg").fetchSemanticsNodes().size == 1 }
+                    ui.onNodeWithContentDescription("Close").assertIsDisplayed()
+                } finally {
+                    peer.deleteMessage(tall.id)
+                }
             } finally {
                 session.client.deleteMessage(uploaded.id)
             }
+            ui.waitUntil(5_000) { ui.onAllNodesWithContentDescription("Close").fetchSemanticsNodes().isEmpty() }
         } finally {
             photo.delete()
         }

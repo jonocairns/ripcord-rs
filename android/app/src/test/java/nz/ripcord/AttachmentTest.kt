@@ -20,9 +20,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import uniffi.ripcord.FileRef
 
 class AttachmentTest {
     @get:Rule val cache = TemporaryFolder()
+
+    @Test fun onlyPositiveImagesUpToEightMiBAutomaticallyDownload() {
+        val image = FileRef(1, "stored", "photo.png", "image/png", 1, null)
+        assertFalse(image.copy(size = -1).canAutoPreviewImage)
+        assertFalse(image.copy(size = 0).canAutoPreviewImage)
+        assertTrue(image.canAutoPreviewImage)
+        assertTrue(image.copy(size = 8_388_608).canAutoPreviewImage)
+        assertFalse(image.copy(size = 8_388_609).canAutoPreviewImage)
+        assertFalse(image.copy(mimeType = "text/plain").canAutoPreviewImage)
+    }
 
     @Test fun readsFromTheSeekPositionInBoundedPagesAndStopsAtTheEnd() {
         val start = 3_000_000_123L

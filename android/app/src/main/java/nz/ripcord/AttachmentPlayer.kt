@@ -42,6 +42,7 @@ internal val playableAttachments = setOf(
 )
 
 // One page per open range. A seek discards the old page, even within the same file.
+@OptIn(UnstableApi::class)
 internal class AttachmentRange(
     private var position: Long,
     private var remaining: Long,

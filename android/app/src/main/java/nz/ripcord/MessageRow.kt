@@ -81,7 +81,7 @@ fun MessageRow(
     onDelete: () -> Unit,
     onRemovePreview: () -> Unit,
     onReact: (String, Boolean) -> Unit,
-    onCovered: (Boolean) -> Unit,
+    onCovered: ((Boolean) -> Unit)?,
     attachment: @Composable (FileRef) -> Unit,
 ) {
     val names = if (isDirect) directory.directNames else directory.profileNames
@@ -100,7 +100,7 @@ fun MessageRow(
     val grouped = grouping == MessageGrouping.Grouped
     val stacked = LocalDensity.current.fontScale >= 1.5f
     val time = DateFormat.getTimeFormat(LocalContext.current).format(message.createdAt)
-    val menu = messageMenu(
+    val menu = if (onCovered == null) Modifier else messageMenu(
         message, body.text.text, state.emojis, url, me == message.userId, isDirect, canSend, canReact, canManage,
         onEdit, onDelete, onRemovePreview, onReact, onCovered,
     )
