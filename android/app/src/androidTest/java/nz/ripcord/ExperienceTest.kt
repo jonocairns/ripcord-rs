@@ -83,6 +83,19 @@ class ExperienceTest {
         val first = session.state.value.members.single { it.name == names.first() }.id
         text("General Text").assertIsDisplayed()
         capture("channels")
+        val history = session.state.value.channels.single { it.name == "history" }
+        ui.runOnIdle { session.openChannel(history.id) }
+        find(hasText("History message 120", substring = true))
+        find(hasScrollToIndexAction()).performScrollToIndex(49)
+        val older = find(hasText("History message 70", substring = true))
+        older.assertIsDisplayed()
+        icon("Members").performClick()
+        text("Find a member").assertIsDisplayed()
+        check(session.visibleChannel.value == null)
+        ui.onNodeWithText("Jump to latest").assertDoesNotExist()
+        icon("Back").performClick()
+        older.assertIsDisplayed()
+        icon("Back").performClick()
         find(hasText(" members", substring = true)).performClick()
         text("Find a member").performTextReplacement(suffix)
         text(names.first()).performClick()
@@ -140,7 +153,10 @@ class ExperienceTest {
         field("Current password").performTextInput(password)
         field("New password (8–128 characters)").performTextInput(next)
         field("Confirm new password").performTextInput(next)
+        val generation = session.generation.value
         find(hasText("Change password") and hasClickAction()).performScrollTo().performClick()
+        // The fixture closes the socket after acknowledging a successful password change.
+        ui.waitUntil(10_000) { session.generation.value != generation }
         text("Two-factor sign-in").performScrollTo().performClick()
         field("Current password").performTextInput(next)
         text("Continue").performScrollTo().performClick()
