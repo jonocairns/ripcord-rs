@@ -27,7 +27,7 @@ use ripcord_client::{
 use crate::{
     chat::{
         avatar,
-        call::{CallTone, call_control, mixer_control, voice_tile},
+        call::{CallTone, call_control, live_badge, mixer_control, voice_tile},
         channel_row, member_row,
     },
     composer::{Composer, ComposerBar, Submit},
@@ -384,6 +384,12 @@ impl Library {
                     .rounded(radius::PANEL)
                     .gap(space::MD)
                     .bg(palette(cx).stage)
+                    .child(
+                        h_flex()
+                            .gap(space::XS)
+                            .child(live_badge("LIVE", cx))
+                            .child(live_badge("CAM", cx)),
+                    )
                     .child(div().h(ui(230.)).child(voice_tile(
                         "Maya",
                         3,

@@ -382,7 +382,8 @@ impl Render for WindowsFrame {
                     })
                     .child(icon)
             }));
-        let bar = deferred(bar).with_priority(usize::MAX);
+        // Keep window controls above menus and dialogs, but below passive tooltips.
+        let bar = deferred(bar).with_priority(gpui_base::POPUP_PRIORITY + 1);
         v_flex()
             .size_full()
             .relative()

@@ -3891,7 +3891,7 @@ impl Render for SettingsView {
             .child(self.navigation(icons_only, cx))
             .child(Scrollbar::vertical(&self.navigation_scroll))
             .when(!icons_only, |el| {
-                el.child(chat.render_voice_panel(window, cx))
+                el.child(chat.account_panel(&chat_handle, None, window, cx))
             })
             .when(limit > Panel::Settings.min(), |el| {
                 el.child(Panel::Settings.handle(nav_width, limit, self.chat.clone(), cx))

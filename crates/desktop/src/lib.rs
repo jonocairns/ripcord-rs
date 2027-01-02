@@ -49,6 +49,8 @@ gpui_kit_assets::icon_assets!(
         ArrowLeft,
         ChevronRight,
         ChevronDown,
+        Eye,
+        EyeOff,
         Ellipsis,
         AppWindow,
         Pin,
@@ -90,7 +92,7 @@ gpui_kit_assets::icon_assets!(
         Video,
         VideoOff,
         PhoneOff,
-        Signal,
+        WifiOff,
         AudioLines
     ]
 );
