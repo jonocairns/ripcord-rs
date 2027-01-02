@@ -64,6 +64,7 @@ final class SessionModelTests: XCTestCase {
         let model = SessionModel(store: store)
         await model.resume()
         XCTAssertEqual(model.phase, .signedOut)
+        XCTAssertEqual(model.serverURL, old.serverURL)
         XCTAssertTrue(model.errorMessage?.contains("HTTPS") == true)
         XCTAssertEqual(try store.load(), old)
     }

@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-bash scripts/preview/check-url.sh
-archive="$RUNNER_TEMP/Preview.xcarchive"
-bundle=io.github.jonocairns.ripcord.preview
+archive="$RUNNER_TEMP/Ripcord.xcarchive"
+bundle=io.github.jonocairns.ripcord
 signing=(CODE_SIGNING_ALLOWED=NO)
 if [[ -n ${ASC_PRIVATE_KEY:-}${ASC_KEY_ID:-}${ASC_ISSUER_ID:-}${DISTRIBUTION_P12_BASE64:-}${DISTRIBUTION_P12_PASSWORD:-}${APP_PROFILE_BASE64:-}${WIDGET_PROFILE_BASE64:-} ]]; then
   : "${ASC_PRIVATE_KEY:?}" "${ASC_KEY_ID:?}" "${ASC_ISSUER_ID:?}" "${APPLE_TEAM_ID:?}"
@@ -49,21 +48,30 @@ fi
 
 xcodebuild -quiet -project ios/Ripcord.xcodeproj -scheme Ripcord -configuration Release \
   -destination 'generic/platform=iOS' -archivePath "$archive" "${signing[@]}" \
-  "CURRENT_PROJECT_VERSION=$GITHUB_RUN_NUMBER" "RIPCORD_PREVIEW_URL=${RIPCORD_PREVIEW_URL:?}" archive
+  "CURRENT_PROJECT_VERSION=$GITHUB_RUN_NUMBER" archive
 app="$archive/Products/Applications/Ripcord.app"
-value() { plutil -extract "$1" raw "$app/Info.plist"; }
+version=$(cat version.txt)
+value() { plutil -extract "$1" raw "${2:-$app}/Info.plist"; }
+for target in "$app" "$app/PlugIns/VoiceWidget.appex"; do
+  test "$(value CFBundleVersion "$target")" = "$GITHUB_RUN_NUMBER"
+  test "$(value CFBundleShortVersionString "$target")" = "$version"
+done
 test "$(value CFBundleIdentifier)" = "$bundle"
-test "$(value CFBundleVersion)" = "$GITHUB_RUN_NUMBER"
-test "$(value RipcordInitialServer)" = "$RIPCORD_PREVIEW_URL"
+test "$(value CFBundleIdentifier "$app/PlugIns/VoiceWidget.appex")" = "$bundle.VoiceWidget"
+if plutil -extract RipcordInitialServer xml1 -o - "$app/Info.plist" >/dev/null 2>&1; then
+  echo 'TestFlight must not include a preset server' >&2
+  exit 1
+fi
+plutil -lint "$app/PrivacyInfo.xcprivacy"
 test "$(value RipcordVoiceAlerts)" = true
 test "$(value ITSAppUsesNonExemptEncryption)" = false
 test -n "$(value NSCameraUsageDescription)"
 if [[ -z ${key:-} ]]; then
   if [[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]]; then
-    echo 'Internal TestFlight requires Preview signing credentials' >&2
+    echo 'Internal TestFlight requires Ripcord signing credentials' >&2
     exit 1
   fi
-  echo '::warning::Verified unsigned Preview archive. Configure Preview signing as described in docs/preview.md to enable TestFlight.'
+  echo '::warning::Verified unsigned Ripcord archive. Configure signing as described in docs/preview.md to enable TestFlight.'
   exit 0
 fi
 codesign --verify --strict --deep "$app"
@@ -79,8 +87,11 @@ plutil -insert provisioningProfiles -json "$(jq -nc --arg id "$bundle" --arg app
   '{($id): $app, ($id + ".VoiceWidget"): $widget}')" "$options"
 plutil -insert teamID -string "$APPLE_TEAM_ID" "$options"
 plutil -insert manageAppVersionAndBuildNumber -bool NO "$options"
-plutil -insert testFlightInternalTestingOnly -bool YES "$options"
+# Only a verified release tag can produce an externally testable build.
+if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+  plutil -insert testFlightInternalTestingOnly -bool YES "$options"
+fi
 xcodebuild -exportArchive -archivePath "$archive" -exportOptionsPlist "$options" \
   -exportPath "$RUNNER_TEMP/upload" -allowProvisioningUpdates -authenticationKeyPath "$key" \
   -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
-echo "uploaded_version=$(value CFBundleShortVersionString)" >> "$GITHUB_OUTPUT"
+echo "uploaded_version=$version" >> "$GITHUB_OUTPUT"

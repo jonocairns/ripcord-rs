@@ -57,7 +57,7 @@ const HISTORY_MESSAGES: usize = 120;
 /// The custom emoji's image and the gallery's attachments.
 const CAT_PNG: &[u8] = include_bytes!("../../../../spikes/desktop-chat/assets/emoji/cat.png");
 const LOGO_PNG: &[u8] =
-    include_bytes!("../../../../ios/Ripcord/Assets.xcassets/RipcordLogo.imageset/RipcordLogo.png");
+    include_bytes!("../../../../ios/Ripcord/Assets.xcassets/AppIcon.appiconset/AppIcon.png");
 const NOTES_TXT: &str = "Ripcord release notes\n\n- Reactions, attachments and typing on iOS\n";
 
 /// A minute of silent 8 kHz mono PCM, longer than the player's read buffer.

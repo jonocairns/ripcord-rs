@@ -296,22 +296,21 @@ jobs:
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
           tar -xzf ios-build.tar.gz
       - run: xcodegen generate --spec ios/preview.yml
-      - name: Archive Preview and upload to internal TestFlight when configured
+      - name: Archive Ripcord and upload to TestFlight when configured
         id: archive
         run: bash scripts/preview/ios.sh
         env:
-          RIPCORD_PREVIEW_URL: ${{ secrets.RIPCORD_PREVIEW_URL }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           DISTRIBUTION_P12_BASE64: ${{ secrets.DISTRIBUTION_P12_BASE64 }}
           DISTRIBUTION_P12_PASSWORD: ${{ secrets.DISTRIBUTION_P12_PASSWORD }}
-          APP_PROFILE_BASE64: ${{ secrets.APP_PROFILE_BASE64 }}
-          WIDGET_PROFILE_BASE64: ${{ secrets.WIDGET_PROFILE_BASE64 }}
+          APP_PROFILE_BASE64: ${{ secrets.RIPCORD_APP_PROFILE_BASE64 }}
+          WIDGET_PROFILE_BASE64: ${{ secrets.RIPCORD_WIDGET_PROFILE_BASE64 }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
           GH_TOKEN: ${{ github.token }}
 
-  # Upload only. Choose testers separately instead of updating the whole Preview group.
+  # Internal only. Rippers automatically gets all builds, including manual runs.
   ios-manual:
     needs: build-ios
     if: >-
@@ -325,7 +324,7 @@ jobs:
     timeout-minutes: 90
     steps: *ios-archive
 
-  # Retry distribution without uploading the same build twice or delaying Tycho.
+  # Recheck Apple's processing without uploading the same build twice or delaying Tycho.
   testflight:
     needs: [ci, ios]
     if: >-
@@ -338,7 +337,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The Xcode that archived and uploaded the build; the image defaults to 27.1.
       - run: sudo xcode-select -s /Applications/Xcode_27.2.app
-      - name: Deliver the processed build to Ripcord Preview testers
+      - name: Verify Ripcord is processed and eligible for external testing
         run: |
           test "$(bash scripts/preview/release-sha.sh)" = "$GITHUB_SHA"
           bash scripts/preview/testflight.sh

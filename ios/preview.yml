@@ -5,7 +5,6 @@ targets:
       properties:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        RipcordInitialServer: $(RIPCORD_PREVIEW_URL)
         RipcordVoiceAlerts: true
         ITSAppUsesNonExemptEncryption: false
         UISupportedInterfaceOrientations:
@@ -13,23 +12,20 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        NSCameraUsageDescription: Ripcord Preview uses the camera to share your video with other people in a call when you turn on video.
-        NSLocalNetworkUsageDescription: Ripcord Preview connects to your local chat and voice server.
+        NSLocalNetworkUsageDescription: Ripcord connects to your chat and voice server on your local network.
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: io.github.jonocairns.ripcord.preview
-        INFOPLIST_KEY_CFBundleDisplayName: Ripcord Preview
-        ASSETCATALOG_COMPILER_APPICON_NAME: PreviewIcon
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.jonocairns.ripcord
         MARKETING_VERSION: 0.7.0 # x-release-please-version
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: Apple Distribution
         PROVISIONING_PROFILE_SPECIFIER: $(PREVIEW_APP_PROFILE)
-        "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]": Preview.entitlements
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]": Ripcord.entitlements
         CODE_SIGNING_ALLOWED: YES
   VoiceWidget:
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: io.github.jonocairns.ripcord.preview.VoiceWidget
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.jonocairns.ripcord.VoiceWidget
         MARKETING_VERSION: 0.7.0 # x-release-please-version
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: Apple Distribution

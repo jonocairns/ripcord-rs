@@ -1,4 +1,4 @@
-# Local device builds and simulator tests. Preview continues to include project.yml.
+# Local device builds and simulator tests. Release builds include project.yml directly.
 include: project.yml
 targets:
   Ripcord:
