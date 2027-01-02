@@ -27,6 +27,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import livekit.org.webrtc.Camera2Enumerator
 import livekit.org.webrtc.CameraVideoCapturer
+import livekit.org.webrtc.HardwareVideoEncoderFactory
 import livekit.org.webrtc.VideoSink
 import uniffi.ripcord.VoiceStep
 import uniffi.ripcord.VoiceTrace
@@ -60,6 +61,13 @@ internal class ShareGate<T : Any> {
         mute = null
         return previous
     }
+}
+
+/** WebRTC only offers H.264 with a hardware encoder. Without one the server
+ * rejects the track's other codecs and nothing is sent, so publish VP8. */
+private val publishCodec: String by lazy {
+    val h264 = HardwareVideoEncoderFactory(null, true, true).supportedCodecs.any { it.name.equals("H264", ignoreCase = true) }
+    (if (h264) VideoCodec.H264 else VideoCodec.VP8).codecName
 }
 
 /** One explicit camera or projection action. LiveKit 2.32 republishes the
@@ -176,7 +184,7 @@ internal class CallCapture(
                     }
                     trace?.record(VoiceStep.CAPTURED)
                     publishing = true
-                    val options = VideoTrackPublishOptions(source = source, videoCodec = VideoCodec.H264.codecName, simulcast = false)
+                    val options = VideoTrackPublishOptions(source = source, videoCodec = publishCodec, simulcast = false)
                     check(room.localParticipant.publishVideoTrack(local, options))
                     ensureActive()
                     room.localParticipant.getTrackPublication(source)?.let(::published)
