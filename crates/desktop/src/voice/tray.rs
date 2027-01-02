@@ -56,6 +56,10 @@ pub(super) struct Menu {
 
 impl Menu {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Voice>) -> Option<Self> {
+        // GPUI's headless platform has no system tray or AppKit main thread.
+        if cx.is_test() {
+            return None;
+        }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut tray = Tray::new(tx)?;
         tray.update(false, "Ripcord · In voice");
