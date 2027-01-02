@@ -57,8 +57,8 @@ internal class CallRoute(private val app: Application, private val changed: (Boo
     private fun refresh(): Boolean? {
         if (!active) return null
         val current = audio.communicationDevice?.type
-        val builtIn = audio.availableCommunicationDevices.map { it.type }
-        val speaker = if (TYPE_BUILTIN_EARPIECE in builtIn && TYPE_BUILTIN_SPEAKER in builtIn) {
+        val outputs = audio.availableCommunicationDevices.map { it.type }.toSet()
+        val speaker = if (outputs == setOf(TYPE_BUILTIN_EARPIECE, TYPE_BUILTIN_SPEAKER)) {
             when (current) {
                 TYPE_BUILTIN_EARPIECE -> false
                 TYPE_BUILTIN_SPEAKER -> true

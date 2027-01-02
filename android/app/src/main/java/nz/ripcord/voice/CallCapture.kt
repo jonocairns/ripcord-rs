@@ -13,8 +13,11 @@ import io.livekit.android.room.track.VideoCaptureParameter
 import io.livekit.android.room.track.VideoCodec
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import livekit.org.webrtc.Camera2Enumerator
@@ -22,6 +25,37 @@ import livekit.org.webrtc.CameraVideoCapturer
 import livekit.org.webrtc.VideoSink
 import uniffi.ripcord.VoiceStep
 import uniffi.ripcord.VoiceTrace
+
+/** The SDK saves publications before removing them from the room. Stop must
+ * silence both that saved publication and any late republish of the same
+ * track, without touching a new capture of the same kind. */
+internal class ShareGate<T : Any> {
+    var track: T? = null
+        private set
+    private var mute: (() -> Unit)? = null
+
+    fun claim(input: T) {
+        check(track == null)
+        track = input
+    }
+
+    fun published(input: T, mute: () -> Unit): Boolean {
+        if (input !== track) {
+            mute()
+            return false
+        }
+        this.mute = mute
+        return true
+    }
+
+    fun stop(): T? {
+        val previous = track
+        track = null
+        mute?.invoke()
+        mute = null
+        return previous
+    }
+}
 
 /** One explicit camera or projection action. LiveKit 2.32 republishes the
  * saved publication if unmuted, but publishVideoTrack never starts capture. */
@@ -32,8 +66,8 @@ internal class CallCapture(
     private val source: Track.Source,
     private val changed: (CameraState, LocalVideoTrack?, ScreenState) -> Unit,
 ) {
-    private var track: LocalVideoTrack? = null
-    private var publication: LocalTrackPublication? = null
+    private val gate = ShareGate<LocalVideoTrack>()
+    private val track get() = gate.track
     private var job: Job? = null
     private var action: VoiceTrace? = null
     private var lens: Boolean? = null
@@ -85,21 +119,34 @@ internal class CallCapture(
             val screen = room.localParticipant.createScreencastTrack(mediaProjectionPermissionResultData = consent) { ended ->
                 app.mainExecutor.execute { if (track === ended) stop(interrupted = true) }
             }
-            track = screen
+            gate.claim(screen)
             screen.startForegroundService(CALL_NOTIFICATION, foreground.notification)
             screen
+        }
+    }
+
+    fun published(publication: LocalTrackPublication) {
+        val local = publication.track as? LocalVideoTrack ?: return
+        val current = gate.published(local) { publication.muted = true }
+        // A queued event can outlive stop(). LiveKit's unpublish looks up
+        // the native track id, which is invalid once the track is disposed.
+        if (!current && !local.rtcTrack.isDisposed) {
+            room.localParticipant.unpublishTrack(local, stopOnUnpublish = false)
         }
     }
 
     private fun start(trace: VoiceTrace?, create: suspend () -> LocalVideoTrack?) {
         action = trace
         trace?.record(VoiceStep.ALLOWED)
-        job = scope.launch {
+        // Install the cancellation handle before running even a synchronous
+        // failure (e.g. the requested lens doesn't exist).
+        job = scope.launch(start = CoroutineStart.LAZY) {
             var publishing = false
             try {
                 val local = create()
+                ensureActive()
                 if (local != null) {
-                    track = local
+                    if (track == null) gate.claim(local)
                     val first = CompletableDeferred<Unit>()
                     val sink = VideoSink { first.complete(Unit) }
                     local.addRenderer(sink)
@@ -113,13 +160,14 @@ internal class CallCapture(
                     publishing = true
                     val options = VideoTrackPublishOptions(source = source, videoCodec = VideoCodec.H264.codecName, simulcast = false)
                     check(room.localParticipant.publishVideoTrack(local, options))
-                    publication = room.localParticipant.getTrackPublication(source)
+                    ensureActive()
+                    room.localParticipant.getTrackPublication(source)?.let(::published)
                     trace?.record(VoiceStep.PUBLISHED)
                 }
                 if (source == Track.Source.CAMERA) changed(CameraState(lens, live = true), track, ScreenState())
                 else changed(CameraState(), null, ScreenState(ScreenState.Phase.LIVE))
             } catch (e: Exception) {
-                if (action !== trace || job?.isCancelled == true) return@launch
+                if (!isActive) return@launch
                 trace?.record(when {
                     publishing -> VoiceStep.PUBLISH_FAILED
                     e is TimeoutCancellationException -> VoiceStep.CAPTURE_TIMEOUT
@@ -132,6 +180,7 @@ internal class CallCapture(
                 })
             }
         }
+        job?.start()
     }
 
     fun stop(interrupted: Boolean = false, error: String? = null) {
@@ -141,20 +190,15 @@ internal class CallCapture(
         job?.cancel()
         job = null
         lens = null
-        val local = track
-        track = null
+        val local = gate.stop()
         if (source == Track.Source.SCREEN_SHARE && local != null) {
             changed(CameraState(), null, ScreenState(ScreenState.Phase.STOPPING))
         }
         if (local != null && !local.rtcTrack.isDisposed) {
-            // Keep the original publication: it disappears from the room map
-            // before the SDK decides which tracks to republish.
-            publication?.muted = true
             local.stop()
             room.localParticipant.unpublishTrack(local, stopOnUnpublish = false)
             local.dispose()
         }
-        publication = null
         val notice = if (interrupted) "Screen sharing stopped. Start again to share." else error
         changed(CameraState(interrupted = interrupted, error = error), null, ScreenState(notice = notice))
     }

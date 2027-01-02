@@ -57,7 +57,6 @@ private class PlaybackProbe(val trace: VoiceTrace?) {
     private var subscribed = false
     private var timeout = false
     private var deadline: Long? = null
-    val start = elapsedRealtime()
     var finished = false
         private set
 

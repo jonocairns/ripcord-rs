@@ -52,6 +52,17 @@ object VoiceRules {
         identity?.takeIf { it.startsWith("user-") }?.drop(5)?.toLongOrNull()
 }
 
+internal enum class MicAction { STOP, WAIT, RESUME, PUBLISH }
+
+/** The saved sender disappears from the room during full reconnect. A mute
+ * must close input even in that gap and again if a late sender arrives. */
+internal fun CallState.microphone(connected: Boolean, published: Boolean, publishPending: Boolean): MicAction = when {
+    micMuted -> MicAction.STOP
+    published -> MicAction.RESUME
+    !connected || publishPending -> MicAction.WAIT
+    else -> MicAction.PUBLISH
+}
+
 /** A snapshot can be empty on a new socket before restore. Once we've seen
  * our seat on this generation, its disappearance is a removal, not a retry. */
 internal class VoiceSeat(var requested: ULong) {

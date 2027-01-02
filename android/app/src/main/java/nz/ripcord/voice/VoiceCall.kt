@@ -106,6 +106,7 @@ class VoiceCall(
     private var observing: Job? = null
     private var ticker: Job? = null
     private var releasing: Job? = null
+    private var leaving: Job? = null
     private var restoring = false
     private var restoreTrace: VoiceTrace? = null
     private var reconnectTrace: VoiceTrace? = null
@@ -143,8 +144,9 @@ class VoiceCall(
         close()
         val owner = VoiceSeat(client.generation())
         seat = owner
-        current = current.copy(joiningChannel = channelId, muteIntent = muted || !micPermissionGranted(), deafened = deafened)
-        val service = CallForeground(this, app, channelId, state.value.maySpeak(channelId))
+        val maySpeak = state.value.maySpeak(channelId)
+        current = current.copy(joiningChannel = channelId, muteIntent = muted || !maySpeak || !micPermissionGranted(), deafened = deafened)
+        val service = CallForeground(this, app, channelId, maySpeak)
         foreground = service
         ProcessLifecycleOwner.get().lifecycle.addObserver(lifecycle)
         try {
@@ -195,9 +197,9 @@ class VoiceCall(
         close()
         current = current.copy(error = error)
         val previous = releasing
-        scope.launch {
+        leaving = scope.launch {
             previous?.join()
-            if (seat != null || signingOut) return@launch
+            if (signingOut) return@launch
             if (cue) playSound(Sound.LEAVE)
             if (releaseSeat) runCatching { client.voiceLeave() }
         }
@@ -329,6 +331,9 @@ class VoiceCall(
      * server frees the seat after its grace period. The call can be joined again.
      */
     fun close() {
+        // A new join invalidates the previous leave, even if the new call
+        // also ends before the old room finishes disconnecting.
+        leaving?.cancel()
         seat = null
         removedDuringRestore = null
         restoring = false
@@ -387,21 +392,21 @@ class VoiceCall(
             current = current.copy(screen = screen)
         }
         // connect() can return after signalling but before the ICE connection.
-        val connected = CompletableDeferred<Unit>()
+        val ready = CompletableDeferred<Unit>()
         events = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 room.events.collect { event ->
                     if (media !== next) return@collect
-                    if (event is RoomEvent.Connected) connected.complete(Unit)
-                    if (event is RoomEvent.Disconnected && !connected.isCompleted) {
-                        connected.completeExceptionally(IOException())
+                    if (event is RoomEvent.Connected) ready.complete(Unit)
+                    if (event is RoomEvent.Disconnected && (!ready.isCompleted || current.channelId == null)) {
+                        ready.completeExceptionally(IOException())
                         if (event.reason == DisconnectReason.PARTICIPANT_REMOVED || event.reason == DisconnectReason.DUPLICATE_IDENTITY) {
                             disconnected(event.reason)
                         }
-                    } else if (current.channelId != null && connected.isCompleted) handleEvent(room, event)
+                    } else if (current.channelId != null && ready.isCompleted) handleEvent(room, event)
                 }
             } finally {
-                connected.cancel()
+                ready.cancel()
             }
         }
         checkSeat(grant.channelId)
@@ -409,7 +414,8 @@ class VoiceCall(
         try {
             withTimeout(30000) {
                 room.connect(url, grant.token, ConnectOptions(autoSubscribe = false, singlePeerConnection = false))
-                connected.await()
+                ready.await()
+                if (room.state == Room.State.DISCONNECTED) throw IOException()
             }
         } catch (e: Exception) {
             if (media !== next) return
@@ -448,8 +454,12 @@ class VoiceCall(
                 event.newPermissions?.let { permissionsChanged(it) }
             }
             is RoomEvent.TrackPublished -> {
-                if (event.participant === room.localParticipant && event.publication.source == Track.Source.MICROPHONE) {
-                    applyMicrophone()
+                val publication = event.publication as? LocalTrackPublication
+                when (publication?.source) {
+                    Track.Source.MICROPHONE -> applyMicrophone()
+                    Track.Source.CAMERA -> camera?.published(publication)
+                    Track.Source.SCREEN_SHARE -> screen?.published(publication)
+                    else -> Unit
                 }
                 sync()
             }
@@ -540,7 +550,12 @@ class VoiceCall(
             mic = pub
             republishDeadline = null
         }
-        if (current.micMuted) {
+        val action = current.microphone(
+            connected = owner.room.state == Room.State.CONNECTED,
+            published = pub != null,
+            publishPending = publishingMic?.isActive == true || mic?.muted == false,
+        )
+        if (action == MicAction.STOP) {
             owner.record(false)
             // The publication might already be in the SDK's republish list.
             mic?.muted = true
@@ -551,18 +566,16 @@ class VoiceCall(
             republishDeadline = null
             return
         }
+        if (action == MicAction.WAIT) return
         if (foreground?.enableMicrophone() != true) {
             microphoneFailed(VoiceStep.DENIED)
             return
         }
-        if (pub != null) {
+        if (action == MicAction.RESUME) {
             owner.record(true)
-            pub.muted = false
+            pub?.muted = false
             return
         }
-        // An unmuted track missing on reconnect belongs to LiveKit until
-        // republish succeeds or times out. Never race it with a second sender.
-        if (owner.room.state != Room.State.CONNECTED || publishingMic?.isActive == true || mic?.muted == false) return
         publishingMic = scope.launch {
             if (owner !== media || current.micMuted) return@launch
             val trace = client.beginVoice(VoiceOperation.MICROPHONE, current.channelId)
