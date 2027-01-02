@@ -90,6 +90,8 @@ class SessionManager(private val application: Application) {
         draft.error = null
         scope.launch {
             val tokens = try {
+                draft.needsLocalAccess = application.needsLocalAccess(url)
+                if (draft.needsLocalAccess) return@launch
                 Auth(url).use { draft.authenticate(it) }
             } catch (e: RipcordException) {
                 draft.error = errorMessage(e)
@@ -109,6 +111,13 @@ class SessionManager(private val application: Application) {
     private suspend fun connect(record: SavedSession, retryNetwork: Boolean = true) {
         connecting = true
         offline = null
+        form.needsLocalAccess = application.needsLocalAccess(record.serverUrl)
+        if (form.needsLocalAccess) {
+            saved = record
+            offline = "This server is on your local network."
+            connecting = false
+            return
+        }
         val listener = SessionListener()
         val result = Auth(record.serverUrl).use { it.connect(record.tokens, listener) }
         when (result) {

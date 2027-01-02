@@ -1,6 +1,12 @@
 package nz.ripcord
 
+import android.Manifest.permission.ACCESS_LOCAL_NETWORK
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -11,10 +17,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -29,6 +39,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import kotlinx.coroutines.delay
 import uniffi.ripcord.Auth
 import uniffi.ripcord.trustNotice
@@ -57,8 +69,12 @@ fun SignInScreen(manager: SessionManager) {
                         }
                     } else {
                         Text(manager.form.address, style = MaterialTheme.typography.titleMedium)
-                        SignInError(problem, "resumeError")
-                        Button(manager::retry, Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Try again") }
+                        if (manager.form.needsLocalAccess) {
+                            LocalNetworkAccess(manager::retry)
+                        } else {
+                            SignInError(problem, "resumeError")
+                            Button(manager::retry, Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Try again") }
+                        }
                         TextButton({ manager.signOut(null) }) { Text("Sign out", color = Dusk.danger) }
                     }
                 } else {
@@ -66,6 +82,31 @@ fun SignInScreen(manager: SessionManager) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun LocalNetworkAccess(onGranted: () -> Unit) {
+    val context = LocalContext.current
+    var denied by remember { mutableStateOf(false) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) onGranted() else denied = true
+    }
+    LifecycleResumeEffect(Unit) {
+        if (context.hasLocalAccess()) onGranted()
+        onPauseOrDispose { }
+    }
+    Text(if (denied) "Open Permissions and allow Nearby devices to reach this server."
+        else "This server is on your local network. Allow Nearby devices so Ripcord can connect.",
+        color = Dusk.secondary)
+    Button({
+        if (denied) {
+            context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:${context.packageName}".toUri()))
+        } else if (Build.VERSION.SDK_INT >= 37) {
+            permission.launch(ACCESS_LOCAL_NETWORK)
+        }
+    }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+        Text(if (denied) "Open app settings" else "Allow local network access")
     }
 }
 
@@ -87,6 +128,12 @@ private fun SignInFields(form: SignInForm, submit: () -> Unit) {
         Text(if (form.registering) "Create an account on this server." else "Sign in to catch up with your server.",
             style = MaterialTheme.typography.bodyMedium, color = Dusk.secondary)
         Credentials(form, send)
+    }
+    if (form.needsLocalAccess) {
+        LocalNetworkAccess { form.needsLocalAccess = false }
+        return
+    }
+    if (!form.verifying) {
         Text(remember { trustNotice() }, Modifier.testTag("trustNotice"),
             style = MaterialTheme.typography.bodySmall, color = Dusk.secondary)
     }
@@ -115,15 +162,21 @@ private fun SignInFields(form: SignInForm, submit: () -> Unit) {
 @Composable
 private fun Credentials(form: SignInForm, send: () -> Unit) {
     val address = form.address
-    LaunchedEffect(form, address) {
+    val context = LocalContext.current
+    LaunchedEffect(form, address, form.needsLocalAccess) {
         delay(400)
-        if (form.busy || form.server != null) return@LaunchedEffect
+        if (form.busy || form.server != null || form.needsLocalAccess) return@LaunchedEffect
         val url = normalizedServer(address) ?: return@LaunchedEffect
+        if (context.needsLocalAccess(url)) {
+            if (form.address == address) form.needsLocalAccess = true
+            return@LaunchedEffect
+        }
         Auth(url).use { form.discover(it) }
     }
     val enabled = !form.busy
     AuthField("Server URL", address, form::changeServer, enabled, KeyboardType.Uri,
         placeholder = "https://your-server.example", tag = "serverURL")
+    if (form.needsLocalAccess) return
     val server = form.server
     if (server?.separateRegistration == true) {
         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {

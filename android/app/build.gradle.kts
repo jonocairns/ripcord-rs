@@ -10,7 +10,7 @@ buildscript {
 
 plugins {
     id("com.android.application") version "9.5.3"
-    id("org.jetbrains.kotlin.plugin.compose") version "2.4.10"
+    id("org.jetbrains.kotlin.plugin.compose") version "2.5.0"
 }
 
 val enableFcm = providers.gradleProperty("enableFcm").orNull == "true"

@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.launch
@@ -51,7 +53,7 @@ class Session internal constructor(
 ) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val chatDrafts = ChatDrafts()
-    internal var foreground = false
+    internal val foreground = MutableStateFlow(false)
     val visibleChannel = MutableStateFlow<Long?>(null)
     private val pending = MutableStateFlow<Long?>(null)
     val pendingChannel: StateFlow<Long?> = pending
@@ -80,10 +82,15 @@ class Session internal constructor(
     internal fun observe() {
         InteractionSounds.prepare(scope)
         scope.launch {
-            status.collectLatest { current ->
+            // Only the warning waits for the user to return. An active call keeps
+            // its grace period even when the screen locks, and Rust always retries.
+            combine(status, foreground, voice.channelId) { current, visible, call ->
+                current to (visible || call != null)
+            }.distinctUntilChanged().collectLatest { (current, audible) ->
                 when (current) {
                     ConnectionStatus.Connected -> warning.value = false
                     ConnectionStatus.Reconnecting -> {
+                        if (!audible || warning.value) return@collectLatest
                         delay(2_000)
                         if (client.status() == ConnectionStatus.Reconnecting) {
                             warning.value = true
@@ -91,7 +98,7 @@ class Session internal constructor(
                         }
                     }
                     is ConnectionStatus.Stopped -> {
-                        if (!warning.value) playSound(Sound.DISCONNECT)
+                        if (audible && !warning.value) playSound(Sound.DISCONNECT)
                         manager.signOut(this@Session, RipcordException.Closed(current.code, current.reason))
                     }
                 }
@@ -103,7 +110,7 @@ class Session internal constructor(
                 // timer above owns disconnects, so short outages stay silent.
                 for (sound in client.takeSounds(voice.channelId.value)) {
                     // Background messages follow Android notification preferences.
-                    if (sound == Sound.MESSAGE && !foreground) continue
+                    if (sound == Sound.MESSAGE && !foreground.value) continue
                     if (sound != Sound.DISCONNECT) playSound(sound)
                 }
                 val current = client.status()

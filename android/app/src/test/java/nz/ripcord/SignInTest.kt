@@ -1,5 +1,6 @@
 package nz.ripcord
 
+import java.net.InetAddress
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -17,6 +18,15 @@ import uniffi.ripcord.Verify2faRequest
 class SignInTest {
     private val server = ServerInfo("1", "Home", null, "1", hasPassword = false, allowNewUsers = true,
         logo = null, separateRegistration = true, registrationName = true)
+
+    @Test fun localPermissionFollowsTheResolvedAddressAndExcludesLoopback() {
+        for (ip in listOf("10.0.2.2", "172.31.0.1", "192.168.0.1", "169.254.1.2", "fe80::1", "fc01::1", "fd00::1")) {
+            assertTrue(ip, InetAddress.getByName(ip).isLocalServer())
+        }
+        for (ip in listOf("172.32.0.1", "127.0.0.1", "::1", "2001:db8::1")) {
+            assertFalse(ip, InetAddress.getByName(ip).isLocalServer())
+        }
+    }
 
     @Test fun registrationFieldsNeverLeakIntoSignInOrLegacyNames() {
         val form = SignInForm("home.example", "  River@example.org  ").apply {
