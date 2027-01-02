@@ -7,7 +7,6 @@ struct HomeHeader: View {
     let reconnecting: Bool
     let canSend: Bool
     let serverMenu: () -> Void
-    let members: () -> Void
     let newMessage: () -> Void
     var inline = false
 
@@ -15,10 +14,10 @@ struct HomeHeader: View {
         Group {
             if #available(iOS 26, *), !inline {
                 GeometryReader { bounds in
-                    let actionWidth = tab == .you ? 0 : RipcordTheme.Size.touch + RipcordTheme.Space.lg
+                    let actionWidth = tab == .messages ? RipcordTheme.Size.touch + RipcordTheme.Space.lg : 0
                     // Wide phones need larger native margins or UIKit moves both items into More.
                     let available = bounds.size.width - 2 * RipcordTheme.Space.xl - actionWidth
-                    if tab != .you {
+                    if tab != .settings {
                         PageHeader { margin in
                             title(.page).lineLimit(1)
                                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
@@ -37,7 +36,7 @@ struct HomeHeader: View {
                             }
                             .sharedBackgroundVisibility(.hidden)
                         }
-                        if tab != .you {
+                        if tab == .messages {
                             ToolbarItem(placement: .topBarTrailing) { actions }
                                 .sharedBackgroundVisibility(.hidden)
                         }
@@ -62,6 +61,8 @@ struct HomeHeader: View {
         .background {
             DuskBackdrop().padding(.bottom, -RipcordTheme.Radius.home).ignoresSafeArea(edges: .top)
         }
+        // The artwork and its controls stay at dusk even over a light list.
+        .environment(\.colorScheme, .dark)
     }
 
     private enum Placement { case page, bar, inline }
@@ -94,7 +95,7 @@ struct HomeHeader: View {
                 }
             case .messages:
                 Text("Messages").accessibilityAddTraits(.isHeader)
-            case .you:
+            case .settings:
                 avatar.overlay(alignment: .bottomTrailing) {
                     PresenceDot(color: reconnecting ? p.away : p.online, background: p.homeStart)
                 }
@@ -111,37 +112,26 @@ struct HomeHeader: View {
     }
 
     @ViewBuilder private var actions: some View {
-        switch tab {
-        case .channels:
-            action("Members", icon: "person.2.fill", perform: members).accessibilityIdentifier("showMembers")
-        case .messages:
-            action("New message", icon: "square.and.pencil", perform: newMessage)
-                .disabled(!canSend).accessibilityIdentifier("newMessage")
-        case .you: EmptyView()
+        if tab == .messages {
+            Button(action: newMessage) {
+                Image(systemName: "square.and.pencil").font(RipcordTheme.Typography.title)
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
+                    .background(RipcordTheme.palette.headerAction, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(RipcordTheme.palette.heading)
+            .accessibilityLabel("New message")
+            .disabled(!canSend).accessibilityIdentifier("newMessage")
         }
-    }
-
-    private func action(_ label: String, icon: String, perform: @escaping () -> Void) -> some View {
-        Button(action: perform) {
-            Image(systemName: icon).font(RipcordTheme.Typography.title)
-                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                .frame(width: RipcordTheme.Size.touch, height: RipcordTheme.Size.touch)
-                .background(RipcordTheme.palette.headerAction, in: Circle())
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(RipcordTheme.palette.heading)
-        .accessibilityLabel(label)
     }
 }
 
 private struct DuskBackdrop: View {
-    @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         let p = RipcordTheme.palette
-        let dark = scheme == .dark
-        let fade = dark ? p.duskShade : p.duskVeil
         LinearGradient(colors: [p.homeStart, p.homeEnd], startPoint: .leading, endPoint: .trailing)
             .overlay {
                 // The shared PNG is a bundle resource, not an asset catalogue entry.
@@ -154,12 +144,9 @@ private struct DuskBackdrop: View {
                         Image(uiImage: dusk).resizable().interpolation(.high)
                             .frame(width: dusk.size.width * scale, height: dusk.size.height * scale)
                             .offset(x: -40 * scale, y: horizon - 170 * scale)
-                            .overlay {
-                                if dark { p.duskMultiply.blendMode(.multiply) }
-                                else { p.duskVeil.opacity(0.7) }
-                            }
+                            .overlay { p.duskMultiply.blendMode(.multiply) }
                             // Fade across the full ridge before cropping to the phone width.
-                            .overlay(LinearGradient(colors: [fade.opacity(dark ? 0.5 : 0.3), fade.opacity(0)],
+                            .overlay(LinearGradient(colors: [p.duskShade.opacity(0.5), p.duskShade.opacity(0)],
                                                     startPoint: .leading, endPoint: .trailing))
                             .accessibilityHidden(true)
                     }

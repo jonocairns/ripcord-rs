@@ -32,7 +32,7 @@ struct VoiceChannelView: View {
         .toolbarBackground(.visible, for: .navigationBar)
         .fullScreenCover(isPresented: $expanded) {
             if let voice = session.voice {
-                ScreenSharePlayer(voice: voice, name: shareName(of: voice.watching?.userId ?? 0, voice: voice))
+                ScreenSharePlayer(voice: voice, name: session.shareName(of: voice.watching?.userId ?? 0, voice: voice))
             }
         }
     }
@@ -45,7 +45,7 @@ struct VoiceChannelView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: inset) {
                     if !joined {
-                        invitation(voice, channel: channel)
+                        VoiceJoinControls(session: session, voice: voice, channel: channel)
                         Text("\(seats.count) in this channel")
                             .font(RipcordTheme.Typography.section)
                             .foregroundStyle(RipcordTheme.palette.secondary)
@@ -71,7 +71,7 @@ struct VoiceChannelView: View {
                         }
                         ForEach(voice.videos, id: \.self) { video in
                             if video != voice.watching {
-                                WatchLive(name: shareName(of: video.userId, voice: voice),
+                                WatchLive(name: session.shareName(of: video.userId, voice: voice),
                                           camera: video.feed == .camera) { voice.watch(video) }
                             }
                         }
@@ -81,7 +81,7 @@ struct VoiceChannelView: View {
                             .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.danger)
                             .accessibilityIdentifier("voiceError")
                     }
-                    VoiceFaces(faces: seats.map { face($0, voice: voice) }, width: bounds.size.width - 2 * inset,
+                    VoiceFaces(faces: seats.map { session.voiceFace($0) }, width: bounds.size.width - 2 * inset,
                                watching: joined && (voice.watching != nil || voice.camera.position != nil))
                         .frame(maxHeight: .infinity, alignment: joined ? .center : .top)
                 }
@@ -89,33 +89,6 @@ struct VoiceChannelView: View {
                 .frame(minHeight: bounds.size.height, alignment: .top)
             }
         }
-    }
-
-    private func invitation(_ voice: VoiceModel, channel: Channel) -> some View {
-        VStack(alignment: .leading, spacing: RipcordTheme.Space.md) {
-            HStack(spacing: RipcordTheme.Space.sm) {
-                Image(systemName: "speaker.wave.2")
-                    .foregroundStyle(RipcordTheme.palette.accent).accessibilityHidden(true)
-                Text("Hang out in \(channel.name)")
-                    .foregroundStyle(RipcordTheme.palette.heading).fixedSize(horizontal: false, vertical: true)
-                    .accessibilityAddTraits(.isHeader)
-            }
-            .font(RipcordTheme.Typography.heading)
-            Text("Talk, listen, or watch live video.")
-                .font(RipcordTheme.Typography.label).foregroundStyle(RipcordTheme.palette.secondary)
-            Button {
-                Task { await voice.join(channelId) }
-            } label: {
-                HStack(spacing: RipcordTheme.Space.sm) {
-                    if voice.joiningChannel == channelId { ProgressView() }
-                    Text("Join voice")
-                }
-            }
-            .buttonStyle(PrimaryButtonStyle())
-            .disabled(voice.joiningChannel != nil || session.status != .connected)
-            .accessibilityIdentifier("joinVoice")
-        }
-        .padding(.vertical, RipcordTheme.Space.sm)
     }
 
     @ViewBuilder private func screenControls(_ voice: VoiceModel) -> some View {
@@ -205,7 +178,7 @@ struct VoiceChannelView: View {
 
     @ViewBuilder private func watched(_ voice: VoiceModel, source: VoiceRules.Video, bounds: CGSize) -> some View {
         let colors = RipcordTheme.palette
-        let name = shareName(of: source.userId, voice: voice)
+        let name = session.shareName(of: source.userId, voice: voice)
         let camera = source.feed == .camera
         let width = bounds.width - 2 * RipcordTheme.Space.lg
         let height = bounds.height - 2 * RipcordTheme.Space.lg - RipcordTheme.Size.touch - RipcordTheme.Space.md
@@ -257,23 +230,6 @@ struct VoiceChannelView: View {
         }
     }
 
-    private func face(_ member: VoiceMember, voice: VoiceModel) -> VoiceFace {
-        let mine = member.userId == voice.myId
-        let joined = voice.channelId == channelId
-        // Local controls change before the server echoes the new seat state.
-        let local = mine && joined
-        let audio: VoiceFace.Audio
-        if local ? voice.deafened : member.state.soundMuted { audio = .deafened }
-        else if local && !voice.canSpeak { audio = .listenOnly }
-        else if local ? voice.micMuted : member.state.micMuted { audio = .muted }
-        else if joined && voice.speaking.contains(member.userId) { audio = .speaking }
-        else { audio = .quiet }
-        let name = session.directory.profileNames[member.userId] ?? "User \(member.userId)"
-        let sharing = joined ? voice.videos.contains(.init(userId: member.userId, feed: .screen)) : member.state.sharingScreen
-        return VoiceFace(id: member.userId, name: name, imageURL: avatarURL(of: member.userId), mine: mine, audio: audio,
-                         sharingAs: sharing ? shareName(of: member.userId, voice: voice) : nil)
-    }
-
     /// The watched share's decoded size and frame count, for VoiceOver and
     /// the UI tests.
     private func videoValue(_ video: VoiceModel.WatchedVideo) -> String {
@@ -281,16 +237,4 @@ struct VoiceChannelView: View {
         return "\(video.width)x\(video.height), \(video.frames) frames"
     }
 
-    private func shareName(of userId: Int64, voice: VoiceModel) -> String {
-        let directory = session.directory
-        let name = directory.profileNames[userId] ?? "User \(userId)"
-        guard voice.channelId == channelId, voice.videos.contains(where: {
-            $0.userId != userId && directory.profileNames[$0.userId]?.localizedLowercase == name.localizedLowercase
-        }) else { return name }
-        return directory.directNames[userId] ?? name
-    }
-
-    private func avatarURL(of userId: Int64) -> URL? {
-        session.directory.byId[userId]?.avatar.flatMap(session.url(of:))
-    }
 }

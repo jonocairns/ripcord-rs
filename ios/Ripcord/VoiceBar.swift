@@ -77,11 +77,12 @@ struct VoiceBar: View {
     }
 
     private func status(_ ink: Color) -> some View {
-        VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
-            Text(reconnecting ? "Reconnecting" : "Voice connected")
-                .font(RipcordTheme.Typography.section).foregroundStyle(ink)
-            Text(channelName).font(RipcordTheme.Typography.caption)
-                .foregroundStyle(RipcordTheme.palette.body).lineLimit(1).truncationMode(.middle)
+        let mic = toggleMute == nil ? "Listen only" : micMuted ? "Muted" : "Mic on"
+        return VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
+            Text(channelName).font(RipcordTheme.Typography.section).foregroundStyle(ink)
+                .lineLimit(1).truncationMode(.middle)
+            Text(reconnecting ? "Reconnecting" : deafened ? "Deafened" : mic)
+                .font(RipcordTheme.Typography.caption).foregroundStyle(RipcordTheme.palette.body)
         }
     }
 }

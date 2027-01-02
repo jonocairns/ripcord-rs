@@ -24,7 +24,6 @@ enum RipcordTheme {
         let homeEnd = adaptive(light: 0xCFC5EC, dark: 0x47396D, highLight: 0xDDD5F3, highDark: 0x302550)
         let duskMultiply = Color(uiColor: uiColor(0x8676B8))
         let duskShade = Color(uiColor: uiColor(0x241C48))
-        let duskVeil = Color(uiColor: uiColor(0xF1EDFB))
         let headerAction = adaptive(light: 0xE7E4F0, dark: 0x61577E, highLight: 0xFFFFFF, highDark: 0x3F3457)
         var dock = adaptive(light: 0xFFFFFF, dark: 0x30313B, highLight: 0xFFFFFF, highDark: 0x1B1C23)
 
@@ -122,6 +121,10 @@ enum RipcordTheme {
     enum Size {
         static let touch: CGFloat = 44
         static let avatar: CGFloat = 40
+        static let onlineAvatar: CGFloat = 34
+        static let seatAvatar: CGFloat = 28
+        static let previewAvatar: CGFloat = 20
+        static let channelIcon: CGFloat = 20
         static let mark: CGFloat = 76
         static let rowMark: CGFloat = 28
         static let tab: CGFloat = 54

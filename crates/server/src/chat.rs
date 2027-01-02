@@ -7,9 +7,11 @@
 //! reads both: a GitHub shortcode (`+1`) for Unicode emoji, or the custom
 //! emoji's name with its `file_id`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use ripcord_protocol::{Emoji, Event, FileRef, Message, MessageDeleted, Reaction, ReadState};
+use ripcord_protocol::{
+    Emoji, Event, FileRef, Message, MessageDeleted, Reaction, ReadState, UnreadPreview,
+};
 use sqlx::SqlitePool;
 
 use crate::{access, files, markdown, preview, state::AppState};
@@ -120,12 +122,12 @@ pub fn custom_emoji_id(token: &str) -> Option<i64> {
     id.parse().ok()
 }
 
-fn content(row: &MessageRow, emoji: &EmojiIndex) -> String {
-    let raw = row.content.as_deref().unwrap_or_default();
-    if row.content_format.as_deref() == Some(MARKDOWN) {
-        raw.to_string()
+fn content(raw: Option<String>, format: Option<&str>, emoji: &EmojiIndex) -> String {
+    let raw = raw.unwrap_or_default();
+    if format == Some(MARKDOWN) {
+        raw
     } else {
-        markdown::html_to_markdown(raw, &|name, file| emoji.legacy(name, file))
+        markdown::html_to_markdown(&raw, &|name, file| emoji.legacy(name, file))
     }
 }
 
@@ -184,7 +186,7 @@ pub async fn messages(state: &AppState, rows: Vec<MessageRow>) -> sqlx::Result<V
     Ok(rows
         .into_iter()
         .map(|row| Message {
-            content: content(&row, &emoji),
+            content: content(row.content, row.content_format.as_deref(), &emoji),
             id: row.id,
             channel_id: row.channel_id,
             user_id: row.user_id,
@@ -250,15 +252,39 @@ pub async fn delete_with_files(
     for file_id in file_ids {
         files::remove_file(state, file_id).await?;
     }
-    access::send_to_viewers(
-        state,
-        channel_id,
+    // Both the replacement preview and whether this message counted as
+    // unread depend on the viewer. Keep the audience fixed until fan-out.
+    let _visibility = state.visibility.read().await;
+    let Some(viewers) = access::channel_viewers(&state.db.read, channel_id).await? else {
+        return Ok(());
+    };
+    state.hub.send_where(
+        |id| viewers.contains(id),
         Event::MessageDeleted(MessageDeleted {
             id: message_id,
             channel_id,
         }),
-    )
-    .await
+    );
+    refresh_reads(state, channel_id, &viewers, message_id).await
+}
+
+/// The caller holds message_updates and visibility through publication.
+pub async fn refresh_reads(
+    state: &AppState,
+    channel_id: i64,
+    viewers: &access::Viewers,
+    newest_removed: i64,
+) -> sqlx::Result<()> {
+    let readers = state
+        .hub
+        .online_users()
+        .into_iter()
+        .filter(|&id| viewers.contains(id));
+    let reads = channel_reads(&state.db.read, channel_id, readers, newest_removed).await?;
+    state
+        .hub
+        .send_each(|user| reads.get(&user).cloned().map(Event::ChannelReadState));
+    Ok(())
 }
 
 pub async fn publish_update(state: &AppState, id: i64) -> sqlx::Result<Option<Message>> {
@@ -297,7 +323,123 @@ pub async fn emojis(pool: &SqlitePool, only: Option<i64>) -> sqlx::Result<Vec<Em
         .collect())
 }
 
-/// The user's read state in each of `channel_ids`.
+/// After a deletion, count each range between adjacent read cursors once,
+/// even when many viewers have never opened the channel. A deleted cursor
+/// falls back to time, so at most two indexed passes are needed.
+async fn channel_reads(
+    pool: &SqlitePool,
+    channel_id: i64,
+    readers: impl Iterator<Item = i64>,
+    newest_removed: i64,
+) -> sqlx::Result<HashMap<i64, ReadState>> {
+    // A surviving cursor newer than every removed message needs no update.
+    // The deleted account may still have a connection awaiting shutdown.
+    let cursors: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT r.value, rs.last_read_message_id, rs.last_read_at FROM json_each(?) r
+         JOIN users u ON u.id = r.value
+         LEFT JOIN channel_read_states rs ON rs.user_id = r.value AND rs.channel_id = ?
+         WHERE rs.last_read_message_id IS NULL OR rs.last_read_message_id < ?",
+    )
+    .bind(ids_json(readers))
+    .bind(channel_id)
+    .bind(newest_removed)
+    .fetch_all(pool)
+    .await?;
+    if cursors.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut by_id = BTreeMap::new();
+    let mut by_time = BTreeMap::new();
+    for (user, id, time) in cursors {
+        let bucket = match (id, time) {
+            (None, Some(at)) => by_time.entry(at),
+            _ => by_id.entry(id.unwrap_or(0)),
+        };
+        bucket.or_insert_with(Vec::new).push((user, id));
+    }
+
+    let mut reads = Vec::new();
+    for (column, buckets) in [("id", by_id), ("created_at", by_time)] {
+        if buckets.is_empty() {
+            continue;
+        }
+        let ranges: Vec<(i64, i64, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "WITH ranges AS (
+                SELECT value AS lo, lead(value, 1, ?3) OVER (ORDER BY value) AS hi
+                FROM json_each(?1)
+             )
+             SELECT lo, m.user_id, COUNT(*), MAX(m.id)
+             FROM ranges CROSS JOIN messages m
+             WHERE m.channel_id = ?2 AND m.{column} > lo AND m.{column} <= hi
+             GROUP BY lo, m.user_id ORDER BY lo DESC"
+        )))
+        .bind(ids_json(buckets.keys().copied()))
+        .bind(channel_id)
+        .bind(i64::MAX)
+        .fetch_all(pool)
+        .await?;
+        // Accumulate from newest to oldest. Each reader excludes their
+        // own posts from both the count and the choice of preview.
+        let mut ranges = ranges.into_iter().peekable();
+        let mut total = 0;
+        let mut own = HashMap::new();
+        let mut latest = BTreeSet::new();
+        for (cursor, users) in buckets.into_iter().rev() {
+            while let Some((_, author, count, id)) = ranges.next_if(|r| r.0 == cursor) {
+                total += count;
+                *own.entry(author).or_insert(0) += count;
+                latest.insert((id, author));
+            }
+            for (user, last_read_message_id) in users {
+                let newest = latest
+                    .iter()
+                    .rev()
+                    .find(|(_, author)| *author != user)
+                    .map(|&(id, _)| id);
+                reads.push((
+                    user,
+                    ReadState {
+                        channel_id,
+                        last_read_message_id,
+                        unread_count: total - own.get(&user).copied().unwrap_or(0),
+                        preview: None,
+                    },
+                    newest,
+                ));
+            }
+        }
+    }
+    // Fetch and convert only the distinct preview bodies, not the history.
+    let rows: Vec<(i64, i64, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT m.id, m.user_id, m.content, m.content_format FROM messages m
+         JOIN channels c ON c.id = m.channel_id AND c.type = 'TEXT'
+         WHERE m.id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(ids_json(reads.iter().filter_map(|r| r.2)))
+    .fetch_all(pool)
+    .await?;
+    let emoji = if rows.iter().any(|r| r.3.as_deref() != Some(MARKDOWN)) {
+        EmojiIndex::load(pool).await?
+    } else {
+        EmojiIndex(Vec::new())
+    };
+    let previews: HashMap<_, _> = rows
+        .into_iter()
+        .map(|(id, author, raw, format)| {
+            let text = content(raw, format.as_deref(), &emoji);
+            (id, UnreadPreview::new(id, author, &text))
+        })
+        .collect();
+    Ok(reads
+        .into_iter()
+        .map(|(user, mut read, newest)| {
+            read.preview = newest.and_then(|id| previews.get(&id).cloned());
+            (user, read)
+        })
+        .collect())
+}
+
+/// One reader's visible channels. Only the newest unread body leaves SQLite.
 ///
 /// Unread messages are other members' messages after the last read one.
 /// When that message was deleted (which clears the id), the time it was
@@ -307,35 +449,56 @@ pub async fn read_states(
     user_id: i64,
     channel_ids: &[i64],
 ) -> sqlx::Result<Vec<ReadState>> {
-    let counts: HashMap<i64, i64> = sqlx::query_as(
-        "SELECT m.channel_id, COUNT(*) FROM messages m
-         LEFT JOIN channel_read_states rs ON rs.channel_id = m.channel_id AND rs.user_id = ?1
-         WHERE m.user_id != ?1 AND m.channel_id IN (SELECT value FROM json_each(?2))
-           AND (rs.user_id IS NULL
-             OR (rs.last_read_message_id IS NOT NULL AND m.id > rs.last_read_message_id)
-             OR (rs.last_read_message_id IS NULL AND m.created_at > rs.last_read_at))
-         GROUP BY m.channel_id",
+    #[derive(sqlx::FromRow)]
+    struct Unread {
+        channel_id: i64,
+        last_read_message_id: Option<i64>,
+        total: i64,
+        id: Option<i64>,
+        user_id: Option<i64>,
+        content: Option<String>,
+        content_format: Option<String>,
+    }
+    let rows: Vec<Unread> = sqlx::query_as(
+        "WITH unread AS (
+            SELECT ch.value AS channel_id, rs.last_read_message_id,
+                   COUNT(m.id) AS total, MAX(m.id) AS newest
+            FROM json_each(?2) ch
+            LEFT JOIN channel_read_states rs ON rs.channel_id = ch.value AND rs.user_id = ?1
+            LEFT JOIN messages m ON m.channel_id = ch.value AND m.user_id != ?1
+              AND m.id > COALESCE(rs.last_read_message_id, 0)
+              AND (rs.user_id IS NULL OR rs.last_read_message_id IS NOT NULL OR m.created_at > rs.last_read_at)
+            GROUP BY ch.key
+         )
+         SELECT u.channel_id, u.last_read_message_id, u.total, m.id, m.user_id, m.content, m.content_format
+         FROM unread u LEFT JOIN channels c ON c.id = u.channel_id
+         LEFT JOIN messages m ON m.id = u.newest AND c.type = 'TEXT'",
     )
     .bind(user_id)
     .bind(ids_json(channel_ids.iter().copied()))
     .fetch_all(pool)
-    .await?
-    .into_iter()
-    .collect();
-    let last_read: HashMap<i64, Option<i64>> = sqlx::query_as(
-        "SELECT channel_id, last_read_message_id FROM channel_read_states WHERE user_id = ?",
-    )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?
-    .into_iter()
-    .collect();
-    Ok(channel_ids
+    .await?;
+    let emoji = if rows
         .iter()
-        .map(|&channel_id| ReadState {
-            channel_id,
-            last_read_message_id: last_read.get(&channel_id).copied().flatten(),
-            unread_count: counts.get(&channel_id).copied().unwrap_or(0),
+        .any(|r| r.id.is_some() && r.content_format.as_deref() != Some(MARKDOWN))
+    {
+        EmojiIndex::load(pool).await?
+    } else {
+        EmojiIndex(Vec::new())
+    };
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let preview = row.id.zip(row.user_id).map(|(id, author)| {
+                let text = content(row.content, row.content_format.as_deref(), &emoji);
+                UnreadPreview::new(id, author, &text)
+            });
+            ReadState {
+                channel_id: row.channel_id,
+                last_read_message_id: row.last_read_message_id,
+                unread_count: row.total,
+                preview,
+            }
         })
         .collect())
 }
@@ -354,6 +517,35 @@ pub async fn read_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn deletion_updates_match_a_fresh_sign_in() {
+        let path = std::env::temp_dir().join(format!("rc-reads-{}.sqlite", uuid::Uuid::now_v7()));
+        let db = crate::db::Db::open(&path).await.unwrap();
+        crate::seed::seed_if_empty(&db).await.unwrap();
+        // Reader 1 never opened the channel. Readers 2 and 3 have different
+        // surviving cursors, 4 and 5 lose theirs, and 6 is already past it.
+        sqlx::raw_sql(
+            "DELETE FROM messages;
+             INSERT INTO users (id, identity, password, name, last_login_at, created_at)
+             SELECT value, 'u' || value, 'x', 'u', 0, 0 FROM json_each('[2,3,4,5,6]');
+             INSERT INTO messages (id, user_id, channel_id, created_at) VALUES
+                (1,1,1,10), (2,4,1,20), (3,2,1,30), (4,5,1,40), (5,3,1,40), (6,3,1,60);
+             INSERT INTO channel_read_states (user_id, channel_id, last_read_message_id, last_read_at)
+             VALUES (2,1,1,10), (3,1,3,30), (4,1,2,20), (5,1,4,40), (6,1,5,40);
+             DELETE FROM messages WHERE id IN (2,4);",
+        )
+        .execute(&db.write)
+        .await
+        .unwrap();
+        let updates = channel_reads(&db.read, 1, 1..=6, 4).await.unwrap();
+        assert!(!updates.contains_key(&6));
+        for user in 1..=5 {
+            assert_eq!(updates[&user], read_state(&db.read, user, 1).await.unwrap());
+        }
+        db.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
 
     fn index() -> EmojiIndex {
         EmojiIndex(vec![CustomEmoji {

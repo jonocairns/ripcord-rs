@@ -40,7 +40,7 @@ final class VoiceFlowTests: RipcordUITestCase {
     }
 
     @MainActor
-    private func tapJoin(capturePreview: Bool = false) {
+    private func tapJoin(capturePreview: Bool = false, listenOnly: Bool = false) {
         let join = app.buttons["joinVoice"]
         // Join is disabled until the app connection is ready.
         let ready = XCTNSPredicateExpectation(
@@ -51,6 +51,13 @@ final class VoiceFlowTests: RipcordUITestCase {
             return
         }
         if capturePreview { capture("voice-preview") }
+        if listenOnly {
+            XCTAssertTrue(app.staticTexts["Listen only"].exists)
+            XCTAssertFalse(app.buttons["Mic on"].exists)
+        } else {
+            XCTAssertTrue(app.buttons["Muted"].isSelected)
+            app.buttons["Mic on"].tap()
+        }
         join.tap()
         // XCTest interrupts a failed main-actor test synchronously. Awaiting
         // another main-actor task in teardown would block that interruption.
@@ -59,6 +66,10 @@ final class VoiceFlowTests: RipcordUITestCase {
             let leave = app.buttons["leaveVoice"]
             if leave.exists && leave.isHittable { leave.tap() }
         }
+        let call = app.buttons["openVoice"]
+        XCTAssertTrue(call.wait(for: \.isHittable, toEqual: true, timeout: 20), joinState())
+        XCTAssertTrue(app.buttons["tabChannels"].isSelected)
+        call.tap()
     }
 
     @MainActor
@@ -270,7 +281,7 @@ final class VoiceFlowTests: RipcordUITestCase {
         let flag = control.appendingPathComponent("stage-speaker")
         defer { try? FileManager.default.removeItem(at: flag); observer.close() }
         app.buttons["channel-stage"].tap()
-        tapJoin()
+        tapJoin(listenOnly: true)
         XCTAssertTrue(element("listenOnly").waitForExistence(timeout: 15))
         XCTAssertFalse(app.buttons["shareScreen"].exists)
         let grant = Data("\(observer.state().me.id) screen".utf8)
@@ -437,7 +448,7 @@ final class VoiceFlowTests: RipcordUITestCase {
         let flag = URL(fileURLWithPath: try fixture("RIPCORD_CONTROL_DIR")).appendingPathComponent("stage-speaker")
         defer { try? FileManager.default.removeItem(at: flag); device.close() }
         app.buttons["channel-stage"].tap()
-        tapJoin()
+        tapJoin(listenOnly: true)
         XCTAssertTrue(element("listenOnly").waitForExistence(timeout: 15))
         XCTAssertFalse(app.buttons["shareCamera"].exists)
         let grant = Data("\(id) video".utf8) // Webcam and Speak without Share Screen.
@@ -631,6 +642,16 @@ final class VoiceFlowTests: RipcordUITestCase {
         capture("channels-in-call")
         XCTAssertEqual(channels.frame.minY, tabsY, accuracy: 1)
         XCTAssertLessThan(microphone.frame.maxY, tabsY)
+        peer.tap()
+        app.buttons["Mute for me"].tap()
+        XCTAssertTrue(app.buttons["Unmute for me"].waitForExistence(timeout: 5))
+        capture("voice-muted-for-me")
+        app.buttons["Close"].tap()
+        await waitUntil(peer, NSPredicate(format: "label CONTAINS 'Muted for you'"))
+        peer.tap()
+        app.buttons["Unmute for me"].tap()
+        app.buttons["Close"].tap()
+        await waitUntil(peer, NSPredicate(format: "exists == true AND NOT (label CONTAINS 'Muted for you')"))
         app.buttons["tabYou"].tap()
         app.swipeUp()
         XCTAssertTrue(app.buttons["signOutEverywhere"].waitForExistence(timeout: 5))
@@ -700,7 +721,7 @@ final class VoiceFlowTests: RipcordUITestCase {
         let identity = "ios-listen-\(UUID().uuidString.prefix(8).lowercased())"
         signIn(identity)
         app.buttons["channel-stage"].tap()
-        tapJoin()
+        tapJoin(listenOnly: true)
         let listenOnly = element("listenOnly")
         XCTAssertTrue(listenOnly.waitForExistence(timeout: 20), "No listen-only control: \(joinState())")
         let speaker = app.buttons["toggleSpeaker"]
@@ -711,16 +732,27 @@ final class VoiceFlowTests: RipcordUITestCase {
         let face = myFaces.firstMatch
         await waitUntil(face, NSPredicate(format: "label CONTAINS 'Listen only' AND NOT (label CONTAINS 'Muted')"))
         capture("voice-listen-only")
-        // Nothing of ours reaches the room, and the server shows the seat
-        // muted.
+        // Nothing of ours reaches the room.
         try await Task.sleep(for: .seconds(2))
         XCTAssertEqual(listenOnly.value as? String, "Not publishing")
         app.navigationBars.buttons.firstMatch.tap()
         let seat = element("voiceSeat-\(identity)")
         XCTAssertTrue(seat.waitForExistence(timeout: 10), app.debugDescription)
-        XCTAssertTrue(seat.label.contains("Muted"), seat.label)
-        app.buttons["leaveVoice"].tap()
-        XCTAssertTrue(listenOnly.waitForNonExistence(timeout: 10))
+        XCTAssertTrue(seat.label.contains("Listen only"), seat.label)
+        app.buttons["channel-General Voice 2"].tap()
+        let join = app.buttons["joinVoice"]
+        XCTAssertTrue(join.waitForExistence(timeout: 5))
+        XCTAssertEqual(join.label, "Switch to General Voice 2")
+        XCTAssertTrue(app.buttons["Muted"].isSelected)
+        capture("voice-switch")
+        join.tap()
+        await waitForValue(app.buttons["toggleMicrophone"], "Muted", timeout: 20)
+        XCTAssertEqual(app.buttons["openVoice"].label, "Voice connected to General Voice 2")
+        app.buttons["channel-General Voice 2"].tap()
+        XCTAssertTrue(app.buttons["Open call"].waitForExistence(timeout: 5))
+        capture("voice-joined-room")
+        app.buttons["Leave voice"].tap()
+        XCTAssertTrue(app.buttons["openVoice"].waitForNonExistence(timeout: 10))
     }
 
     /// The proxy cuts both the app WebSocket and LiveKit signalling. Test

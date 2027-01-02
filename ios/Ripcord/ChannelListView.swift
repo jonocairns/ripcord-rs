@@ -41,8 +41,9 @@ extension ClientState {
 }
 
 struct ChannelListView: View {
-    private enum Sheet: Identifiable {
+    private enum Sheet: Identifiable, Hashable {
         case picker, members, blocked, server
+        case voice(Int64, participant: Int64?)
         #if DEBUG
             case componentLibrary
         #endif
@@ -61,7 +62,6 @@ struct ChannelListView: View {
     @State private var revealUnread = false
     @State private var noticesDismissed = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ScaledMetric(relativeTo: .body) private var seatSize = RipcordTheme.Size.avatar * 0.6
 
     var body: some View {
         VStack(spacing: 0) {
@@ -93,6 +93,13 @@ struct ChannelListView: View {
                 NavigationStack { DirectPicker(session: session, open: open) }
             case .members, .blocked:
                 MembersView(session: session, blockedOnly: route == .blocked, open: open)
+            case .voice(let id, let participant):
+                if let voice = session.voice {
+                    VoiceRoomSheet(session: session, voice: voice, channelId: id, participant: participant) {
+                        guard case .voice(id, _) = sheet else { return }
+                        open(.channel(id))
+                    }
+                }
             #if DEBUG
                 case .componentLibrary: ComponentLibrary()
             #endif
@@ -116,6 +123,10 @@ struct ChannelListView: View {
         }
         .onChange(of: session.state) { _, state in
             guard let state else { return }
+            if case .voice(let id, _) = sheet,
+               !state.keepsChannelOpen(id, canJoinVoice: session.client?.hasPermission(permission: .joinVoiceChannels) == true) {
+                sheet = nil
+            }
             // Includes leaving a group on another device, even under a voice screen.
             path.removeAll { route in
                 guard case .room(let room) = route else { return false }
@@ -184,10 +195,10 @@ struct ChannelListView: View {
         let unread = state.readStates.filter { channels.contains($0.channelId) }.reduce(0) { $0 + $1.unreadCount }
         return VStack(spacing: 0) {
             HomeHeader(tab: tab, server: state.server.name, avatar: avatar, reconnecting: session.showsReconnectWarning,
-                       canSend: canSend, serverMenu: { sheet = .server }, members: { sheet = .members },
+                       canSend: canSend, serverMenu: { sheet = .server },
                        newMessage: { sheet = .picker })
             VStack(spacing: 0) {
-                if session.showsReconnectWarning && tab != .you {
+                if session.showsReconnectWarning && tab != .settings {
                     Label("Reconnecting…", systemImage: "arrow.triangle.2.circlepath")
                         .font(RipcordTheme.Typography.label)
                         .foregroundStyle(p.danger)
@@ -205,7 +216,7 @@ struct ChannelListView: View {
                         LinearGradient(colors: [.clear, p.navigation], startPoint: .top, endPoint: .bottom)
                             .frame(height: RipcordTheme.Space.xl).allowsHitTesting(false)
                     }
-                HomeDock(selection: $tab, avatar: avatar, reconnecting: session.showsReconnectWarning,
+                HomeDock(selection: $tab, reconnecting: session.showsReconnectWarning,
                          channelUnread: unread, directUnread: state.supportsDirects ? state.directUnread.values.reduce(0, +) : nil,
                          call: voiceBar)
                     .padding(.horizontal, RipcordTheme.Space.xl)
@@ -233,7 +244,7 @@ struct ChannelListView: View {
                         }
                     }
             }
-        case .you: settings
+        case .settings: settings
         }
     }
 
@@ -279,8 +290,12 @@ struct ChannelListView: View {
 
     private func channelList(_ state: ClientState) -> some View {
         let sections = state.channelSections { session.can(.joinVoiceChannels, in: $0) }
+        let reads = Dictionary(uniqueKeysWithValues: state.readStates.map { ($0.channelId, $0) })
+        let emojis = Dictionary(uniqueKeysWithValues: state.emojis.map { ($0.id, $0.name) })
+        let seats = Dictionary(grouping: state.voice, by: \.channelId)
         return ScrollView {
-            VStack(alignment: .leading, spacing: RipcordTheme.Space.lg) {
+            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                onlineStrip(state)
                 if !noticesDismissed, !state.me.resetNotices.isEmpty {
                     HStack(alignment: .top) {
                         Text(state.me.resetNotices.joined(separator: "\n"))
@@ -289,34 +304,73 @@ struct ChannelListView: View {
                         Button("Dismiss", systemImage: "xmark") { noticesDismissed = true }
                             .labelStyle(.iconOnly)
                     }
+                    .padding(.top, RipcordTheme.Space.lg)
                 }
                 if sections.isEmpty {
                     Text("No channels available. Ask a server admin for access.")
                         .font(RipcordTheme.Typography.caption)
                         .foregroundStyle(RipcordTheme.palette.secondary)
-                        .padding(.horizontal, RipcordTheme.Space.sm)
+                        .padding(RipcordTheme.Space.lg)
                 }
                 ForEach(sections, id: \.category?.id) { section in
-                    VStack(alignment: .leading, spacing: 0) {
-                        if let category = section.category {
-                            Text(category.name)
-                                .font(RipcordTheme.Typography.section)
-                                .foregroundStyle(RipcordTheme.palette.secondary)
-                                .padding(.top, RipcordTheme.Space.sm)
-                                .padding(.horizontal, RipcordTheme.Space.sm)
-                                .accessibilityAddTraits(.isHeader)
-                        }
-                        ForEach(section.channels, id: \.id) { channel in
-                            row(channel)
+                    if let category = section.category {
+                        Text(category.name)
+                            .font(RipcordTheme.Typography.section)
+                            .foregroundStyle(RipcordTheme.palette.heading)
+                            .padding(.top, RipcordTheme.Space.lg)
+                            .padding(.bottom, RipcordTheme.Space.xs)
+                            .padding(.horizontal, RipcordTheme.Space.sm)
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                    ForEach(section.channels, id: \.id) { channel in
+                        if channel.kind == .voice {
+                            voiceRoom(channel, seats: seats[channel.id] ?? [])
+                        } else {
+                            textRow(channel, read: reads[channel.id], emojis: emojis)
                         }
                     }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, RipcordTheme.Space.lg)
-            .padding(.top, RipcordTheme.Space.sm)
             .padding(.bottom, RipcordTheme.Space.lg)
         }
+    }
+
+    private func onlineStrip(_ state: ClientState) -> some View {
+        let p = RipcordTheme.palette
+        let groups = MemberGroups(session.directory.all)
+        let count = groups.online.count + groups.away.count + groups.offline.count
+        let others = groups.online.filter { $0.id != state.me.id }
+        let faces = others + groups.online.filter { $0.id == state.me.id }
+        let summary = others.isEmpty ? (faces.isEmpty ? "No one online" : "Just you online")
+            : (others.count == 1 ? "1 other online" : "\(others.count) others online")
+        return Button { sheet = .members } label: {
+            HStack(spacing: RipcordTheme.Space.md) {
+                HStack(spacing: -RipcordTheme.Space.md) {
+                    ForEach(faces.prefix(dynamicTypeSize.isAccessibilitySize ? 1 : 4)) { member in
+                        MemberAvatar(name: session.directory.profileNames[member.id] ?? member.name, userId: member.id,
+                                     imageURL: member.avatar.flatMap(session.url(of:)), diameter: RipcordTheme.Size.onlineAvatar)
+                            .overlay(Circle().stroke(p.navigation, lineWidth: 2))
+                    }
+                }
+                VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
+                    HStack(spacing: RipcordTheme.Space.xs) {
+                        PresenceDot(color: faces.isEmpty ? p.secondary : p.online, background: p.navigation)
+                        Text(summary).font(RipcordTheme.Typography.label.bold()).foregroundStyle(p.body)
+                    }
+                    Text(count == 1 ? "1 member" : "\(count) members").font(RipcordTheme.Typography.timestamp)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(RipcordTheme.Typography.section).accessibilityHidden(true)
+            }
+            .multilineTextAlignment(.leading).foregroundStyle(p.secondary)
+            .frame(minHeight: RipcordTheme.Size.touch).padding(RipcordTheme.Space.sm)
+            .padding(.top, RipcordTheme.Space.xs).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Opens Members").accessibilityIdentifier("showMembers")
+        .overlay(alignment: .bottom) { p.rule.frame(height: 1) }
     }
 
     private var canSend: Bool { session.client?.hasPermission(permission: .sendMessages) == true }
@@ -412,64 +466,46 @@ struct ChannelListView: View {
         return date.formatted(date: .numeric, time: .omitted)
     }
 
-    @ViewBuilder private func row(_ channel: Channel) -> some View {
-        let unread = session.state?.readStates.first { $0.channelId == channel.id }?.unreadCount ?? 0
-        let voiceKind: ChannelRow.Kind = session.voice?.channelId == channel.id ? .currentVoice : .voice
-        NavigationLink(value: HomeRoute.room(.channel(channel.id))) {
-            ChannelRow(name: channel.name, kind: channel.kind == .voice ? voiceKind : .text,
-                       isPrivate: channel.private, unread: unread)
+    private func textRow(_ channel: Channel, read: ReadState?, emojis: [Int64: String]) -> some View {
+        let names = session.directory.profileNames
+        let preview = read?.preview.map { snippet in
+            let name = names[snippet.userId] ?? "Deleted user"
+            let avatar = MemberAvatar(name: name, userId: snippet.userId,
+                                      imageURL: session.directory.byId[snippet.userId]?.avatar.flatMap(session.url(of:)),
+                                      diameter: RipcordTheme.Size.previewAvatar)
+            let parsed = MessageText.attributed(snippet.content, names: names, emojis: emojis)
+            let text = String(parsed.characters).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            return (avatar: avatar, text: text.isEmpty ? "Attachment" : text)
+        }
+        return NavigationLink(value: HomeRoute.room(.channel(channel.id))) {
+            ChannelRow(name: channel.name, kind: .text, isPrivate: channel.private,
+                       unread: read?.unreadCount ?? 0, preview: preview)
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("channel-\(channel.name)")
-        if channel.kind == .voice {
-            voiceMembers(channel)
-        }
     }
 
-    /// Who sits in a voice channel, under its row.
-    @ViewBuilder private func voiceMembers(_ channel: Channel) -> some View {
-        let seats = (session.state?.voice ?? []).filter { $0.channelId == channel.id }
-            .sorted { $0.userId < $1.userId }
-        let call = session.voice?.channelId == channel.id ? session.voice : nil
-        ForEach(seats, id: \.userId) { seat in
-            let name = session.directory.profileNames[seat.userId] ?? "User \(seat.userId)"
-            let avatar = session.directory.byId[seat.userId]?.avatar
-            let speaking = call?.speaking.contains(seat.userId) == true
-            let local = seat.userId == call?.myId ? call : nil
-            let deafened = local?.deafened ?? seat.state.soundMuted
-            HStack(spacing: RipcordTheme.Space.sm) {
-                MemberAvatar(name: name, userId: seat.userId, imageURL: avatar.flatMap(session.url(of:)))
-                    .overlay {
-                        if speaking { Circle().stroke(RipcordTheme.palette.speaking, lineWidth: 3) }
-                    }
-                    .scaleEffect(0.6).frame(width: min(seatSize, 32), height: min(seatSize, 32))
-                Text(name).font(RipcordTheme.Typography.navigation)
-                    .foregroundStyle(speaking ? RipcordTheme.palette.heading : RipcordTheme.palette.secondary)
-                Spacer(minLength: 0)
-                if deafened || (local?.micMuted ?? seat.state.micMuted) {
-                    Image(systemName: deafened ? "headphones.slash" : "mic.slash.fill")
-                        .font(RipcordTheme.Typography.caption).foregroundStyle(RipcordTheme.palette.silenced)
-                        .accessibilityLabel(deafened ? "Deafened" : "Muted")
+    private func voiceRoom(_ channel: Channel, seats: [VoiceMember]) -> some View {
+        let joined = session.voice?.channelId == channel.id
+        return Section {
+            ForEach(seats, id: \.userId) { seat in
+                let face = session.voiceFace(seat)
+                Button { sheet = .voice(channel.id, participant: seat.userId) } label: {
+                    VoiceRosterRow(face: face)
+                        .padding(.leading, RipcordTheme.Size.channelIcon + RipcordTheme.Space.md)
+                        .padding(.horizontal, RipcordTheme.Space.sm)
                 }
-                if local.map({ $0.camera.preview != nil }) ?? seat.state.webcamEnabled {
-                    Image(systemName: "video.fill").foregroundStyle(RipcordTheme.palette.liveScreen)
-                        .accessibilityLabel("Sharing camera")
-                }
-                if seat.state.sharingScreen {
-                    Text("Live").font(RipcordTheme.Typography.section).foregroundStyle(RipcordTheme.palette.liveScreen)
-                        .padding(.horizontal, RipcordTheme.Space.sm).padding(.vertical, RipcordTheme.Space.xs)
-                        .background(RipcordTheme.palette.liveBadge, in: Capsule())
-                        .accessibilityLabel("Sharing screen")
-                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("voiceSeat-\(face.name)")
             }
-            .padding(.leading, RipcordTheme.Space.xl + RipcordTheme.Space.sm)
-            .padding(.horizontal, RipcordTheme.Space.sm).padding(.vertical, RipcordTheme.Space.xs)
-            .accessibilityElement(children: .combine)
-            .accessibilityValue(speaking ? "Speaking" : "")
-            .accessibilityIdentifier("voiceSeat-\(name)")
+        } header: {
+            Button { sheet = .voice(channel.id, participant: nil) } label: {
+                ChannelRow(name: channel.name, kind: joined ? .currentVoice : .voice, isPrivate: channel.private)
+            }
+            .buttonStyle(.plain).background(RipcordTheme.palette.navigation)
+            .accessibilityIdentifier("channel-\(channel.name)")
         }
     }
-
 }
 
 struct ChannelRow: View {
@@ -479,28 +515,42 @@ struct ChannelRow: View {
     let kind: Kind
     var isPrivate = false
     var unread: Int64 = 0
+    var preview: (avatar: MemberAvatar, text: String)?
 
     var body: some View {
         let colors = RipcordTheme.palette
-        let ink = unread > 0 ? colors.heading : colors.secondary
-        HStack(spacing: RipcordTheme.Space.sm) {
+        let ink = kind == .currentVoice ? colors.online : unread > 0 ? colors.heading : colors.secondary
+        HStack(alignment: unread > 0 && preview != nil ? .top : .center, spacing: RipcordTheme.Space.md) {
             Image(systemName: kind == .text ? "number" : "speaker.wave.2")
-                .font(RipcordTheme.Typography.navigation)
-                .foregroundStyle(kind == .currentVoice ? colors.accent : ink)
-                .frame(minWidth: RipcordTheme.Space.xl)
+                .font(RipcordTheme.Typography.message).foregroundStyle(ink)
+                .frame(minWidth: RipcordTheme.Size.channelIcon)
                 .accessibilityHidden(true)
-            Text(name).font(RipcordTheme.Typography.navigation).bold(unread > 0)
-                .foregroundStyle(ink).multilineTextAlignment(.leading)
-            if isPrivate {
-                Image(systemName: "lock.fill").font(RipcordTheme.Typography.timestamp)
-                    .foregroundStyle(colors.secondary).accessibilityLabel("Private")
+            VStack(alignment: .leading, spacing: RipcordTheme.Space.xs) {
+                HStack(spacing: RipcordTheme.Space.sm) {
+                    Text(name).font(RipcordTheme.Typography.title.weight(unread > 0 || kind == .currentVoice ? .semibold : .medium))
+                        .foregroundStyle(ink).multilineTextAlignment(.leading)
+                    if isPrivate {
+                        Image(systemName: "lock.fill").font(RipcordTheme.Typography.timestamp)
+                            .foregroundStyle(colors.secondary).accessibilityLabel("Private")
+                    }
+                }
+                if unread > 0, let preview {
+                    HStack(spacing: RipcordTheme.Space.xs) {
+                        preview.avatar
+                        Text("\(preview.avatar.name): \(preview.text)").lineLimit(1).truncationMode(.tail)
+                            .font(RipcordTheme.Typography.caption).foregroundStyle(colors.secondary)
+                    }
+                }
             }
-            Spacer(minLength: 0)
-            UnreadBadge(count: unread)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if kind == .currentVoice {
+                Text("In voice").font(RipcordTheme.Typography.timestamp).foregroundStyle(colors.online)
+            } else {
+                UnreadBadge(count: unread)
+            }
         }
         .padding(RipcordTheme.Space.sm)
         .frame(minHeight: RipcordTheme.Size.touch)
-        .unreadDot(unread > 0)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityHint(kind == .text ? "Text channel" : "Voice channel")

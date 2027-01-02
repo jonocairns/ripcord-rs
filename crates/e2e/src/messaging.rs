@@ -467,8 +467,23 @@ pub async fn direct_groups(env: &Env) -> Result<()> {
     ensure(changes.iter().any(|e| matches!(e, Event::DirectUpdated(d) if d.id == original.id && d.last_message_at == Some(marker.created_at)))
         && changes.iter().any(|e| matches!(e, Event::ChannelReadState(r) if r.channel_id == original.id && r.unread_count == 1)),
         "former member's deleted post still counted as activity or unread")?;
+    ensure(
+        changes.iter().any(|e| {
+            matches!(e, Event::ChannelReadState(r)
+            if r.channel_id == public && r.unread_count == 0 && r.preview.is_none())
+        }),
+        "the author's surviving post must not count as unread",
+    )?;
     for stream in [&mut events, &mut owner.events] {
         let changes = collect_until(stream, deleted).await?;
+        ensure(
+            changes.iter().any(|e| {
+                matches!(e, Event::ChannelReadState(r)
+                if r.channel_id == public && r.unread_count == 1
+                    && r.preview.as_ref().is_some_and(|p| p.message_id == retained.id))
+            }),
+            "account deletion did not restore the remaining unread preview",
+        )?;
         ensure(
             !changes.iter().any(|e| about(e, channel_id)),
             "nonmember received a group update",
@@ -1260,8 +1275,13 @@ pub async fn read_state(env: &Env) -> Result<()> {
     let mut tokens = rita.tokens.clone();
     let client = Client::connect(auth.clone(), &mut tokens).await?;
     let mut client_events = client.events();
+    let mut ids = Vec::new();
     for i in 0..3 {
-        send(&olive.conn, channel_id, &format!("unread {i}")).await?;
+        ids.push(
+            send(&olive.conn, channel_id, &format!("unread {i}"))
+                .await?
+                .id,
+        );
     }
     // Apps on `Client` hear messages through `events()`, after the state
     // has counted them.
@@ -1296,40 +1316,60 @@ pub async fn read_state(env: &Env) -> Result<()> {
         .await
         .context("uploading with the renewed token")?;
     wait_until(&client, "three unread", |state, _| {
-        state
-            .read_states
-            .get(&channel_id)
-            .is_some_and(|r| r.unread_count == 3)
+        state.read_states.get(&channel_id).is_some_and(|r| {
+            r.unread_count == 3 && r.preview.as_ref().is_some_and(|p| p.content == "unread 2")
+        })
     })
     .await?;
     let fresh = user(&auth, "rita", &env.owner).await?;
-    let count = |ready: &Ready| {
+    let unread = |ready: &Ready| {
         ready
             .read_states
             .iter()
             .find(|r| r.channel_id == channel_id)
-            .map(|r| r.unread_count)
+            .map(|r| {
+                (
+                    r.unread_count,
+                    r.preview.as_ref().map(|p| p.content.clone()),
+                )
+            })
     };
     ensure(
-        count(&fresh.ready) == Some(3),
-        format!("ready counts three unread: {:?}", count(&fresh.ready)),
+        unread(&fresh.ready) == Some((3, Some("unread 2".into()))),
+        "ready includes the latest of three unread messages",
     )?;
+    for (message_id, remaining, newest) in [(ids[0], 2, ids[2]), (ids[2], 1, ids[1])] {
+        olive
+            .conn
+            .request::<DeleteMessage>(MessageIdParams { message_id })
+            .await?;
+        wait_until(&client, "unread preview after deletion", |state, _| {
+            state.read_states.get(&channel_id).is_some_and(|r| {
+                r.unread_count == remaining
+                    && r.preview.as_ref().is_some_and(|p| p.message_id == newest)
+            })
+        })
+        .await?;
+    }
     let marked = rita
         .conn
         .request::<MarkChannelRead>(MarkReadParams { channel_id })
         .await?;
-    ensure(marked.unread_count == 0, "marking read clears the count")?;
+    ensure(
+        marked.unread_count == 0 && marked.preview.is_none(),
+        "marking read clears the count and preview",
+    )?;
     wait_until(&client, "read on another connection", |state, _| {
         state
             .read_states
             .get(&channel_id)
-            .is_some_and(|r| r.unread_count == 0)
+            .is_some_and(|r| r.unread_count == 0 && r.preview.is_none())
     })
     .await?;
     send(&rita.conn, channel_id, "my own message").await?;
     let fresh = user(&auth, "rita", &env.owner).await?;
     ensure(
-        count(&fresh.ready) == Some(0),
+        unread(&fresh.ready) == Some((0, None)),
         "the reader's own messages are not unread",
     )?;
 
@@ -1338,14 +1378,27 @@ pub async fn read_state(env: &Env) -> Result<()> {
     hidden(&mut rita.events, secret).await?;
     send(&olive.conn, secret, "one").await?;
     send(&olive.conn, secret, "two").await?;
+    let hidden = user(&auth, "rita", &env.owner).await?;
+    ensure(
+        !hidden
+            .ready
+            .read_states
+            .iter()
+            .any(|r| r.channel_id == secret),
+        "ready omits private previews before a grant",
+    )?;
     grant(&olive, secret, rita_id).await?;
     let read_state = wait_for(&mut rita.events, |e| match e {
-        Event::ChannelReadState(r) if r.channel_id == secret => Some(*r),
+        Event::ChannelReadState(r) if r.channel_id == secret => Some(r.clone()),
         _ => None,
     })
     .await?;
     ensure(
-        read_state.unread_count == 2,
+        read_state.unread_count == 2
+            && read_state
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.user_id == olive.ready.me.id && p.content == "two"),
         format!("two unread in the newly visible channel: {read_state:?}"),
     )?;
     Ok(())

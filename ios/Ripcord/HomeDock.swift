@@ -3,12 +3,11 @@ import SwiftUI
 enum HomeTab: String {
     case channels = "Channels"
     case messages = "Messages"
-    case you = "You"
+    case settings = "Settings"
 }
 
 struct HomeDock: View {
     @Binding var selection: HomeTab
-    let avatar: MemberAvatar
     var reconnecting = false
     let channelUnread: Int64
     // Older servers don't have a Messages tab.
@@ -26,7 +25,7 @@ struct HomeDock: View {
             HStack(spacing: 0) {
                 tab(.channels, unread: channelUnread)
                 if let directUnread { tab(.messages, unread: directUnread) }
-                tab(.you, unread: 0)
+                tab(.settings, unread: 0)
             }
             .padding(RipcordTheme.Space.xs)
         }
@@ -45,11 +44,7 @@ struct HomeDock: View {
                     switch item {
                     case .channels: Image(systemName: "number")
                     case .messages: Image(systemName: selected ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right")
-                    case .you:
-                        avatar.overlay(alignment: .bottomTrailing) {
-                            PresenceDot(color: reconnecting ? colors.away : colors.online, background: fill)
-                        }
-                        .dynamicTypeSize(.large).scaleEffect(0.65)
+                    case .settings: Image(systemName: "gearshape")
                     }
                 }
                 .font(RipcordTheme.Typography.heading)
@@ -74,8 +69,8 @@ struct HomeDock: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(item.rawValue)
-        .accessibilityValue(item == .you ? status : unread > 0 ? "\(unread) unread" : "")
+        .accessibilityValue(item == .settings ? status : unread > 0 ? "\(unread) unread" : "")
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityIdentifier("tab\(item.rawValue)")
+        .accessibilityIdentifier(item == .settings ? "tabYou" : "tab\(item.rawValue)")
     }
 }
