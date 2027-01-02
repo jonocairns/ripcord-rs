@@ -76,7 +76,16 @@ checksum = "$checksum"
     if ($LASTEXITCODE -or "$resolved" -ne "webrtc-sys v0.4.0 ($overlay)") {
         throw "Cargo did not select $overlay (resolved: $resolved)"
     }
-    cargo --config $config @args
+    # GPUI's test-support records selector bounds only with debug assertions.
+    # Its macros must use the same setting to provide inspector reflection.
+    $testProfile = @()
+    if ($args[0] -eq 'test' -and $args -contains '--release') {
+        $testProfile = @(
+            '--config', 'profile.release.package.gpui-pre.debug-assertions=true',
+            '--config', 'profile.release.package.gpui-pre-macros.debug-assertions=true'
+        )
+    }
+    cargo --config $config @testProfile @args
     if ($LASTEXITCODE) { throw "Windows desktop cargo $($args[0]) failed ($LASTEXITCODE)" }
 } finally {
     Pop-Location
