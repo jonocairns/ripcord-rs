@@ -339,11 +339,22 @@ Ripcord preserves existing accounts, registration settings and invites. Old owne
 Stop Ripcord, set `image:` back to your v2.8 tag, and start it. Everything written since the upgrade stays: Ripcord only adds to the schema. **Messages the new server wrote show as raw Markdown text in v2.8**, such as `**bold**` with its asterisks, because v2.8 expects HTML. The v0.3.0 session invalidation commands require tables missing from an original v2.8 backup. Use the matching version’s recovery procedure for that archive.
 
 <!-- page: docs/notifications -->
-# Optional iOS notifications
+# Mobile notifications
 
-**Push is off by default.** Only configure it if you build the iOS app yourself and control both the server and the app’s Apple Push Notification service (APNs) credentials. Never distribute a team key to other server operators.
+**Push is off by default.** You can enable Android, iOS or both. Only configure push if you control the server and build the corresponding app. Never distribute provider credentials to other server operators.
 
-## Configure the server
+## Optional Android notifications
+
+1. Register your build's Android application ID in Firebase and enable the Firebase Cloud Messaging (FCM) HTTP v1 API. Put the **client** `google-services.json` in `android/app/` and build from `android/` with `./gradlew -PenableFcm=true :app:assembleDebug`. A default build needs no Firebase configuration.
+2. Give a dedicated service account permission to send FCM messages in the same project. Mount its **private service account JSON** read-only outside the data volume. Set `RIPCORD_FCM_KEY_PATH` to the file path **inside the container**. Never put this key in the app, image, repository or logs.
+3. Allow outbound HTTPS to `oauth2.googleapis.com` and `fcm.googleapis.com` on port 443. Restart the server after changing the file or setting. Remove the setting and restart to disable Android delivery without affecting Apple devices.
+4. On a device with Google Play services, open **Settings → Notifications**, enable alerts and grant notification permission. Test with a direct message from another account while the app is in the background. Tap the alert and check that it opens the right conversation.
+
+Google receives the delivery token, alert type, server, recipient and channel IDs and, for message alerts, the message ID. Ripcord sends no names or message content to FCM. Alerts can wait up to one minute for voice or 24 hours for messages. Signing out cannot recall a queued alert.
+
+## Optional iOS notifications
+
+Use Apple Push Notification service (APNs) credentials for the app you build.
 
 1. Use a device build with Push Notifications in the app's provisioning profile. Match the app's bundle ID and `aps-environment` to the server settings below.
 2. Mount the APNs `.p8` signing key read-only outside the data volume. Set `RIPCORD_APNS_KEY_PATH` to the path **inside the container**, and set `RIPCORD_APNS_TEAM_ID` and `RIPCORD_APNS_KEY_ID`. Keep the key out of the image, repository and logs.

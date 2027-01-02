@@ -20,8 +20,14 @@ use crate::{
 };
 
 fn installation(id: &str) -> ApiResult<String> {
-    uuid::Uuid::parse_str(id)
-        .map(|id| id.to_string())
+    // Plain UUIDs are existing Apple installations. Namespace the Android
+    // installation so push.get can report availability before registration.
+    let (prefix, uuid) = match id.strip_prefix("fcm:") {
+        Some(uuid) => ("fcm:", uuid),
+        None => ("", id),
+    };
+    uuid::Uuid::parse_str(uuid)
+        .map(|id| format!("{prefix}{id}"))
         .map_err(|_| ApiError::new(ErrorCode::BadRequest, "Invalid installation ID"))
 }
 
@@ -49,7 +55,7 @@ pub async fn get(ctx: Ctx<'_>, p: VoiceAlertDevice) -> ApiResult<PushSettings> {
     let device = installation(&p.device_id)?;
     let _visibility = state.visibility.read().await;
     account::require_current(ctx).await?;
-    let enabled = state.alerts.is_some();
+    let enabled = state.alerts.as_ref().is_some_and(|a| a.supports(&device));
     let saved: Option<(String, Option<String>)> = sqlx::query_as(
         "SELECT channel_ids, message_alerts FROM voice_alert_devices WHERE user_id = ? AND device_id = ?",
     )
@@ -145,23 +151,40 @@ async fn save(ctx: Ctx<'_>, p: SetPushSettingsParams, voice_only: bool) -> ApiRe
             .await?;
         return Ok(Empty {});
     };
-    if state.alerts.is_none() {
+    if !state.alerts.as_ref().is_some_and(|a| a.supports(&device)) {
         return Err(ApiError::new(
             ErrorCode::Conflict,
             "This server hasn't set up notifications",
         ));
     }
-    let token = registration.device_token.to_ascii_lowercase();
+    let token = registration.device_token;
+    let (apns, fcm) = if device.starts_with("fcm:") {
+        if !(1..=4096).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                "Invalid notification registration",
+            ));
+        }
+        (None, Some(token))
+    } else {
+        if !(2..=512).contains(&token.len())
+            || !token.len().is_multiple_of(2)
+            || !token.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                "Invalid notification registration",
+            ));
+        }
+        (Some(token.to_ascii_lowercase()), None)
+    };
     let PushPreferences {
         direct_messages,
         default_text,
         mut text_overrides,
         voice_channel_ids: mut ids,
     } = registration.preferences;
-    if !(2..=512).contains(&token.len())
-        || !token.len().is_multiple_of(2)
-        || !token.bytes().all(|b| b.is_ascii_hexdigit())
-        || !(1..=256).contains(&registration.refresh_token.len())
+    if !(1..=256).contains(&registration.refresh_token.len())
         || ids.len() > 100
         || ids.iter().any(|&id| id <= 0)
     {
@@ -219,22 +242,24 @@ async fn save(ctx: Ctx<'_>, p: SetPushSettingsParams, voice_only: bool) -> ApiRe
     .ok_or_else(tokens::session_invalid)?;
     // Account switch or reinstall: retain the old choices, never the route.
     sqlx::query(
-        "UPDATE voice_alert_devices SET device_token = NULL
-                 WHERE device_token = ? OR (device_id = ? AND user_id <> ?)",
+        "UPDATE voice_alert_devices SET device_token = NULL, fcm_token = NULL
+                 WHERE device_token = ? OR fcm_token = ? OR (device_id = ? AND user_id <> ?)",
     )
-    .bind(&token)
+    .bind(&apns)
+    .bind(&fcm)
     .bind(&device)
     .bind(user)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO voice_alert_devices (user_id, device_id, device_token, refresh_session_id, channel_ids, message_alerts, registered_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        "INSERT INTO voice_alert_devices (user_id, device_id, device_token, fcm_token, refresh_session_id, channel_ids, message_alerts, registered_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(user_id, device_id) DO UPDATE SET device_token = excluded.device_token,
+           fcm_token = excluded.fcm_token,
            refresh_session_id = excluded.refresh_session_id, channel_ids = excluded.channel_ids,
            message_alerts = CASE WHEN ? THEN voice_alert_devices.message_alerts ELSE excluded.message_alerts END,
            registered_at = max(voice_alert_devices.registered_at + 1, excluded.registered_at)",
-    ).bind(user).bind(device).bind(token).bind(refresh)
+    ).bind(user).bind(device).bind(apns).bind(fcm).bind(refresh)
         .bind(serde_json::to_string(&ids).expect("channel ids serialize")).bind(messages).bind(now)
         .bind(voice_only)
         .execute(&mut *tx).await?;

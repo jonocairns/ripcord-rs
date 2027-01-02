@@ -239,6 +239,21 @@ async fn run_rust_migrations(conn: &mut SqliteConnection) -> Result<()> {
             .await
             .context("adding voice_alert_devices.message_alerts")?;
     }
+    // Older servers send every non-null device_token to Apple on rollback.
+    let has_fcm: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('voice_alert_devices') WHERE name = 'fcm_token')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !has_fcm {
+        sqlx::raw_sql("ALTER TABLE voice_alert_devices ADD COLUMN fcm_token text")
+            .execute(&mut *conn)
+            .await
+            .context("adding voice_alert_devices.fcm_token")?;
+    }
+    sqlx::raw_sql("CREATE UNIQUE INDEX IF NOT EXISTS voice_alert_devices_fcm_token_unique ON voice_alert_devices(fcm_token)")
+        .execute(&mut *conn)
+        .await?;
     sqlx::raw_sql(include_str!("direct.sql"))
         .execute(&mut *conn)
         .await
