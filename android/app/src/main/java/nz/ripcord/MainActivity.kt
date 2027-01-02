@@ -42,8 +42,8 @@ class MainActivity : ComponentActivity() {
                         SignInScreen(app.manager)
                     } else {
                         LifecycleResumeEffect(active) {
-                            active.foreground = true
-                            onPauseOrDispose { active.foreground = false }
+                            active.foreground.value = true
+                            onPauseOrDispose { active.foreground.value = false }
                         }
                         val state by active.state.collectAsStateWithLifecycle()
                         if (state.me.mustChangePassword) {
