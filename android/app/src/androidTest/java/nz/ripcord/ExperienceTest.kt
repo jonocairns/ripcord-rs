@@ -35,7 +35,10 @@ class ExperienceTest {
     private fun capture(name: String) {
         if (args.getString("screenshots") != "true") return
         ui.waitForIdle()
-        val image = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+        // Keyboard and window transitions run outside the Compose test clock.
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        automation.waitForIdle(350, 5_000)
+        val image = automation.takeScreenshot()
         ui.activity.cacheDir.resolve("experience-$name.png").outputStream().use {
             image.compress(Bitmap.CompressFormat.PNG, 100, it)
         }
