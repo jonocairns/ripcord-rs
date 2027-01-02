@@ -16,7 +16,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.jonocairns.ripcord
-        MARKETING_VERSION: 0.7.0 # x-release-please-version
+        MARKETING_VERSION: 0.8.0 # x-release-please-version
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: Apple Distribution
         PROVISIONING_PROFILE_SPECIFIER: $(PREVIEW_APP_PROFILE)
@@ -26,7 +26,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.jonocairns.ripcord.VoiceWidget
-        MARKETING_VERSION: 0.7.0 # x-release-please-version
+        MARKETING_VERSION: 0.8.0 # x-release-please-version
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: Apple Distribution
         PROVISIONING_PROFILE_SPECIFIER: $(PREVIEW_WIDGET_PROFILE)

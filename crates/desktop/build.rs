@@ -1,6 +1,6 @@
-// On macOS, builds src/media/capture.swift (ScreenCaptureKit and camera
-// capture) into a dylib with Xcode's swiftc. The Nix shell's SDK has no Swift
-// toolchain, so DEVELOPER_DIR and SDKROOT are cleared for this one command.
+// On macOS, builds the capture and menu bar bridges into a dylib with
+// Xcode's swiftc. The Nix shell's SDK has no Swift toolchain, so
+// DEVELOPER_DIR and SDKROOT are cleared for this one command.
 // The dylib loads through @rpath: from the build dir in development, and from
 // Contents/Frameworks in the Ripcord.app that scripts/desktop-app.sh makes.
 //
@@ -10,6 +10,7 @@ use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=src/media/capture.swift");
+    println!("cargo:rerun-if-changed=src/voice/tray/macos.swift");
     match env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => build_media(),
         Ok("windows") => embed_icon(),
@@ -33,6 +34,7 @@ fn build_media() {
         .args(["-Xlinker", "-install_name", "-Xlinker"])
         .arg("@rpath/libripcordmedia.dylib")
         .arg("src/media/capture.swift")
+        .arg("src/voice/tray/macos.swift")
         .arg("-o")
         .arg(&lib)
         .status()

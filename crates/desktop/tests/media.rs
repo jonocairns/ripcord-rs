@@ -1098,6 +1098,7 @@ async fn share_audio_is_opt_in_on_each_start_and_requires_its_own_grant() {
     let (sid, _) = viewer.publication(picture).unwrap();
     assert!(viewer.publication(audio).is_none());
 
+    let mut events = viewer.room.subscribe();
     share(ShareSound::App(17));
     wait_until("app tone", || viewer.received(audio).loud > 30).await;
     share(ShareSound::Off);
@@ -1112,6 +1113,12 @@ async fn share_audio_is_opt_in_on_each_start_and_requires_its_own_grant() {
         "the mic is independent"
     );
     assert_eq!(viewer.received(audio).loud, before);
+    // A transient mute ends the watch even if we unmute the same SID again.
+    while let Ok(event) = events.try_recv() {
+        if let RoomEvent::TrackMuted { publication, .. } = event {
+            assert_ne!(publication.sid(), sid, "switching ended the watch");
+        }
+    }
     assert_eq!(viewer.publication(picture), Some((sid, false)));
     share(ShareSound::System);
     wait_until("system tone", || viewer.received(audio).loud > before + 30).await;
@@ -1188,6 +1195,101 @@ async fn stopped(viewer: &Viewer) {
         })
         .await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs livekit-server; run by scripts/e2e.sh"]
+async fn connection_stats_follow_live_tracks() {
+    let (livekit, viewer, session) = call(VideoCodec::H264, TrackSource::Microphone).await;
+    video(&session, true);
+    live_video(&viewer).await;
+    watch(&session, &viewer).await;
+    // GPUI subscribes from outside the Tokio runtime.
+    let mut samples =
+        std::thread::scope(|scope| scope.spawn(|| session.connection_stats()).join().unwrap());
+    tokio::time::timeout(WAIT, samples.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        samples
+            .borrow()
+            .tracks
+            .iter()
+            .all(|s| s.bitrate_bps.is_empty())
+    );
+    wait_until("quality, feedback and rates for all six tracks", || {
+        let sample = samples.borrow();
+        session.read(|s| s.quality.is_some())
+            && sample.rtt_ms.is_some()
+            && sample.tracks.len() == 6
+            && sample.tracks.iter().all(|s| {
+                s.bitrate_bps.len() >= 2
+                    && s.bitrate_bps.last().is_some_and(|&bps| bps > 0.0)
+                    && s.codec.is_some()
+                    && s.jitter_ms.is_some()
+                    && s.loss_percent.is_some()
+            })
+    })
+    .await;
+    let sample = samples.borrow().clone();
+    eprintln!("{:?}: {sample:?}", session.read(|s| s.quality));
+    for (identity, source, resolution) in [
+        (None, TrackSource::Camera, Some((1280, 720))),
+        (None, TrackSource::Screenshare, Some((320, 180))),
+        (None, TrackSource::ScreenshareAudio, None),
+        (None, TrackSource::Microphone, None),
+        (Some("viewer"), TrackSource::Microphone, None),
+        (Some("viewer"), TrackSource::Screenshare, Some((320, 180))),
+    ] {
+        let stream = sample
+            .tracks
+            .iter()
+            .find(|s| s.identity.as_deref() == identity && s.source == source)
+            .unwrap();
+        assert_eq!(stream.resolution, resolution);
+        if resolution.is_some() {
+            assert!(stream.fps.is_some_and(|fps| (1.0..100.0).contains(&fps)));
+        } else {
+            assert!(stream.fps.is_none());
+            assert!((1_000.0..500_000.0).contains(stream.bitrate_bps.last().unwrap()));
+        }
+    }
+    video(&session, false);
+    session.send(watch_viewer(false));
+    wait_until("only microphones remain", || {
+        let sample = samples.borrow();
+        sample.tracks.len() == 2
+            && sample
+                .tracks
+                .iter()
+                .all(|s| s.source == TrackSource::Microphone)
+    })
+    .await;
+    // Keep the same receiver while replacing the room as a listener.
+    session
+        .restore(
+            format!("ws://127.0.0.1:{}", livekit.port),
+            token("desktop"),
+            Allowed {
+                mic: false,
+                ..Allowed::ALL
+            },
+            false,
+            ripcord_client::diagnostics::Action::local("voice.restoreOrJoin"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    wait_until("fresh audio in the replacement room", || {
+        let sample = samples.borrow();
+        matches!(&sample.tracks[..], [s] if s.identity.as_deref() == Some("viewer")
+            && s.source == TrackSource::Microphone && s.bitrate_bps.last().is_some_and(|&bps| bps > 0.0))
+    })
+    .await;
+    session.leave().await;
+    wait_until("subscription closed", || samples.has_changed().is_err()).await;
+    viewer.room.close().await.unwrap();
 }
 
 // Also run against the fault-injected encoder: a change of implementation
@@ -1302,10 +1404,10 @@ async fn switching_active_sources_and_stopping_on_failure() {
     session.set_mirror_preview(true);
     video(&session, true);
     live_video(&viewer).await;
-    session.set_previews_collapsed(true);
+    session.set_screen_preview_hidden(true);
     live_video(&viewer).await;
-    assert!(session.read(|s| s.preview().is_none() && s.screen_preview().is_none()));
-    session.set_previews_collapsed(false);
+    assert!(session.read(|s| s.preview().is_some() && s.screen_preview().is_none()));
+    session.set_screen_preview_hidden(false);
     wait_until("both previews restored", || {
         session.read(|s| s.preview().is_some() && s.screen_preview().is_some())
     })
@@ -1347,7 +1449,6 @@ async fn switching_active_sources_and_stopping_on_failure() {
     })
     .await
     .expect("fresh screen previews during a slow camera operation");
-    drop(stall);
     // A preference change after failure is not permission to start again.
     session.send(Cmd::SwitchCamera("ripcord:synthetic".into()));
     session.send(Cmd::Share(Some((
@@ -1355,6 +1456,9 @@ async fn switching_active_sources_and_stopping_on_failure() {
         ShareSound::Off,
         SMALL,
     ))));
+    // Confirmation revokes the previous capture even before the worker can switch.
+    assert!(session.read(|s| s.screen_preview().is_none()));
+    drop(stall);
     wait_until("failed screen switch", || session.take_problem().is_some()).await;
     assert!(
         session.read(|s| s.camera.is_none() && s.sharing.is_none() && s.screen_preview().is_none())

@@ -4,6 +4,7 @@
 //! open in place of the channel.
 
 pub(crate) mod call;
+mod connection;
 mod directs;
 mod video;
 
@@ -2151,13 +2152,20 @@ impl ChatView {
                     })
                     .into_any_element(),
             );
-            if !text {
+            if !seats.is_empty() {
                 let mut seats = seats;
                 seats.sort_by_key(|seat| self.member_name(seat.user_id).to_lowercase());
-                rows.extend(
-                    seats
-                        .into_iter()
-                        .map(|seat| self.render_voice_member(seat, cx).into_any_element()),
+                rows.push(
+                    v_flex()
+                        .flex_none()
+                        .py(space::XS)
+                        .gap(ui(6.))
+                        .children(
+                            seats
+                                .into_iter()
+                                .map(|seat| self.render_voice_member(seat, cx)),
+                        )
+                        .into_any_element(),
                 );
             }
         }
@@ -2248,7 +2256,7 @@ impl ChatView {
             .h(ui(26.))
             .pl(ui(32.))
             .pr(space::SM)
-            .gap(space::XS)
+            .gap(ui(6.))
             .type_role(Role::Label)
             .text_color(colors.secondary)
             .child(
@@ -2266,7 +2274,7 @@ impl ChatView {
             )
             .child(
                 div()
-                    .ml(space::XS)
+                    .ml(ui(2.))
                     .flex_1()
                     .min_w_0()
                     .truncate()
@@ -2302,10 +2310,6 @@ impl ChatView {
             .children(self.watch_actions(seat, false, cx))
     }
 
-    pub(crate) fn render_voice_panel(&self, window: &Window, cx: &gpui::App) -> impl IntoElement {
-        self.account_panel(None, window, cx)
-    }
-
     fn mic_status(&self, cx: &gpui::App) -> Option<(&'static str, Hsla)> {
         let colors = palette(cx);
         let voice = self.voice.read(cx);
@@ -2332,7 +2336,7 @@ impl ChatView {
         } else if compact && let Some(status) = self.mic_status(cx) {
             status
         } else {
-            ("Voice connected", colors.online)
+            ("Connected", colors.online)
         };
         v_flex()
             .flex_1()
@@ -2355,8 +2359,9 @@ impl ChatView {
     }
 
     /// Settings shares the call and account controls without a link to itself.
-    fn account_panel(
+    pub(crate) fn account_panel(
         &self,
+        chat: &Entity<Self>,
         settings: Option<Button>,
         window: &Window,
         cx: &gpui::App,
@@ -2380,37 +2385,49 @@ impl ChatView {
             .rounded(radius::CONTROL)
             .bg(colors.raised)
             .when_some(voice.channel_id, |panel, id| {
+                let status = self.voice_status(id, false, cx);
+                let status =
+                    if settings.is_some() && !self.stage_open {
+                        widgets::button("open-call")
+                            .ghost()
+                            .p_0()
+                            .flex_1()
+                            .min_w_0()
+                            .h(ui(36.))
+                            .debug_selector(|| "open-call".into())
+                            .accessibility_label("Open call")
+                            .tooltip("Open call")
+                            .child(status)
+                            .on_click(window.listener_for(chat, |this, _, window, cx| {
+                                this.show_call(window, cx)
+                            }))
+                            .into_any_element()
+                    } else {
+                        status.into_any_element()
+                    };
                 panel.child(
                     v_flex()
                         .id("voice-panel")
                         .debug_selector(|| "voice-panel".into())
                         .role(gpui::Role::Group)
                         .aria_label("Voice")
-                        .p(space::SM)
-                        .gap(space::XS)
+                        .p(ui(10.))
+                        .gap(ui(10.))
                         .border_b_1()
                         .border_color(colors.rule)
                         .child(
                             h_flex()
-                                .gap(space::SM)
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_color(colors.body)
-                                        .child(IconName::Signal),
-                                )
-                                .child(self.voice_status(id, false, cx))
+                                .gap(ui(6.))
+                                .child(buttons.share)
+                                .child(buttons.camera),
+                        )
+                        .child(
+                            h_flex()
+                                .child(status)
+                                .child(self.connection_details(chat, cx))
                                 .child(self.audio_mixer(id, None, cx))
                                 .child(HoverButton("leave", buttons.leave)),
-                        )
-                        .when(!self.stage_open || settings.is_none(), |panel| {
-                            panel.child(
-                                h_flex()
-                                    .gap(space::XS)
-                                    .child(buttons.share)
-                                    .child(buttons.camera),
-                            )
-                        }),
+                        ),
                 )
             })
             .child(
@@ -2457,7 +2474,7 @@ impl ChatView {
             )
     }
 
-    /// Keep the same live controls and video grid on stage and in chat.
+    /// Watched videos follow you to chat. The larger self-views stay on the stage.
     fn render_media(&self, width: gpui::Pixels, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
         let voice = self.voice.read(cx);
         let colors = palette(cx);
@@ -2466,12 +2483,14 @@ impl ChatView {
             .and_then(|id| self.state.channels.get(&id))
             .map_or_else(|| "the call".to_owned(), |c| c.name.clone());
         let mut parts = Vec::new();
-        if let Some(view) = self.self_view(width, &call, cx) {
-            parts.push(view);
-        }
         let mut watches: Vec<_> = self.inline_watches(cx).collect();
         if watches.is_empty() {
             return parts;
+        }
+        if self.stage_open
+            && let Some(view) = self.outgoing_thumbnails(width, cx)
+        {
+            parts.push(view.into_any_element());
         }
         let pinned = watches
             .iter()
@@ -2635,6 +2654,7 @@ impl ChatView {
                                 IconName::Monitor
                             })
                             .size(ui(18.))
+                            .mr(space::SM)
                             .text_color(colors.secondary),
                         )
                     })
@@ -3674,16 +3694,11 @@ impl Render for ChatView {
         let stage = voice.channel_id.filter(|_| self.stage_open);
         // Scroll long drafts inside the field, not behind Send. The split
         // Windows caption takes a physical row above the zoomed chat layout.
-        let publishing = voice.read(|s| s.camera.is_some() || s.sharing.is_some()) == Some(true);
         let height = crate::app::chat_height(window, cx) / zoom;
         let uploads = self.draft.has_uploads();
-        let reserve = if publishing || self.inline_watches(cx).next().is_some() {
-            // Reserve space for video and, when present, previews or attachments.
-            if publishing || uploads {
-                px(260.)
-            } else {
-                px(200.)
-            }
+        let reserve = if self.inline_watches(cx).next().is_some() {
+            // Reserve space for video and, when present, attachments.
+            if uploads { px(260.) } else { px(200.) }
         } else {
             // Include the bar's padding and margin, plus one file and its gap.
             let file = if uploads { ui(40.) + space::SM } else { ui(0.) };
@@ -3759,7 +3774,7 @@ impl Render for ChatView {
                     .flex()
                     .child(self.render_channels(cx)),
             )
-            .child(self.account_panel(Some(settings), window, cx))
+            .child(self.account_panel(&cx.entity(), Some(settings), window, cx))
             .when(limit > Panel::Channels.min(), |el| {
                 el.child(Panel::Channels.handle(sidebar_width, limit, cx.weak_entity(), cx))
             });

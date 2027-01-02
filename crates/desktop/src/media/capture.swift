@@ -19,6 +19,7 @@ import Foundation
 import ScreenCaptureKit
 
 public typealias RcVideoCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer) -> Void
+public typealias RcVideoPaused = @convention(c) (UnsafeMutableRawPointer?) -> Bool
 public typealias RcAudioCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<Float>, Int) -> Void
 public typealias RcEndedCallback = @convention(c) (UnsafeMutableRawPointer?) -> Void
 public typealias RcSourceCallback = @convention(c) (UnsafeMutableRawPointer?, Int32, UInt32, UnsafePointer<CChar>, UInt32) -> Void
@@ -115,6 +116,9 @@ private class Capture: NSObject {
 
 private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
     private let minimumFrameInterval: CMTime
+    private let videoPaused: RcVideoPaused
+    private var display: (SCContentFilter, SCStreamConfiguration)?
+    private var refresh: ContinuousClock.Instant? // videoQueue only
     let onAudio: RcAudioCallback
     let audioQueue = DispatchQueue(label: "ripcord.capture.audio")
     let targetFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
@@ -128,10 +132,12 @@ private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
     var pool: CVPixelBufferPool?
     var tick = 0
 
-    init(ctx: UnsafeMutableRawPointer?, fps: Int, onVideo: RcVideoCallback, onAudio: RcAudioCallback, onEnded: RcEndedCallback) {
+    init(ctx: UnsafeMutableRawPointer?, fps: Int, onVideo: RcVideoCallback, videoPaused: RcVideoPaused,
+         onAudio: RcAudioCallback, onEnded: RcEndedCallback) {
         // Leave room for refreshes just short of a full interval. `deliver`
         // still paces the newest frame at the selected output rate.
         self.minimumFrameInterval = CMTime(value: 1, timescale: fps == 120 ? 132 : 120)
+        self.videoPaused = videoPaused
         self.onAudio = onAudio
         super.init(ctx: ctx, fps: fps, onVideo: onVideo, onEnded: onEnded)
     }
@@ -174,6 +180,7 @@ private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
         configuration.excludesCurrentProcessAudio = true
         configuration.sampleRate = 48_000
         configuration.channelCount = 1
+        if kind == kindDisplay { display = (filter, configuration) }
 
         let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
         self.stream = stream
@@ -276,8 +283,47 @@ private final class ScreenCapture: Capture, SCStreamOutput, SCStreamDelegate {
         autoreleasepool { onVideo(ctx, Unmanaged.passRetained(buffer).toOpaque()) }
     }
 
+    // A display can go idle under the picker. Never save a paused image for
+    // later: wait for the compositor drain, then sample the original filter.
+    private func refreshDisplay(after delay: DispatchTimeInterval = .milliseconds(100)) {
+        let ticket = ContinuousClock.now
+        refresh = ticket
+        videoQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !self.stopped, self.refresh == ticket, let (filter, config) = self.display else { return }
+            let start = ContinuousClock.now
+            if self.videoPaused(self.ctx) {
+                self.refreshDisplay()
+                return
+            }
+            SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config) { [weak self] sample, _ in
+                self?.videoQueue.async { [weak self] in
+                    guard let self, !self.stopped, self.refresh == ticket else { return }
+                    self.refresh = nil
+                    if self.videoPaused(self.ctx) {
+                        self.refreshDisplay()
+                        return
+                    }
+                    // A second picker could have opened and finished its entire
+                    // 500 ms drain during a slow request. Discard ambiguous shots.
+                    guard start.duration(to: .now) < .milliseconds(500), let image = sample?.imageBuffer else {
+                        self.refreshDisplay(after: .seconds(1))
+                        return
+                    }
+                    // Use the stream's elapsed deadline, not a screenshot timestamp.
+                    self.deliver(image, at: self.nextFrameDue)
+                }
+            }
+        }
+    }
+
     override func deliver(_ image: CVPixelBuffer, at now: Double) {
         guard !stopped else { return }
+        if display != nil && videoPaused(ctx) {
+            pendingFrame = nil
+            if refresh == nil { refreshDisplay() }
+            return
+        }
+        refresh = nil // A new stream frame supersedes any outstanding screenshot.
         guard now < earliestFrameTime else {
             pendingFrame = nil
             super.deliver(image, at: now)
@@ -555,10 +601,11 @@ public func rcListCameras(_ ctx: UnsafeMutableRawPointer?, _ onCamera: RcCameraC
 @_cdecl("rc_capture_start")
 public func rcCaptureStart(
     _ kind: Int32, _ id: UInt32, _ width: Int32, _ height: Int32, _ fps: Int32, _ audio: Int32, _ appToken: UInt32,
-    _ ctx: UnsafeMutableRawPointer?, _ onVideo: RcVideoCallback, _ onAudio: RcAudioCallback, _ onEnded: RcEndedCallback,
-    _ errorOut: UnsafeMutablePointer<CChar>, _ errorLen: Int
+    _ ctx: UnsafeMutableRawPointer?, _ onVideo: RcVideoCallback, _ videoPaused: RcVideoPaused,
+    _ onAudio: RcAudioCallback, _ onEnded: RcEndedCallback, _ errorOut: UnsafeMutablePointer<CChar>, _ errorLen: Int
 ) -> UnsafeMutableRawPointer? {
-    let capture = ScreenCapture(ctx: ctx, fps: Int(fps), onVideo: onVideo, onAudio: onAudio, onEnded: onEnded)
+    let capture = ScreenCapture(ctx: ctx, fps: Int(fps), onVideo: onVideo, videoPaused: videoPaused,
+                                onAudio: onAudio, onEnded: onEnded)
     if kind == kindSynthetic {
         capture.startSynthetic(width: Int(width), height: Int(height), fps: Int(fps), audio: audio != 0)
         return Unmanaged.passRetained(capture).toOpaque()

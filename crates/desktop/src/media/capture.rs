@@ -13,7 +13,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 #[cfg(not(windows))]
@@ -58,6 +58,7 @@ unsafe extern "C" {
         app: u32,
         ctx: *mut c_void,
         on_video: extern "C" fn(*mut c_void, *mut c_void),
+        video_paused: extern "C" fn(*mut c_void) -> bool,
         on_audio: extern "C" fn(*mut c_void, *const f32, usize),
         on_ended: extern "C" fn(*mut c_void),
         error: *mut c_char,
@@ -190,6 +191,28 @@ impl CaptureWindow {
     }
 }
 
+/// Hold the last picture on the receiver without signalling a track mute.
+/// A dismissed picker must never resume a later capture.
+pub(crate) struct PickerPause(std::sync::Weak<Sink>);
+
+impl Drop for PickerPause {
+    fn drop(&mut self) {
+        if let Some(sink) = self.0.upgrade() {
+            // Let the window compositor dismiss the menu and drain queued frames.
+            let mut pause = sink.pickers.lock().unwrap();
+            pause.0 -= 1;
+            pause.1 = Instant::now() + Duration::from_millis(500);
+        }
+    }
+}
+
+// The video source may already be published when a switch starts. Keep only
+// the newest startup frame: a static window might never send another one.
+enum Delivery {
+    Starting(Option<CaptureBuffer>),
+    Live,
+}
+
 /// Where a capture's output goes.
 pub struct Sink {
     pub video: NativeVideoSource,
@@ -201,6 +224,9 @@ pub struct Sink {
     pub dropped: AtomicU64,
     /// A late driver can only write to its own slot, never to its replacement.
     pub(super) preview: Option<Arc<super::LocalPreview>>,
+    // Number of source pickers covering this display and earliest resume time.
+    pickers: Mutex<(usize, Instant)>,
+    delivery: Mutex<Delivery>,
     latest: Mutex<Option<Frame>>,
     /// Screens can run at 120 fps or stop updating entirely. Move just
     /// the newest buffer to the sampler, including the last change before idle.
@@ -229,6 +255,8 @@ impl Sink {
             frames: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             preview: None,
+            pickers: Mutex::new((0, Instant::now())),
+            delivery: Mutex::new(Delivery::Live),
             latest: Mutex::default(),
             pending_screen: None,
             on_end: Box::new(ended),
@@ -262,8 +290,16 @@ impl Sink {
         }
     }
 
+    pub(super) fn pause_video(self: &Arc<Self>) -> PickerPause {
+        self.pickers.lock().unwrap().0 += 1;
+        PickerPause(Arc::downgrade(self))
+    }
+
     pub(super) fn preview(&self) -> Option<Frame> {
-        if !self.active() || self.preview.as_ref()?.collapsed.load(Ordering::Relaxed) {
+        let preview = self.preview.as_ref()?;
+        if !self.active()
+            || self.pending_screen.is_some() && preview.screen_hidden.load(Ordering::Relaxed)
+        {
             return None;
         }
         self.latest.lock().unwrap().clone()
@@ -284,21 +320,47 @@ impl Sink {
                 let (Some(preview), Some(pending)) = (&sink.preview, &sink.pending_screen) else {
                     break;
                 };
-                if preview.collapsed.load(Ordering::Relaxed) {
+                if preview.screen_hidden.load(Ordering::Relaxed) {
                     continue;
                 }
                 let Some(buffer) = pending.lock().unwrap().take() else {
                     continue;
                 };
-                let thumbnail = Frame::thumbnail(buffer.as_ref(), false);
+                let thumbnail = Frame::thumbnail(buffer.as_ref(), false, 960);
                 *sink.latest.lock().unwrap() = thumbnail;
                 preview.frames.send_replace(());
             }
         });
     }
 
+    fn video_paused(&self) -> bool {
+        let (open, resume) = *self.pickers.lock().unwrap();
+        open > 0 || Instant::now() < resume
+    }
+
+    pub(super) fn hold_until_ready(&mut self) {
+        *self.delivery.get_mut().unwrap() = Delivery::Starting(None);
+    }
+
+    pub(super) fn start_delivery(&self) {
+        let mut delivery = self.delivery.lock().unwrap();
+        if let Delivery::Starting(Some(buffer)) = std::mem::replace(&mut *delivery, Delivery::Live)
+        {
+            // Serialize the initial frame with the driver so it cannot arrive out of order.
+            self.deliver_video(buffer);
+        }
+    }
+
     fn video(&self, buffer: CaptureBuffer) {
-        if !self.active() {
+        if let Delivery::Starting(pending) = &mut *self.delivery.lock().unwrap() {
+            *pending = Some(buffer);
+            return;
+        }
+        self.deliver_video(buffer);
+    }
+
+    fn deliver_video(&self, buffer: CaptureBuffer) {
+        if !self.active() || self.preview.is_none() && self.video_paused() {
             return;
         }
         let index = self.frames.fetch_add(1, Ordering::Relaxed);
@@ -310,11 +372,10 @@ impl Sink {
             *pending.lock().unwrap() = Some(frame.buffer);
         } else if let Some(preview) = &self.preview
             && index.is_multiple_of(2)
-            && !preview.collapsed.load(Ordering::Relaxed)
             && self.active()
         {
             let mirror = preview.mirror.load(Ordering::Relaxed);
-            let thumbnail = Frame::thumbnail(frame.buffer.as_ref(), mirror);
+            let thumbnail = Frame::thumbnail(frame.buffer.as_ref(), mirror, 320);
             *self.latest.lock().unwrap() = thumbnail;
             preview.frames.send_replace(());
         }
@@ -323,6 +384,7 @@ impl Sink {
     fn audio(&self, samples: &[i16]) {
         if let Some(audio) = &self.audio
             && self.active()
+            && matches!(*self.delivery.lock().unwrap(), Delivery::Live)
         {
             // With a zero-length queue libwebrtc takes each 10 ms chunk
             // synchronously. Nothing can drain into a later share.
@@ -335,6 +397,12 @@ impl Sink {
             let _ = audio.capture_frame(&frame).now_or_never();
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn video_paused(ctx: *mut c_void) -> bool {
+    // SAFETY: same lifetime as on_video; the capture drains its video queue on stop.
+    unsafe { &*(ctx as *const Sink) }.video_paused()
 }
 
 #[cfg(target_os = "macos")]
@@ -473,6 +541,7 @@ impl Capture {
                 app,
                 ctx,
                 on_video,
+                video_paused,
                 on_audio,
                 on_ended,
                 error,
