@@ -277,7 +277,7 @@ impl Record {
                 .is_some_and(|id| !valid_id(id, 16) || id == &self.span_id)
             || !matches!(
                 self.platform.as_str(),
-                "linux" | "windows" | "macos" | "ios"
+                "linux" | "windows" | "macos" | "ios" | "android"
             )
             || self.channel_id.is_some_and(|id| id <= 0)
             || self.duration_ms > self.elapsed_ms
@@ -504,6 +504,11 @@ mod tests {
     fn only_typed_bounded_client_records_are_accepted() {
         let r = Trace::new(VoiceJoin::NAME, Some(2), None).record(Stage::Playback, Reason::Ok, 0);
         assert_eq!(r.validate_client(), Ok(()));
+        let android = Record {
+            platform: "android".into(),
+            ..r.clone()
+        };
+        assert_eq!(android.validate_client(), Ok(()));
         assert_eq!(
             Record {
                 age_ms: MAX_AGE_MS + 1,
