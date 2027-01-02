@@ -19,7 +19,7 @@ The [pnpm policy](../website/pnpm-workspace.yaml) disables install scripts and r
 
 Use the preview to try both homepage routes at desktop and phone widths. Check keyboard navigation, opening search, finding a guide and following a result. Search needs the production index. Upload only `website/dist/` to a static host at the origin root.
 
-Check the public release assets before changing the [Windows guide](windows-updates.md). A version tag alone does not mean there is a download. Verify the SHA-256 of the downloaded installer, keep its version, filename and digest together, and check the link from the download page.
+The [Windows guide](windows-updates.md) links directly to the installer and checksum on `windows-stable`. [Windows publication](windows-release.md) replaces both files without rebuilding the site. Keep these links independent of GitHub's latest release, which may only have Preview notes. If you change the links, download both files from the page and check the SHA-256.
 
 ## Set up Cloudflare Pages
 
