@@ -20,8 +20,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -150,6 +152,21 @@ fun SignedInRoot(session: Session) {
             Home(session, state, directory, nav, lists, bar)
         } else {
             Box(Modifier.fillMaxWidth().weight(1f).statusBarsPadding(), contentAlignment = Alignment.TopCenter) {
+                if (chat != null) key(nav.chatRevision) {
+                    // Preserve loaded history and the reader’s anchor, but never expose the
+                    // covered chat to taps, accessibility services or read receipts.
+                    val covered = nav.page != null || call != null
+                    val modifier = if (!covered) Modifier else Modifier.clearAndSetSemantics {}.layout { _, constraints ->
+                        layout(constraints.minWidth, constraints.minHeight) {}
+                    }
+                    ChatScreen(session, state, chat, nav::back,
+                        onMembers = { nav.page = HomePage.Members },
+                        onInbox = {
+                            nav.tab = HomeTab.Messages
+                            nav.revealUnread = true
+                            nav.chat = null
+                        }, modifier = modifier, covered = covered)
+                }
                 if (call != null) {
                     key(call) { VoiceChannelScreen(session, directory, call, nav::back) }
                 } else when (nav.page) {
@@ -169,15 +186,7 @@ fun SignedInRoot(session: Session) {
                             MembersScreen(session, nav::back, nav::open, nav.page == HomePage.Blocked, topic)
                         }
                     }
-                    null -> if (chat != null) key(nav.chatRevision) {
-                        ChatScreen(session, state, chat, nav::back,
-                            onMembers = { nav.page = HomePage.Members },
-                            onInbox = {
-                                nav.tab = HomeTab.Messages
-                                nav.revealUnread = true
-                                nav.chat = null
-                            })
-                    }
+                    null -> Unit
                 }
             }
             bar()

@@ -191,7 +191,18 @@ internal fun ChangePasswordScreen(session: Session, forced: Boolean, onDone: () 
     var password by retain(session) { mutableStateOf("") }
     var confirm by retain(session) { mutableStateOf("") }
     var busy by retain(session) { mutableStateOf(false) }
+    var reconnecting by retain(session) { mutableStateOf(false) }
     var failure by retain(session) { mutableStateOf<String?>(null) }
+    if (reconnecting) {
+        Column(Modifier.fillMaxSize().background(Dusk.navigation).safeDrawingPadding()
+            .verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Text("Password changed", style = MaterialTheme.typography.headlineSmall, color = Dusk.heading)
+            Text("Reconnecting…", color = Dusk.secondary)
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+            TextButton(session::signOut, Modifier.fillMaxWidth()) { Text("Sign out", color = Dusk.danger) }
+        }
+        return
+    }
     val mismatch = confirm.isNotEmpty() && confirm != password
     val ready = !busy && current.isNotEmpty() && validNewPassword(password) && password == confirm
     fun submit() {
@@ -205,7 +216,7 @@ internal fun ChangePasswordScreen(session: Session, forced: Boolean, onDone: () 
                 current = ""
                 password = ""
                 confirm = ""
-                if (!forced) onDone()
+                if (forced) reconnecting = true else onDone()
             } catch (error: RipcordException) {
                 failure = errorMessage(error)
                 busy = false
