@@ -786,11 +786,12 @@ impl ChatView {
                 let colors = palette(cx);
                 b.custom(
                     ButtonCustomVariant::new(cx)
-                        .color(colors.watching)
                         .foreground(colors.media_ink)
                         .hover(colors.watching_hover)
                         .active(colors.control_highlight),
                 )
+                // Custom variants otherwise blend the resting fill with transparency.
+                .bg(colors.watching)
             })
             .when(!watching, |b| b.danger())
             // Outside the call, the badge still reports who's streaming.
