@@ -11,7 +11,6 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.launch
@@ -27,7 +26,7 @@ import uniffi.ripcord.Sound
 /** Rust can call back from its worker threads before connect even returns. Never
  * block those threads or hold a reference back to the client from the listener. */
 internal class SessionListener : ChangeListener {
-    val changes = Channel<Unit>(Channel.UNLIMITED)
+    val changes = Channel<Unit>(Channel.CONFLATED)
     val events = Channel<MessageEvent>(Channel.BUFFERED)
 
     override fun changed() {
@@ -75,9 +74,10 @@ class Session internal constructor(
     private var refreshToken = client.tokens().refreshToken
 
     val events: SharedFlow<MessageEvent> = listener.events.receiveAsFlow().shareIn(scope, SharingStarted.Eagerly)
-    val changes: SharedFlow<Unit> = listener.changes.receiveAsFlow().shareIn(scope, SharingStarted.Eagerly, replay = 1)
+    private val changes = listener.changes
 
     internal fun observe() {
+        InteractionSounds.prepare(scope)
         scope.launch {
             status.collectLatest { current ->
                 when (current) {
@@ -97,11 +97,15 @@ class Session internal constructor(
             }
         }
         scope.launch {
-            // Sounds need every change. Only coalesce the expensive state copies.
-            changes.conflate().collect {
+            for (change in changes) {
+                // Rust queues cues independently of state snapshots. The warning
+                // timer above owns disconnects, so short outages stay silent.
+                for (sound in client.takeSounds(voice.channelId.value)) {
+                    if (sound != Sound.DISCONNECT) playSound(sound)
+                }
                 val current = client.status()
                 connection.value = current
-                if (current is ConnectionStatus.Stopped) return@collect
+                if (current is ConnectionStatus.Stopped) return@launch
                 val next = client.state()
                 chatDrafts.retain(next)
                 snapshot.value = next
