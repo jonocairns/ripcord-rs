@@ -2,7 +2,6 @@ package nz.ripcord
 
 import android.content.Context
 import android.graphics.Bitmap
-import androidx.activity.ComponentActivity
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
@@ -19,7 +18,7 @@ import uniffi.ripcord.*
 
 /** Run with -e experience true on the signed-out emulator from scripts/e2e-android.sh. */
 class ExperienceTest {
-    @get:Rule val ui = createAndroidComposeRule<ComponentActivity>()
+    @get:Rule val ui = createAndroidComposeRule<MainActivity>()
     private val base = "http://127.0.0.1:4991"
     private val suffix = UUID.randomUUID().toString().take(8)
     private val args = InstrumentationRegistry.getArguments()
@@ -45,9 +44,9 @@ class ExperienceTest {
 
     @Test fun signedIn() {
         assumeTrue(args.getString("experience") == "true")
-        val app = ui.activity.application
-        check(SessionStore(app).load() == null) { "Use a signed-out test emulator" }
-        val manager = SessionManager(app)
+        val manager = (ui.activity.application as RipcordApplication).manager
+        ui.waitUntil(10_000) { !manager.connecting }
+        check(manager.session.value == null && manager.offline == null) { "Use a signed-out test emulator" }
         val password = UUID.randomUUID().toString()
         val names = listOf("Ash-$suffix", "Bea-$suffix")
         runBlocking {
@@ -59,8 +58,6 @@ class ExperienceTest {
                 }
             }
         }
-        ui.runOnIdle { manager.resume() }
-        ui.waitUntil(10_000) { !manager.connecting }
         ui.runOnIdle {
             manager.form.apply {
                 changeServer(base)
@@ -74,7 +71,6 @@ class ExperienceTest {
         ui.waitUntil(15_000) { manager.session.value != null || manager.form.error != null }
         val session = checkNotNull(manager.session.value) { manager.form.error.orEmpty() }
         try {
-            ui.setContent { RipcordTheme { SignedInRoot(session) } }
             conversations(session, names)
             account(session, password)
         } finally {
