@@ -586,6 +586,65 @@ async fn send_close(socket: &mut WebSocket, code: u16, reason: &str) {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn failed_unread_refresh_still_announces_account_deletion() -> anyhow::Result<()> {
+        let config = crate::config::Config {
+            data_dir: std::env::temp_dir().join(format!("rc-delete-{}", uuid::Uuid::now_v7())),
+            listen: "127.0.0.1:0".parse()?,
+            login_attempts_per_minute: 5,
+            idle_timeout: Duration::from_secs(60),
+            preview_test_port: None,
+            trusted_proxies: vec![],
+        };
+        std::fs::create_dir(&config.data_dir)?;
+        let db = crate::db::Db::open(&config.db_path()).await?;
+        crate::seed::seed_if_empty(&db).await?;
+        // Break the post-commit unread query without breaking the account cascade.
+        sqlx::raw_sql(
+            "INSERT INTO users (id, identity, password, name, last_login_at, created_at)
+             VALUES (2, 'u2', 'x', 'u2', 0, 0);
+             INSERT INTO messages (user_id, channel_id, created_at) VALUES (2, 1, 1);
+             INSERT INTO direct_channels (created_at) VALUES (1);
+             INSERT INTO channel_members (channel_id, user_id)
+             SELECT d.id, u.id FROM direct_channels d CROSS JOIN users u;
+             ALTER TABLE channel_read_states RENAME TO unavailable_reads;",
+        )
+        .execute(&db.write)
+        .await?;
+        let state = AppState::new(&config, db).await?;
+        let mut owner = state.hub.register(1);
+        let session = Session {
+            conn_id: owner.id,
+            user_id: 1,
+            username: None,
+            token_version: AtomicI64::new(0),
+            client_instance_id: None,
+        };
+        let result = rpc::dispatch(
+            &state,
+            &session,
+            false,
+            "users.delete",
+            serde_json::json!({"userId": 2}),
+        )
+        .await;
+        let events: Vec<_> = std::iter::from_fn(|| owner.events.try_recv().ok()).collect();
+        state.db.close().await;
+        std::fs::remove_dir_all(config.data_dir)?;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::UserDeleted(d) if d.id == 2))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::DirectHistoryChanged(_)))
+        );
+        result.unwrap();
+        Ok(())
+    }
+
     #[test]
     fn close_reasons_are_cut_on_a_char_boundary() {
         let reason = "é".repeat(100);

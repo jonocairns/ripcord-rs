@@ -185,20 +185,30 @@ pub async fn delete(ctx: Ctx<'_>, p: UserIdParams) -> ApiResult<Empty> {
         "Your account was deleted by a server owner.",
         None,
     );
+    // Deletion is committed. A failed refresh must not skip other audiences,
+    // voice eviction or the UserDeleted event, or tell the owner to retry.
     for (channel, newest_removed) in channels {
-        if let Some(viewers) = access::channel_viewers(&state.db.read, channel).await? {
-            crate::chat::refresh_reads(state, channel, &viewers, newest_removed).await?;
+        let viewers = match access::channel_viewers(&state.db.read, channel).await {
+            Ok(Some(viewers)) => viewers,
+            Ok(None) => continue,
+            Err(e) => {
+                crate::error::report("reading channel viewers after account deletion", e);
+                continue;
+            }
+        };
+        if let Err(e) = crate::chat::refresh_reads(state, channel, &viewers, newest_removed).await {
+            crate::error::report("refreshing unread counts after account deletion", e);
         }
     }
     drop(messages);
     for group in groups {
-        super::directs::refresh(state, group).await?;
-        super::directs::publish(
-            state,
-            group,
-            Event::DirectHistoryChanged(ChannelIdParams { channel_id: group }),
-        )
-        .await?;
+        if let Err(e) = super::directs::refresh(state, group).await {
+            crate::error::report("refreshing group after account deletion", e);
+        }
+        let event = Event::DirectHistoryChanged(ChannelIdParams { channel_id: group });
+        if let Err(e) = super::directs::publish(state, group, event).await {
+            crate::error::report("notifying group after account deletion", e);
+        }
     }
     drop(visibility);
     crate::voice::evict(state, p.user_id, false).await;
