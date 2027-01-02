@@ -758,6 +758,9 @@ impl Session {
             }
             Cmd::Camera(Some(_)) | Cmd::SwitchCamera(_) => Some(self.stop_camera.subscribe()),
             Cmd::Share(Some(_)) => {
+                // Confirming a replacement revokes both old producers immediately,
+                // even if the worker is still waiting on another device.
+                self.stop_share.send_replace(());
                 self.shared.snapshot.lock().unwrap().pending_shares += 1;
                 Some(self.stop_share.subscribe())
             }
@@ -1578,9 +1581,7 @@ impl Worker {
             Cmd::Share(Some((source, sound, preset))) => {
                 let stop = stop.unwrap();
                 if let Err(error) = self.start_share(source, sound, preset, stop.clone()).await {
-                    if self.screen.as_ref().is_some_and(|v| v.capture.is_none()) {
-                        self.stop_video(Kind::Screen).await;
-                    }
+                    self.stop_video(Kind::Screen).await;
                     if !stop.has_changed().unwrap_or(true) {
                         self.problem(format!("Could not share: {error:#}"));
                     }
@@ -1794,6 +1795,7 @@ impl Worker {
         )?;
         let video = self.screen.as_ref().expect("published above");
         let mut sink = self.sink(Kind::Screen, sound, video, stop);
+        sink.hold_until_ready();
         // A full display can contain Ripcord itself. Never sample it for the stage.
         if matches!(source, ShareSource::Display(_)) {
             sink.preview = None;
@@ -1815,15 +1817,16 @@ impl Worker {
             capture.stop().await;
             anyhow::bail!("The share stopped during startup.");
         }
-        capture.sink.sample_screen(Duration::from_millis(200));
-        let screen_sink = Arc::downgrade(&capture.sink);
+        let sink = capture.sink.clone();
         let video = self.screen.as_mut().expect("published above");
         video.capture = Some(capture);
-        video.resume();
         self.shared.update(|s| {
             s.sharing = Some((source, preset));
-            s.screen_sink = screen_sink;
+            s.screen_sink = Arc::downgrade(&sink);
         });
+        video.resume();
+        sink.start_delivery();
+        sink.sample_screen(Duration::from_millis(200));
         self.shared.preview.frames.send_replace(());
         Ok(())
     }

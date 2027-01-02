@@ -58,6 +58,7 @@ unsafe extern "C" {
         app: u32,
         ctx: *mut c_void,
         on_video: extern "C" fn(*mut c_void, *mut c_void),
+        video_paused: extern "C" fn(*mut c_void) -> bool,
         on_audio: extern "C" fn(*mut c_void, *const f32, usize),
         on_ended: extern "C" fn(*mut c_void),
         error: *mut c_char,
@@ -205,6 +206,13 @@ impl Drop for PickerPause {
     }
 }
 
+// The video source may already be published when a switch starts. Keep only
+// the newest startup frame: a static window might never send another one.
+enum Delivery {
+    Starting(Option<CaptureBuffer>),
+    Live,
+}
+
 /// Where a capture's output goes.
 pub struct Sink {
     pub video: NativeVideoSource,
@@ -218,6 +226,7 @@ pub struct Sink {
     pub(super) preview: Option<Arc<super::LocalPreview>>,
     // Number of source pickers covering this display and earliest resume time.
     pickers: Mutex<(usize, Instant)>,
+    delivery: Mutex<Delivery>,
     latest: Mutex<Option<Frame>>,
     /// Screens can run at 120 fps or stop updating entirely. Move just
     /// the newest buffer to the sampler, including the last change before idle.
@@ -247,6 +256,7 @@ impl Sink {
             dropped: AtomicU64::new(0),
             preview: None,
             pickers: Mutex::new((0, Instant::now())),
+            delivery: Mutex::new(Delivery::Live),
             latest: Mutex::default(),
             pending_screen: None,
             on_end: Box::new(ended),
@@ -323,15 +333,35 @@ impl Sink {
         });
     }
 
+    fn video_paused(&self) -> bool {
+        let (open, resume) = *self.pickers.lock().unwrap();
+        open > 0 || Instant::now() < resume
+    }
+
+    pub(super) fn hold_until_ready(&mut self) {
+        *self.delivery.get_mut().unwrap() = Delivery::Starting(None);
+    }
+
+    pub(super) fn start_delivery(&self) {
+        let mut delivery = self.delivery.lock().unwrap();
+        if let Delivery::Starting(Some(buffer)) = std::mem::replace(&mut *delivery, Delivery::Live)
+        {
+            // Serialize the initial frame with the driver so it cannot arrive out of order.
+            self.deliver_video(buffer);
+        }
+    }
+
     fn video(&self, buffer: CaptureBuffer) {
-        if !self.active() {
+        if let Delivery::Starting(pending) = &mut *self.delivery.lock().unwrap() {
+            *pending = Some(buffer);
             return;
         }
-        if self.preview.is_none() {
-            let (open, resume) = *self.pickers.lock().unwrap();
-            if open > 0 || Instant::now() < resume {
-                return;
-            }
+        self.deliver_video(buffer);
+    }
+
+    fn deliver_video(&self, buffer: CaptureBuffer) {
+        if !self.active() || self.preview.is_none() && self.video_paused() {
+            return;
         }
         let index = self.frames.fetch_add(1, Ordering::Relaxed);
         let frame = VideoFrame::new(VideoRotation::VideoRotation0, buffer);
@@ -354,6 +384,7 @@ impl Sink {
     fn audio(&self, samples: &[i16]) {
         if let Some(audio) = &self.audio
             && self.active()
+            && matches!(*self.delivery.lock().unwrap(), Delivery::Live)
         {
             // With a zero-length queue libwebrtc takes each 10 ms chunk
             // synchronously. Nothing can drain into a later share.
@@ -366,6 +397,12 @@ impl Sink {
             let _ = audio.capture_frame(&frame).now_or_never();
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn video_paused(ctx: *mut c_void) -> bool {
+    // SAFETY: same lifetime as on_video; the capture drains its video queue on stop.
+    unsafe { &*(ctx as *const Sink) }.video_paused()
 }
 
 #[cfg(target_os = "macos")]
@@ -504,6 +541,7 @@ impl Capture {
                 app,
                 ctx,
                 on_video,
+                video_paused,
                 on_audio,
                 on_ended,
                 error,

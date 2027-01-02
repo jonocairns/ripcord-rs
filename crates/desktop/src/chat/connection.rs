@@ -81,6 +81,9 @@ impl ChatView {
             .debug_selector(|| "connection-details".into())
             .accessibility_label(title.clone())
             .tooltip(title)
+            // Advertise Click to AccessKit. GPUI sends a pointer press for it,
+            // so the parent popover already toggles on mouse-down.
+            .on_click(|_, _, cx| cx.stop_propagation())
             .child(meter(1.));
         let chat = chat.downgrade();
         Popover::new(("connection", voice.call_id))

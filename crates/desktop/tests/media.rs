@@ -1449,7 +1449,6 @@ async fn switching_active_sources_and_stopping_on_failure() {
     })
     .await
     .expect("fresh screen previews during a slow camera operation");
-    drop(stall);
     // A preference change after failure is not permission to start again.
     session.send(Cmd::SwitchCamera("ripcord:synthetic".into()));
     session.send(Cmd::Share(Some((
@@ -1457,6 +1456,9 @@ async fn switching_active_sources_and_stopping_on_failure() {
         ShareSound::Off,
         SMALL,
     ))));
+    // Confirmation revokes the previous capture even before the worker can switch.
+    assert!(session.read(|s| s.screen_preview().is_none()));
+    drop(stall);
     wait_until("failed screen switch", || session.take_problem().is_some()).await;
     assert!(
         session.read(|s| s.camera.is_none() && s.sharing.is_none() && s.screen_preview().is_none())

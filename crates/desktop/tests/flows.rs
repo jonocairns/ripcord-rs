@@ -4267,6 +4267,18 @@ fn voice_stage_keeps_chat_and_watched_media() {
     assert!(h.cx.debug_bounds("camera-preview").is_none());
     assert!(h.cx.debug_bounds("screen-preview").is_none());
 
+    let tree: serde_json::Value = h
+        .cx
+        .update(|window, _| serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap());
+    assert!(tree["nodes"].as_object().unwrap().values().any(|node| {
+        let aria = &node["aria"];
+        aria["label"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("Connection details:"))
+            && aria["on_action"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|s| s == "Click"))
+    }));
     h.click("connection-details");
     h.accessible("Group", "Screen stream statistics");
     h.click("stats-Camera");
