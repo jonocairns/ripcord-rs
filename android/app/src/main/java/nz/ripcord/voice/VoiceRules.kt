@@ -51,3 +51,20 @@ object VoiceRules {
     fun userId(identity: String?): Long? =
         identity?.takeIf { it.startsWith("user-") }?.drop(5)?.toLongOrNull()
 }
+
+/** A snapshot can be empty on a new socket before restore. Once we've seen
+ * our seat on this generation, its disappearance is a removal, not a retry. */
+internal class VoiceSeat(var requested: ULong) {
+    private var seated: ULong? = null
+
+    fun removed(generation: ULong, present: Boolean): Boolean {
+        if (present) seated = generation
+        return !present && seated == generation
+    }
+
+    fun needsRestore(generation: ULong, roomMissing: Boolean, revoked: Boolean, republishExpired: Boolean): Boolean =
+        requested != generation || roomMissing || revoked || republishExpired
+
+    fun keepRoom(restored: Boolean, current: List<VoiceSource>, next: List<VoiceSource>, republishExpired: Boolean): Boolean =
+        restored && next.containsAll(current) && !republishExpired
+}
