@@ -322,8 +322,12 @@ class VoiceCall(
         signingOut = true
         if (seat == null) return
         close()
-        releasing?.join()
-        withTimeoutOrNull(1000) { runCatching { client.voiceLeave() } }
+        // close() already started disconnecting on IO. Release the seat in
+        // parallel so a slow LiveKit shutdown cannot exhaust the deadline.
+        withTimeoutOrNull(1000) {
+            runCatching { client.voiceLeave() }
+            releasing?.join()
+        }
     }
 
     /**

@@ -12,6 +12,12 @@ import org.junit.Test
 import uniffi.ripcord.VoiceSource
 
 class VoiceRulesTest {
+    @Test fun cancelledForegroundStartPromotesBeforeStoppingOrWaitingForItsReplacement() {
+        assertEquals(ForegroundStart.PROMOTE_AND_STOP, foregroundStart("first", null))
+        assertEquals(ForegroundStart.PROMOTE_AND_WAIT, foregroundStart("first", "second"))
+        assertEquals(ForegroundStart.ATTACH, foregroundStart("second", "second"))
+    }
+
     @Test fun mutedJoinCanReserveTheMicTypeWithoutOpeningTheMic() {
         val speaking = CallState(sources = listOf(VoiceSource.MICROPHONE), muteIntent = true)
         assertTrue(speaking.micMuted)
