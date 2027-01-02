@@ -74,7 +74,8 @@ if [ "$(uname)" = Darwin ] && [ -z "${RIPCORD_RTC_IP:-}" ]; then
     fi
   done < <(/usr/sbin/scutil --nwi | awk '/^IPv6 /{exit} $1 ~ /^en[0-9]+$/ {print $1}')
 fi
-unset RIPCORD_APNS_TEAM_ID RIPCORD_APNS_KEY_ID RIPCORD_APNS_KEY_PATH
+unset RIPCORD_APNS_TEAM_ID RIPCORD_APNS_KEY_ID RIPCORD_APNS_KEY_PATH RIPCORD_E2E_APNS_PORT
+unset RIPCORD_FCM_KEY_PATH RIPCORD_E2E_FCM_PORT
 mkdir "$work/data" "$work/control"
 echo "Android fixture directory: $work"
 RIPCORD_DATA_DIR="$work/data" RIPCORD_HOST=127.0.0.1 RIPCORD_PORT="${PORT:-0}" \
