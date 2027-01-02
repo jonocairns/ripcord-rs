@@ -19,6 +19,73 @@ final class VoiceCueTests: XCTestCase {
         return (voice, channel.id)
     }
 
+    func testEffectsOffKeepsVoiceControlsWorking() async throws {
+        let (voice, channel) = try await signedIn()
+        let defaults = UserDefaults.standard
+        defaults.set(false, forKey: InteractionSounds.enabledKey)
+        defer {
+            defaults.removeObject(forKey: InteractionSounds.enabledKey)
+            InteractionSounds.onPlay = nil
+        }
+        var played: [Sound] = []
+        InteractionSounds.onPlay = { played.append($0) }
+        InteractionSounds.play(.message)
+        await voice.join(channel)
+        XCTAssertEqual(voice.channelId, channel)
+        voice.toggleMute()
+        XCTAssertEqual(AudioManager.shared.mixer.micVolume, 0)
+        voice.toggleDeafen()
+        XCTAssertEqual(AudioManager.shared.mixer.outputVolume, 0)
+        voice.toggleMute()
+        XCTAssertEqual(AudioManager.shared.mixer.micVolume, 1)
+        XCTAssertEqual(AudioManager.shared.mixer.outputVolume, 1)
+        await voice.leave()
+        XCTAssertTrue(played.isEmpty)
+        defaults.set(true, forKey: InteractionSounds.enabledKey)
+        InteractionSounds.play(.message)
+        XCTAssertTrue(InteractionSounds.isPlaying(.message))
+        XCTAssertEqual(played, [.message])
+    }
+
+    func testQueuedCuesRespectSilentModeOnlyOutsideLiveKit() async throws {
+        let (voice, channel) = try await signedIn()
+        let session = AVAudioSession.sharedInstance()
+        var call: SessionRequirementHandle?
+        defer {
+            voice.beforeResumingJoin = nil
+            try? call?.release()
+        }
+        voice.beforeResumingJoin = { step in
+            if step == .admitted {
+                InteractionSounds.play(.message)
+                XCTAssertTrue(InteractionSounds.isPlaying(.message))
+                XCTAssertEqual(session.category, .ambient)
+                InteractionSounds.play(.message)
+            } else if step == .connected {
+                // Manual rendering has no device session. Model LiveKit taking
+                // ownership before the app has finished joining.
+                call = try AudioManager.shared.acquireSessionRequirement(.playbackAndRecording)
+                InteractionSounds.play(.message)
+                XCTAssertTrue(InteractionSounds.isPlaying(.message))
+                XCTAssertEqual(session.category, .playAndRecord)
+            }
+        }
+        await voice.join(channel)
+        XCTAssertEqual(voice.channelId, channel)
+        // Leave while a cue still holds its own call session requirement.
+        voice.toggleMute()
+        XCTAssertEqual(AudioManager.shared.mixer.micVolume, 0)
+        XCTAssertTrue(InteractionSounds.isPlaying(.mute))
+        try call?.release()
+        await voice.leave()
+        XCTAssertTrue(InteractionSounds.isPlaying(.leave))
+        XCTAssertEqual(session.category, .ambient)
+        InteractionSounds.play(.message)
+        await voice.join(channel)
+        XCTAssertEqual(voice.channelId, channel)
+        XCTAssertEqual(session.category, .playAndRecord)
+    }
+
     func testMicRestartKeepsTheCallCategoryDuringEachCue() async throws {
         let (voice, channel) = try await signedIn()
         var finished: Set<Sound> = []

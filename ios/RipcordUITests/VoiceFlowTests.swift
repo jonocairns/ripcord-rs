@@ -653,6 +653,7 @@ final class VoiceFlowTests: RipcordUITestCase {
         app.buttons["Close"].tap()
         await waitUntil(peer, NSPredicate(format: "exists == true AND NOT (label CONTAINS 'Muted for you')"))
         app.buttons["tabYou"].tap()
+        app.swipeUp()
         XCTAssertTrue(app.buttons["signOutEverywhere"].waitForExistence(timeout: 5))
         app.buttons["About Ripcord"].tap()
         XCTAssertTrue(app.navigationBars["About"].waitForExistence(timeout: 5))

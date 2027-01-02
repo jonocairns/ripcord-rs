@@ -3,8 +3,17 @@ on:
   push:
     branches: [main]
     paths: [version.txt]
+  # Keep a single run-number sequence for both kinds of TestFlight build.
+  workflow_dispatch:
+    inputs:
+      swift_sha:
+        description: 'Internal TestFlight only. Full reviewed Swift PR head SHA, or leave empty for main'
+        type: string
+        required: false
 
-concurrency: ripcord-preview
+concurrency:
+  group: ripcord-preview
+  queue: max
 
 permissions:
   contents: read
@@ -12,7 +21,7 @@ permissions:
 jobs:
   context:
     if: >-
-      github.repository == 'jonocairns/ripcord-rs' &&
+      github.repository == 'jonocairns/ripcord-rs' && github.ref == 'refs/heads/main' &&
       github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
     runs-on: ubuntu-24.04
     permissions:
@@ -25,6 +34,7 @@ jobs:
         with:
           persist-credentials: false
       - id: pr
+        if: github.event_name == 'push'
         run: |
           context=$(bash scripts/preview/release-context.sh)
           echo "release=${context%% *}" >> "$GITHUB_OUTPUT"
@@ -224,7 +234,9 @@ jobs:
 
   build-ios:
     needs: context
-    if: *approved
+    if: >-
+      (github.event_name == 'workflow_dispatch' || needs.context.outputs.release == 'pending' || needs.context.outputs.release == 'tagged') &&
+      github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
     runs-on: xcode-27
     timeout-minutes: 90
     outputs:
@@ -263,8 +275,16 @@ jobs:
     timeout-minutes: 90
     outputs:
       uploaded_version: ${{ steps.archive.outputs.uploaded_version }}
-    steps:
+    steps: &ios-archive
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Select reviewed Swift sources for internal testing
+        if: github.event_name == 'workflow_dispatch'
+        run: bash scripts/preview/ios-source.sh
+        env:
+          SWIFT_SHA: ${{ inputs.swift_sha }}
+          GH_TOKEN: ${{ github.token }}
       # The Xcode that CI tests the app with; the image defaults to 27.1.
       - run: sudo xcode-select -s /Applications/Xcode_27.2.app
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -290,6 +310,20 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
           GH_TOKEN: ${{ github.token }}
+
+  # Upload only. Choose testers separately instead of updating the whole Preview group.
+  ios-manual:
+    needs: build-ios
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.actor == 'jonocairns' && github.triggering_actor == 'jonocairns'
+    permissions:
+      contents: read
+      pull-requests: read
+    environment: preview
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps: *ios-archive
 
   # Retry distribution without uploading the same build twice or delaying Tycho.
   testflight:

@@ -69,6 +69,10 @@ final class ReconnectTests: XCTestCase {
         }
         XCTAssertEqual(session.status, .reconnecting)
         XCTAssertEqual(notifications.presentation(for: mention, in: session, settings: settings), [.banner, .list, .sound])
+        UserDefaults.standard.set(false, forKey: InteractionSounds.enabledKey)
+        XCTAssertEqual(notifications.presentation(for: tap, in: session, settings: settings), [.banner, .list])
+        XCTAssertEqual(notifications.presentation(for: mention, in: session, settings: settings), [.banner, .list])
+        UserDefaults.standard.removeObject(forKey: InteractionSounds.enabledKey)
         let offline = await notifications.consumeTap(session)
         XCTAssertNil(offline)
         XCTAssertEqual(notifications.destination, tap)

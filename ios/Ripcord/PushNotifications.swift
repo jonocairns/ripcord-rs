@@ -136,7 +136,8 @@ final class PushNotifications: NSObject, UIApplicationDelegate, UNUserNotificati
     func presentation(for alert: Destination, in session: SessionModel, settings: PushSettings) -> UNNotificationPresentationOptions {
         guard let room = alert.route(in: session, settings: settings), room != visibleRoom else { return [] }
         // The live message event already plays the app's message cue.
-        return alert.kind == .voice || session.status == .reconnecting ? [.banner, .list, .sound] : [.banner, .list]
+        let sound = InteractionSounds.enabled && (alert.kind == .voice || session.status == .reconnecting)
+        return sound ? [.banner, .list, .sound] : [.banner, .list]
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,

@@ -59,12 +59,16 @@ test "$(value RipcordVoiceAlerts)" = true
 test "$(value ITSAppUsesNonExemptEncryption)" = false
 test -n "$(value NSCameraUsageDescription)"
 if [[ -z ${key:-} ]]; then
+  if [[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]]; then
+    echo 'Internal TestFlight requires Preview signing credentials' >&2
+    exit 1
+  fi
   echo '::warning::Verified unsigned Preview archive. Configure Preview signing as described in docs/preview.md to enable TestFlight.'
   exit 0
 fi
 codesign --verify --strict --deep "$app"
 test "$(codesign -d --entitlements - --xml "$app" | plutil -extract aps-environment raw -)" = production
-test "$(bash scripts/preview/release-sha.sh)" = "$GITHUB_SHA"
+bash scripts/preview/ios-authorized.sh
 options="$RUNNER_TEMP/export.plist"
 plutil -create xml1 "$options"
 plutil -insert method -string app-store-connect "$options"

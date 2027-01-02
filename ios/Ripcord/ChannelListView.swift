@@ -57,6 +57,7 @@ struct ChannelListView: View {
     @State private var chatRevision = 0
     @State private var sheet: Sheet?
     @State private var tab = HomeTab.channels
+    @AppStorage(InteractionSounds.enabledKey) private var soundEffects = true
     @State private var showAll = false
     @State private var revealUnread = false
     @State private var noticesDismissed = false
@@ -254,6 +255,17 @@ struct ChannelListView: View {
                 Text(session.clientURL).textSelection(.enabled)
                 Text(trustNotice()).font(RipcordTheme.Typography.caption).foregroundStyle(p.secondary)
                     .accessibilityIdentifier("trustNotice")
+            }
+            SettingsSection(title: "On this device") {
+                Toggle(isOn: $soundEffects) {
+                    Text("Sound effects")
+                    Text("Effects follow Silent Mode outside calls. During calls, use this switch.")
+                        .font(RipcordTheme.Typography.caption).foregroundStyle(p.secondary)
+                }
+                .accessibilityIdentifier("soundEffects")
+                .onChange(of: soundEffects) { _, enabled in
+                    if !enabled { InteractionSounds.stop() }
+                }
             }
             AccountSettings(session: session)
             Section {

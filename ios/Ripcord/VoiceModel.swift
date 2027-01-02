@@ -148,7 +148,7 @@ final class VoiceModel {
         // Leaving the old room deactivates the audio session, which would
         // cut the cue, so it plays after that but before the network.
         // `joiningChannel` shows that the connection is still under way.
-        await previous?.disconnect()
+        await previous?.value
         guard id == callID else { return }
         InteractionSounds.play(.join)
         let trace = client.beginVoice(operation: .join, channelId: channelId)
@@ -205,8 +205,7 @@ final class VoiceModel {
     /// after its grace period.
     func close() {
         clearCall()
-        let room = dropMedia()
-        Task { await room?.disconnect() }
+        _ = dropMedia()
     }
 
     /// Mutes or unmutes. Unmuting while deafened undeafens too.
@@ -284,8 +283,7 @@ final class VoiceModel {
         refreshAudioRoute()
     }
 
-    // Gate the existing signal paths before awaiting LiveKit, the server or
-    // a cue. The device still closes input on mute to release the indicator.
+    // Gate the existing signal paths before awaiting LiveKit, the server or a cue.
     private func gateAudio() {
         let mixer = AudioManager.shared.mixer
         mixer.micVolume = micMuted ? 0 : 1
@@ -533,7 +531,7 @@ final class VoiceModel {
         let deadline = ContinuousClock.now + .seconds(45)
         var delay = 1
         var grant = joined
-        await dropMedia()?.disconnect()
+        await dropMedia()?.value
         while id == callID, client.status() == .connected, client.generation() == generation {
             do {
                 try await connect(grant, trace: trace)
@@ -545,7 +543,7 @@ final class VoiceModel {
                     roomDisconnected(room, reason: reason)
                     return
                 }
-                await dropMedia()?.disconnect()
+                await dropMedia()?.value
                 guard id == callID, client.status() == .connected, client.generation() == generation else { return }
                 switch reason {
                 case .network, .timedOut, .serverPingTimedOut, .serverShutdown: break
@@ -577,11 +575,10 @@ final class VoiceModel {
     private static let captureOptions: AudioCaptureOptions = {
         // Noise suppression otherwise learns to remove the steady tone.
         let options: AudioCaptureOptions = syntheticAudio ? .noProcessing : AudioCaptureOptions()
-        // The default (voice processing) keeps the input open while muted,
-        // so iOS would show the microphone in use. Restarting the engine
-        // without input closes it.
+        // Mute without restarting the engine under the cue. Input can stay
+        // open while muted and iOS may play its own sound alongside ours.
         do {
-            try AudioManager.shared.set(microphoneMuteMode: .restart)
+            try AudioManager.shared.set(microphoneMuteMode: .voiceProcessing)
         } catch {
             Logger(subsystem: "nz.ripcord", category: "voice")
                 .error("setting the mute mode failed: \((error as NSError).code)")
@@ -608,6 +605,8 @@ final class VoiceModel {
         self.room = room
         self.events = events
         sources = joined.sources
+        await InteractionSounds.willConnect(room)
+        guard self.room === room else { trace?.record(step: .cancelled); return }
         // The preference is process-wide. Reset for a new call, never a replacement room.
         if channelId == nil { AudioManager.shared.isSpeakerOutputPreferred = true }
         gateAudio()
@@ -645,7 +644,7 @@ final class VoiceModel {
     private func disconnect() async -> Bool {
         clearCall()
         let id = callID
-        await dropMedia()?.disconnect()
+        await dropMedia()?.value
         await Self.waitForRecordingStop()
         return id == callID
     }
@@ -672,7 +671,7 @@ final class VoiceModel {
     }
 
     /// Detaches the room and its decoded media without ending the call.
-    private func dropMedia() -> Room? {
+    private func dropMedia() -> Task<Void, Never>? {
         let room = room
         camera.stop(interrupted: true)
         screen.stop(interrupted: true)
@@ -708,7 +707,11 @@ final class VoiceModel {
         missingShareSince = nil
         watchedTrack = nil
         watchedVideo = WatchedVideo()
-        return room
+        guard let room else { return nil }
+        return Task {
+            await room.disconnect()
+            InteractionSounds.disconnected(room)
+        }
     }
 
     // SDK-managed republish can start capture even after disconnect. Hold
