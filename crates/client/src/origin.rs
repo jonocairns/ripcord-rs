@@ -23,8 +23,11 @@ pub fn server_origin(address: &str) -> Option<String> {
         return None;
     }
     let https = scheme.eq_ignore_ascii_case("https");
-    let test =
-        cfg!(feature = "test-loopback") && scheme == "http" && host.starts_with("127.0.0.1:");
+    let test = cfg!(feature = "test-loopback")
+        && scheme == "http"
+        && host
+            .strip_prefix("127.0.0.1:")
+            .is_some_and(|port| !port.is_empty());
     if !https && !test {
         return None;
     }
@@ -67,6 +70,7 @@ mod tests {
             "https://x@other",
             "https://x\\other",
             "x\ny",
+            "http://127.0.0.1:",
             "http://127.0.0.1:99@other",
         ] {
             assert_eq!(server_origin(address), None, "{address}");
