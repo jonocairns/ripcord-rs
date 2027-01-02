@@ -9,8 +9,10 @@ import android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
 import android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
 import android.media.AudioManager
 import android.os.SystemClock.elapsedRealtime
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -34,6 +36,8 @@ import uniffi.ripcord.LoginRequest
 import uniffi.ripcord.LoginResponse
 import uniffi.ripcord.MessageEvent
 import uniffi.ripcord.Sound
+import java.util.concurrent.ConcurrentLinkedQueue
+import kotlin.coroutines.CoroutineContext
 
 /** Opt in against scripts/e2e-android.sh on an otherwise idle emulator. Pipe
  * the fixture's peer.password through run-as into cache/voice-peer.password
@@ -51,11 +55,25 @@ class VoiceCallTest {
         }
         val launch = requireNotNull(app.packageManager.getLaunchIntentForPackage(app.packageName))
         ActivityScenario.launch<Activity>(launch).use {
-            runBlocking { withContext(Dispatchers.Main) { exercise(app, password) } }
+            runBlocking { withContext(Dispatchers.Main) { exercise(app, password, it) } }
         }
     }
 
-    private suspend fun exercise(app: Application, password: String) {
+    /** Main.immediate, except that work launched while [held] waits for [release]. */
+    private class Gate : CoroutineDispatcher() {
+        @Volatile var held = false
+        private val waiting = ConcurrentLinkedQueue<Runnable>()
+        override fun isDispatchNeeded(context: CoroutineContext) = held || Dispatchers.Main.immediate.isDispatchNeeded(context)
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            if (held) waiting.add(block) else Dispatchers.Main.dispatch(context, block)
+        }
+        fun release() {
+            held = false
+            while (true) (waiting.poll() ?: return).run()
+        }
+    }
+
+    private suspend fun exercise(app: Application, password: String, screen: ActivityScenario<Activity>) {
         val url = "http://127.0.0.1:4991"
         val auth = Auth(url)
         val tokens = (auth.login(LoginRequest("sam", password)) as LoginResponse.Ok).v1
@@ -65,7 +83,8 @@ class VoiceCallTest {
             override fun message(event: MessageEvent) = Unit
         }
         val client = (auth.connect(tokens, listener) as ConnectOutcome.Connected).client
-        val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
+        val gate = Gate()
+        val scope = CoroutineScope(gate + SupervisorJob())
         val state = MutableStateFlow(client.state())
         val status = MutableStateFlow(client.status())
         scope.launch {
@@ -141,6 +160,26 @@ class VoiceCallTest {
                 notice() == null && cues.lastOrNull() == Sound.LEAVE && state.value.voice.none { it.userId == state.value.me.id }
             }
             assertFalse(recording())
+
+            // A join with the mic on that is still pending when the app leaves
+            // the screen must connect muted, and stay muted on return.
+            fun text() = notice()?.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+            gate.held = true
+            voice.join(general, muted = false)
+            await("pending notice") { text() == "Joining · Mic on" }
+            withContext(Dispatchers.IO) { screen.moveToState(Lifecycle.State.CREATED) }
+            await("latched notice") { text() == "Joining · Muted" }
+            gate.release()
+            await("muted in the background") { voice.channelId.value == general && action("Unmute") != null }
+            assertEquals("Muted", text())
+            delay(1000)
+            withContext(Dispatchers.IO) { screen.moveToState(Lifecycle.State.RESUMED) }
+            delay(500)
+            assertTrue(voice.call.value.micMuted)
+            assertFalse(voice.call.value.publishing)
+            assertFalse(recording())
+            voice.leave()
+            await("second seat gone") { notice() == null && state.value.voice.none { it.userId == state.value.me.id } }
         } finally {
             voice.leaveForSignOut()
             scope.cancel()

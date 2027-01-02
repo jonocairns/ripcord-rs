@@ -39,6 +39,8 @@ class VoiceRulesTest {
         assertFalse(reconnect.openToUnmute)
         assertTrue(reconnect.copy(canRecord = false).openToUnmute)
         assertNull(reconnect.copy(canSpeak = false).action)
+        assertEquals("Joining · Mic on", live.copy(joining = true).text)
+        assertEquals("Joining · Muted", live.copy(joining = true, muted = true).text)
     }
 
     @Test fun neverSubscribeToAnUnrelatedShareOrItsAudio() {
