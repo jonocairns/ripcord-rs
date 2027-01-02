@@ -422,7 +422,7 @@ impl Details {
             .child(row(
                 "Jitter",
                 |t| t.jitter_ms.map(|n| format!("{n:.1} ms")),
-                |t| t.jitter_ms.unwrap_or_default() >= 0.05,
+                |t| t.jitter_ms.is_some_and(|ms| ms >= 30.),
             ))
             .child(row(
                 "Packet loss",

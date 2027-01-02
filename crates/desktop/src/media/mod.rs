@@ -476,7 +476,8 @@ pub struct WatchedVideo {
 pub struct Snapshot {
     /// Identities speaking now, from LiveKit's active speakers.
     pub speaking: HashSet<String>,
-    /// LiveKit defaults to Excellent before the server has sent a rating.
+    /// Last server rating for this room. The UI masks it while reconnecting;
+    /// LiveKit need not resend an unchanged rating on an in-place resume.
     pub quality: Option<ConnectionQuality>,
     pub videos: Vec<RemoteVideo>,
     /// A mute of the current publication ends a watch. An absent publication
@@ -1086,7 +1087,6 @@ impl Worker {
                     Some(Request::SignallingLost) => {
                         self.signalling_lost = true;
                         self.stats_room.send_replace(None);
-                        self.shared.update(|s| s.quality = None);
                     }
                     Some(Request::Restore { url, token, allowed, restored, action, done }) => {
                         let ended = self.shared.snapshot.lock().unwrap().ended;
@@ -1921,7 +1921,7 @@ impl Worker {
             RoomEvent::ConnectionQualityChanged {
                 participant: Participant::Local(_),
                 quality,
-            } if self.stats_room.borrow().is_some() => {
+            } => {
                 self.shared.update(|s| s.quality = Some(quality));
             }
             RoomEvent::Reconnecting => {
@@ -1934,7 +1934,6 @@ impl Worker {
                 self.viewing.clear();
                 self.shared.update(|s| {
                     s.reconnecting = true;
-                    s.quality = None;
                     s.mic_epoch += 1;
                 });
                 self.apply_audio();
