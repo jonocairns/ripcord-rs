@@ -1,13 +1,9 @@
 package nz.ripcord
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
@@ -27,13 +23,13 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
@@ -154,8 +150,9 @@ fun SignedInRoot(session: Session) {
             if (nav.credentialEditor) session.openChannel(id) else nav.call = id
         })
     }
-    Column(Modifier.fillMaxSize().background(Dusk.navigation)
-        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))) {
+    // On phones the home bar paints the bottom inset inside its own surface.
+    val sides = if (nav.home) WindowInsetsSides.Horizontal else WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom
+    Column(Modifier.fillMaxSize().background(Dusk.navigation).windowInsetsPadding(WindowInsets.safeDrawing.only(sides))) {
         if (nav.home) {
             Home(session, state, directory, nav, lists, bar)
         } else {
@@ -240,7 +237,8 @@ private fun Home(
     BoxWithConstraints(Modifier.fillMaxSize().clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
         .background(Dusk.navigation)) {
         val rail = maxWidth >= 600.dp
-        Row(Modifier.fillMaxSize()) {
+        val bottom = WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)
+        Row(Modifier.fillMaxSize().windowInsetsPadding(if (rail) bottom else WindowInsets(0))) {
             if (rail) NavigationRail(containerColor = Dusk.dock, windowInsets = WindowInsets(0)) {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     tabs.forEach { tab ->
@@ -268,56 +266,42 @@ private fun Home(
                     }
                 }
                 bar()
-                if (!rail) HomeDock(tabs, nav.tab, counts) { nav.tab = it }
+                if (!rail) HomeNavigationBar(tabs, nav.tab, counts) { nav.tab = it }
             }
         }
     }
 }
 
 @Composable
-internal fun HomeDock(tabs: List<HomeTab>, selected: HomeTab, counts: Map<HomeTab, Long>, onSelect: (HomeTab) -> Unit) {
-    Surface(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), shape = CircleShape,
-        color = Dusk.dock, border = BorderStroke(1.dp, Dusk.rule)) {
-        Row(Modifier.fillMaxWidth().padding(4.dp).selectableGroup()) {
-            tabs.forEach { tab ->
-                val active = tab == selected
-                val ink = if (active) Dusk.accent else Dusk.secondary
-                val count = counts[tab] ?: 0L
-                Column(Modifier.weight(1f).clip(CircleShape)
-                    .background(if (active) Dusk.controlHighlight else Dusk.dock)
-                    .selectable(active, role = Role.Tab) { onSelect(tab) }
-                    .semantics { if (count > 0) stateDescription = "$count unread" }
-                    .heightIn(min = 54.dp).padding(vertical = 5.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)) {
-                    Box(Modifier.fillMaxWidth()) {
-                        Icon(tab.icon, null, Modifier.align(Alignment.Center).size(24.dp), tint = ink)
-                        // Start beyond the centred icon, without letting the count shift it.
-                        if (count > 0) Box(Modifier.align(Alignment.TopEnd).fillMaxWidth(.5f)
-                            .padding(start = 14.dp, end = 10.dp)
-                            .offset(y = if (LocalDensity.current.fontScale > 1.3f) 1.dp else (-2).dp)) {
-                            Box(Modifier.clearAndSetSemantics {}.height(18.dp).widthIn(min = 18.dp)
-                                .background(Dusk.badge, CircleShape).padding(horizontal = 3.dp),
-                                contentAlignment = Alignment.Center) {
-                                Text(if (count > 99) "99+" else count.toString(), color = Dusk.onBadge,
-                                    style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold,
-                                    lineHeight = 1.2.em, letterSpacing = 0.sp, maxLines = 1,
-                                    autoSize = TextAutoSize.StepBased(5.sp, 11.sp))
-                            }
+internal fun HomeNavigationBar(tabs: List<HomeTab>, selected: HomeTab, counts: Map<HomeTab, Long>, onSelect: (HomeTab) -> Unit) {
+    ShortNavigationBar(containerColor = Dusk.dock, windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)) {
+        val colors = ShortNavigationBarItemDefaults.colors(
+            selectedIconColor = Dusk.accent, selectedTextColorTopIconPosition = Dusk.accent,
+            selectedIndicatorColor = Dusk.controlHighlight,
+            unselectedIconColor = Dusk.secondary, unselectedTextColor = Dusk.secondary,
+        )
+        tabs.forEach { tab ->
+            val count = counts[tab] ?: 0L
+            ShortNavigationBarItem(selected == tab, { onSelect(tab) }, colors = colors,
+                modifier = Modifier.semantics { if (count > 0) stateDescription = "$count unread" },
+                label = { TabLabel(tab, padding = 8.dp) }, icon = {
+                    BadgedBox(badge = {
+                        // Material overlaps the icon by 12dp. Leave a 2dp gap without moving its centre.
+                        if (count > 0) Badge(Modifier.offset(x = 14.dp).widthIn(max = 34.dp).height(18.dp)
+                            .clearAndSetSemantics {}, containerColor = Dusk.badge, contentColor = Dusk.onBadge) {
+                            Text(if (count > 99) "99+" else count.toString(), fontWeight = FontWeight.Bold,
+                                lineHeight = 1.2.em, letterSpacing = 0.sp, maxLines = 1,
+                                autoSize = TextAutoSize.StepBased(5.sp, 11.sp))
                         }
-                    }
-                    Text(tab.name, Modifier.padding(horizontal = 8.dp), color = ink,
-                        style = MaterialTheme.typography.labelMedium, maxLines = 1,
-                        autoSize = TextAutoSize.StepBased(7.sp, 12.sp))
-                }
-            }
+                    }) { Icon(tab.icon, null) }
+                })
         }
     }
 }
 
 @Composable
-private fun TabLabel(tab: HomeTab) {
-    Text(tab.name, Modifier.padding(horizontal = 4.dp), maxLines = 1, autoSize = TextAutoSize.StepBased(8.sp, 12.sp))
+private fun TabLabel(tab: HomeTab, padding: Dp = 4.dp) {
+    Text(tab.name, Modifier.padding(horizontal = padding), maxLines = 1, autoSize = TextAutoSize.StepBased(8.sp, 12.sp))
 }
 
 @Composable
