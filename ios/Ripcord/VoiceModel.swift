@@ -258,8 +258,7 @@ final class VoiceModel {
         refreshAudioRoute()
     }
 
-    // Gate the existing signal paths before awaiting LiveKit, the server or
-    // a cue. The device still closes input on mute to release the indicator.
+    // Gate the existing signal paths before awaiting LiveKit, the server or a cue.
     private func gateAudio() {
         let mixer = AudioManager.shared.mixer
         mixer.micVolume = micMuted ? 0 : 1
@@ -551,11 +550,10 @@ final class VoiceModel {
     private static let captureOptions: AudioCaptureOptions = {
         // Noise suppression otherwise learns to remove the steady tone.
         let options: AudioCaptureOptions = syntheticAudio ? .noProcessing : AudioCaptureOptions()
-        // The default (voice processing) keeps the input open while muted,
-        // so iOS would show the microphone in use. Restarting the engine
-        // without input closes it.
+        // Mute without restarting the engine under the cue. Input can stay
+        // open while muted and iOS may play its own sound alongside ours.
         do {
-            try AudioManager.shared.set(microphoneMuteMode: .restart)
+            try AudioManager.shared.set(microphoneMuteMode: .voiceProcessing)
         } catch {
             Logger(subsystem: "nz.ripcord", category: "voice")
                 .error("setting the mute mode failed: \((error as NSError).code)")
