@@ -27,6 +27,7 @@ pub mod audio;
 pub mod capture;
 mod diagnostics;
 pub mod ptt;
+pub mod stats;
 
 pub(crate) use diagnostics::RetryableConnect;
 use diagnostics::{Probe, result};
@@ -326,14 +327,14 @@ pub struct Frame(pub Arc<gpui::RenderImage>);
 
 impl Frame {
     /// Keep the native macOS surface unless we need a private copy to flip.
-    fn thumbnail(buffer: &dyn VideoBuffer, mirror: bool) -> Option<Frame> {
-        if !mirror && (cfg!(target_os = "macos") || buffer.width() <= 320) {
+    fn thumbnail(buffer: &dyn VideoBuffer, mirror: bool, max_width: u32) -> Option<Frame> {
+        if !mirror && (cfg!(target_os = "macos") || buffer.width() <= max_width) {
             return Self::new(buffer);
         }
         let mut preview = buffer.to_i420();
-        if buffer.width() > 320 {
-            let height = (buffer.height() * 320 / buffer.width()).max(1);
-            preview = preview.scale(320, height as i32);
+        if buffer.width() > max_width {
+            let height = (buffer.height() * max_width / buffer.width()).max(1);
+            preview = preview.scale(max_width as i32, height as i32);
         }
         if mirror {
             // Reverse the visible samples of each row, excluding stride padding.
@@ -475,6 +476,8 @@ pub struct WatchedVideo {
 pub struct Snapshot {
     /// Identities speaking now, from LiveKit's active speakers.
     pub speaking: HashSet<String>,
+    /// LiveKit defaults to Excellent before the server has sent a rating.
+    pub quality: Option<ConnectionQuality>,
     pub videos: Vec<RemoteVideo>,
     /// A mute of the current publication ends a watch. An absent publication
     /// may just be waiting for LiveKit to republish it after a restart.
@@ -503,7 +506,11 @@ impl Snapshot {
     /// Offer Stop instead of a private picker as soon as the user confirms,
     /// even while the worker is still opening a device or publishing.
     pub(crate) fn sharing_or_starting(&self) -> bool {
-        self.pending_shares != 0 || self.sharing.is_some()
+        self.share_pending() || self.sharing.is_some()
+    }
+
+    pub(crate) fn share_pending(&self) -> bool {
+        self.pending_shares != 0
     }
 
     /// Latest local camera frame, independent of any remote subscription.
@@ -513,6 +520,13 @@ impl Snapshot {
 
     pub fn screen_preview(&self) -> Option<Frame> {
         self.screen_sink.upgrade()?.preview()
+    }
+
+    pub(crate) fn pause_display(&self) -> Option<capture::PickerPause> {
+        if matches!(self.sharing, Some((ShareSource::Display(_), _))) {
+            return Some(self.screen_sink.upgrade()?.pause_video());
+        }
+        None
     }
 }
 
@@ -551,6 +565,7 @@ pub enum Cmd {
 enum Request {
     Control(Cmd, Option<watch::Receiver<()>>),
     SubscribeRoom(oneshot::Sender<mpsc::UnboundedReceiver<RoomEvent>>),
+    SubscribeStats(watch::Sender<stats::ConnectionStats>),
     SignallingLost,
     Restore {
         url: String,
@@ -567,7 +582,7 @@ enum Request {
 struct LocalPreview {
     frames: watch::Sender<()>,
     mirror: AtomicBool,
-    collapsed: AtomicBool,
+    screen_hidden: AtomicBool,
 }
 
 struct Shared {
@@ -683,6 +698,7 @@ impl Session {
             stream_audio: HashMap::new(),
             viewing: HashMap::new(),
             device_retry: None,
+            stats_room: watch::Sender::new(Some(room.clone())),
             room,
             audio: None,
             mix: join.mix,
@@ -830,6 +846,14 @@ impl Session {
         rx
     }
 
+    /// Sample while the popover is open. The worker starts the task on its
+    /// own runtime, so the caller need not be on a Tokio thread.
+    pub fn connection_stats(&self) -> watch::Receiver<stats::ConnectionStats> {
+        let (tx, rx) = watch::channel(stats::ConnectionStats::default());
+        let _ = self.cmds.send(Request::SubscribeStats(tx));
+        rx
+    }
+
     /// Wakes on every new frame of any watched video.
     pub fn subscribe_frames(&self) -> watch::Receiver<()> {
         self.shared.frames.subscribe()
@@ -840,15 +864,15 @@ impl Session {
         self.shared.preview.frames.subscribe()
     }
 
-    pub fn previews_collapsed(&self) -> bool {
-        self.shared.preview.collapsed.load(Ordering::Relaxed)
+    pub fn screen_preview_hidden(&self) -> bool {
+        self.shared.preview.screen_hidden.load(Ordering::Relaxed)
     }
 
-    pub fn set_previews_collapsed(&self, collapsed: bool) {
+    pub fn set_screen_preview_hidden(&self, hidden: bool) {
         self.shared
             .preview
-            .collapsed
-            .store(collapsed, Ordering::Relaxed);
+            .screen_hidden
+            .store(hidden, Ordering::Relaxed);
         self.shared.preview.frames.send_replace(());
     }
 
@@ -947,6 +971,7 @@ struct Worker {
     viewing: HashMap<TrackSid, Probe>,
     device_retry: Option<Action>,
     room: Arc<Room>,
+    stats_room: watch::Sender<Option<Arc<Room>>>,
     audio: Option<Audio>,
     mix: Arc<Mutex<audio::Mix>>,
     mic_settings: MicSettings,
@@ -1052,7 +1077,14 @@ impl Worker {
                     Some(Request::SubscribeRoom(tx)) => {
                         let _ = tx.send(self.room.subscribe());
                     }
-                    Some(Request::SignallingLost) => self.signalling_lost = true,
+                    Some(Request::SubscribeStats(tx)) => {
+                        tokio::spawn(stats::sample(self.stats_room.subscribe(), tx));
+                    }
+                    Some(Request::SignallingLost) => {
+                        self.signalling_lost = true;
+                        self.stats_room.send_replace(None);
+                        self.shared.update(|s| s.quality = None);
+                    }
                     Some(Request::Restore { url, token, allowed, restored, action, done }) => {
                         let ended = self.shared.snapshot.lock().unwrap().ended;
                         if let Some(message) = ended.and_then(terminal_disconnect) {
@@ -1102,6 +1134,7 @@ impl Worker {
                     }
                     Some(Request::Resume) => {
                         self.signalling_lost = false;
+                        self.resume_stats();
                         self.check_captures().await;
                         if !self.paused {
                             continue;
@@ -1217,6 +1250,7 @@ impl Worker {
 
     async fn prepare_replacement(&mut self, allowed: Allowed) {
         self.paused = true;
+        self.stats_room.send_replace(None);
         self.apply_audio();
         // Silence the old senders locally. A signalled mute tells iOS
         // watchers the user intentionally ended the share.
@@ -1238,6 +1272,7 @@ impl Worker {
         }
         self.shared.update(|s| {
             s.allowed = allowed;
+            s.quality = None;
             s.speaking.clear();
             s.videos.clear();
             s.muted_videos.clear();
@@ -1281,7 +1316,14 @@ impl Worker {
                 self.problem(format!("Could not resume {kind:?}: {error:#}"));
             }
         }
+        self.resume_stats();
         Ok(())
+    }
+
+    fn resume_stats(&self) {
+        if !self.signalling_lost && self.room.connection_state() == ConnectionState::Connected {
+            self.stats_room.send_replace(Some(self.room.clone()));
+        }
     }
 
     /// Keeps `task` as the one task for track `sid`.
@@ -1535,10 +1577,13 @@ impl Worker {
             }
             Cmd::Share(Some((source, sound, preset))) => {
                 let stop = stop.unwrap();
-                if let Err(error) = self.start_share(source, sound, preset, stop.clone()).await
-                    && !stop.has_changed().unwrap_or(true)
-                {
-                    self.problem(format!("Could not share: {error:#}"));
+                if let Err(error) = self.start_share(source, sound, preset, stop.clone()).await {
+                    if self.screen.as_ref().is_some_and(|v| v.capture.is_none()) {
+                        self.stop_video(Kind::Screen).await;
+                    }
+                    if !stop.has_changed().unwrap_or(true) {
+                        self.problem(format!("Could not share: {error:#}"));
+                    }
                 }
             }
             Cmd::Share(None) => self.stop_video(Kind::Screen).await,
@@ -1726,7 +1771,17 @@ impl Worker {
             audio_allowed,
             "you may not share audio here. Choose No audio."
         );
-        self.stop_video(Kind::Screen).await;
+        // A signalled video mute ends the watch on other clients. Replace
+        // the producer on the live track, silencing the old audio immediately.
+        if let Some(video) = &mut self.screen
+            && let Some(capture) = video.capture.take()
+        {
+            if let Some(audio) = &video.audio {
+                audio.track.mute();
+            }
+            capture.stop().await;
+            self.shared.preview.frames.send_replace(());
+        }
         if self.paused {
             action.stage(Stage::Publish, Reason::Interrupted);
         }
@@ -1738,7 +1793,14 @@ impl Worker {
             self.ensure_share(preset, sound).await,
         )?;
         let video = self.screen.as_ref().expect("published above");
-        let sink = self.sink(Kind::Screen, sound, video, stop);
+        let mut sink = self.sink(Kind::Screen, sound, video, stop);
+        // A full display can contain Ripcord itself. Never sample it for the stage.
+        if matches!(source, ShareSource::Display(_)) {
+            sink.preview = None;
+            sink.pending_screen = None;
+            // Wait for the source list to close before opening the new display.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
         if !sink.active() {
             action.stage(Stage::Capture, Reason::Cancelled);
             return Ok(());
@@ -1853,7 +1915,14 @@ impl Worker {
     async fn event(&mut self, event: RoomEvent) {
         let reconnected = matches!(event, RoomEvent::Reconnected);
         match event {
+            RoomEvent::ConnectionQualityChanged {
+                participant: Participant::Local(_),
+                quality,
+            } if self.stats_room.borrow().is_some() => {
+                self.shared.update(|s| s.quality = Some(quality));
+            }
             RoomEvent::Reconnecting => {
+                self.stats_room.send_replace(None);
                 let action = self.hearing.action.fresh("voice.reconnect");
                 action.stage(Stage::Disconnect, Reason::Interrupted);
                 action.retry();
@@ -1862,12 +1931,14 @@ impl Worker {
                 self.viewing.clear();
                 self.shared.update(|s| {
                     s.reconnecting = true;
+                    s.quality = None;
                     s.mic_epoch += 1;
                 });
                 self.apply_audio();
             }
             RoomEvent::Reconnected => {
                 self.media_restored();
+                self.resume_stats();
                 self.shared.update(|s| {
                     s.reconnecting = false;
                     s.mic_epoch += 1;
@@ -1995,7 +2066,11 @@ impl Worker {
                         _ => Reason::Closed,
                     },
                 );
-                self.shared.update(|s| s.ended = Some(reason));
+                self.stats_room.send_replace(None);
+                self.shared.update(|s| {
+                    s.quality = None;
+                    s.ended = Some(reason);
+                });
             }
             _ => {}
         }

@@ -5,6 +5,8 @@
 //! `voice.restoreOrJoin` after a reconnect, and leaves when the server
 //! removes the seat. Each watched video has its own [`Stage`].
 
+#[cfg(any(windows, target_os = "macos"))]
+mod tray;
 mod zoom;
 
 use std::{
@@ -205,17 +207,20 @@ pub struct Voice {
     /// The Ripcord connection on which we requested the seat.
     generation: u64,
     /// A leave and rejoin of the same channel is a different call.
-    call_id: u64,
+    pub(crate) call_id: u64,
     seat_request_done: Option<tokio::sync::oneshot::Receiver<()>>,
     listing_sources: bool,
     /// The picker's name for what is shared, while the share lasts.
-    pub share_name: Option<String>,
+    pub share_name: Option<(ShareSource, String)>,
+    share_epoch: u64,
     pub watches: Vec<Watch>,
     pub preview: Entity<Stage>,
     pub screen_preview: Entity<Stage>,
     recording_key: bool,
     push_keys: Option<(Task<()>, tokio::sync::watch::Sender<ptt::Controls>)>,
     _session_events: Option<Task<()>>,
+    #[cfg(any(windows, target_os = "macos"))]
+    tray: Option<tray::Menu>,
     _quit: gpui::Subscription,
 }
 
@@ -247,12 +252,15 @@ impl Voice {
             seat_request_done: None,
             listing_sources: false,
             share_name: None,
+            share_epoch: 0,
             watches: Vec::new(),
             preview: cx.new(|_| Stage::default()),
             screen_preview: cx.new(|_| Stage::default()),
             recording_key: false,
             push_keys: None,
             _session_events: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            tray: None,
             // Others would see a ghost seat for the 60 s grace period.
             _quit: cx.on_app_quit(Self::leave_on_quit),
         }
@@ -315,6 +323,23 @@ impl Voice {
                 s.allowed.mic
                     && (!self.mic_muted || (self.held.talk && s.mic_epoch == self.mic_epoch))
             }) == Some(true)
+    }
+
+    pub(crate) fn mic_action(&self) -> &'static str {
+        if self.deafened {
+            "Unmute and undeafen"
+        } else if self.mic_muted && self.transmitting() {
+            "Unmute and stay live after key release"
+        } else if !self.mic_muted
+            && self.read(|s| s.allowed.mic) == Some(true)
+            && !self.transmitting()
+        {
+            "Mute and stay muted after key release"
+        } else if self.mic_muted {
+            "Unmute"
+        } else {
+            "Mute"
+        }
     }
 
     /// Reads the media session's snapshot, while connected.
@@ -475,6 +500,10 @@ impl Voice {
         session.set_mirror_preview(self.prefs.mirror_camera_preview);
         self.mic_epoch = session.read(|s| s.mic_epoch);
         self.session = Some(session);
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            self.tray = tray::Menu::new(window, cx);
+        }
         self.reset_push_keys(cx);
         self.apply_audio(cx);
         // Keep quick stop/start cues in click order, including across tiles.
@@ -803,6 +832,10 @@ impl Voice {
         self.push_keys = None;
         self.held = ptt::Held::default();
         self._session_events = None;
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            self.tray = None;
+        }
         self.seated = false;
         self.sent = None;
         self.share_name = None;
@@ -1023,13 +1056,17 @@ impl Voice {
     }
 
     pub fn share(&mut self, source: ShareSource, sound: ShareSound, cx: &mut Context<Self>) {
+        self.share_epoch += 1;
         if let Some(session) = &self.session {
-            session.send(Cmd::Share(Some((source, sound, self.prefs.share_preset))));
+            // Changing encodings would republish the track and end existing watches.
+            let preset = session.read(|s| s.sharing.map_or(self.prefs.share_preset, |(_, p)| p));
+            session.send(Cmd::Share(Some((source, sound, preset))));
         }
         cx.notify();
     }
 
     pub fn stop_sharing(&mut self, cx: &mut Context<Self>) {
+        self.share_epoch += 1;
         self.share_name = None;
         if let Some(session) = &self.session {
             session.send(Cmd::Share(None));
@@ -1295,24 +1332,54 @@ impl Voice {
         cx.notify();
     }
 
-    fn picker_call(&self) -> Option<u64> {
-        (!self.joining
-            && self.client.status() == Status::Connected
-            && self.read(|s| {
-                s.allowed.screen && !s.sharing_or_starting() && !s.reconnecting && s.ended.is_none()
-            }) == Some(true))
-        .then_some(self.call_id)
+    pub(crate) fn screen_name(&self, source: ShareSource) -> &str {
+        self.share_name
+            .as_ref()
+            .filter(|(id, _)| *id == source)
+            .map_or_else(|| source_kind(source), |(_, name)| name.as_str())
+    }
+
+    pub(crate) fn can_pick_source(&self) -> bool {
+        !self.listing_sources && self.picker_call().is_some()
+    }
+
+    // Stop invalidates an open picker immediately, even before the worker
+    // has acknowledged the stop or if the same source is started again.
+    fn picker_call(&self) -> Option<(u64, u64, Option<ShareSource>)> {
+        if self.joining || self.client.status() != Status::Connected {
+            return None;
+        }
+        self.read(|s| {
+            (s.allowed.screen && !s.share_pending() && !s.reconnecting && s.ended.is_none())
+                .then_some((
+                    self.call_id,
+                    self.share_epoch,
+                    s.sharing.map(|(src, _)| src),
+                ))
+        })?
     }
 
     /// Lists what can be shared and opens the picker.
     pub fn open_share_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.list_sources(window, cx, open_picker);
+    }
+
+    fn list_sources(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        present: fn(gpui::WeakEntity<Voice>, Sources, &mut Window, &mut gpui::App),
+    ) {
+        if !self.can_pick_source() || window.has_active_dialog(cx) {
+            return;
+        }
+        // A fresh listing invalidates the previous window tokens on Windows.
+        self.share_epoch += 1;
         let Some(call) = self.picker_call() else {
             return;
         };
-        if self.listing_sources || window.has_active_dialog(cx) {
-            return;
-        }
         self.listing_sources = true;
+        cx.notify();
         let sources = net::spawn(cx, async {
             tokio::task::spawn_blocking(capture::list_sources)
                 .await
@@ -1323,8 +1390,9 @@ impl Voice {
         cx.spawn_in(window, async move |_, cx| {
             let sources = sources.await;
             cx.update(|window, cx| {
-                let current = voice.update(cx, |v, _| {
+                let current = voice.update(cx, |v, cx| {
                     v.listing_sources = false;
+                    cx.notify();
                     v.picker_call()
                 });
                 if current.ok().flatten() != Some(call) || window.has_active_dialog(cx) {
@@ -1341,8 +1409,10 @@ impl Voice {
                     Some(sources) if sources.pictures.is_empty() => {
                         "No screens or windows are available. Open a window and try again."
                     }
-                    Some(sources) => return open_picker(voice, sources, window, cx),
+                    Some(sources) => return present(voice, sources, window, cx),
                 };
+                cx.activate(true);
+                window.activate_window();
                 crate::app::open_dialog(window, cx, move |dialog, _, cx| {
                     dialog
                         .title("Screen sharing unavailable")
@@ -1381,6 +1451,7 @@ struct SharePicker {
     stage: Entity<Stage>,
     preview: Option<Task<()>>,
     unavailable: bool,
+    _pause: Option<capture::PickerPause>,
 }
 
 impl SharePicker {
@@ -1445,7 +1516,12 @@ pub fn open_picker(
     let Some(call_id) = owner.read(cx).picker_call() else {
         return;
     };
+    let sharing_display = matches!(call_id.2, Some(ShareSource::Display(_)));
     if window.has_active_dialog(cx) {
+        return;
+    }
+    let pause = owner.read(cx).read(|s| s.pause_display()).flatten();
+    if sharing_display && pause.is_none() {
         return;
     }
     let picker = cx.new(|cx: &mut Context<SharePicker>| {
@@ -1455,6 +1531,7 @@ pub fn open_picker(
             stage: cx.new(|_| Stage::default()),
             preview: None,
             unavailable: false,
+            _pause: pause,
         }
     });
     // Put a distinguishing number first, where truncation can't hide it.
@@ -1484,7 +1561,11 @@ pub fn open_picker(
         let colors = palette(cx);
         let current = voice.upgrade();
         let call = current.as_ref().map(|v| v.read(cx));
-        let preset = call.map_or(media::P1080_60, |v| v.prefs.share_preset);
+        let preset = call.map_or(media::P1080_60, |v| {
+            v.read(|s| s.sharing)
+                .flatten()
+                .map_or(v.prefs.share_preset, |(_, p)| p)
+        });
         let allowed = call
             .filter(|v| !v.joining && v.client.status() == Status::Connected)
             .and_then(|v| v.read(|s| s.allowed))
@@ -1690,7 +1771,15 @@ pub fn open_picker(
                 })
                 .on_click(move |_, window, cx| {
                     if allowed.screen {
-                        picker.update(cx, |picker, cx| picker.select(ix, target, window, cx));
+                        picker.update(cx, |picker, cx| {
+                            if sharing_display {
+                                picker.selected = Some(ix);
+                                cx.notify();
+                                window.refresh();
+                            } else {
+                                picker.select(ix, target, window, cx);
+                            }
+                        });
                     }
                 })
         });
@@ -1701,7 +1790,10 @@ pub fn open_picker(
             widgets::button("share-start")
                 .debug_selector(|| "share-start".into())
                 .primary()
-                .when(!allowed.screen || !ready, widgets::disable)
+                .when(
+                    !allowed.screen || source.is_none() || (!sharing_display && !ready),
+                    widgets::disable,
+                )
                 .icon(IconName::ScreenShare)
                 .label(match source.as_ref().map(|s| s.source) {
                     Some(ShareSource::Window(_)) => "Share window",
@@ -1712,7 +1804,9 @@ pub fn open_picker(
                 .on_click(move |_, window, cx| {
                     let Some(source) = &source else { return };
                     let state = picker.read(cx);
-                    if state.selected != selected || state.stage.read(cx).frame.is_none() {
+                    if state.selected != selected
+                        || (!sharing_display && state.stage.read(cx).frame.is_none())
+                    {
                         return;
                     }
                     if voice.upgrade().and_then(|v| v.read(cx).picker_call()) != Some(call_id) {
@@ -1722,7 +1816,7 @@ pub fn open_picker(
                     window.close_dialog(cx);
                     voice
                         .update(cx, |voice, cx| {
-                            voice.share_name = Some(source.name.clone());
+                            voice.share_name = Some((source.source, source.name.clone()));
                             voice.share(source.source, sound, cx)
                         })
                         .ok();
@@ -1747,7 +1841,9 @@ pub fn open_picker(
             })
             .when(!ready, |el| {
                 let unavailable = state.unavailable;
-                let message = if unavailable {
+                let message = if sharing_display {
+                    "Previews are off while you share an entire screen."
+                } else if unavailable {
                     "Source unavailable. Check capture access or choose another source."
                 } else if selected.is_some() {
                     "Starting preview…"
@@ -1865,7 +1961,11 @@ pub fn open_picker(
             )
             .child(actions);
         dialog
-            .title("Share your screen")
+            .title(if call_id.2.is_some() {
+                "Switch source"
+            } else {
+                "Share your screen"
+            })
             .on_ok(|_, _, _| false)
             .w(crate::ui_px(684., cx))
             .footer(footer)
@@ -1882,7 +1982,9 @@ pub fn open_picker(
                             } else {
                                 colors.danger
                             })
-                            .child(if allowed.screen {
+                            .child(if sharing_display {
+                                "Your picture is frozen while you choose. Audio continues."
+                            } else if allowed.screen {
                                 "Choose a source · Only you can see the preview"
                             } else {
                                 "Screen sharing is unavailable in this call."
@@ -1906,7 +2008,7 @@ pub fn open_picker(
                             )
                             .child(preview),
                     )
-                    .child(presets)
+                    .when(call_id.2.is_none(), |el| el.child(presets))
                     .child(
                         v_flex()
                             .gap(space::XS)

@@ -2,7 +2,7 @@
 
 use gpui::{
     AnyElement, App, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
+    Pixels, StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _,
     relative,
 };
 use gpui_component::{
@@ -10,7 +10,6 @@ use gpui_component::{
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     scroll::ScrollableElement as _,
-    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -22,7 +21,7 @@ use ripcord_client::{
 
 use super::{ChatView, member_avatar};
 use crate::{
-    media::capture,
+    media::{ShareSource, capture},
     theme::{Role, TypeStyle as _, logical, palette, radius, space, ui, ui_px},
     widgets,
 };
@@ -99,8 +98,8 @@ pub(crate) fn mixer_control(id: &'static str, muted: bool, compact: bool, cx: &A
 pub(super) struct CallButtons {
     pub mic: Button,
     pub sound: Button,
-    pub camera: Button,
-    pub share: Button,
+    pub camera: AnyElement,
+    pub share: AnyElement,
     pub leave: Button,
 }
 
@@ -135,6 +134,7 @@ pub(crate) fn voice_tile(
         .items_center()
         .justify_center()
         .rounded(radius::CONTROL)
+        .overflow_hidden()
         .bg(colors.stage.blend(tint.opacity(0.7)))
         .when(speaking && status.is_none(), |el| {
             el.border(ui(2.)).border_color(colors.online)
@@ -174,161 +174,316 @@ pub(crate) fn voice_tile(
         )
 }
 
+pub(crate) fn live_badge(label: &'static str, cx: &App) -> Div {
+    let colors = palette(cx);
+    div()
+        .flex_none()
+        .rounded(radius::SM)
+        .px(space::XS)
+        .py(ui(1.))
+        .bg(colors.badge)
+        .text_color(colors.media_ink)
+        .type_role(Role::Timestamp)
+        .font_weight(gpui::FontWeight::BOLD)
+        .child(label)
+}
+
+fn participant_badge<T: Styled>(badge: T) -> T {
+    badge
+        .h(ui(20.))
+        .px(ui(5.))
+        .rounded(ui(6.))
+        .type_role(Role::Timestamp)
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+}
+
 impl ChatView {
-    /// Local video belongs to the call, independent of the grid of people
-    /// being watched. Keep the controls even before the first frame arrives.
-    pub(super) fn self_view(
-        &self,
-        width: Pixels,
-        call: &str,
-        cx: &Context<Self>,
-    ) -> Option<AnyElement> {
+    /// Share and camera use the same picture and caption heights, even when
+    /// just one is live. The whole inactive tile starts its feed.
+    fn live_tile(&self, screen: bool, stop: Button, window: &Window, cx: &App) -> Div {
+        let voice = self.voice.read(cx);
+        let colors = palette(cx);
+        let source = voice
+            .read(|s| s.sharing)
+            .flatten()
+            .map(|(source, _)| source);
+        let preview = if screen {
+            &voice.screen_preview
+        } else {
+            &voice.preview
+        };
+        let hidden = screen
+            && voice
+                .session
+                .as_ref()
+                .is_some_and(|s| s.screen_preview_hidden());
+        let display = screen && matches!(source, Some(ShareSource::Display(_)));
+        let ready = !hidden && !display && preview.read(cx).frame.is_some();
+        let picture = h_flex()
+            .relative()
+            .w_full()
+            .h(ui(58.))
+            .flex_none()
+            .overflow_hidden()
+            .rounded_t(ui(10.))
+            .bg(colors.media_backdrop)
+            .when(ready, |el| {
+                el.child(div().absolute().inset_0().child(preview.clone()))
+            })
+            .when(!ready, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(space::XS)
+                        .w_full()
+                        .text_center()
+                        .type_role(Role::Timestamp)
+                        .text_color(colors.secondary)
+                        .child(if hidden {
+                            "Hidden"
+                        } else if display {
+                            "No preview"
+                        } else {
+                            "Starting…"
+                        }),
+                )
+            })
+            .child(
+                h_flex()
+                    .absolute()
+                    .top(space::XS)
+                    .left(space::XS)
+                    .right(space::XS)
+                    .justify_between()
+                    .child(live_badge(if screen { "LIVE" } else { "CAM" }, cx))
+                    .child(stop),
+            );
+        let caption = h_flex()
+            .h(ui(32.))
+            .justify_center()
+            .p(ui(3.))
+            .type_role(Role::Caption);
+        let caption = if screen {
+            let name = source
+                .map(|source| voice.screen_name(source))
+                .unwrap_or("Starting…");
+            let label = format!("Sharing {name}. Switch source");
+            caption.child(
+                widgets::button("switch-source")
+                    .debug_selector(|| "switch-source".into())
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .color(colors.control_border)
+                            .foreground(colors.heading)
+                            .hover(colors.selected),
+                    )
+                    .size_full()
+                    .px(space::XS)
+                    .py_0()
+                    .min_w_0()
+                    .accessibility_label(label.clone())
+                    .tooltip(label)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .pl(ui(13.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_center()
+                                    .truncate()
+                                    .type_role(Role::Caption)
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child(name.to_owned()),
+                            )
+                            .child(
+                                Icon::new(IconName::ChevronsUpDown)
+                                    .size(ui(13.))
+                                    .flex_none(),
+                            ),
+                    )
+                    .when(!voice.can_pick_source(), widgets::disable)
+                    .on_click(window.listener_for(&self.voice, |v, _, window, cx| {
+                        v.open_share_picker(window, cx)
+                    })),
+            )
+        } else {
+            caption.text_color(colors.secondary).child("Camera")
+        };
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .rounded(ui(10.))
+            .bg(colors.hover)
+            .child(picture)
+            .child(caption)
+    }
+
+    fn preview_toggle(&self, hidden: bool, cx: &Context<Self>) -> Button {
+        let (icon, label) = if hidden {
+            (IconName::Eye, "Show preview")
+        } else {
+            (IconName::EyeOff, "Hide preview")
+        };
+        widgets::icon_button("toggle-previews", icon, label)
+            .debug_selector(|| "toggle-previews".into())
+            .aria_expanded(!hidden)
+            .compact()
+            .label(if hidden { label } else { "Hide" })
+            .when(hidden, |b| {
+                b.bg(palette(cx).raised).text_color(palette(cx).heading)
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(session) = &this.voice.read(cx).session {
+                    session.set_screen_preview_hidden(!hidden);
+                    cx.notify();
+                }
+            }))
+    }
+
+    fn screen_card(&self, width: Pixels, cx: &Context<Self>) -> Option<Div> {
         let voice = self.voice.read(cx);
         let session = voice.session.as_ref()?;
-        let (camera, share) = session.read(|s| (s.camera.is_some(), s.sharing));
-        if !camera && share.is_none() {
+        let (source, preset) = session.read(|s| s.sharing)?;
+        if session.screen_preview_hidden() {
             return None;
         }
         let colors = palette(cx);
-        let collapsed = session.previews_collapsed();
-        let toggle = if collapsed {
-            "Show your previews"
-        } else {
-            "Hide your previews"
-        };
-        let dual = camera && share.is_some();
-        let compact = width < logical(ui(if dual { 640. } else { 360. }));
-        let tiny = width < logical(ui(360.));
-        let mut strip = h_flex()
-            .id("self-view")
-            .debug_selector(|| "self-view".into())
-            .role(gpui::Role::Group)
-            .aria_label(format!("Live in {call}"))
+        let name = voice.screen_name(source);
+        let tiny = width < logical(ui(180.));
+        let caption = h_flex()
             .flex_none()
-            .p(if tiny { space::XS } else { space::SM })
-            .gap(if tiny { space::XS } else { space::MD })
-            .border_b_1()
-            .border_color(colors.rule)
+            .gap(space::SM)
+            .px(space::SM)
+            .h(ui(36.))
             .bg(colors.raised)
+            .when(!tiny, |el| el.child(live_badge("LIVE", cx)))
             .child(
-                h_flex()
-                    .flex_none()
-                    .when(tiny, |el| el.flex_col_reverse())
-                    .child(
-                        widgets::icon_button(
-                            "toggle-previews",
-                            widgets::chevron(!collapsed),
-                            toggle,
-                        )
-                        .debug_selector(|| "toggle-previews".into())
-                        .aria_expanded(!collapsed)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(session) = &this.voice.read(cx).session {
-                                session.set_previews_collapsed(!collapsed);
-                                cx.notify();
-                            }
-                        })),
-                    )
-                    .child(
-                        div()
-                            .type_role(Role::Section)
-                            .text_color(colors.silenced)
-                            .child("LIVE"),
-                    ),
-            );
-        let screen = share.map(|(source, preset)| {
-            let name = voice
-                .share_name
-                .as_deref()
-                .unwrap_or_else(|| crate::voice::source_kind(source));
-            format!("{name} · {}", preset.name)
-        });
-        for (is_camera, detail) in [(true, camera.then_some(call)), (false, screen.as_deref())] {
-            let Some(detail) = detail else { continue };
-            let (label, stage, id) = if is_camera {
-                ("Camera", &voice.preview, "camera-preview")
-            } else {
-                ("Screen", &voice.screen_preview, "screen-preview")
-            };
-            let (stop_id, stop_label, icon) = if is_camera {
-                ("stop-camera", "Stop camera", IconName::VideoOff)
-            } else {
-                ("stop-sharing", "Stop sharing", IconName::MonitorStop)
-            };
-            let title = format!("{label} live: {detail}");
-            let controls = h_flex()
-                .min_w_0()
-                .when(compact, |el| el.w_full())
-                .when(!compact, |el| el.flex_1().gap(space::SM))
-                .child(
-                    v_flex()
-                        .id(("live-source", is_camera as usize))
-                        .role(gpui::Role::Status)
-                        .aria_label(title.clone())
-                        .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .type_role(Role::Section)
-                                .text_color(colors.heading)
-                                .child(label),
-                        )
-                        .when(!tiny, |el| {
-                            el.child(
-                                div()
-                                    .truncate()
-                                    .type_role(Role::Timestamp)
-                                    .text_color(colors.secondary)
-                                    .child(detail.to_owned()),
-                            )
-                        }),
-                )
-                .child(
-                    widgets::button(stop_id)
-                        .debug_selector(move || stop_id.into())
-                        .danger()
-                        .small()
-                        .icon(icon)
-                        .when(!tiny, |b| b.label("Stop"))
-                        .accessibility_label(stop_label)
-                        .tooltip(stop_label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.voice.update(cx, |voice, cx| {
-                                if is_camera {
-                                    voice.set_camera(false, cx)
-                                } else {
-                                    voice.stop_sharing(cx)
-                                }
-                            });
-                        })),
-                );
-            strip = strip.child(
-                h_flex()
+                div()
                     .flex_1()
                     .min_w_0()
-                    .gap(if compact { space::XS } else { space::SM })
-                    .when(compact, |el| el.flex_col())
-                    .when(!collapsed && stage.read(cx).frame.is_some(), |el| {
-                        el.child(
-                            div()
-                                .id(id)
-                                .debug_selector(move || id.into())
-                                .role(gpui::Role::Image)
-                                .aria_label(format!("Your {} preview", label.to_lowercase()))
-                                .flex_none()
-                                .rounded(radius::SM)
-                                .overflow_hidden()
-                                .w(ui(128.))
-                                .max_w_full()
-                                .h(if tiny { ui(40.) } else { ui(72.) })
-                                .child(stage.clone()),
-                        )
-                    })
-                    .child(controls),
-            );
+                    .truncate()
+                    .type_role(Role::Section)
+                    .text_color(colors.heading)
+                    .child(name.to_owned()),
+            )
+            .when(width >= logical(ui(340.)), |el| {
+                el.child(
+                    div()
+                        .type_role(Role::Timestamp)
+                        .text_color(colors.secondary)
+                        .child(preset.name),
+                )
+            })
+            .child(self.preview_toggle(false, cx));
+        let display = matches!(source, ShareSource::Display(_));
+        let ready = !display && voice.screen_preview.read(cx).frame.is_some();
+        let picture = div()
+            .relative()
+            .overflow_hidden()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(colors.media_backdrop)
+            .when(!ready, |el| el.child(
+                v_flex().items_center().gap(space::XS).px(space::SM)
+                    .text_center().type_role(Role::Section).text_color(colors.media_ink)
+                    .when(display && !tiny, |el| el.child(Icon::new(IconName::Monitor).size(ui(24.))))
+                    .child(if display { "Preview paused" } else { "Starting preview…" })
+                    .when(display && width >= logical(ui(340.)), |el| el.child(
+                        div().type_role(Role::Caption).text_color(colors.media_ink.opacity(0.74))
+                            .child("Your screen is live. The preview would show Ripcord inside itself.")
+                    ))
+            ))
+            .when(ready, |el| el.child(div().absolute().inset_0().child(voice.screen_preview.clone())));
+        Some(
+            v_flex()
+                .size_full()
+                .overflow_hidden()
+                .rounded(radius::CONTROL)
+                .child(
+                    div()
+                        .id("screen-preview")
+                        .debug_selector(|| "screen-preview".into())
+                        .role(gpui::Role::Group)
+                        .aria_label(format!("Your screen: {name}, {}", preset.name))
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .child(caption)
+                        .child(picture),
+                ),
+        )
+    }
+
+    fn camera_preview(&self, cx: &App) -> Option<Div> {
+        let voice = self.voice.read(cx);
+        voice.read(|s| s.camera.is_some())?.then(|| {
+            div()
+                .debug_selector(|| "camera-preview".into())
+                .size_full()
+                .relative()
+                .bg(palette(cx).media_backdrop)
+                .when(voice.preview.read(cx).frame.is_some(), |el| {
+                    el.child(div().absolute().inset_0().child(voice.preview.clone()))
+                })
+        })
+    }
+
+    fn show_preview(&self, cx: &Context<Self>) -> Option<Div> {
+        let session = self.voice.read(cx).session.as_ref()?;
+        (session.screen_preview_hidden() && session.read(|s| s.sharing.is_some())).then(|| {
+            h_flex()
+                .gap(space::XS)
+                .child(live_badge("LIVE", cx))
+                .child(self.preview_toggle(true, cx))
+        })
+    }
+
+    // Watching replaces the participant grid. Keep the same previews, but
+    // cap their height so the watched video and dock remain usable.
+    pub(super) fn outgoing_thumbnails(&self, width: Pixels, cx: &Context<Self>) -> Option<Div> {
+        let camera = self.camera_preview(cx);
+        let screen = self.screen_card(width - logical(ui(100.)), cx);
+        let show = self.show_preview(cx);
+        if camera.is_none() && screen.is_none() && show.is_none() {
+            return None;
         }
-        Some(strip.into_any_element())
+        let height = if screen.is_some() {
+            108.
+        } else if camera.is_some() {
+            76.
+        } else {
+            40.
+        };
+        Some(
+            h_flex()
+                .justify_center()
+                .h(ui(height))
+                .max_h(relative(0.24))
+                .flex_none()
+                .gap(space::XS)
+                .p(space::XS)
+                .when_some(screen, |row, card| {
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .max_w(ui(400.))
+                            .h_full()
+                            .child(card),
+                    )
+                })
+                .children(show)
+                .when_some(camera, |row, cam| {
+                    row.child(cam.w(ui(96.)).rounded(radius::CONTROL).overflow_hidden())
+                }),
+        )
     }
 
     pub(super) fn render_call(
@@ -353,6 +508,8 @@ impl ChatView {
             format!("{} connected", seats.len())
         };
         // Keep both watch actions visible; let a crowded call scroll vertically.
+        let screen = self.screen_card(width, cx);
+        let presenting = screen.is_some();
         let available = width - logical(space::XL) * 2.;
         let columns = ((seats.len() as f32).sqrt().ceil() as usize)
             .min((available / logical(ui(192.))) as usize)
@@ -361,19 +518,24 @@ impl ChatView {
             h_flex()
                 .w_full()
                 .flex_1()
-                .min_h(ui(168.))
-                .max_h(ui(226.))
+                .min_h(if presenting { ui(112.) } else { ui(168.) })
+                .max_h(if presenting { ui(156.) } else { ui(262.) })
                 .justify_center()
                 .children(row.iter().map(|seat| {
                     let user = seat.user_id;
                     let name = self.member_name(user);
-                    let avatar = member_avatar(
-                        self.state.members.get(&user),
-                        &name,
-                        user,
-                        &self.server_url,
-                        88.,
-                    );
+                    let local = user == self.state.me.id;
+                    let avatar = if local && let Some(camera) = self.camera_preview(cx) {
+                        camera.into_any_element()
+                    } else {
+                        member_avatar(
+                            self.state.members.get(&user),
+                            &name,
+                            user,
+                            &self.server_url,
+                            if presenting { 56. } else { 88. },
+                        )
+                    };
                     let tile = voice_tile(
                         &name,
                         user,
@@ -385,10 +547,16 @@ impl ChatView {
                     );
                     div()
                         .w(relative(1. / columns as f32))
+                        .max_w(if presenting { ui(282.) } else { ui(466.) })
                         .min_w_0()
                         .h_full()
                         .p(ui(3.))
-                        .child(tile.children(self.watch_actions(seat, true, cx)))
+                        .child(tile.children(if local {
+                            self.show_preview(cx)
+                                .map(|row| row.absolute().top(space::SM).left(space::SM))
+                        } else {
+                            self.watch_actions(seat, true, cx)
+                        }))
                 }))
         });
         v_flex()
@@ -448,9 +616,22 @@ impl ChatView {
                         .overflow_y_scrollbar()
                         .px(space::XL)
                         .py(space::MD)
-                        .child(div().mt_auto())
+                        .when_some(screen, |el, card| {
+                            el.child(
+                                div()
+                                    .flex_1()
+                                    .min_h(ui(138.))
+                                    .max_h(ui(620.))
+                                    .w_full()
+                                    .max_w(ui(1080.))
+                                    .mx_auto()
+                                    .mb(space::SM)
+                                    .child(card),
+                            )
+                        })
+                        .when(!presenting, |el| el.child(div().mt_auto()))
                         .children(rows)
-                        .child(div().mb_auto()),
+                        .when(!presenting, |el| el.child(div().mb_auto())),
                 )
             })
             .child(
@@ -519,24 +700,37 @@ impl ChatView {
         if !state.webcam_enabled && !state.sharing_screen {
             return None;
         }
+        let row = h_flex()
+            .flex_none()
+            .gap(if tile { space::XS } else { ui(6.) });
+        if seat.user_id == self.state.me.id {
+            let colors = palette(cx);
+            let badge = |label: &'static str| {
+                participant_badge(h_flex())
+                    .bg(colors.badge)
+                    .text_color(colors.media_ink)
+                    .child(label)
+            };
+            return Some(
+                row.when(state.webcam_enabled, |row| row.child(badge("CAM")))
+                    .when(state.sharing_screen, |row| row.child(badge("LIVE"))),
+            );
+        }
         Some(
-            h_flex()
-                .flex_none()
-                .gap(space::XS)
-                .when(tile, |el| {
-                    el.absolute()
-                        .top(space::SM)
-                        .left(space::SM)
-                        .right(space::SM)
-                        .flex_wrap()
-                        .justify_end()
-                })
-                .when(state.webcam_enabled, |el| {
-                    el.child(self.watch_button(seat.user_id, TrackSource::Camera, tile, cx))
-                })
-                .when(state.sharing_screen, |el| {
-                    el.child(self.watch_button(seat.user_id, TrackSource::Screenshare, tile, cx))
-                }),
+            row.when(tile, |el| {
+                el.absolute()
+                    .top(space::SM)
+                    .left(space::SM)
+                    .right(space::SM)
+                    .flex_wrap()
+                    .justify_end()
+            })
+            .when(state.webcam_enabled, |el| {
+                el.child(self.watch_button(seat.user_id, TrackSource::Camera, tile, cx))
+            })
+            .when(state.sharing_screen, |el| {
+                el.child(self.watch_button(seat.user_id, TrackSource::Screenshare, tile, cx))
+            }),
         )
     }
 
@@ -586,7 +780,18 @@ impl ChatView {
             .label(caption)
             .accessibility_label(label.clone())
             .toggled(watching)
-            .when(watching, |b| b.primary())
+            .when(!tile, participant_badge)
+            .when(watching && tile, |b| b.primary())
+            .when(watching && !tile, |b| {
+                let colors = palette(cx);
+                b.custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(colors.watching)
+                        .foreground(colors.media_ink)
+                        .hover(colors.watching_hover)
+                        .active(colors.control_highlight),
+                )
+            })
             .when(!watching, |b| b.danger())
             // Outside the call, the badge still reports who's streaming.
             .when(sid.is_none() && !watching, |b| {
@@ -604,7 +809,9 @@ impl ChatView {
 
     pub(super) fn reconnecting_voice(&self, cx: &App) -> bool {
         let voice = self.voice.read(cx);
-        self.status == Status::Reconnecting || (voice.joining && voice.session.is_some())
+        self.status == Status::Reconnecting
+            || (voice.joining && voice.session.is_some())
+            || voice.read(|s| s.reconnecting).unwrap_or(false)
     }
 
     pub(super) fn call_buttons(
@@ -649,16 +856,8 @@ impl ChatView {
             "voice-mute",
             if listen_only {
                 "Microphone unavailable"
-            } else if deafened {
-                "Unmute and undeafen"
-            } else if held {
-                "Unmute and stay live after key release"
-            } else if held_mute {
-                "Mute and stay muted after key release"
-            } else if muted {
-                "Unmute"
             } else {
-                "Mute"
+                voice.mic_action()
             },
             if (muted && !held) || held_mute || listen_only {
                 IconName::MicOff
@@ -692,8 +891,94 @@ impl ChatView {
         .on_click(window.listener_for(&self.voice, move |voice, _, _, cx| {
             voice.set_deafened(!deafened, cx)
         }));
-        let share = control(
-            "voice-share",
+        let media =
+            |screen: bool, label: &'static str, icon, tone, live: bool| {
+                let id = if screen {
+                    "voice-share"
+                } else {
+                    "voice-camera"
+                };
+                if !compact {
+                    return control(id, label, icon, tone);
+                }
+                if live {
+                    let (id, label) = if screen {
+                        ("stop-sharing", "Stop sharing")
+                    } else {
+                        ("stop-camera", "Stop camera")
+                    };
+                    return widgets::button(id)
+                        .debug_selector(move || id.into())
+                        .custom(
+                            ButtonCustomVariant::new(cx)
+                                .color(colors.media_backdrop.opacity(0.8))
+                                .foreground(colors.media_ink)
+                                .hover(colors.media_backdrop),
+                        )
+                        .small()
+                        .compact()
+                        .flex_none()
+                        .px(ui(6.))
+                        .h(ui(24.))
+                        .accessibility_label(label)
+                        .tooltip(label)
+                        .child(
+                            div()
+                                .type_role(Role::Timestamp)
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("Stop"),
+                        );
+                }
+                let mixed = sharing || camera;
+                widgets::button(id)
+                    .debug_selector(move || id.into())
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .color(colors.hover)
+                            .foreground(colors.body)
+                            .hover(colors.control_highlight)
+                            .active(colors.selected),
+                    )
+                    .accessibility_label(label)
+                    .tooltip(label)
+                    .flex_1()
+                    .min_w_0()
+                    .h(ui(if mixed { 90. } else { 58. }))
+                    .p_0()
+                    .rounded(ui_px(10., cx))
+                    .child(
+                        v_flex()
+                            .size_full()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                h_flex()
+                                    .justify_center()
+                                    .when(mixed, |el| el.h(ui(58.)))
+                                    .child(
+                                        Icon::new(if screen {
+                                            IconName::ScreenShare
+                                        } else {
+                                            IconName::Video
+                                        })
+                                        .size(ui(if mixed { 22. } else { 18. })),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_center()
+                                    .type_role(Role::Caption)
+                                    .when(mixed, |el| {
+                                        el.h(ui(32.)).rounded_b(ui(10.)).bg(colors.rule)
+                                    })
+                                    .when(!mixed, |el| el.mt(ui(3.)))
+                                    .child(if screen { "Share" } else { "Camera" }),
+                            ),
+                    )
+            };
+        let share = media(
+            true,
             if sharing {
                 "Stop sharing"
             } else {
@@ -705,12 +990,10 @@ impl ChatView {
                 IconName::ScreenShare
             },
             if sharing { Active } else { Normal },
+            sharing,
         )
-        .when(compact, |b| {
-            b.flex_1().label(if sharing { "Stop" } else { "Share" })
-        })
         .when(!(sharing || allowed.screen && can_start), widgets::disable)
-        .toggled(sharing)
+        .when(!compact, |b| b.toggled(sharing))
         .on_click(
             window.listener_for(&self.voice, move |voice, _, window, cx| {
                 if sharing {
@@ -720,8 +1003,8 @@ impl ChatView {
                 }
             }),
         );
-        let camera = control(
-            "voice-camera",
+        let camera_button = media(
+            false,
             if camera {
                 "Turn camera off"
             } else {
@@ -733,20 +1016,28 @@ impl ChatView {
                 IconName::VideoOff
             },
             if camera { Active } else { Silenced },
+            camera,
         )
-        .when(compact, |b| b.flex_1().label("Camera"))
         .when(!(camera || allowed.camera && can_start), widgets::disable)
-        .toggled(camera)
+        .when(!compact, |b| b.toggled(camera))
         .on_click(window.listener_for(&self.voice, move |voice, _, _, cx| {
             voice.set_camera(!camera, cx)
         }));
         let leave = control("voice-leave", "Leave voice", IconName::PhoneOff, Leave)
             .on_click(window.listener_for(&self.voice, |voice, _, _, cx| drop(voice.leave(cx))));
+        let tile = |screen, live: bool, button: Button| {
+            if compact && live {
+                self.live_tile(screen, button, window, cx)
+                    .into_any_element()
+            } else {
+                button.into_any_element()
+            }
+        };
         CallButtons {
             mic,
             sound,
-            share,
-            camera,
+            share: tile(true, sharing, share),
+            camera: tile(false, camera, camera_button),
             leave,
         }
     }

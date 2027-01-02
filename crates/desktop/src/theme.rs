@@ -184,6 +184,10 @@ pub struct Palette {
     pub secondary: Hsla,
     pub heading: Hsla,
     pub accent: Hsla,
+    pub receiving: Hsla,
+    pub watching: Hsla,
+    pub watching_hover: Hsla,
+    pub dusk_shade: Hsla,
     /// Same user ID slots as RipcordTheme.avatarColors on iOS, in Quiet shades.
     pub avatars: [Hsla; 8],
     pub online: Hsla,
@@ -217,6 +221,10 @@ static QUIET: LazyLock<Palette> = LazyLock::new(|| {
         secondary: rgb(0xb0b1c0).into(),
         heading: rgb(0xf4f4f7).into(),
         accent,
+        receiving: rgb(0x7bdccc).into(),
+        watching: rgb(0x555967).into(),
+        watching_hover: rgb(0x676d7d).into(),
+        dusk_shade: rgb(0x19172e).into(),
         avatars: [
             0x804459, 0x8c4939, 0x306a60, 0x295181, 0x67508d, 0x883967, 0x50519a, 0x24616b,
         ]
@@ -388,6 +396,9 @@ mod tests {
             crate::init(cx);
             let p = palette(cx);
             let t = Theme::global(cx);
+            for ink in [p.accent, p.receiving, p.away] {
+                contrast(ink, p.raised, 4.5);
+            }
             for surface in [
                 p.navigation,
                 p.chat,
@@ -406,6 +417,9 @@ mod tests {
                 t.button_primary_active,
             ] {
                 contrast(t.button_primary_foreground, fill, 4.5);
+            }
+            for fill in [p.watching, p.watching_hover, p.control_highlight] {
+                contrast(p.media_ink, fill, 4.5);
             }
             for fill in [
                 t.button_danger,

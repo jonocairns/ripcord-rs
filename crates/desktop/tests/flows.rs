@@ -4249,20 +4249,35 @@ fn voice_stage_keeps_chat_and_watched_media() {
         );
     }
     h.click("toggle-previews");
+    assert!(h.cx.debug_bounds("screen-preview").is_none());
+    assert!(h.cx.debug_bounds("camera-preview").is_some());
+    h.accessible("Button", "Show preview");
+    h.click("toggle-previews");
+    assert!(h.cx.debug_bounds("screen-preview").is_some());
     h.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(820.)));
     h.cx.run_until_parked();
     h.click("back-to-chat");
     assert_eq!(h.cx.update(|_, cx| input.read(cx).value()), "Unsent");
     assert!(h.cx.debug_bounds("watched-video").is_some());
     assert!(h.cx.debug_bounds("chat-pane").is_some());
-    h.accessible("Button", "Show your previews");
+    assert!(h.cx.debug_bounds("toggle-previews").is_none());
+    h.accessible("Button", "Sharing Test pattern. Switch source");
     h.accessible("Button", "Stop camera");
     h.accessible("Button", "Stop sharing");
     assert!(h.cx.debug_bounds("camera-preview").is_none());
     assert!(h.cx.debug_bounds("screen-preview").is_none());
 
+    h.click("connection-details");
+    h.accessible("Group", "Screen stream statistics");
+    h.click("stats-Camera");
+    h.accessible("Group", "Camera stream statistics");
+    h.click("stats-Voice");
+    h.accessible("Group", "Voice stream statistics");
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("close-connection").is_none());
+
     // At 150%, scroll the attachments rather than push Send below the window.
-    h.click("toggle-previews");
     h.cx.simulate_resize(gpui::size(gpui::px(960.), gpui::px(480.)));
     let paths = (1..=3)
         .map(|i| {
@@ -4272,10 +4287,8 @@ fn voice_stage_keeps_chat_and_watched_media() {
         })
         .collect();
     h.cx.update(|window, cx| chat.update(cx, |c, cx| c.attach_paths(paths, window, cx)));
-    h.wait_until("three attachments alongside both previews", |cx| {
-        cx.debug_bounds("camera-preview").is_some()
-            && cx.debug_bounds("screen-preview").is_some()
-            && cx.update(|_, cx| chat.read(cx).draft.pending.len() == 3)
+    h.wait_until("three attachments while publishing", |cx| {
+        cx.update(|_, cx| chat.read(cx).draft.pending.len() == 3)
     });
     for id in [
         "stop-camera",
@@ -4323,7 +4336,6 @@ fn voice_stage_keeps_chat_and_watched_media() {
         })
     });
     h.cx.update(|window, cx| input.update(cx, |i, cx| i.set_value("Unsent", window, cx)));
-    h.click("toggle-previews");
     h.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(820.)));
     h.cx.run_until_parked();
     h.click("open-settings");
@@ -4335,13 +4347,11 @@ fn voice_stage_keeps_chat_and_watched_media() {
     h.wait_until("only the share is live", |cx| {
         cx.debug_bounds("stop-camera").is_none() && cx.debug_bounds("stop-sharing").is_some()
     });
-    h.click("toggle-previews");
-    h.wait_until("screen preview in chat", |cx| {
-        cx.debug_bounds("screen-preview").is_some()
-    });
+    assert!(h.cx.debug_bounds("screen-preview").is_none());
+    assert!(h.cx.debug_bounds("voice-camera").is_some());
     h.click("stop-sharing");
     h.wait_until("both local sources stopped", |cx| {
-        cx.debug_bounds("self-view").is_none()
+        cx.debug_bounds("stop-sharing").is_none() && cx.debug_bounds("voice-share").is_some()
     });
     h.cx.simulate_resize(gpui::size(gpui::px(680.), gpui::px(760.)));
     h.cx.run_until_parked();
@@ -4788,13 +4798,41 @@ fn join_voice_talk_mute_deafen_share_and_watch() {
                 Err(_) => false,
             });
         }
+        h.wait_until("the live row", |cx| {
+            cx.debug_bounds("switch-source").is_some()
+        });
+        h.cx.update(|window, cx| {
+            open_picker(
+                voice.downgrade(),
+                Sources {
+                    pictures: vec![Source {
+                        source: ShareSource::Synthetic,
+                        name: "Another source".into(),
+                        owner: None,
+                    }],
+                    apps: vec![],
+                },
+                window,
+                cx,
+            )
+        });
+        h.accessible("Button", "Share audio: No audio");
+        assert!(h.cx.debug_bounds("share-resolution").is_none());
         if round == 0 {
-            // The sender sees what is live and stops it from there.
-            h.wait_until("the live banner", |cx| sharing(cx));
-            click(h.cx, "stop-sharing");
+            click(h.cx, "share-cancel");
+            h.accessible("Button", "Sharing #1 · Test pattern. Switch source");
         } else {
-            h.cx.update(|_, cx| voice.update(cx, |v, cx| v.stop_sharing(cx)));
+            click(h.cx, "share-source-0");
+            h.wait_until("replacement preview", |cx| {
+                cx.debug_bounds("share-preview").is_some()
+            });
+            click(h.cx, "share-start");
+            h.accessible("Button", "Sharing Another source. Switch source");
+            rt.block_on(walt.wait_more_frames(me, TrackSource::Screenshare, 30, WAIT))
+                .unwrap();
         }
+        assert!(sharing(h.cx));
+        click(h.cx, "stop-sharing");
         h.wait_until("not sharing on the server", |cx| {
             cx.update(|_, cx| {
                 c.read(cx)
@@ -5852,9 +5890,9 @@ fn recovery_call(outage: Outage) {
             })
         });
         grid_frames(h, &voice, &[(peer.user_id, TrackSource::Screenshare, 320)]);
-        h.wait_until("both local previews alongside the watched share", |cx| {
-            cx.debug_bounds("camera-preview").is_some()
-                && cx.debug_bounds("screen-preview").is_some()
+        h.wait_until("both live controls alongside the watched share", |cx| {
+            cx.debug_bounds("stop-camera").is_some()
+                && cx.debug_bounds("stop-sharing").is_some()
                 && cx.debug_bounds("watched-video").is_some()
         });
     };

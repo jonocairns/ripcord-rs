@@ -13,7 +13,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 #[cfg(not(windows))]
@@ -190,6 +190,21 @@ impl CaptureWindow {
     }
 }
 
+/// Hold the last picture on the receiver without signalling a track mute.
+/// A dismissed picker must never resume a later capture.
+pub(crate) struct PickerPause(std::sync::Weak<Sink>);
+
+impl Drop for PickerPause {
+    fn drop(&mut self) {
+        if let Some(sink) = self.0.upgrade() {
+            // Let the window compositor dismiss the menu and drain queued frames.
+            let mut pause = sink.pickers.lock().unwrap();
+            pause.0 -= 1;
+            pause.1 = Instant::now() + Duration::from_millis(500);
+        }
+    }
+}
+
 /// Where a capture's output goes.
 pub struct Sink {
     pub video: NativeVideoSource,
@@ -201,6 +216,8 @@ pub struct Sink {
     pub dropped: AtomicU64,
     /// A late driver can only write to its own slot, never to its replacement.
     pub(super) preview: Option<Arc<super::LocalPreview>>,
+    // Number of source pickers covering this display and earliest resume time.
+    pickers: Mutex<(usize, Instant)>,
     latest: Mutex<Option<Frame>>,
     /// Screens can run at 120 fps or stop updating entirely. Move just
     /// the newest buffer to the sampler, including the last change before idle.
@@ -229,6 +246,7 @@ impl Sink {
             frames: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             preview: None,
+            pickers: Mutex::new((0, Instant::now())),
             latest: Mutex::default(),
             pending_screen: None,
             on_end: Box::new(ended),
@@ -262,8 +280,16 @@ impl Sink {
         }
     }
 
+    pub(super) fn pause_video(self: &Arc<Self>) -> PickerPause {
+        self.pickers.lock().unwrap().0 += 1;
+        PickerPause(Arc::downgrade(self))
+    }
+
     pub(super) fn preview(&self) -> Option<Frame> {
-        if !self.active() || self.preview.as_ref()?.collapsed.load(Ordering::Relaxed) {
+        let preview = self.preview.as_ref()?;
+        if !self.active()
+            || self.pending_screen.is_some() && preview.screen_hidden.load(Ordering::Relaxed)
+        {
             return None;
         }
         self.latest.lock().unwrap().clone()
@@ -284,13 +310,13 @@ impl Sink {
                 let (Some(preview), Some(pending)) = (&sink.preview, &sink.pending_screen) else {
                     break;
                 };
-                if preview.collapsed.load(Ordering::Relaxed) {
+                if preview.screen_hidden.load(Ordering::Relaxed) {
                     continue;
                 }
                 let Some(buffer) = pending.lock().unwrap().take() else {
                     continue;
                 };
-                let thumbnail = Frame::thumbnail(buffer.as_ref(), false);
+                let thumbnail = Frame::thumbnail(buffer.as_ref(), false, 960);
                 *sink.latest.lock().unwrap() = thumbnail;
                 preview.frames.send_replace(());
             }
@@ -301,6 +327,12 @@ impl Sink {
         if !self.active() {
             return;
         }
+        if self.preview.is_none() {
+            let (open, resume) = *self.pickers.lock().unwrap();
+            if open > 0 || Instant::now() < resume {
+                return;
+            }
+        }
         let index = self.frames.fetch_add(1, Ordering::Relaxed);
         let frame = VideoFrame::new(VideoRotation::VideoRotation0, buffer);
         if !self.video.capture_frame(&frame) {
@@ -310,11 +342,10 @@ impl Sink {
             *pending.lock().unwrap() = Some(frame.buffer);
         } else if let Some(preview) = &self.preview
             && index.is_multiple_of(2)
-            && !preview.collapsed.load(Ordering::Relaxed)
             && self.active()
         {
             let mirror = preview.mirror.load(Ordering::Relaxed);
-            let thumbnail = Frame::thumbnail(frame.buffer.as_ref(), mirror);
+            let thumbnail = Frame::thumbnail(frame.buffer.as_ref(), mirror, 320);
             *self.latest.lock().unwrap() = thumbnail;
             preview.frames.send_replace(());
         }
